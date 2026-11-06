@@ -1,0 +1,459 @@
+//! Who may own a room: anyone (`Open`), the rooms of an allow-list (`Rooms`, self-hosted), or
+//! the holders of an org token in the org service's snapshot (`Tokens`, the hosted relay).
+//!
+//! A token never reaches this module's state: only its SHA-256 (the snapshot carries hashes,
+//! and a bearer is hashed before it is looked up), and nothing here logs a hash or a token.
+use crate::{valid_id, CLOSE_ADMISSION, CLOSE_TOKEN};
+use anyhow::Result;
+use dat_org::clock::Clock;
+use dat_org::wire::{AdmissionToken, RelayQuotas, Snapshot};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::Duration;
+use tokio::sync::watch;
+
+#[derive(Clone, Debug, Default)]
+pub enum Admission {
+    /// Any owner may register any room.
+    #[default]
+    Open,
+    /// Only the listed rooms may register.
+    Rooms(AllowList),
+    /// An owner needs a live org token (spec §7.3, §7.4).
+    Tokens(Tokens),
+}
+
+/// The rooms a relay serves. Shared, so it can be replaced while running (SIGHUP).
+#[derive(Clone, Debug)]
+pub struct AllowList {
+    rooms: Arc<RwLock<HashSet<String>>>,
+    /// Bumped on every `set`, so live sockets can check whether their room is still listed.
+    gen: Arc<watch::Sender<u64>>,
+}
+
+impl Default for AllowList {
+    fn default() -> Self {
+        AllowList::new([])
+    }
+}
+
+impl AllowList {
+    pub fn new(rooms: impl IntoIterator<Item = String>) -> AllowList {
+        AllowList {
+            rooms: Arc::new(RwLock::new(rooms.into_iter().collect())),
+            gen: Arc::new(watch::channel(0).0),
+        }
+    }
+
+    /// Replace the list; every socket of a room no longer listed is closed at once.
+    pub fn set(&self, rooms: impl IntoIterator<Item = String>) {
+        *self.rooms.write().unwrap_or_else(|e| e.into_inner()) = rooms.into_iter().collect();
+        self.gen.send_modify(|g| *g += 1);
+    }
+
+    /// Changes on every `set`.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.gen.subscribe()
+    }
+
+    pub fn allows(&self, room: &str) -> bool {
+        self.rooms
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(room)
+    }
+
+    pub fn len(&self) -> usize {
+        self.rooms.read().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// An allow-list file: one room per line; `#` starts a comment; blank lines are skipped.
+pub fn parse_rooms(text: &str) -> Result<Vec<String>> {
+    let mut rooms = Vec::new();
+    for (i, line) in text.lines().enumerate() {
+        let room = line.split('#').next().unwrap_or_default().trim();
+        if room.is_empty() {
+            continue;
+        }
+        if !valid_id(room) {
+            anyhow::bail!(
+                "line {}: not a room id (22 base64url chars; `dat remote relay show` prints it)",
+                i + 1
+            );
+        }
+        rooms.push(room.to_string());
+    }
+    Ok(rooms)
+}
+
+/// An admitted owner token (never its secret).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pass {
+    pub hash: String,
+    pub id: String,
+    pub org: String,
+    pub quotas: RelayQuotas,
+    pub expires_at: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Refused {
+    pub code: u16,
+    pub reason: &'static str,
+}
+
+/// 4411's reason.
+pub(crate) const TOKEN_REASON: &str = "token invalid, expired or revoked";
+const BAD_TOKEN: Refused = Refused {
+    code: CLOSE_TOKEN,
+    reason: TOKEN_REASON,
+};
+const UNAVAILABLE: Refused = Refused {
+    code: CLOSE_ADMISSION,
+    reason: "admission unavailable",
+};
+
+/// The installed snapshot, indexed by token hash.
+#[derive(Default)]
+struct Loaded {
+    fetched_at: Option<i64>,
+    snapshot: Option<Snapshot>,
+    by_hash: HashMap<String, AdmissionToken>,
+}
+
+struct Inner {
+    clock: Clock,
+    /// Seconds after the last fetch during which new rooms are still admitted.
+    fail_open: i64,
+    sweep: Duration,
+    snap: RwLock<Loaded>,
+    /// Bumped whenever a token may have stopped being valid: owner sockets re-check theirs.
+    gen: watch::Sender<u64>,
+    /// The clock at the previous `sweep`.
+    swept: Mutex<i64>,
+}
+
+/// The hosted relay's view of the org service. Cheap to clone; `Debug` prints counts only.
+#[derive(Clone)]
+pub struct Tokens(Arc<Inner>);
+
+impl fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let l = self.read();
+        f.debug_struct("Tokens")
+            .field("tokens", &l.by_hash.len())
+            .field("fetched_at", &l.fetched_at)
+            .finish()
+    }
+}
+
+/// The token of an `Authorization: Bearer <token>` value, when it is a well-formed org token.
+fn bearer_of(authorization: Option<&str>) -> Option<&str> {
+    authorization
+        .and_then(|v| v.trim().split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, t)| t.trim())
+        .filter(|t| dat_org::token::org_of(t).is_some())
+}
+
+/// The first quota field that is 0, if any (decision 20).
+fn zero_quota(q: &RelayQuotas) -> Option<&'static str> {
+    [
+        ("rooms_per_token", q.rooms_per_token as u64),
+        ("rooms_per_org", q.rooms_per_org as u64),
+        ("splices_per_room", q.splices_per_room as u64),
+        ("room_rate", q.room_rate),
+        ("room_burst", q.room_burst),
+        ("dials_per_ip_per_min", q.dials_per_ip_per_min as u64),
+        ("pending_per_ip", q.pending_per_ip as u64),
+    ]
+    .into_iter()
+    .find(|(_, v)| *v == 0)
+    .map(|(name, _)| name)
+}
+
+impl Tokens {
+    /// Fail-open 600 s, sweep every 1 s.
+    pub fn new(clock: Clock) -> Tokens {
+        Tokens::with_timing(clock, Duration::from_secs(600), Duration::from_secs(1))
+    }
+
+    pub fn with_timing(clock: Clock, fail_open: Duration, sweep: Duration) -> Tokens {
+        let now = clock();
+        Tokens(Arc::new(Inner {
+            clock,
+            fail_open: i64::try_from(fail_open.as_secs()).unwrap_or(i64::MAX),
+            sweep,
+            snap: RwLock::new(Loaded::default()),
+            gen: watch::channel(0).0,
+            swept: Mutex::new(now),
+        }))
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, Loaded> {
+        self.0.snap.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn wake(&self) {
+        self.0.gen.send_modify(|g| *g += 1);
+    }
+
+    /// A good snapshot fetched at `fetched_at` (unix s); wakes every owner socket to re-check
+    /// its token. Entries whose quotas have a zero field are dropped and logged (decision 20);
+    /// returns how many were dropped. Both the fetch and `load_state` install through here.
+    pub fn install(&self, mut snapshot: Snapshot, fetched_at: i64) -> usize {
+        let before = snapshot.tokens.len();
+        snapshot.tokens.retain(|t| match zero_quota(&t.quotas) {
+            Some(field) => {
+                eprintln!("admission: dropped token {}: quota {field} is 0", t.id);
+                false
+            }
+            None => true,
+        });
+        let dropped = before - snapshot.tokens.len();
+        let by_hash = snapshot
+            .tokens
+            .iter()
+            .map(|t| (t.hash.clone(), t.clone()))
+            .collect();
+        *self.0.snap.write().unwrap_or_else(|e| e.into_inner()) = Loaded {
+            fetched_at: Some(fetched_at),
+            snapshot: Some(snapshot),
+            by_hash,
+        };
+        self.wake();
+        dropped
+    }
+
+    /// The installed snapshot and its fetch time (persisting, Task 2).
+    pub fn loaded(&self) -> Option<(Snapshot, i64)> {
+        let l = self.read();
+        Some((l.snapshot.clone()?, l.fetched_at?))
+    }
+
+    /// Decision 2's first two steps for a **control** socket's `Authorization` value: a missing,
+    /// future or too old snapshot is 4412 whatever the token; then a missing, malformed, unknown
+    /// or expired token is 4411.
+    pub fn admit(&self, authorization: Option<&str>) -> Result<Pass, Refused> {
+        let now = self.now();
+        let l = self.read();
+        // A future fetch time, or one whose age overflows, counts as no fetch (decision 2).
+        let fresh = l.fetched_at.is_some_and(|at| {
+            at <= now
+                && now
+                    .checked_sub(at)
+                    .is_some_and(|age| age <= self.0.fail_open)
+        });
+        if !fresh {
+            return Err(UNAVAILABLE);
+        }
+        let bearer = bearer_of(authorization).ok_or(BAD_TOKEN)?;
+        let e = l
+            .by_hash
+            .get(&dat_org::token::hash(bearer))
+            .ok_or(BAD_TOKEN)?;
+        if e.expires_at.is_some_and(|x| x <= now) {
+            return Err(BAD_TOKEN);
+        }
+        Ok(Pass {
+            hash: e.hash.clone(),
+            id: e.id.clone(),
+            org: e.org.clone(),
+            quotas: e.quotas.clone(),
+            expires_at: e.expires_at,
+        })
+    }
+
+    /// Decision 1, for a **data** socket of a room owned with `pass`: Ok only for that same
+    /// token while `valid(pass)`; never 4412 (the snapshot's age doesn't matter here).
+    pub fn check_data(&self, authorization: Option<&str>, pass: &Pass) -> Result<(), Refused> {
+        let bearer = bearer_of(authorization).ok_or(BAD_TOKEN)?;
+        (dat_org::token::hash(bearer) == pass.hash && self.valid(pass))
+            .then_some(())
+            .ok_or(BAD_TOKEN)
+    }
+
+    /// Decision 4: the token is in the current snapshot and, by that snapshot's entry,
+    /// unexpired, however old the snapshot is.
+    pub fn valid(&self, pass: &Pass) -> bool {
+        let now = self.now();
+        self.read()
+            .by_hash
+            .get(&pass.hash)
+            .is_some_and(|e| e.expires_at.is_none_or(|x| x > now))
+    }
+
+    /// Changes whenever a token may have stopped being valid.
+    pub fn subscribe(&self) -> watch::Receiver<u64> {
+        self.0.gen.subscribe()
+    }
+
+    /// Wakes every owner socket when a token's `expires_at` passed since the previous sweep.
+    pub fn sweep(&self) {
+        let now = self.now();
+        let prev = std::mem::replace(
+            &mut *self.0.swept.lock().unwrap_or_else(|e| e.into_inner()),
+            now,
+        );
+        let expired = self
+            .read()
+            .by_hash
+            .values()
+            .any(|e| e.expires_at.is_some_and(|x| prev < x && x <= now));
+        if expired {
+            self.wake();
+        }
+    }
+
+    pub fn sweep_every(&self) -> Duration {
+        self.0.sweep
+    }
+
+    pub fn now(&self) -> i64 {
+        (self.0.clock)()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use dat_org::clock::TestClock;
+    use dat_org::token::hash;
+
+    const T0: i64 = 1_900_000_000;
+
+    fn tok(n: u8) -> String {
+        format!(
+            "dat_org_oaaaaaaaaaaaa_{}",
+            std::iter::repeat_n(char::from(b'a' + n), 52).collect::<String>()
+        )
+    }
+
+    fn entry(n: u8, expires_at: Option<i64>) -> AdmissionToken {
+        AdmissionToken {
+            hash: hash(&tok(n)),
+            id: format!("t{n:012}"),
+            org: "o1".into(),
+            quotas: RelayQuotas::default(),
+            expires_at,
+        }
+    }
+
+    fn snap(tokens: Vec<AdmissionToken>) -> Snapshot {
+        Snapshot {
+            issued_at: T0,
+            tokens,
+        }
+    }
+
+    fn auth(n: u8) -> String {
+        format!("Bearer {}", tok(n))
+    }
+
+    fn code<T: fmt::Debug>(r: Result<T, Refused>) -> u16 {
+        r.unwrap_err().code
+    }
+
+    #[test]
+    fn check_data_ignores_staleness_but_not_revocation() {
+        let clock = TestClock::new(T0);
+        let t = Tokens::new(clock.clock());
+        t.install(snap(vec![entry(1, None), entry(2, None)]), T0);
+        let pass = t.admit(Some(&auth(1))).unwrap();
+        clock.set(T0 + 10_000);
+        assert_eq!(code(t.admit(Some(&auth(1)))), CLOSE_ADMISSION, "stale");
+        assert_eq!(t.check_data(Some(&auth(1)), &pass), Ok(()));
+        assert_eq!(code(t.check_data(Some(&auth(2)), &pass)), CLOSE_TOKEN);
+        assert_eq!(code(t.check_data(None, &pass)), CLOSE_TOKEN);
+        t.install(snap(vec![entry(2, None)]), T0 + 10_000);
+        assert_eq!(code(t.check_data(Some(&auth(1)), &pass)), CLOSE_TOKEN);
+        assert!(!t.valid(&pass));
+    }
+
+    #[test]
+    fn admit_orders_staleness_before_the_token() {
+        let clock = TestClock::new(T0);
+        let t = Tokens::new(clock.clock());
+        for a in [Some(auth(1)), Some("garbage".into()), None] {
+            assert_eq!(code(t.admit(a.as_deref())), CLOSE_ADMISSION, "{a:?}");
+        }
+        t.install(snap(vec![entry(1, None)]), T0);
+        assert_eq!(code(t.admit(Some(&auth(2)))), CLOSE_TOKEN);
+        clock.set(T0 + 601);
+        assert_eq!(code(t.admit(Some(&auth(2)))), CLOSE_ADMISSION);
+        assert_eq!(code(t.admit(Some(&auth(1)))), CLOSE_ADMISSION);
+        // An overflowing age is no fetch either.
+        t.install(snap(vec![entry(1, None)]), i64::MIN);
+        assert_eq!(code(t.admit(Some(&auth(1)))), CLOSE_ADMISSION);
+    }
+
+    #[test]
+    fn bearer_parsing() {
+        let clock = TestClock::new(T0);
+        let t = Tokens::new(clock.clock());
+        t.install(snap(vec![entry(1, None)]), T0);
+        for ok in [format!("Bearer {}", tok(1)), format!("bearer {}", tok(1))] {
+            assert_eq!(t.admit(Some(&ok)).unwrap().id, "t000000000001", "{ok}");
+        }
+        for bad in [
+            format!("Basic {}", tok(1)),
+            "Bearer".into(),
+            String::new(),
+            tok(1),
+        ] {
+            assert_eq!(code(t.admit(Some(&bad))), CLOSE_TOKEN, "{bad}");
+        }
+    }
+
+    #[test]
+    fn expiry_wakes_on_the_sweep_and_install_always_wakes() {
+        let clock = TestClock::new(T0);
+        let t = Tokens::new(clock.clock());
+        t.install(snap(vec![entry(1, Some(T0 + 5))]), T0);
+        let pass = t.admit(Some(&auth(1))).unwrap();
+        let mut rx = t.subscribe();
+        rx.mark_unchanged();
+        t.sweep();
+        assert!(!rx.has_changed().unwrap(), "nothing expired");
+        clock.set(T0 + 5);
+        assert!(!t.valid(&pass));
+        t.sweep();
+        assert!(rx.has_changed().unwrap());
+        rx.mark_unchanged();
+        t.install(snap(vec![]), T0 + 5);
+        assert!(rx.has_changed().unwrap());
+    }
+
+    #[test]
+    fn debug_never_prints_hashes() {
+        let t = Tokens::new(TestClock::new(T0).clock());
+        t.install(snap(vec![entry(1, None)]), T0);
+        let d = format!("{t:?}");
+        let longest_hex_run = d
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .map(str::len)
+            .max()
+            .unwrap_or(0);
+        assert!(longest_hex_run < 64, "{d}");
+        assert!(d.contains("tokens: 1"), "{d}");
+        let d = format!("{:?}", Admission::Tokens(t));
+        assert!(!d.contains(&hash(&tok(1))), "{d}");
+    }
+
+    #[test]
+    fn loaded_returns_the_filtered_snapshot() {
+        let t = Tokens::new(TestClock::new(T0).clock());
+        assert!(t.loaded().is_none());
+        let mut bad = entry(2, None);
+        bad.quotas.pending_per_ip = 0;
+        assert_eq!(t.install(snap(vec![entry(1, None), bad]), T0 - 3), 1);
+        let (s, at) = t.loaded().unwrap();
+        assert_eq!((s.tokens, at), (vec![entry(1, None)], T0 - 3));
+    }
+}

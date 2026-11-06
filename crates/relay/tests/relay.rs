@@ -2,134 +2,17 @@
 //!
 //! Nothing here sleeps to wait for the server: a control socket is registered once its first
 //! Ping arrives, a pending phone once the host was offered its id.
-use base64::{engine::general_purpose::URL_SAFE_NO_PAD as B64, Engine};
-use dat_relay::{room_of_secret, run, Limits};
+mod common;
+
+use common::*;
+use dat_relay::Limits;
 use futures_util::{SinkExt, StreamExt};
 use std::net::SocketAddr;
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
-use tokio::task::JoinHandle;
-use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio::net::TcpStream;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
-
-type Client = WebSocketStream<MaybeTlsStream<TcpStream>>;
-
-/// The host secret number `n` (32 bytes of `n`, base64url).
-fn secret(n: u8) -> String {
-    B64.encode([n; 32])
-}
-
-fn room(n: u8) -> String {
-    room_of_secret(&secret(n)).unwrap()
-}
-
-fn limits() -> Limits {
-    Limits {
-        splice_timeout: Duration::from_secs(5),
-        idle: Duration::from_secs(30),
-        ..Limits::default()
-    }
-}
-
-async fn start(limits: Limits) -> (SocketAddr, JoinHandle<()>) {
-    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = l.local_addr().unwrap();
-    let h = tokio::spawn(async move {
-        let _ = run(vec![l], limits).await;
-    });
-    (addr, h)
-}
-
-async fn dial(addr: SocketAddr, path: &str) -> Client {
-    let (ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{path}"))
-        .await
-        .expect("connect");
-    ws
-}
-
-/// Dial a host endpoint (`/v1/host` or `/v1/host/<id>`) with secret `n` in the header.
-async fn dial_host(addr: SocketAddr, path: &str, n: u8) -> Client {
-    dial_with(addr, path, &[("x-dat-relay-secret", &secret(n))]).await
-}
-
-async fn dial_with(addr: SocketAddr, path: &str, headers: &[(&str, &str)]) -> Client {
-    let mut req = format!("ws://{addr}{path}").into_client_request().unwrap();
-    for (k, v) in headers {
-        req.headers_mut().insert(
-            tokio_tungstenite::tungstenite::http::HeaderName::from_bytes(k.as_bytes()).unwrap(),
-            v.parse().unwrap(),
-        );
-    }
-    tokio_tungstenite::connect_async(req)
-        .await
-        .expect("connect")
-        .0
-}
-
-async fn next_msg(ws: &mut Client) -> Message {
-    tokio::time::timeout(Duration::from_secs(5), ws.next())
-        .await
-        .expect("nothing arrived")
-        .expect("socket ended")
-        .expect("socket error")
-}
-
-/// The next message that isn't the relay's keepalive ping.
-async fn next_data(ws: &mut Client) -> Message {
-    loop {
-        match next_msg(ws).await {
-            Message::Ping(_) => continue,
-            m => return m,
-        }
-    }
-}
-
-/// A host control socket for secret `n`, once the relay has registered its room: the relay
-/// sends one Ping right after.
-async fn host(addr: SocketAddr, n: u8) -> Client {
-    let mut ws = dial_host(addr, "/v1/host", n).await;
-    match next_msg(&mut ws).await {
-        Message::Ping(_) => ws,
-        m => panic!("expected the registration ping, got {m:?}"),
-    }
-}
-
-/// The close code the server ends the socket with; None for an abrupt end.
-async fn closed(ws: &mut Client) -> Option<u16> {
-    loop {
-        let m = tokio::time::timeout(Duration::from_secs(5), ws.next())
-            .await
-            .expect("socket neither closed nor sent anything");
-        match m {
-            Some(Ok(Message::Close(f))) => return f.map(|f| u16::from(f.code)),
-            Some(Ok(_)) => continue,
-            _ => return None,
-        }
-    }
-}
-
-async fn incoming(ctl: &mut Client) -> String {
-    loop {
-        let t = match next_msg(ctl).await {
-            Message::Ping(_) => continue,
-            Message::Text(t) => t,
-            m => panic!("expected text, got {m:?}"),
-        };
-        let v: serde_json::Value = serde_json::from_str(t.as_str()).unwrap();
-        return v["incoming"].as_str().expect("incoming id").to_string();
-    }
-}
-
-/// A host control socket (secret 1), a phone and the host's data socket for it.
-async fn pair(addr: SocketAddr) -> (Client, Client, Client) {
-    let mut ctl = host(addr, 1).await;
-    let phone = dial(addr, &format!("/v1/phone/{}", room(1))).await;
-    let id = incoming(&mut ctl).await;
-    let data = dial_host(addr, &format!("/v1/host/{id}"), 1).await;
-    (ctl, phone, data)
-}
 
 #[tokio::test]
 async fn splices_three_binary_messages_each_way_in_order() {
@@ -625,7 +508,7 @@ async fn forwarded_ips_get_separate_slots_behind_a_proxy() {
 
 fn allowing(rooms: &[String]) -> Limits {
     Limits {
-        allow: Some(dat_relay::AllowList::new(rooms.iter().cloned())),
+        admission: dat_relay::Admission::Rooms(dat_relay::AllowList::new(rooms.iter().cloned())),
         ..limits()
     }
 }
@@ -656,7 +539,7 @@ async fn a_phone_for_a_room_not_on_the_allow_list_is_4404() {
 async fn the_allow_list_can_change_while_running() {
     let allow = dat_relay::AllowList::new([room(1)]);
     let (addr, _h) = start(Limits {
-        allow: Some(allow.clone()),
+        admission: dat_relay::Admission::Rooms(allow.clone()),
         ..limits()
     })
     .await;
@@ -668,20 +551,11 @@ async fn the_allow_list_can_change_while_running() {
 
 // ---- reloading the allow-list drops removed rooms at once ----
 
-/// The close code within `t`; None for an abrupt end.
-async fn closed_in(ws: &mut Client, t: Duration) -> Option<u16> {
-    tokio::time::timeout(t, closed(ws))
-        .await
-        .expect("socket not closed in time")
-}
-
-const CLOSE_WAIT: Duration = Duration::from_secs(2);
-
 /// A relay with the allow-list `rooms`; the returned list can be `set` while it runs.
 async fn start_allowing(rooms: &[String], max_rooms: usize) -> (SocketAddr, dat_relay::AllowList) {
     let allow = dat_relay::AllowList::new(rooms.iter().cloned());
     let (addr, _h) = start(Limits {
-        allow: Some(allow.clone()),
+        admission: dat_relay::Admission::Rooms(allow.clone()),
         max_rooms,
         ..limits()
     })
@@ -794,7 +668,7 @@ async fn a_reload_that_races_a_handoff_closes_both_legs_with_codes() {
     for n in 1..=20u8 {
         let allow = dat_relay::AllowList::new([room(n)]);
         let (addr, relay) = start(Limits {
-            allow: Some(allow.clone()),
+            admission: dat_relay::Admission::Rooms(allow.clone()),
             ..limits()
         })
         .await;

@@ -1,7 +1,7 @@
 //! `dat-relay serve`: the ciphertext-only forwarder for remote phones.
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
-use dat_relay::{parse_rooms, AllowList, Limits};
+use dat_relay::{parse_rooms, Admission, AllowList, Limits};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -73,14 +73,14 @@ async fn main() -> Result<()> {
         allow_room,
         allow_rooms_file,
     } = Cli::parse().cmd;
-    let allow = if allow_room.is_empty() && allow_rooms_file.is_none() {
-        None
+    let admission = if allow_room.is_empty() && allow_rooms_file.is_none() {
+        Admission::Open
     } else {
         let list = AllowList::new(rooms(&allow_room, allow_rooms_file.as_deref())?);
         eprintln!("allow-list: {} rooms", list.len());
-        Some(list)
+        Admission::Rooms(list)
     };
-    if let (Some(list), Some(file)) = (allow.clone(), allow_rooms_file) {
+    if let (Admission::Rooms(list), Some(file)) = (admission.clone(), allow_rooms_file) {
         let mut hup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
             .context("listen for SIGHUP")?;
         tokio::spawn(async move {
@@ -111,7 +111,7 @@ async fn main() -> Result<()> {
         splice_timeout: Duration::from_secs(splice_timeout),
         idle: Duration::from_secs(idle),
         trust_forwarded,
-        allow,
+        admission,
     };
     dat_relay::run(listeners, limits).await
 }

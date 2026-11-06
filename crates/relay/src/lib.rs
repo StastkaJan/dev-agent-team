@@ -11,9 +11,19 @@
 //! - `GET /v1/room/<id>` (old: `/v1/host/<id>`, same header): the owner's data socket for that
 //!   dialer. Binary messages are forwarded both ways untouched.
 //!
-//! With an allow-list (`Limits::allow`) only the listed rooms may register (else 4403; an owner
-//! data socket for an unlisted room gets 4403 too), and dialers for other rooms get 4404. Reloading the list (`AllowList::set`) closes every socket of
-//! a room it no longer lists at once: the owner's sockets with 4403, its dialers with 4404.
+//! Who may own a room is `Limits::admission`:
+//! - `Open`: anyone (a self-hosted relay without a list).
+//! - `Rooms`: only the listed rooms may register (else 4403; an owner data socket for an unlisted
+//!   room gets 4403 too), and dialers for other rooms get 4404. Reloading the list
+//!   (`AllowList::set`) closes every socket of a room it no longer lists at once: the owner's
+//!   sockets with 4403, its dialers with 4404.
+//! - `Tokens` (the hosted relay): an owner's control socket needs `Authorization: Bearer <org
+//!   token>` in the org service's snapshot (4411 when missing, unknown or expired; 4412 while the
+//!   relay has no snapshot fetched within the last 10 minutes); its data sockets need that same
+//!   token while it stays valid (4411), whatever the snapshot's age. A snapshot without the
+//!   token, or its expiry, closes the room's owner sockets with 4411 and its dialers with 4404.
+//!   A room is taken over only by a token of the same org (else 4409). Dialers need no token.
+//!   Tokens are compared by SHA-256 and never stored or logged.
 //!
 //! Every client is untrusted: memory per connection is bounded by the message cap, every wait
 //! has a timeout, nothing here parses a binary frame, and payloads are never logged.
@@ -23,20 +33,24 @@ use futures_util::future::try_join_all;
 use futures_util::stream::{SplitSink, SplitStream};
 use futures_util::{SinkExt, StreamExt};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, oneshot, watch, Semaphore};
+use tokio::sync::{mpsc, oneshot, Semaphore};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::handshake::server::{ErrorResponse, Request, Response};
 use tokio_tungstenite::tungstenite::http::StatusCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, WebSocketConfig};
 use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::WebSocketStream;
+
+mod admission;
+pub use admission::{parse_rooms, Admission, AllowList, Pass, Refused, Tokens};
+pub use dat_org::clock::{system_clock, Clock};
 
 /// One Noise message (copy of dat-remote's `wire::MAX_NOISE`, kept here so the relay stays tiny).
 pub const MAX_NOISE: usize = 65535;
@@ -49,6 +63,12 @@ pub const CLOSE_OFFLINE: u16 = 4404;
 pub const CLOSE_TIMEOUT: u16 = 4408;
 pub const CLOSE_REPLACED: u16 = 4409;
 pub const CLOSE_BUSY: u16 = 4429;
+/// A token quota refused the owner (spec §7.3).
+pub const CLOSE_QUOTA: u16 = 4402;
+/// The owner's org token is missing, unknown, expired or revoked.
+pub const CLOSE_TOKEN: u16 = 4411;
+/// The hosted relay can't admit new rooms: no fresh snapshot from the org service.
+pub const CLOSE_ADMISSION: u16 = 4412;
 
 /// The WebSocket upgrade must finish within this.
 const UPGRADE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -81,76 +101,8 @@ pub struct Limits {
     pub idle: Duration,
     /// Take the client IP from the last `X-Forwarded-For` entry (only behind a reverse proxy).
     pub trust_forwarded: bool,
-    /// The rooms hosts may register; None: any host may (an open relay).
-    pub allow: Option<AllowList>,
-}
-
-/// The rooms a relay serves. Shared, so it can be replaced while running (SIGHUP).
-#[derive(Clone, Debug)]
-pub struct AllowList {
-    rooms: Arc<RwLock<HashSet<String>>>,
-    /// Bumped on every `set`, so live sockets can check whether their room is still listed.
-    gen: Arc<watch::Sender<u64>>,
-}
-
-impl Default for AllowList {
-    fn default() -> Self {
-        AllowList::new([])
-    }
-}
-
-impl AllowList {
-    pub fn new(rooms: impl IntoIterator<Item = String>) -> AllowList {
-        AllowList {
-            rooms: Arc::new(RwLock::new(rooms.into_iter().collect())),
-            gen: Arc::new(watch::channel(0).0),
-        }
-    }
-
-    /// Replace the list; every socket of a room no longer listed is closed at once.
-    pub fn set(&self, rooms: impl IntoIterator<Item = String>) {
-        *self.rooms.write().unwrap_or_else(|e| e.into_inner()) = rooms.into_iter().collect();
-        self.gen.send_modify(|g| *g += 1);
-    }
-
-    /// Changes on every `set`.
-    pub fn subscribe(&self) -> watch::Receiver<u64> {
-        self.gen.subscribe()
-    }
-
-    pub fn allows(&self, room: &str) -> bool {
-        self.rooms
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .contains(room)
-    }
-
-    pub fn len(&self) -> usize {
-        self.rooms.read().unwrap_or_else(|e| e.into_inner()).len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-/// An allow-list file: one room per line; `#` starts a comment; blank lines are skipped.
-pub fn parse_rooms(text: &str) -> Result<Vec<String>> {
-    let mut rooms = Vec::new();
-    for (i, line) in text.lines().enumerate() {
-        let room = line.split('#').next().unwrap_or_default().trim();
-        if room.is_empty() {
-            continue;
-        }
-        if !valid_id(room) {
-            anyhow::bail!(
-                "line {}: not a room id (22 base64url chars; `dat remote relay show` prints it)",
-                i + 1
-            );
-        }
-        rooms.push(room.to_string());
-    }
-    Ok(rooms)
+    /// Who may own a room (was `allow: Option<AllowList>`).
+    pub admission: Admission,
 }
 
 impl Default for Limits {
@@ -162,7 +114,7 @@ impl Default for Limits {
             splice_timeout: Duration::from_secs(10),
             idle: Duration::from_secs(180),
             trust_forwarded: false,
-            allow: None,
+            admission: Admission::Open,
         }
     }
 }
@@ -181,6 +133,8 @@ struct Room {
     /// Dropping this sender tells the control task it was replaced.
     control: mpsc::Sender<String>,
     pending: HashMap<String, oneshot::Sender<Handoff>>,
+    /// The owner's token in `Tokens` mode.
+    pass: Option<Pass>,
 }
 
 struct State {
@@ -216,30 +170,64 @@ impl Drop for IpGuard {
     }
 }
 
+/// The reason sent with an owner-side close code.
+fn reason_of(code: u16) -> &'static str {
+    match code {
+        CLOSE_TOKEN => admission::TOKEN_REASON,
+        _ => "room not allowed",
+    }
+}
+
+/// The log line for a room that `State::dropped` ended.
+fn dropped_why(code: u16) -> &'static str {
+    match code {
+        CLOSE_TOKEN => "token no longer valid",
+        _ => "room dropped by reload",
+    }
+}
+
 impl State {
-    /// Whether hosts may register `room` (always, without an allow-list).
+    /// Whether the allow-list lets hosts register `room` (always outside `Rooms` mode).
     fn allowed(&self, room: &str) -> bool {
-        self.limits.allow.as_ref().is_none_or(|a| a.allows(room))
+        match &self.limits.admission {
+            Admission::Rooms(list) => list.allows(room),
+            _ => true,
+        }
     }
 
-    /// Resolves once an allow-list reload drops `room`; never without an allow-list.
+    /// Resolves with the owner-side close code once `room` (with `pass`) may no longer be
+    /// served: 4403 when an allow-list reload dropped it, 4411 when `pass` is no longer valid;
+    /// never in `Open` mode.
     /// It checks before it waits, and that order matters: a socket that starts after the
     /// reload (a handoff that landed just before it) is stopped on its first poll.
     /// Each socket decides on its own poll, so a quick drop-and-restore may drop some of the
     /// room's sockets and not others.
-    async fn disallowed(&self, room: &str) {
-        let Some(list) = &self.limits.allow else {
-            return std::future::pending().await;
-        };
-        // Subscribed before the check: a reload right after the check still wakes the wait.
-        let mut rx = list.subscribe();
-        loop {
-            if !list.allows(room) {
-                return;
+    async fn dropped(&self, room: &str, pass: Option<&Pass>) -> u16 {
+        // Each arm subscribes before its check: a change right after the check still wakes it.
+        match (&self.limits.admission, pass) {
+            (Admission::Rooms(list), _) => {
+                let mut rx = list.subscribe();
+                loop {
+                    if !list.allows(room) {
+                        return CLOSE_FORBIDDEN;
+                    }
+                    if rx.changed().await.is_err() {
+                        return std::future::pending().await;
+                    }
+                }
             }
-            if rx.changed().await.is_err() {
-                return std::future::pending().await;
+            (Admission::Tokens(t), Some(p)) => {
+                let mut rx = t.subscribe();
+                loop {
+                    if !t.valid(p) {
+                        return CLOSE_TOKEN;
+                    }
+                    if rx.changed().await.is_err() {
+                        return std::future::pending().await;
+                    }
+                }
             }
+            _ => std::future::pending().await,
         }
     }
 
@@ -279,9 +267,15 @@ impl State {
 
 /// Serve on the listeners until the future is dropped (accept errors are retried).
 pub async fn run(listeners: Vec<TcpListener>, limits: Limits) -> Result<()> {
-    if limits.allow.is_none() {
-        eprintln!("open relay: any host may register a room (use --allow-room)");
+    match &limits.admission {
+        Admission::Open => eprintln!("open relay: any host may register a room (use --allow-room)"),
+        Admission::Rooms(_) => {}
+        Admission::Tokens(_) => eprintln!("hosted relay: a room's owner needs an org token"),
     }
+    let tokens = match &limits.admission {
+        Admission::Tokens(t) => Some(t.clone()),
+        _ => None,
+    };
     let state = Arc::new(State {
         limits,
         rooms: Mutex::new(HashMap::new()),
@@ -290,8 +284,21 @@ pub async fn run(listeners: Vec<TcpListener>, limits: Limits) -> Result<()> {
         gen: AtomicU64::new(0),
         upgrades: Arc::new(Semaphore::new(MAX_UPGRADES)),
     });
+    // Expiry is enforced locally, without a new snapshot (spec §7.4).
+    let sweeper = async move {
+        let Some(t) = tokens else {
+            return std::future::pending::<Result<()>>().await;
+        };
+        loop {
+            tokio::time::sleep(t.sweep_every()).await;
+            t.sweep();
+        }
+    };
     // The accept loops are futures, not tasks, so dropping `run` drops every connection too.
-    try_join_all(listeners.into_iter().map(|l| accept_loop(l, state.clone()))).await?;
+    tokio::try_join!(
+        try_join_all(listeners.into_iter().map(|l| accept_loop(l, state.clone()))),
+        sweeper
+    )?;
     Ok(())
 }
 
@@ -397,8 +404,9 @@ fn log(room: &str, event: &str) {
     eprintln!("room {} {event}", &room[..room.len().min(6)]);
 }
 
-/// The route and forwarded client IP the upgrade callback saw.
-type Found = Arc<Mutex<Option<(Route, Option<IpAddr>)>>>;
+/// What the upgrade callback saw: the route, the forwarded client IP and the
+/// `Authorization` value (an owner's bearer token; kept only until it is checked).
+type Found = Arc<Mutex<Option<(Route, Option<IpAddr>, Option<String>)>>>;
 
 #[allow(clippy::result_large_err)]
 async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
@@ -435,7 +443,12 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
                     .next_back()
                     .and_then(|v| v.to_str().ok())
                     .and_then(forwarded_ip);
-                *locked(&slot) = Some((r, fwd));
+                let auth = req
+                    .headers()
+                    .get("authorization")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                *locked(&slot) = Some((r, fwd, auth));
                 Ok(resp)
             }
             None => {
@@ -452,7 +465,7 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
     .await;
     drop((permit, upgrading));
     let Ok(Ok(ws)) = up else { return };
-    let Some((route, fwd)) = locked(&found).take() else {
+    let Some((route, fwd, auth)) = locked(&found).take() else {
         return;
     };
     let guard = match pre_slot {
@@ -462,13 +475,24 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
             None => return close(ws, CLOSE_BUSY, "busy").await,
         },
     };
+    let tokens = match &state.limits.admission {
+        Admission::Tokens(t) => Some(t.clone()),
+        _ => None,
+    };
     match route {
         Route::BadId => close(ws, CLOSE_BAD_ROOM, "bad room").await,
         Route::Control(room) if !state.allowed(&room) => {
             log(&room, "refused: room not allowed");
             close(ws, CLOSE_FORBIDDEN, "room not allowed").await
         }
-        Route::Control(room) => control(state, ws, room, guard).await,
+        Route::Control(room) => {
+            let pass = match tokens.map(|t| t.admit(auth.as_deref())) {
+                None => None,
+                Some(Ok(p)) => Some(p),
+                Some(Err(r)) => return refuse(ws, &room, r).await,
+            };
+            control(state, ws, room, guard, pass).await
+        }
         // As if offline: a phone learns nothing about which rooms are allowed.
         Route::Phone(room) if !state.allowed(&room) => {
             close(ws, CLOSE_OFFLINE, "host offline").await
@@ -478,20 +502,46 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
             close(ws, CLOSE_FORBIDDEN, "room not allowed").await
         }
         Route::Data(room, id) => {
-            let tx = locked(&state.rooms)
-                .get_mut(&room)
-                .and_then(|r| r.pending.remove(&id));
+            // Ok(None): no such room or connection; Ok(Some(_)): the waiting dialer and the
+            // room's pass; Err: the owner's token doesn't hold the room (the entry is kept for
+            // a data socket that has it).
+            let found = {
+                let mut rooms = locked(&state.rooms);
+                match rooms.get_mut(&room) {
+                    None => Ok(None),
+                    Some(r) => {
+                        let checked = match &tokens {
+                            None => Ok(()),
+                            Some(t) => match &r.pass {
+                                Some(p) => t.check_data(auth.as_deref(), p),
+                                None => Err(Refused {
+                                    code: CLOSE_TOKEN,
+                                    reason: admission::TOKEN_REASON,
+                                }),
+                            },
+                        };
+                        checked.map(|()| r.pending.remove(&id).map(|tx| (tx, r.pass.clone())))
+                    }
+                }
+            };
             // A reload since the check above may have removed the entry or the waiting dialer:
             // check again before choosing the code.
-            match tx {
-                None if !state.allowed(&room) => {
+            match found {
+                Err(r) => refuse(ws, &room, r).await,
+                Ok(None) if !state.allowed(&room) => {
                     close(ws, CLOSE_FORBIDDEN, "room not allowed").await
                 }
-                None => close(ws, CLOSE_OFFLINE, "unknown connection").await,
-                Some(tx) => {
+                Ok(None) => close(ws, CLOSE_OFFLINE, "unknown connection").await,
+                Ok(Some((tx, pass))) => {
                     if let Err(h) = tx.send(Handoff { ws, _guard: guard }) {
-                        if state.allowed(&room) {
+                        let still = match (&tokens, &pass) {
+                            (Some(t), Some(p)) => t.valid(p),
+                            _ => state.allowed(&room),
+                        };
+                        if still {
                             close(h.ws, CLOSE_OFFLINE, "phone gone").await;
+                        } else if tokens.is_some() {
+                            close(h.ws, CLOSE_TOKEN, reason_of(CLOSE_TOKEN)).await;
                         } else {
                             close(h.ws, CLOSE_FORBIDDEN, "room not allowed").await;
                         }
@@ -500,6 +550,12 @@ async fn connection(state: Arc<State>, stream: TcpStream, peer: SocketAddr) {
             }
         }
     }
+}
+
+/// Close an owner socket that admission refused, with one log line naming the reason.
+async fn refuse(ws: Ws, room: &str, r: Refused) {
+    log(room, &format!("refused: {}", r.reason));
+    close(ws, r.code, r.reason).await
 }
 
 /// Send a close frame, then wait briefly for the peer's answer so the frame isn't lost to a reset.
@@ -520,13 +576,25 @@ async fn close(mut ws: Ws, code: u16, reason: &str) {
     .await;
 }
 
-async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard) {
+async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard, pass: Option<Pass>) {
     let (tx, mut rx) = mpsc::channel::<String>(CONTROL_QUEUE);
     let gen = state.gen.fetch_add(1, Ordering::Relaxed);
-    let admitted = {
+    let refused = {
         let mut rooms = locked(&state.rooms);
-        if !rooms.contains_key(&room) && rooms.len() >= state.limits.max_rooms {
-            false
+        let held = rooms.get(&room).and_then(|r| r.pass.as_ref());
+        if held
+            .zip(pass.as_ref())
+            .is_some_and(|(old, new)| old.org != new.org)
+        {
+            // Decision 3: only a token of the owner's org may take the room over; the current
+            // owner keeps it.
+            Some((
+                CLOSE_REPLACED,
+                "room held by another org",
+                "room held by another org",
+            ))
+        } else if !rooms.contains_key(&room) && rooms.len() >= state.limits.max_rooms {
+            Some((CLOSE_BUSY, "busy", "too many rooms"))
         } else {
             let pending = rooms
                 .remove(&room)
@@ -539,14 +607,15 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard) {
                     gen,
                     control: tx,
                     pending,
+                    pass: pass.clone(),
                 },
             );
-            true
+            None
         }
     };
-    if !admitted {
-        log(&room, "refused: too many rooms");
-        return close(ws, CLOSE_BUSY, "busy").await;
+    if let Some((code, why, logged)) = refused {
+        log(&room, &format!("refused: {logged}"));
+        return close(ws, code, why).await;
     }
     log(&room, "host connected");
 
@@ -559,7 +628,8 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard) {
     let mut replaced = false;
     let mut violation = false;
     let mut quiet = false;
-    let mut dropped = false;
+    let mut dropped: Option<u16> = None;
+    let pass = pass.as_ref();
     loop {
         // The two sends below race a reload too: an owner that stopped reading would otherwise
         // hold a dropped room open for up to WRITE_TIMEOUT. Known gap: no test covers a send
@@ -570,7 +640,7 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard) {
                     let text = format!("{{\"incoming\":\"{id}\"}}");
                     let sent = tokio::select! {
                         ok = send(&mut ws, Message::Text(text.into())) => ok,
-                        _ = state.disallowed(&room) => { dropped = true; false }
+                        c = state.dropped(&room, pass) => { dropped = Some(c); false }
                     };
                     if !sent { break }
                 }
@@ -580,7 +650,7 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard) {
                 if heard.elapsed() >= idle { quiet = true; break }
                 let sent = tokio::select! {
                     ok = send(&mut ws, Message::Ping(Vec::new().into())) => ok,
-                    _ = state.disallowed(&room) => { dropped = true; false }
+                    c = state.dropped(&room, pass) => { dropped = Some(c); false }
                 };
                 if !sent { break }
             }
@@ -590,7 +660,7 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard) {
                 // The host says nothing on the control socket.
                 Some(Ok(_)) => { violation = true; break }
             },
-            _ = state.disallowed(&room) => { dropped = true; break }
+            c = state.dropped(&room, pass) => { dropped = Some(c); break }
         }
     }
     if replaced {
@@ -605,9 +675,9 @@ async fn control(state: Arc<State>, mut ws: Ws, room: String, _guard: IpGuard) {
             rooms.remove(&room);
         }
     }
-    if dropped {
-        log(&room, "room dropped by reload");
-        return close(ws, CLOSE_FORBIDDEN, "room not allowed").await;
+    if let Some(code) = dropped {
+        log(&room, dropped_why(code));
+        return close(ws, code, reason_of(code)).await;
     }
     log(&room, "host gone");
     if violation {
@@ -625,7 +695,7 @@ async fn send(ws: &mut Ws, m: Message) -> bool {
 }
 
 enum Admit {
-    Wait(oneshot::Receiver<Handoff>, String),
+    Wait(oneshot::Receiver<Handoff>, String, Option<Pass>),
     Refuse(u16, &'static str),
 }
 
@@ -650,15 +720,16 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
                 Ok(()) => {
                     let (tx, rx) = oneshot::channel();
                     r.pending.insert(id.clone(), tx);
-                    Admit::Wait(rx, id)
+                    Admit::Wait(rx, id, r.pass.clone())
                 }
             },
         }
     };
-    let (rx, id) = match admit {
+    let (rx, id, pass) = match admit {
         Admit::Refuse(code, why) => return close(ws, code, why).await,
-        Admit::Wait(rx, id) => (rx, id),
+        Admit::Wait(rx, id, pass) => (rx, id, pass),
     };
+    let pass = pass.as_ref();
     log(&room, "phone waiting");
 
     // While waiting, keep reading the phone: its Noise first message usually arrives before
@@ -692,7 +763,7 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
                 Some(Ok(Message::Close(_))) => break Waited::PhoneClosed,
                 _ => break Waited::PhoneGone,
             },
-            _ = state.disallowed(&room) => break Waited::Dropped,
+            c = state.dropped(&room, pass) => break Waited::Dropped(c),
         }
     };
     if !matches!(waited, Waited::Host(_) | Waited::HostGone) {
@@ -710,11 +781,14 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
         rx.close();
         take_buffered(&mut rx)
     };
-    let dropped = matches!(waited, Waited::Dropped);
+    let dropped = match waited {
+        Waited::Dropped(c) => Some(c),
+        _ => None,
+    };
     let owner = async move {
         if let Some(h) = buffered {
-            if dropped {
-                close(h.ws, CLOSE_FORBIDDEN, "room not allowed").await
+            if let Some(code) = dropped {
+                close(h.ws, code, reason_of(code)).await
             } else {
                 close(h.ws, CLOSE_OFFLINE, "phone gone").await
             }
@@ -723,7 +797,7 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
     match waited {
         Waited::Host(host) => {
             log(&room, "spliced");
-            let stop = state.disallowed(&room);
+            let stop = state.dropped(&room, pass);
             let how = splice(ws, host.ws, state.limits.idle, early, stop).await;
             drop(guard);
             log(&room, &format!("pair closed: {how}"));
@@ -753,7 +827,7 @@ async fn phone(state: Arc<State>, ws: Ws, room: String, guard: IpGuard) {
         Waited::Refuse(code, why) => {
             tokio::join!(close(ws, code, why), owner);
         }
-        Waited::Dropped => {
+        Waited::Dropped(_) => {
             tokio::join!(close(ws, CLOSE_OFFLINE, "host offline"), owner);
         }
     }
@@ -772,8 +846,9 @@ enum Waited {
     PhoneClosed,
     Timeout,
     Refuse(u16, &'static str),
-    /// An allow-list reload dropped the room.
-    Dropped,
+    /// The room may no longer be served (an allow-list reload, a token no longer valid): the
+    /// owner-side close code.
+    Dropped(u16),
 }
 
 /// Milliseconds since `base` of the last frame received from one leg.
@@ -867,7 +942,8 @@ fn verdict(e: End) -> Verdict {
 /// Carry the pair until either side ends or either leg is silent for `idle`: the relay pings
 /// each leg every `idle / 3`, and a leg that answers nothing is dead. Returns why it ended.
 /// `early` is what the phone sent while waiting; it goes to the host first, unchanged.
-/// `stop` resolving (a reload dropped the room) ends the pair with 4404 to `a` and 4403 to `b`.
+/// `stop` resolving with an owner-side code (a reload dropped the room: 4403; the owner's token
+/// is no longer valid: 4411) ends the pair with 4404 to `a` and that code to `b`.
 /// It is raced in here, never by cancelling the splice from outside: the splice owns both
 /// sockets, and dropping it would drop them without a close frame.
 async fn splice(
@@ -875,14 +951,14 @@ async fn splice(
     b: Ws,
     idle: Duration,
     early: Vec<Message>,
-    stop: impl Future<Output = ()>,
+    stop: impl Future<Output = u16>,
 ) -> &'static str {
     tokio::pin!(stop);
-    let dropped = || -> Verdict {
+    let dropped = |code: u16| -> Verdict {
         (
             frame(CLOSE_OFFLINE, "host offline"),
-            frame(CLOSE_FORBIDDEN, "room not allowed"),
-            "room dropped by reload",
+            frame(code, reason_of(code)),
+            dropped_why(code),
         )
     };
     let (a_tx, mut a_rx) = a.split();
@@ -898,7 +974,7 @@ async fn splice(
                 early_end = Some((frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled"));
                 break;
             },
-            _ = &mut stop => { early_end = Some(dropped()); break }
+            c = &mut stop => { early_end = Some(dropped(c)); break }
         }
     }
     // (close for a, close for b, reason)
@@ -942,7 +1018,7 @@ async fn splice(
             } else {
                 (frame(CLOSE_TIMEOUT, "peer stalled"), None, "peer stalled")
             },
-            _ = &mut stop => dropped(),
+            c = &mut stop => dropped(c),
         }
     };
     let (mut a_tx, mut b_tx) = (a_tx.into_inner(), b_tx.into_inner());
@@ -989,7 +1065,9 @@ mod tests {
         let text = format!("# my hosts\n{a}\n\n  {b}  # laptop\n#{a}x\n");
         assert_eq!(parse_rooms(&text).unwrap(), vec![a.clone(), b]);
         assert_eq!(parse_rooms("").unwrap(), Vec::<String>::new());
-        let e = parse_rooms(&format!("{a}\nshort\n")).unwrap_err().to_string();
+        let e = parse_rooms(&format!("{a}\nshort\n"))
+            .unwrap_err()
+            .to_string();
         assert!(e.contains("line 2"), "{e}");
         // A secret (43 chars) is not a room: refuse it rather than take it.
         assert!(parse_rooms(&B64.encode([1u8; 32])).is_err());

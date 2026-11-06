@@ -566,8 +566,9 @@ async fn a_refused_secret_is_retried_at_the_slowest_pace_with_a_hint() {
 #[tokio::test]
 async fn a_room_the_relay_does_not_allow_is_retried_at_the_slowest_pace_with_a_hint() {
     let t = TestHost::new();
+    let room = room_of_secret(&secret()).unwrap();
     let (r, _relay) = relay(Limits {
-        allow: Some(dat_relay::AllowList::new([room_of_secret(&secret()).unwrap()])),
+        admission: dat_relay::Admission::Rooms(dat_relay::AllowList::new([room])),
         ..Limits::default()
     });
     let (p, seen) = counting_proxy(r);
