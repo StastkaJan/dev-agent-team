@@ -1,0 +1,49 @@
+# Merge into the host's global options: a request body must arrive within 10 s (slow bodies never reach dat-org).
+{
+    servers {
+        timeouts {
+            read_body 10s
+        }
+    }
+}
+
+@RELAY_DOMAIN@ {
+    reverse_proxy 127.0.0.1:@RELAY_PORT@
+    log {
+        output file /var/log/caddy/dat-relay.log {
+            roll_keep_for 336h
+        }
+        # Never on disk: room secrets and tokens (decision 9).
+        format filter {
+            wrap json
+            fields {
+                request>headers>X-Dat-Relay-Secret delete
+                request>headers>Authorization delete
+            }
+        }
+    }
+}
+
+@ORG_DOMAIN@ {
+    # dat-org's largest body is the relay's 2 MiB usage report, which never comes through here.
+    request_body {
+        max_size 64KB
+    }
+    reverse_proxy 127.0.0.1:@ORG_PORT@ {
+        # Whole bodies only: a trickled body is held here, not in one of dat-org's request slots.
+        request_buffers 64KB
+        # Exactly the client's IP, the entry dat-org --trusted-proxy 127.0.0.1 reads.
+        header_up X-Forwarded-For {remote_host}
+    }
+    log {
+        output file /var/log/caddy/dat-org.log {
+            roll_keep_for 336h
+        }
+        format filter {
+            wrap json
+            fields {
+                request>headers>Authorization delete
+            }
+        }
+    }
+}
