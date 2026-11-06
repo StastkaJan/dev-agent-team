@@ -208,9 +208,6 @@ pub enum Outcome {
 pub(crate) enum End {
     Fail(String),
     Manual(String),
-    /// Superseded (R2d's hello ends an attempt through `finish`).
-    #[allow(dead_code)] // used by R2d
-    Abandon,
     /// `update.auto` is off: abandons the attempt only if, under state.lock, it is still a controller's and auto is
     /// still off (an owner who took it over meanwhile keeps it).
     AutoOff,
@@ -1083,28 +1080,58 @@ impl Updater {
     /// The driver's own ending (it must not abort itself; others call `finish`). Ends attempt `id` (when it is still open) and cleans up after it; `false` when it wasn't open any more.
     async fn end(self: &Arc<Self>, id: &str, how: End) -> anyhow::Result<bool> {
         let id = id.to_string();
-        self.locked(move |me, s| {
-            if let Some(a) = s.attempt.as_ref().filter(|a| a.id == id) {
-                if how == End::AutoOff && (a.by != By::Controller || me.settings().auto) {
-                    return Ok(false);
-                }
+        self.locked(move |me, s| me.end_locked(s, &id, &how)).await
+    }
+
+    /// `end`'s change, under state.lock.
+    fn end_locked(&self, s: &mut State, id: &str, how: &End) -> anyhow::Result<bool> {
+        if let Some(a) = s.attempt.as_ref().filter(|a| a.id == id) {
+            if *how == End::AutoOff && (a.by != By::Controller || self.settings().auto) {
+                return Ok(false);
             }
-            let staged = s.attempt.as_ref().filter(|a| a.id == id).map(|a| a.staged.clone());
-            let ended = match &how {
-                End::Fail(why) => attempt::fail(s, &id, why),
-                End::Manual(why) => attempt::manual(s, &id, why),
-                End::Abandon | End::AutoOff => attempt::abandon(s, &id),
-            };
-            let Some(a) = ended else { return Ok(false) };
-            // Before the write: a crash after it leaves no tag that nothing knows of.
-            stage::drop_tags(&*me.docker, &staged.unwrap_or_default());
-            state::write(&me.layout, s)?;
-            me.lift(&id);
-            me.clean_up(&a, s);
-            eprintln!("update: attempt {id} to {} ended: {how:?}", a.to);
-            Ok(true)
+        }
+        let staged = s.attempt.as_ref().filter(|a| a.id == id).map(|a| a.staged.clone());
+        let ended = match how {
+            End::Fail(why) => attempt::fail(s, id, why),
+            End::Manual(why) => attempt::manual(s, id, why),
+            End::AutoOff => attempt::abandon(s, id),
+        };
+        let Some(a) = ended else { return Ok(false) };
+        // Before the write: a crash after it leaves no tag that nothing knows of.
+        stage::drop_tags(&*self.docker, &staged.unwrap_or_default());
+        state::write(&self.layout, s)?;
+        self.lift(id);
+        self.clean_up(&a, s);
+        eprintln!("update: attempt {id} to {} ended: {how:?}", a.to);
+        Ok(true)
+    }
+
+    /// R2d's hello with `update.auto` off (spec §9.4): ends controller attempt `id` as `End::AutoOff` does, but only
+    /// when, under state.lock (`try_lock`: a busy lock leaves it to the engine's next step), it is still that attempt,
+    /// a controller's, at a step this build may change (not applying/rolling_back/unknown), auto is still off and
+    /// `still` (the laptop is still a controller) holds. It never starts or supersedes anything. `true`: it ended.
+    pub async fn abandon_if(self: &Arc<Self>, id: &str, still: impl Fn() -> bool + Send + 'static) -> bool {
+        let (me, id) = (self.clone(), id.to_string());
+        let ended = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+            let Some(_held) = state::try_lock(&me.layout)? else { return Ok(false) };
+            let mut s = state::read(&me.layout)?;
+            let mine = s.attempt.as_ref().is_some_and(|a| a.id == id && a.by == By::Controller
+                && matches!(a.step, Step::Fetching | Step::Building | Step::Draining));
+            if !mine || me.settings().auto || !still() {
+                return Ok(false);
+            }
+            me.stop_driver(&id);
+            me.end_locked(&mut s, &id, &End::AutoOff)
         })
-        .await
+        .await;
+        match ended {
+            Ok(Ok(ended)) => ended,
+            Ok(Err(e)) => {
+                eprintln!("update: abandoning attempt with automatic updates off failed: {e:#}");
+                false
+            }
+            Err(_) => false,
+        }
     }
 
     /// A step's ending: `false` (the driver is done), except for an `AutoOff` that found the attempt taken over by

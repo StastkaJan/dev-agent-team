@@ -3198,4 +3198,57 @@ mod tests {
         assert_eq!(fx.state(), before, "no `asked`, no attempt");
         assert!(fx.fetch.asked.lock().unwrap().is_empty(), "no driver fetched anything");
     }
+
+    /// `update.auto` in the worker profile (the connector's `listen` kept).
+    fn set_auto(fx: &UpFx, on: bool) {
+        let p = fx.path.join("config/local/worker/profile.yaml");
+        let text = std::fs::read_to_string(&p).unwrap();
+        let kept = text.split("update:\n").next().unwrap().to_string();
+        std::fs::write(&p, format!("{kept}update:\n  auto: {on}\n")).unwrap();
+        assert_eq!(fx.up.settings().auto, on);
+    }
+
+    /// A controller attempt `id` to `to`, fetching.
+    fn controller_attempt(id: &str, to: &str) -> Attempt {
+        Attempt { id: id.into(), to: to.into(), from: "0.2.0".into(), by: By::Controller, ..open_attempt(Step::Fetching, Mode::Optional) }
+    }
+
+    /// With `update.auto` off and controller attempt A open, a compatible hello is judged (it would abandon A) and
+    /// paused on its label read while `meanwhile` changes the worker; then it goes on.
+    async fn abandon_paused(meanwhile: impl FnOnce(&UpFx)) -> (UpFx, PairedWorker) {
+        let (fx, w, laptop) = cold_labels().await;
+        set_auto(&fx, false);
+        fx.set(|s| s.attempt = Some(controller_attempt("1000-0000000a", "0.2.5")));
+        let gate = LabelGate::install(&fx.docker);
+        let (eps, hello) = (w.endpoints(true, false), laptop_hello("0.2.0", &fx.side("0.2.0")));
+        let (opened, ()) = tokio::join!(w.open_with(&laptop, &eps, &hello), async {
+            eventually(|| gate.entered.load(Ordering::SeqCst) >= 1).await;
+            meanwhile(&fx);
+            gate.release().await;
+        });
+        opened.unwrap_or_else(|e| panic!("{e:#}"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        (fx, w)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stale_abandon_never_starts_the_attempt_again() {
+        // A ended meanwhile and the owner turned automatic updates back on.
+        let (fx, _w) = abandon_paused(|fx| {
+            fx.set(|s| s.attempt = None);
+            set_auto(fx, true);
+        }).await;
+        assert_eq!(fx.state().attempt, None, "nothing started");
+        assert!(fx.fetch.asked.lock().unwrap().is_empty(), "no driver fetched anything");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stale_abandon_leaves_the_attempt_that_replaced_it() {
+        let b = controller_attempt("1001-0000000b", "0.2.6");
+        let (fx, _w) = abandon_paused({
+            let b = b.clone();
+            move |fx| fx.set(|s| s.attempt = Some(b))
+        }).await;
+        assert_eq!(fx.state().attempt, Some(b), "B untouched");
+    }
 }

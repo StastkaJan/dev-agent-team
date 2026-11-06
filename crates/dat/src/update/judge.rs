@@ -8,14 +8,14 @@ use std::time::{Duration, Instant};
 
 use serde_json::Map;
 
-use super::attempt::{self, Request};
+use super::attempt;
 use super::compat::{self, Side};
 use super::decide::{self, Action, Answer, Reply, View};
 use super::engine::{Outcome, Updater};
 use super::layout::{Install, Layout};
 use super::manifest::ReleaseInfo;
 use super::settings;
-use super::state::{self, By, State, Step};
+use super::state::{self, State, Step};
 use super::sys::Docker;
 use super::version::Release;
 use crate::worker::link::{Hello, Refuse, Welcome};
@@ -135,7 +135,7 @@ impl Judge {
     /// is, nothing of its hello is written or started.
     pub async fn on_hello(self: &Arc<Self>, hello: &Hello, recovering: bool, still: Fence) -> Option<Result<Welcome, Refuse>> {
         let (me, h) = (self.clone(), hello.clone());
-        let (answer, s) = match tokio::task::spawn_blocking(move || me.judge(&h, recovering)).await {
+        let answer = match tokio::task::spawn_blocking(move || me.judge(&h, recovering)).await {
             Ok(judged) => judged?,
             Err(e) => {
                 log(&format!("judging a hello failed: {e}"));
@@ -145,7 +145,7 @@ impl Judge {
         if let Some(r) = answer.asked {
             self.ask(r, still.clone()).await;
         }
-        match self.act(answer.reply, answer.action, &s, still).await {
+        match self.act(answer.reply, answer.action, still).await {
             Reply::Welcome(info) => Some(Ok(Welcome {
                 worker: crate::worker::connector::cli::code_name(&crate::worker::hostname()),
                 release: self.own().map(|v| v.as_str()),
@@ -158,7 +158,7 @@ impl Judge {
     }
 
     /// The snapshot and the decision, on a blocking thread. `None`: state.json can't be read (logged once).
-    fn judge(&self, hello: &Hello, recovering: bool) -> Option<(Answer, State)> {
+    fn judge(&self, hello: &Hello, recovering: bool) -> Option<Answer> {
         // A checkout's connector serves no layout: the attempt and repair in a home's state.json aren't its own.
         let s = match &self.updater {
             Some(_) => match state::read(&self.layout) {
@@ -193,7 +193,7 @@ impl Judge {
             waiting_for: self.updater.as_ref().and_then(|u| u.waiting_for()),
         };
         let answer = decide::decide(hello, &view, &mut |judged| self.live(judged, &epoch));
-        Some((answer, s))
+        Some(answer)
     }
 
     /// The retained previous release's side (its release.json's proto, its asset root's contexts) and release.json,
@@ -309,17 +309,15 @@ impl Judge {
     /// the answer it comes to: a compatible laptop keeps its welcome at once, `welcome.update` from the snapshot
     /// (decision 3); an incompatible one waits up to `ACTION_WAIT` and is told what happened (decision 10), or, when
     /// the action is still running, `updating {}` as for a busy lock.
-    async fn act(&self, reply: Reply, action: Action, s: &State, still: Fence) -> Reply {
+    async fn act(&self, reply: Reply, action: Action, still: Fence) -> Reply {
         let Some(up) = self.updater.clone() else { return reply };
         let (req, wait) = match action {
             Action::None => return reply,
-            // `begin` abandons a controller's attempt while `update.auto` is off, under the lock (an owner who took it
-            // over meanwhile keeps it); a busy lock leaves it to the engine's next step.
+            // Only that attempt, only while it is still a controller's and auto still off (`abandon_if`); a busy lock
+            // leaves it to the engine's next step. Nothing waits for it.
             Action::Abandon(id) => {
-                let Some((a, to)) = s.attempt.as_ref().filter(|a| a.id == id).and_then(|a| Some((a, Release::parse(&a.to).ok()?))) else {
-                    return reply;
-                };
-                (Request { to, by: By::Controller, mode: a.mode, allow_downgrade: false, confirmed_current: None }, false)
+                tokio::spawn(async move { up.abandon_if(&id, move || still()).await });
+                return reply;
             }
             // Only an incompatible laptop's answer depends on what its start came to.
             Action::Start(req) => (req, matches!(reply, Reply::Refuse { .. })),
