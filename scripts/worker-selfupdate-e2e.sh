@@ -7,9 +7,11 @@
 # `owner` with linger: the worker (root /home/owner/dat-worker, asset home
 # /home/owner/.local/share/dat-worker, both systemd user units) and the laptop (root
 # /home/owner/laptop, paired over the connector's direct listener 127.0.0.1:7790). No unit, image,
-# Docker tag or ~/.local/share of this machine is touched. On the host it writes only its own temp
-# dir (DAT_E2E_TMPDIR, default /var/tmp: the cargo target dirs and tarballs, several GB); the trap
-# removes the container (with its volume) and the temp dir. It pulls the pinned Fedora image below.
+# Docker tag or ~/.local/share of this machine is touched. On the host it writes its own temp dir
+# (DAT_E2E_TMPDIR, default /var/tmp: the cargo target dirs and tarballs, several GB), which the trap
+# removes with the container (and its volume), and two shared caches it leaves in place: cargo's own
+# ($CARGO_HOME, default ~/.cargo: the registry and git checkouts the host builds fetch; set CARGO_HOME
+# to keep them elsewhere) and the engine's image store, which keeps the pinned Fedora image it pulls.
 #
 # Build (on the host, from this checkout's HEAD for the tree and its working tree for the binaries,
 # with your cargo toolchain): a throwaway minisign key (made inside the test container), then the
