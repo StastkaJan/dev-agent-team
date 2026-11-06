@@ -226,8 +226,8 @@ worker is just "worker offline" there (spec §8), so the owner looks on the work
 | `closed 4402` | too many rooms for this token or org | stop another connector using the token, or ask an org admin |
 
 `dat --root <worker root> worker connector relay token --token-file <f>` replaces the token and
-keeps the room and its secret, so the laptop's pairing is untouched; restart the connector
-(`systemctl --user restart dat-worker-connector`) if it is still retrying. A token with an
+keeps the room and its secret, so the laptop's pairing is untouched. It restarts the user unit
+`dat-worker-connector` only when the unit serves this root; otherwise restart the connector yourself. A token with an
 expiry warns 14 days ahead: `dat worker status` on the laptop appends `relay token valid through <day>`
 (`relay token expired after <day>` once it stops working; the day is the last UTC day the token works, the one `--expires` named) to the worker's line, and Settings, Workers shows the same
 with the command to run.

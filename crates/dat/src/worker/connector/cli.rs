@@ -158,7 +158,7 @@ pub fn relay_init(root: &Path, url: &str, force: bool, token: Option<&dat_org::w
         relay_lines(&cfg, &room)
     };
     let note = token.map(unchecked_note).unwrap_or_default();
-    Ok(format!("{shown}{note}\n{}", restart_connector(&real_systemd())))
+    Ok(format!("{shown}{note}\n{}", restart_connector(root)))
 }
 
 /// Replaces the token, keeps the URL, room and secret, and restarts the connector (decision 4).
@@ -177,7 +177,7 @@ pub fn relay_token(root: &Path, token: &dat_org::wire::TokenFile) -> Result<Stri
         files::write_relay(root, &cfg)?;
         relay_lines(&cfg, &room)
     };
-    Ok(format!("{shown}{}\n{}", unchecked_note(token), restart_connector(&real_systemd())))
+    Ok(format!("{shown}{}\n{}", unchecked_note(token), restart_connector(root)))
 }
 
 use crate::update::layout::{Install, Layout};
@@ -191,11 +191,32 @@ fn real_systemd() -> RealSystemd {
     RealSystemd { home: std::env::var_os("HOME").map(Into::into).unwrap_or_default() }
 }
 
-/// `systemctl --user restart dat-worker-connector.service` when that unit is active; else the
-/// line to print. Tests never run `systemctl` (they must not restart a developer's real unit).
-pub fn restart_connector(sys: &dyn Systemd) -> String {
+/// `systemctl --user restart dat-worker-connector.service` when that unit serves `root` and is
+/// active; else the line to print. Tests never run `systemctl` (they must not restart a developer's
+/// real unit).
+pub fn restart_connector(root: &Path) -> String {
+    if cfg!(test) {
+        return "restart the connector (`dat worker connector serve`)".to_string();
+    }
+    restart_connector_on(&real_systemd(), root)
+}
+
+/// `restart_connector` on `sys`. The unit file is read first: one whose ExecStart names another root (or
+/// none) is left alone, and systemd isn't asked anything.
+fn restart_connector_on(sys: &dyn Systemd, root: &Path) -> String {
     let by_hand = "restart the connector (`dat worker connector serve`)".to_string();
-    if cfg!(test) || !sys.is_active(CONNECTOR_UNIT) {
+    let Ok(unit) = std::fs::read_to_string(sys.unit_dir().join(CONNECTOR_UNIT)) else {
+        return by_hand;
+    };
+    let same = |r: &str| {
+        let canon = |p: &Path| p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+        canon(Path::new(r)) == canon(root)
+    };
+    match crate::update::install::exec_root(&unit) {
+        Some(r) if same(r) => {}
+        _ => return format!("{by_hand}; the user unit {CONNECTOR_UNIT} serves another root, left alone"),
+    }
+    if !sys.is_active(CONNECTOR_UNIT) {
         return by_hand;
     }
     if sys.systemctl(&["restart", CONNECTOR_UNIT]).is_ok() {
@@ -301,7 +322,7 @@ async fn tell_connector(root: &Path) -> String {
     match ctl::notify_changed(root).await {
         Ok(true) => "the connector closed its connections".into(),
         Ok(false) => "the connector isn't running; it reads the file when it starts".into(),
-        Err(e) => format!("the connector didn't confirm ({e:#}): {}", restart_connector(&real_systemd())),
+        Err(e) => format!("the connector didn't confirm ({e:#}): {}", restart_connector(root)),
     }
 }
 
@@ -382,7 +403,8 @@ pub async fn rekey(root: &Path, keep_ops: bool, yes: bool) -> Result<String> {
     };
     let mut out = vec![format!("removed {} controller(s); new worker key {fp}", keys.len()), tell_connector(root).await];
     cancel_ops(root, &keys, keep_ops, &mut out).await?;
-    out.push(tokio::task::spawn_blocking(|| restart_connector(&real_systemd())).await?);
+    let root_owned = root.to_path_buf();
+    out.push(tokio::task::spawn_blocking(move || restart_connector(&root_owned)).await?);
     out.push("every laptop pairs again (`dat worker pair`)".into());
     Ok(out.join("\n"))
 }
@@ -879,6 +901,31 @@ mod tests {
         let e = format!("{:#}", read_token_arg(&p).unwrap_err());
         assert!(!e.contains(&secret) && e.contains(&p.display().to_string()), "{e}");
         assert!(format!("{:#}", read_token_arg(&d.path().join("missing")).unwrap_err()).contains("missing"));
+    }
+
+    /// The user's connector unit is restarted only when it serves this root: `relay token` for root B must
+    /// not restart root A's connector (and leave B's on the old token).
+    #[test]
+    fn only_this_roots_connector_unit_is_restarted() {
+        use crate::update::testing::FakeSystemd;
+        let d = tempfile::tempdir().unwrap();
+        let (mine, other) = (d.path().join("mine"), d.path().join("other"));
+        std::fs::create_dir_all(&mine).unwrap();
+        std::fs::create_dir_all(&other).unwrap();
+        let sys = FakeSystemd::new(d.path().join("units"));
+        std::fs::create_dir_all(&sys.unit_dir).unwrap();
+        sys.active.lock().unwrap().insert(CONNECTOR_UNIT.into());
+        let unit = |root: &Path| crate::worker::setup::connector_unit("/usr/bin/dat", &root.display().to_string(), None);
+        std::fs::write(sys.unit_dir.join(CONNECTOR_UNIT), unit(&other)).unwrap();
+        let out = restart_connector_on(&sys, &mine);
+        assert!(out.contains("serves another root") && out.contains("worker connector serve"), "{out}");
+        assert!(sys.calls.lock().unwrap().is_empty(), "nothing restarted: {:?}", sys.calls.lock().unwrap());
+        std::fs::remove_file(sys.unit_dir.join(CONNECTOR_UNIT)).unwrap();
+        assert!(restart_connector_on(&sys, &mine).contains("worker connector serve"), "no unit: by hand");
+        assert!(sys.calls.lock().unwrap().is_empty());
+        std::fs::write(sys.unit_dir.join(CONNECTOR_UNIT), unit(&mine)).unwrap();
+        assert_eq!(restart_connector_on(&sys, &mine), "restarted dat-worker-connector");
+        assert_eq!(*sys.calls.lock().unwrap(), [format!("systemctl restart {CONNECTOR_UNIT}")]);
     }
 
     #[test]

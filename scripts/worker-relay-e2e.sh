@@ -27,7 +27,8 @@
 # ends at the review track). Needs python3 for a free port and an HTTP probe.
 #
 # Both roots are temporary (under /tmp), and so are the relay's port and every process this
-# script starts (killed by the trap; no systemd unit is installed or touched). This checkout's
+# script starts (killed by the trap; no systemd unit is installed or touched: `relay init` and `relay token`
+# restart only a connector unit whose ExecStart names their root, never a real worker's). This checkout's
 # data/ and any `dat serve` on it are left alone, except for two shared things, as in the
 # loopback e2e: the one `dat-proxy` reads allowlists from this checkout's data/proxy (both roots
 # link to it, spec §11a), and a lock on data/boxes/<key>.lock here keeps an older serve of this
