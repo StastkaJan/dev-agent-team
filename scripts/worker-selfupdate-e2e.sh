@@ -121,7 +121,11 @@ else
 fi
 echo "starting container $C from $IMAGE"
 STARTED=1 # from here on the trap removes it (rm -f of a container that never came up is harmless)
-"$ENGINE" run -d --name "$C" --hostname dat-e2e --privileged "${run_flags[@]}" -v /var/lib/docker "$IMAGE" bash -c "$boot" >/dev/null
+# Both of the inner Docker's stores on anonymous volumes: with the containerd image store (moby 29),
+# image layers live under /var/lib/containerd, and an overlay mount on the container's own overlay
+# root fails ("failed to mount ... overlay ... invalid argument").
+"$ENGINE" run -d --name "$C" --hostname dat-e2e --privileged "${run_flags[@]}" -v /var/lib/docker -v /var/lib/containerd \
+  "$IMAGE" bash -c "$boot" >/dev/null
 for ((i = 0; ; i++)); do
   [ "$("$ENGINE" inspect -f '{{.State.Running}}' "$C" 2>/dev/null)" = true ] || { "$ENGINE" logs "$C" 2>&1 | tail -30; die "the container stopped while installing packages"; }
   ce test -d /run/systemd/system 2>/dev/null && break
