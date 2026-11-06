@@ -200,12 +200,21 @@ impl Ctx<'_, '_, '_> {
         }
     }
 
+    /// `update.auto` is off: an open owner attempt is waited for (the owner may be installing this laptop's release),
+    /// else `auto_update_off`. Nothing is started.
+    fn auto_off(&self, why: &str) -> (Reply, Action) {
+        match self.open.filter(|a| a.by == By::Owner) {
+            Some(a) => (updating(a, self.v.waiting_for), Action::None),
+            None => (refuse("auto_update_off", format!("{why}; automatic updates are off"), []), Action::None),
+        }
+    }
+
     /// Decision 4.
     fn forward(&self, l: &Release, why: &str) -> (Reply, Action) {
         let s = self.v.state;
         let key = l.as_str();
         if !self.v.settings.auto {
-            return (refuse("auto_update_off", format!("{why}; automatic updates are off"), []), Action::None);
+            return self.auto_off(why);
         }
         if let Some(f) = s.failed.get(&key) {
             return (refuse("update_failed", format!("{key} failed here: {f}"), [("version", key.as_str().into()), ("why", f.as_str().into())]), Action::None);
@@ -223,7 +232,7 @@ impl Ctx<'_, '_, '_> {
     fn back(&self, l: &Release, own: &Release, why: &str) -> (Reply, Action) {
         let v = self.v;
         if !v.settings.auto {
-            return (refuse("auto_update_off", format!("{why}; automatic updates are off"), []), Action::None);
+            return self.auto_off(why);
         }
         let key = l.as_str();
         // Its release.json too: a return is judged by it (below).
@@ -528,7 +537,7 @@ mod tests {
 
         let f = fx().auto_off().with(attempt("0.2.5", Step::Fetching, By::Owner, Mode::Optional));
         let a = run(&f, &hello(Some("0.3.0"), &side_03()));
-        assert_eq!(kind(&a.reply), "auto_update_off");
+        assert_eq!(kind(&a.reply), "updating", "the owner's attempt is waited for");
         assert_eq!(a.action, Action::None, "an owner's attempt stays");
     }
 
@@ -779,5 +788,23 @@ mod tests {
         let mut no_info = fx();
         no_info.previous_info = None;
         assert_eq!(kind(&run(&no_info, &hello(Some("0.1.0"), &side_01())).reply), "laptop_older", "no release.json: no return");
+    }
+
+    #[test]
+    fn with_auto_off_an_owners_open_attempt_is_waited_for() {
+        // The owner installs the laptop's release by hand: the laptop waits, it isn't told to ask the owner.
+        let f = fx().auto_off().with(attempt("0.3.0", Step::Building, By::Owner, Mode::Optional));
+        let a = run(&f, &hello(Some("0.3.0"), &side_03()));
+        assert_eq!((kind(&a.reply), extra(&a.reply)), ("updating", json!({"to": "0.3.0", "building": true})), "{:?}", a.reply);
+        assert_eq!(a.action, Action::None);
+        // Any open owner attempt, a return included.
+        let f = fx().auto_off().with(attempt("0.2.5", Step::Fetching, By::Owner, Mode::Optional));
+        for h in [hello(Some("0.3.0"), &side_03()), hello(Some("0.1.0"), &side_01())] {
+            let a = run(&f, &h);
+            assert_eq!((kind(&a.reply), extra(&a.reply)), ("updating", json!({"to": "0.2.5", "fetching": true})), "{:?}", a.reply);
+            assert_eq!(a.action, Action::None);
+        }
+        // No owner attempt: auto off is the answer.
+        assert_eq!(kind(&run(&fx().auto_off(), &hello(Some("0.3.0"), &side_03())).reply), "auto_update_off");
     }
 }
