@@ -425,6 +425,15 @@ async fn hosted_by(
     o: &TestOrg,
     state: &std::path::Path,
 ) -> (std::net::SocketAddr, Tokens, tokio::task::JoinHandle<()>) {
+    hosted_every(o, state, Duration::from_millis(100)).await
+}
+
+/// `hosted_by`, fetching every `every`.
+async fn hosted_every(
+    o: &TestOrg,
+    state: &std::path::Path,
+    every: Duration,
+) -> (std::net::SocketAddr, Tokens, tokio::task::JoinHandle<()>) {
     let t = Tokens::with_timing(
         o.clock.clock(),
         Duration::from_secs(600),
@@ -434,7 +443,7 @@ async fn hosted_by(
         admission_url: format!("{}{}", o.url, dat_org::wire::ADMISSION_PATH),
         key: o.relay_key.clone(),
         state_file: state.join("relay-state/admission.json"),
-        every: Duration::from_millis(100),
+        every,
     };
     let file = cfg.state_file.clone();
     dat_relay::hosted::load_state(&t, &cfg.state_file).unwrap(); // once, as main does
@@ -464,6 +473,77 @@ async fn a_revoked_token_loses_its_room_at_the_next_fetch() {
         closed_in(&mut ctl, Duration::from_secs(3)).await,
         Some(4411)
     );
+}
+
+#[tokio::test]
+async fn a_token_minted_after_the_last_fetch_is_admitted_without_waiting_for_the_interval() {
+    let o = TestOrg::start().await;
+    let short = o.mint_machine("short", Some(o.clock.now() + 5));
+    let d = tempfile::tempdir().unwrap();
+    let (addr, t, _j) = hosted_every(&o, d.path(), Duration::from_secs(60)).await;
+    let m = o.mint_machine("desk", None);
+    let before = t.fetches();
+    let t0 = std::time::Instant::now();
+    let mut ctl = owner_with(addr, 1, &m.token).await;
+    assert!(
+        matches!(next_msg(&mut ctl).await, Message::Ping(_)),
+        "admitted after an on-demand fetch"
+    );
+    assert!(t0.elapsed() < Duration::from_secs(5), "{:?}", t0.elapsed());
+    assert_eq!(t.fetches(), before + 1);
+    // A token the snapshot knows as expired is refused without a fetch.
+    o.clock.advance(20);
+    let mut late = owner_with(addr, 2, &short.token).await;
+    assert_eq!(closed(&mut late).await, Some(4411));
+    assert_eq!(t.fetches(), before + 1, "a known token never fetches");
+}
+
+#[tokio::test]
+async fn a_flood_of_unknown_tokens_fetches_at_most_once_per_ten_seconds() {
+    let o = TestOrg::start().await;
+    let known = o.mint_machine("desk", None);
+    let d = tempfile::tempdir().unwrap();
+    let (addr, t, _j) = hosted_every(&o, d.path(), Duration::from_secs(60)).await;
+    let before = t.fetches();
+    // Concurrent ones share the one fetch; later ones in the same 10 s get 4411 at once.
+    let flood = (0..4u8).map(|i| async move {
+        let mut ws = owner_with(addr, 10 + i, &tok(i)).await;
+        closed(&mut ws).await
+    });
+    for c in futures_util::future::join_all(flood).await {
+        assert_eq!(c, Some(4411));
+    }
+    for i in 4..8u8 {
+        let t0 = std::time::Instant::now();
+        let mut ws = owner_with(addr, 10 + i, &tok(i)).await;
+        assert_eq!(closed(&mut ws).await, Some(4411));
+        assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
+    }
+    assert_eq!(t.fetches(), before + 1);
+    // A known token is admitted without any fetch.
+    let mut ok = owner_with(addr, 1, &known.token).await;
+    assert!(matches!(next_msg(&mut ok).await, Message::Ping(_)));
+    assert_eq!(t.fetches(), before + 1);
+    o.clock.advance(9);
+    let mut ws = owner_with(addr, 20, &tok(9)).await;
+    assert_eq!(closed(&mut ws).await, Some(4411));
+    assert_eq!(t.fetches(), before + 1, "still within 10 s");
+    o.clock.advance(1);
+    let mut ws = owner_with(addr, 21, &tok(9)).await;
+    assert_eq!(closed(&mut ws).await, Some(4411));
+    assert_eq!(t.fetches(), before + 2, "10 s later: one more");
+}
+
+#[tokio::test]
+async fn an_unknown_token_without_a_fetcher_is_refused_at_once() {
+    let clock = TestClock::new(T0);
+    let t = tokens(&clock);
+    t.install(snap(vec![entry(1, "o1", None)]), T0);
+    let addr = hosted(t).await;
+    let t0 = std::time::Instant::now();
+    let mut ws = owner_with(addr, 2, &tok(2)).await;
+    assert_eq!(closed(&mut ws).await, Some(4411));
+    assert!(t0.elapsed() < Duration::from_secs(1), "{:?}", t0.elapsed());
 }
 
 #[tokio::test]

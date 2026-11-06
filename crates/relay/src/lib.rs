@@ -756,7 +756,7 @@ async fn hosted_owner(
     let max_pending = state.limits.max_pending;
     match route {
         Route::Control(room) => {
-            let pass = match t.admit(auth.as_deref()) {
+            let pass = match t.admit_fresh(auth.as_deref()).await {
                 Ok(p) => p,
                 Err(r) => return refuse_unslotted(&state, ws, pre_slot, client, &room, r).await,
             };

@@ -354,7 +354,8 @@ async fn save(tokens: &Tokens, path: &Path, last: &mut Option<String>) {
     }
 }
 
-/// Fetch → install → save, every `every`, whatever the reporting does (decision 17).
+/// Fetch → install → save, every `every` and whenever an unknown token asks a refresh
+/// (`Tokens::admit_fresh`), whatever the reporting does (decision 17).
 async fn fetch_loop(tokens: &Tokens, cfg: &TokensConfig, http: &reqwest::Client) {
     let mut tick = tokio::time::interval(cfg.every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -362,7 +363,11 @@ async fn fetch_loop(tokens: &Tokens, cfg: &TokensConfig, http: &reqwest::Client)
     let mut last: Option<String> = None;
     let mut last_save: Option<String> = None;
     loop {
-        tick.tick().await;
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = tokens.refresh_wanted() => {}
+        }
+        let covers = tokens.fetching();
         let state = match fetch(http, cfg).await {
             Ok(s) => {
                 let dropped = tokens.install(s, tokens.now());
@@ -376,6 +381,7 @@ async fn fetch_loop(tokens: &Tokens, cfg: &TokensConfig, http: &reqwest::Client)
             }
             Err(e) => format!("admission: fetch failed: {e:#}"),
         };
+        tokens.fetched(covers);
         if last.as_deref() != Some(state.as_str()) {
             eprintln!("{state}");
             last = Some(state);
@@ -521,6 +527,7 @@ pub async fn run_tokens(tokens: Tokens, cfg: TokensConfig) {
             return;
         }
     };
+    tokens.has_fetcher();
     tokio::join!(
         fetch_loop(&tokens, &cfg, &http),
         report_loop(&tokens, &cfg, &http)

@@ -10,9 +10,10 @@ use dat_org::clock::Clock;
 use dat_org::wire::{AdmissionToken, RelayQuotas, Snapshot, UsageReport};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
-use tokio::sync::watch;
+use tokio::sync::{watch, Notify};
 
 #[derive(Clone, Debug, Default)]
 pub enum Admission {
@@ -156,6 +157,34 @@ struct Inner {
     dropped: Mutex<HashSet<(String, &'static str)>>,
     /// Held while `admission.json` is written (decision 12).
     save: Mutex<()>,
+    /// Snapshot fetches started (periodic or on demand).
+    fetches: AtomicU64,
+    /// Whether a fetch loop runs for this relay (`run_tokens`): only then is a refresh asked.
+    fetcher: AtomicBool,
+    /// On-demand refreshes asked for an unknown token.
+    refresh: Mutex<Refresh>,
+    /// Wakes the fetch loop for an asked refresh.
+    wanted: Notify,
+    /// The newest refresh number a finished fetch (started after it was asked) covered.
+    served: watch::Sender<u64>,
+}
+
+/// The on-demand refreshes: the last one's clock, and how many were asked.
+#[derive(Default)]
+struct Refresh {
+    last: Option<i64>,
+    asked: u64,
+}
+
+/// Unknown tokens ask a snapshot fetch at most once per this many seconds, whoever asks.
+const REFRESH_EVERY: i64 = 10;
+/// How long an unknown token's registration waits for the asked fetch before its 4411.
+const REFRESH_WAIT: Duration = Duration::from_secs(5);
+
+/// Why `check` refused: an unknown token may be one minted after the last fetch.
+enum Check {
+    Refused(Refused),
+    Unknown,
 }
 
 /// 16 random bytes, base64url (decision 12).
@@ -244,6 +273,11 @@ impl Tokens {
             usage: Usage::new(new_relay_id()),
             dropped: Mutex::new(HashSet::new()),
             save: Mutex::new(()),
+            fetches: AtomicU64::new(0),
+            fetcher: AtomicBool::new(false),
+            refresh: Mutex::new(Refresh::default()),
+            wanted: Notify::new(),
+            served: watch::channel(0).0,
         }))
     }
 
@@ -318,6 +352,88 @@ impl Tokens {
     /// future or too old snapshot is 4412 whatever the token; then a missing, malformed, unknown
     /// or expired token is 4411.
     pub fn admit(&self, authorization: Option<&str>) -> Result<Pass, Refused> {
+        self.admit_of(self.check(authorization))
+    }
+
+    /// `admit`, but a well-formed token the snapshot doesn't hold (one minted after the last
+    /// fetch, say) first asks the fetch loop for a refresh, at most once per `REFRESH_EVERY`
+    /// whoever asks, and waits up to `REFRESH_WAIT` for it before checking again. When the
+    /// limit is reached and no asked fetch is under way, or no fetch loop runs, it is 4411 at
+    /// once. Known tokens (live, expired) and the 4412 rules are `admit`'s.
+    pub async fn admit_fresh(&self, authorization: Option<&str>) -> Result<Pass, Refused> {
+        match self.check(authorization) {
+            Err(Check::Unknown) => {}
+            r => return self.admit_of(r),
+        }
+        let mut served = self.0.served.subscribe();
+        let Some(n) = self.ask_refresh() else {
+            return Err(BAD_TOKEN);
+        };
+        let _ = tokio::time::timeout(REFRESH_WAIT, served.wait_for(|s| *s >= n)).await;
+        self.admit(authorization)
+    }
+
+    fn admit_of(&self, r: Result<Pass, Check>) -> Result<Pass, Refused> {
+        r.map_err(|c| match c {
+            Check::Refused(r) => r,
+            Check::Unknown => BAD_TOKEN,
+        })
+    }
+
+    /// The refresh to wait for: the one under way, or a new one when the last was asked
+    /// `REFRESH_EVERY` or more ago (a clock gone back allows one). None: none may be asked.
+    fn ask_refresh(&self) -> Option<u64> {
+        if !self.0.fetcher.load(Ordering::Relaxed) {
+            return None;
+        }
+        let now = self.now();
+        let mut r = self.0.refresh.lock().unwrap_or_else(|e| e.into_inner());
+        if r.asked > *self.0.served.borrow() {
+            return Some(r.asked);
+        }
+        if r.last.is_some_and(|l| l <= now && now - l < REFRESH_EVERY) {
+            return None;
+        }
+        r.last = Some(now);
+        r.asked += 1;
+        self.0.wanted.notify_one();
+        Some(r.asked)
+    }
+
+    /// A fetch loop runs for this relay from now on: unknown tokens may ask it for a refresh.
+    pub(crate) fn has_fetcher(&self) {
+        self.0.fetcher.store(true, Ordering::Relaxed);
+    }
+
+    /// Resolves when a refresh is asked (a permit is kept while the loop is busy).
+    pub(crate) async fn refresh_wanted(&self) {
+        self.0.wanted.notified().await
+    }
+
+    /// A fetch starts: counted, and it covers every refresh asked so far, whose number is
+    /// returned for `fetched`.
+    pub(crate) fn fetching(&self) -> u64 {
+        self.0.fetches.fetch_add(1, Ordering::Relaxed);
+        self.0
+            .refresh
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .asked
+    }
+
+    /// The fetch that `fetching` returned `covers` for ended (installed or failed): the
+    /// registrations waiting for those refreshes check again.
+    pub(crate) fn fetched(&self, covers: u64) {
+        self.0.served.send_if_modified(|s| {
+            let newer = covers > *s;
+            if newer {
+                *s = covers;
+            }
+            newer
+        });
+    }
+
+    fn check(&self, authorization: Option<&str>) -> Result<Pass, Check> {
         let now = self.now();
         let l = self.read();
         // A future fetch time, or one whose age overflows, counts as no fetch (decision 2).
@@ -328,15 +444,15 @@ impl Tokens {
                     .is_some_and(|age| age <= self.0.fail_open)
         });
         if !fresh {
-            return Err(UNAVAILABLE);
+            return Err(Check::Refused(UNAVAILABLE));
         }
-        let bearer = bearer_of(authorization).ok_or(BAD_TOKEN)?;
+        let bearer = bearer_of(authorization).ok_or(Check::Refused(BAD_TOKEN))?;
         let e = l
             .by_hash
             .get(&dat_org::token::hash(bearer))
-            .ok_or(BAD_TOKEN)?;
+            .ok_or(Check::Unknown)?;
         if e.expires_at.is_some_and(|x| x <= now) {
-            return Err(BAD_TOKEN);
+            return Err(Check::Refused(BAD_TOKEN));
         }
         Ok(Pass {
             hash: e.hash.clone(),
@@ -430,6 +546,11 @@ impl Tokens {
         }
         self.0.usage.restore(id.to_string(), today, unsent);
         true
+    }
+
+    /// How many snapshot fetches the fetch loop has started.
+    pub fn fetches(&self) -> u64 {
+        self.0.fetches.load(Ordering::Relaxed)
     }
 
     /// Serialises the writers of `admission.json`.
