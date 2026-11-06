@@ -190,7 +190,9 @@ mod tests {
                 })
                 .collect();
             for o in opens {
-                o.join().unwrap().unwrap_or_else(|e| panic!("round {round}: {e:#}"));
+                o.join()
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("round {round}: {e:#}"));
             }
         }
     }
