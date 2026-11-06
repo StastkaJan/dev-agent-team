@@ -8,6 +8,9 @@ use serde::Serialize;
 use std::path::Path;
 use std::time::Duration;
 
+/// The largest answer read from the service; no §7.5 body comes near it.
+const BODY_CAP: usize = 1 << 20;
+
 /// A non-2xx answer: the service's `ApiError` body, or `http: <status>` when the body isn't one.
 #[derive(Debug)]
 pub struct OrgError {
@@ -125,10 +128,21 @@ impl OrgClient {
             .await
             .map_err(|e| anyhow::anyhow!("org service {}: {}", self.url, e.without_url()))?;
         let status = resp.status();
-        let bytes = resp
-            .bytes()
+        let mut resp = resp;
+        if resp.content_length().is_some_and(|n| n > BODY_CAP as u64) {
+            bail!("org service {}: {what}: answer over 1 MiB, refused", self.url);
+        }
+        let mut bytes = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
             .await
-            .map_err(|e| anyhow::anyhow!("org service {}: {what}: {}", self.url, e.without_url()))?;
+            .map_err(|e| anyhow::anyhow!("org service {}: {what}: {}", self.url, e.without_url()))?
+        {
+            if bytes.len() + chunk.len() > BODY_CAP {
+                bail!("org service {}: {what}: answer over 1 MiB, refused", self.url);
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if !status.is_success() {
             let body = serde_json::from_slice::<ApiError>(&bytes).map(|a| a.error).unwrap_or_else(|_| ErrorBody {
                 code: "http".into(),
@@ -222,6 +236,40 @@ mod tests {
         let e = OrgClient::new(&format!("http://{first}"), "dat_org_x").unwrap().whoami().await.unwrap_err();
         assert!(e.to_string().contains("307"), "{e:#}");
         assert_eq!(second_hits.load(Ordering::SeqCst), 0);
+    }
+
+    /// A loopback server answering 200 with a `len`-byte body, written in chunks.
+    async fn big_body_server(len: usize) -> std::net::SocketAddr {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = l.accept().await {
+                let mut buf = [0u8; 4096];
+                let _ = s.read(&mut buf).await;
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n");
+                if s.write_all(head.as_bytes()).await.is_err() {
+                    continue;
+                }
+                let chunk = vec![b' '; 64 * 1024];
+                let mut left = len;
+                while left > 0 {
+                    let n = left.min(chunk.len());
+                    if s.write_all(&chunk[..n]).await.is_err() {
+                        break;
+                    }
+                    left -= n;
+                }
+                let _ = s.shutdown().await;
+            }
+        });
+        a
+    }
+
+    #[tokio::test]
+    async fn an_answer_past_the_body_cap_is_refused() {
+        let a = big_body_server(3 << 20).await;
+        let e = OrgClient::new(&format!("http://{a}"), "dat_org_x").unwrap().whoami().await.unwrap_err();
+        assert!(e.to_string().contains("answer over 1 MiB"), "{e:#}");
     }
 
     #[test]

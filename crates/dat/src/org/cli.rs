@@ -62,6 +62,8 @@ pub fn logout(root: &Path, forget: bool) -> Result<String> {
         let what = if had { "logged out of" } else { "already logged out of" };
         return Ok(format!("{what} {}; org.json kept (installed store items name it)", l.org_name));
     }
+    // R3 has no store, so nothing installs items concurrently. Plan B3 (`dat store install`) must hold the
+    // data/org store lock across this check and `forget_all`, and take it when it binds an item to the org.
     let items = files::bound_items(root, &l.org_id)?;
     if !items.is_empty() {
         let list: Vec<String> = items.iter().map(|id| format!("  {id}: dat store remove {id}")).collect();
@@ -103,7 +105,7 @@ fn whoami_text(w: &Whoami) -> String {
         format!("token {}", w.token_id),
         expires,
         format!("relay quotas: {}", quotas(&w.quotas)),
-        format!("relay bytes today: {}", w.used.relay_bytes_today),
+        format!("relay bytes today: {}", size(w.used.relay_bytes_today)),
     ]
     .join("\n")
 }
@@ -163,14 +165,23 @@ fn expiry(at: Option<i64>) -> String {
 fn write_token_file(out: &Path, m: &dat_org::wire::Minted) -> Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    let unsaved = || format!("{}: the minted token {} is not saved; revoke it with `dat org token revoke {}`", out.display(), m.id, m.id);
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(out)
-        .with_context(|| format!("{}: the minted token {} is not saved", out.display(), m.id))?;
-    f.write_all(&serde_json::to_vec_pretty(&dat_org::wire::TokenFile::from(m))?)?;
-    f.sync_all()?;
+        .with_context(unsaved)?;
+    // From here the file is ours: a failed write removes it, so no partial token file stays.
+    let written = serde_json::to_vec_pretty(&dat_org::wire::TokenFile::from(m))
+        .map_err(anyhow::Error::from)
+        .and_then(|body| Ok(f.write_all(&body)?))
+        .and_then(|()| Ok(f.sync_all()?));
+    if let Err(e) = written {
+        drop(f);
+        let _ = std::fs::remove_file(out);
+        return Err(e.context(unsaved()));
+    }
     Ok(())
 }
 
@@ -284,40 +295,42 @@ pub async fn token_revoke(
         let me = client.whoami().await.map_err(relogin)?;
         if me.scopes.contains(&Scope::Admin) {
             let list = client.list().await.map_err(relogin)?;
-            if let Some(target) = list.tokens.iter().find(|t| t.id == id) {
-                let now = unix_now();
-                let live = |t: &&TokenInfo| t.revoked_at.is_none() && t.expires_at.is_none_or(|e| e > now);
-                let goes: Vec<&TokenInfo> = match target.kind {
-                    Kind::Member => list
-                        .tokens
-                        .iter()
-                        .filter(|t| t.id == id || (t.handle == target.handle && live(t)))
-                        .collect(),
-                    Kind::Machine => vec![target],
-                };
-                let admins_left = list
+            let Some(target) = list.tokens.iter().find(|t| t.id == id) else {
+                // The id isn't echoed: a token pasted in its place must not come back.
+                bail!("no such token in this org: nothing revoked")
+            };
+            let now = unix_now();
+            let live = |t: &&TokenInfo| t.revoked_at.is_none() && t.expires_at.is_none_or(|e| e > now);
+            let goes: Vec<&TokenInfo> = match target.kind {
+                Kind::Member => list
                     .tokens
                     .iter()
-                    .filter(live)
-                    .filter(|t| t.kind == Kind::Member && t.scopes.contains(&Scope::Admin))
-                    .any(|t| !goes.iter().any(|g| g.id == t.id));
-                let mut q = format!("revoke as compromised ({} token(s) of {}):\n", goes.len(), target.handle);
-                for t in &goes {
-                    q.push_str(&format!(
-                        "  {}  {}  {}  {}\n",
-                        t.id,
-                        kind_name(t.kind),
-                        scopes(&t.scopes).replace(", ", ","),
-                        if t.id == me.token_id { "(this token)" } else { "" }
-                    ));
-                }
-                if !admins_left {
-                    q.push_str(&format!("this leaves {} with no admin token\n", me.org_name));
-                }
-                q.push_str("revoke them? [y/N]");
-                if !confirm(&q) {
-                    bail!("not revoked");
-                }
+                    .filter(|t| t.id == id || (t.handle == target.handle && live(t)))
+                    .collect(),
+                Kind::Machine => vec![target],
+            };
+            let admins_left = list
+                .tokens
+                .iter()
+                .filter(live)
+                .filter(|t| t.kind == Kind::Member && t.scopes.contains(&Scope::Admin))
+                .any(|t| !goes.iter().any(|g| g.id == t.id));
+            let mut q = format!("revoke as compromised ({} token(s) of {}):\n", goes.len(), target.handle);
+            for t in &goes {
+                q.push_str(&format!(
+                    "  {}  {}  {}  {}\n",
+                    t.id,
+                    kind_name(t.kind),
+                    scopes(&t.scopes).replace(", ", ","),
+                    if t.id == me.token_id { "(this token)" } else { "" }
+                ));
+            }
+            if !admins_left {
+                q.push_str(&format!("this leaves {} with no admin token\n", me.org_name));
+            }
+            q.push_str("revoke them? [y/N]");
+            if !confirm(&q) {
+                bail!("not revoked");
             }
         }
     }
@@ -515,6 +528,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn compromised_with_an_unknown_id_is_refused_without_asking() {
+        let o = TestOrg::start().await;
+        let admin = linked_as_admin(&o).await;
+        let e = token_revoke(admin.path(), "tzzzzzzzzzzzz", true, &mut |_| unreachable!("nothing to confirm")).await.unwrap_err();
+        assert_eq!(e.to_string(), "no such token in this org: nothing revoked", "refused locally");
+    }
+
+    #[tokio::test]
+    async fn an_unsaved_token_file_names_the_minted_id() {
+        let o = TestOrg::start().await;
+        let admin = linked_as_admin(&o).await;
+        let f = admin.path().join("gone/dir/desk.token");
+        let e = format!("{:#}", token_mint(admin.path(), Mint::Create { handle: "desk", admin: false, machine: true }, None, Some(&f)).await.unwrap_err());
+        let list: dat_org::wire::TokenList = serde_json::from_str(&token_list(admin.path(), true).await.unwrap()).unwrap();
+        let id = &list.tokens.iter().find(|t| t.handle == "machine-desk").unwrap().id;
+        assert!(e.contains(id.as_str()) && e.contains("not saved"), "{e}");
+        assert!(!e.contains("dat_org_"), "{e}");
+        assert!(!f.exists());
+    }
+
+    #[tokio::test]
     async fn recover_and_usage_and_audit_as_admin() {
         let o = TestOrg::start().await;
         let admin = linked_as_admin(&o).await;
@@ -554,7 +588,7 @@ mod tests {
         assert!(!std::fs::read_to_string(files::dir(root.path()).join("org.json")).unwrap().contains("dat_org_"));
         let w = whoami(root.path(), false).await.unwrap();
         assert!(w.contains("handle alice"), "{w}");
-        assert!(w.contains("no expiry") && w.contains("relay quotas: rooms 2/token, 20/org"), "{w}");
+        assert!(w.contains("no expiry") && w.contains("relay quotas: rooms 2/token, 20/org") && w.contains("relay bytes today: 0 B"), "{w}");
         assert!(!w.contains("dat_org_"), "never the token: {w}");
         let j: serde_json::Value = serde_json::from_str(&whoami(root.path(), true).await.unwrap()).unwrap();
         assert_eq!(j["handle"], "alice");
