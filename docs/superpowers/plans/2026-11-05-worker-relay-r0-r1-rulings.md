@@ -11,7 +11,7 @@ Every decision the controller took while executing plans R0 and R1a-R1d without 
 
 ## Release gate
 
-- R1's texts name `dat worker setup --local`, which arrives with R2. Spec §14 ships R1 and R2 in the same release, so R1 must not be released without R2.
+- R2 is merged. R1 and R2 ship in the same release; no release before `keys.rs` holds the maintainer's key and the signing secrets exist (R2a decision 5).
 
 ## R1A
 

@@ -636,7 +636,7 @@ worker's own root, so each names it: `dat --root /home/owner/dat-worker worker â
 | `dat --root <worker root> worker connector rekey [--keep-ops] [--yes]` | a new worker key; removes every controller and cancels their ops (`--keep-ops` leaves them to end) |
 | `dat --root <worker root> worker pair [--replace] [--endpoints] [--direct <ip:port>] [--json]` | a 5-minute code, then waits for the owner's `y`. `--replace` pairs another laptop and revokes the current one; `--endpoints` prints a code with no secret, for `--update-endpoints`; `--direct` sets the direct address in the code (default: the first non-wildcard `connector.listen` entry) |
 | `dat --root <worker root> worker controllers [rm <name> [--keep-ops]]` | lists the paired laptops, or revokes one and cancels its ops |
-| `dat --root <worker root> worker update [--to <version>] [--allow-downgrade] [--yes] [--now]` | self-update: to the release a laptop last asked for, or `--to`. Images are built first and jobs keep running; it then waits for an idle moment (`--now`: refuses new jobs at once and waits for the running ones to end). No running job is ever killed. An older release needs `--allow-downgrade`, and `--yes` when the installed release forbids going back. Refused on a worker that needs a manual repair: run `setup --local` from a release tarball there |
+| `dat --root <worker root> worker update [--to <version>] [--allow-downgrade] [--yes] [--now]` | self-update: to the release a laptop last asked for, or `--to`. Images are built first and jobs keep running; it then waits for an idle moment (`--now`: refuses new jobs at once and waits for the running ones to end). No running job is ever killed. An older release needs `--allow-downgrade`, and `--yes` when the installed release forbids going back. Refused while the update settings are invalid (the cancel, `--to` the installed version, still works) and on a worker that needs a manual repair: run `setup --local` from a release tarball there |
 | `dat --root <worker root> worker update status [--json]` | the current and previous release, the update in progress, failed releases, the `dat-worker-update` unit and linger; reads `update/state.json` only (`--json` prints it). An apply's log: `journalctl --user -u dat-worker-update` |
 
 The worker's own `config/local/worker/profile.yaml` takes the optional direct path and the update settings:
@@ -651,7 +651,7 @@ update:
 
 A `source` that is neither `https://` nor `http://` to `127.0.0.1` or `[::1]`, or an `update:`
 block that doesn't parse, turns automatic updates off; `update status` says why, and
-`dat worker update` is refused until it is fixed.
+`dat worker update` is refused until it is fixed, except the cancel (`--to` the installed version).
 
 A laptop on a newer release asks its paired worker for that release; the worker downloads it,
 builds its images, and swaps once idle. A download or build that fails for a passing reason (the

@@ -395,7 +395,8 @@ impl Run<'_> {
         }
         let Some(install) = self.s.check("exclusion", install)? else {
             return Err(self.s.fail("exclusion", &format!("another `setup --local` runs for {}, or the connector is cleaning up after an \
-                update; try again in a moment", self.layout.home.display())));
+                update, or an update that ended in repair is still waiting for running jobs before it stops the daemon \
+                (`journalctl --user -u dat-worker-update`); try again in a moment", self.layout.home.display())));
         };
         let l = self.layout.clone();
         let locked = tokio::task::spawn_blocking(move || state::lock(&l, Duration::from_secs(5))).await

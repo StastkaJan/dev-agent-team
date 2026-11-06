@@ -214,7 +214,7 @@ pub fn status_text(root: &Path, l: &Layout, sys: &dyn Systemd, json: bool) -> an
     }
     let settings = crate::update::settings::read(root);
     match &settings.problem {
-        Some(p) => out.push(format!("automatic updates are off: {p}; `dat worker update` is refused until it is fixed")),
+        Some(p) => out.push(format!("automatic updates are off: {p}; `dat worker update` is refused until it is fixed (only the cancel, `--to` the installed version, still works)")),
         None if !settings.auto => out.push("automatic updates are off (update.auto: false)".into()),
         None => {}
     }
