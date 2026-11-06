@@ -1433,8 +1433,6 @@ async fn splice(
     let (a_tx, mut a_rx) = a.split();
     let (b_tx, mut b_rx) = b.split();
     let (a_tx, b_tx): (Sink, Sink) = (a_tx.into(), b_tx.into());
-    let base = Instant::now();
-    let (a_act, b_act) = (Activity::new(base), Activity::new(base));
     // None: all flushed; else how the pair ends.
     let mut early_end: Option<Verdict> = None;
     for m in early {
@@ -1457,6 +1455,9 @@ async fn splice(
             () = &mut capped => { early_end = Some(over_quota()); break }
         }
     }
+    // Both legs are heard from here: a flush that waited on the bucket is never idleness.
+    let base = Instant::now();
+    let (a_act, b_act) = (Activity::new(base), Activity::new(base));
     // (close for a, close for b, reason)
     let (to_a, to_b, why) = if let Some(end) = early_end {
         end

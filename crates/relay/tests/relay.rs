@@ -974,6 +974,43 @@ async fn a_bucket_wait_is_not_idleness() {
     assert_eq!(next_data(&mut phone).await, Message::Binary(vec![9].into()));
 }
 
+#[tokio::test]
+async fn a_bucket_wait_for_early_messages_is_not_idleness() {
+    let (addr, _h) = start(Limits {
+        idle: Duration::from_millis(400),
+        room_rate: Some(Rate {
+            per_sec: 512,
+            burst: 512,
+        }),
+        ..limits()
+    })
+    .await;
+    let mut ctl = host(addr, 1).await;
+    let mut phone = dial(addr, &format!("/v1/phone/{}", room(1))).await;
+    let id = incoming(&mut ctl).await;
+    // Both are early: the second waits 1 s for the bucket, more than `idle`, before the pair
+    // is watched.
+    for i in 0..2u8 {
+        phone
+            .send(Message::Binary(vec![i; 512].into()))
+            .await
+            .unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let mut data = dial_host(addr, &format!("/v1/host/{id}"), 1).await;
+    for i in 0..2u8 {
+        match next_data(&mut data).await {
+            Message::Binary(b) => assert_eq!(b[0], i),
+            m => panic!("{m:?}"),
+        }
+    }
+    // Still open both ways.
+    data.send(Message::Binary(vec![9].into())).await.unwrap();
+    assert_eq!(next_data(&mut phone).await, Message::Binary(vec![9].into()));
+    phone.send(Message::Binary(vec![8].into())).await.unwrap();
+    assert_eq!(next_data(&mut data).await, Message::Binary(vec![8].into()));
+}
+
 #[test]
 fn the_pair_closed_line_names_the_bytes() {
     assert_eq!(
