@@ -148,7 +148,6 @@ pub async fn notify_changed(root: &Path) -> Result<bool> {
 const UPDATE_LIMIT: Duration = Duration::from_secs(30);
 
 /// `dat worker update`'s request (spec §4.3): the attempt as stored, or the connector's refusal.
-#[allow(dead_code)] // used by Task 7
 pub async fn request_update(root: &Path, to: Option<String>, allow_downgrade: bool, now: bool) -> Result<serde_json::Value> {
     let Ok(s) = UnixStream::connect(files::ctl_path(root)).await else {
         bail!("the connector isn't running; `systemctl --user start dat-worker-connector`");

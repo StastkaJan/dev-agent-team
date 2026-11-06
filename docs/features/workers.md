@@ -69,7 +69,26 @@ Stated limits:
 - At the 1 Mbit/s floor, four concurrent 64 MiB uploads share the link and exceed their per-transfer scaled deadline; a fifth, small upload still waits for a slot and finishes. Parallel big uploads on a very slow link may fail and retry.
 - A relay is trusted for availability only. A hostile relay can turn an outage into a false "no longer accepts this laptop" escalation, but it never gains authority on the worker: the worker's key is pinned and the traffic is end-to-end encrypted.
 
-Not in this release: self-update of a paired worker (R2), hosted relays and tokens (R3). A worker on another protocol version is reported as needing an update by its owner ("runs dat from a checkout without self-update").
+Not in this release: hosted relays and tokens (R3). A worker on another protocol version is reported as needing an update by its owner ("runs dat from a checkout without self-update").
+
+### Self-update
+
+A worker installed with `setup --local` updates itself. The commands below run on the worker, as `dat --root <worker root> worker update …`.
+
+- **What starts an update:** a paired laptop on a newer release asks the worker for that release when it connects, and the worker installs exactly that version (never a newer one). The owner can also start one: `dat worker update` takes the release a laptop last asked for, and `dat worker update --to <version>` names one. Without `--to`, and with no laptop's request yet, it answers "no laptop has asked for a release yet: `dat worker update --to <version>`".
+- **What happens:** the worker downloads the signed release and builds its images first; jobs keep running meanwhile. Then it drains: by default it waits for an idle moment (no job running), which can take a while on a busy worker; `--now` refuses new jobs at once and waits for the running ones to end. **An update never kills a running job**, the owner's included. Once idle, the `dat-worker-update` unit swaps the release, restarts both units and waits for the new release to answer.
+- **Status:** `dat worker update status` reads `update/state.json` only: the current and previous release, the attempt in progress (for example "updating to 0.2.0: waiting for an idle moment"), failed releases, whether `dat-worker-update` is active, and whether linger is on. `--json` prints the state file. An apply's log: `journalctl --user -u dat-worker-update`.
+- **Retries:** a download or build that fails for a passing reason (the network, the release source) is retried, backing off up to 30 minutes, for at most 6 hours from the attempt's start; then the attempt fails. A bad signature, version or hash fails at once. A failed release is not retried automatically: `dat worker update --to <version>` tries it again.
+- **Rollback and repair:** when the new release doesn't come up healthy, the worker goes back to the previous one and marks the new one failed. A release whose manifest forbids going back (`rollback_to_previous: false`) can't be rolled back: the worker stops its daemon and needs a manual repair. Laptops then see the update as failed, and `dat worker update` is refused with "run `dat worker setup --local` from a release tarball"; do that, from the tarball of the release you want.
+- **Settings,** in the worker's `config/local/worker/profile.yaml`:
+
+  ```yaml
+  update:
+    auto: true      # false: no laptop starts an update; only `dat worker update` does
+    source: https://github.com/StastkaJan/dev-agent-team/releases/download   # where releases are downloaded from
+  ```
+
+- **Downgrades:** `--to` an older release than the installed one is refused without `--allow-downgrade`. When the installed release says an older one can't read what it wrote (`rollback_to_previous: false`), `--allow-downgrade` also warns and asks `y/N` (`--yes` answers it; without a terminal it is refused).
 
 ### What the laptop shows
 

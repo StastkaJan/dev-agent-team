@@ -1,5 +1,5 @@
-//! The hidden `dat worker release-info` and `release-verify` commands (decisions 4, 8, 13), and
-//! the real environment of `dat worker setup --local` (R2b).
+//! The hidden `dat worker release-info` and `release-verify` commands (decisions 4, 8, 13), the real environment
+//! of `dat worker setup --local` (R2b), and `dat worker update` with its `status` and hidden `apply` (R2c).
 
 use std::ffi::OsString;
 use std::io::{IsTerminal, Read};
@@ -7,7 +7,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 
-use anyhow::{bail, Context};
+use anyhow::{anyhow, bail, Context};
 use minisign_verify::PublicKey;
 use serde_json::json;
 
@@ -16,7 +16,8 @@ use crate::update::install::{check_source, own_release_info};
 use crate::update::layout::Layout;
 use crate::update::local::{check_daemon, setup_local, signal_daemon, LocalEnv, LocalOpts, Source};
 use crate::update::manifest::{self, MANIFEST_MAX, SIGNATURE_MAX};
-use crate::update::sys::{RealDocker, RealSystemd};
+use crate::update::state;
+use crate::update::sys::{RealDocker, RealSystemd, Systemd, UPDATE_UNIT};
 use crate::update::{fetch, keys, version};
 use crate::worker::connector::DaemonSeen;
 use crate::worker::status::{self, Check};
@@ -142,6 +143,148 @@ pub async fn setup_local_cli(root: &Path, json: bool, o: LocalOpts) -> anyhow::R
         }
     }
     ran
+}
+
+/// The fix for a worker in `repair` or with a broken state.json (spec §9.4 state table, decision 2).
+const REPAIR_FIX: &str = "run `dat worker setup --local` from a release tarball";
+
+/// `update/state.json`, a broken file reported with its fix (decision 2).
+fn read_state(l: &Layout) -> anyhow::Result<state::State> {
+    state::read(l).map_err(|e| anyhow!("{e:#}: {REPAIR_FIX}, which sets the broken file aside"))
+}
+
+/// `repair`'s refusal (§9.4: whether or not the connector runs).
+fn repair_text(r: &state::Repair) -> String {
+    format!("{} needs a manual repair ({}): {REPAIR_FIX}", r.version, r.why)
+}
+
+/// One line for an attempt, as `update status` and `dat worker update` print it.
+fn attempt_line(a: &state::Attempt) -> String {
+    use state::Step;
+    let doing = match a.step {
+        Step::Fetching => "downloading".to_string(),
+        Step::Building => "building its images (jobs keep running)".to_string(),
+        Step::Draining => match a.waiting_for {
+            Some(n) => format!("waiting for {n} running job(s) to end"),
+            None => "waiting for an idle moment".to_string(),
+        },
+        Step::Applying => "applying (`journalctl --user -u dat-worker-update`)".to_string(),
+        Step::RollingBack => "rolling back (`journalctl --user -u dat-worker-update`)".to_string(),
+        Step::Unknown => "at a step a later release knows".to_string(),
+    };
+    let mode = match a.mode {
+        state::Mode::Optional => "optional",
+        state::Mode::Needed => "needed",
+    };
+    let by = match a.by {
+        state::By::Owner => "you",
+        state::By::Controller => "a laptop",
+    };
+    let age = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) - a.started_at;
+    let mut line = format!("updating to {}: {doing}\n  attempt {}, {mode}, started by {by} {} min ago", a.to, a.id, age.max(0) / 60);
+    if let Some(e) = &a.last_error {
+        line += &format!("\n  last error: {e}");
+    }
+    line
+}
+
+/// `dat worker update status` (decision 15): a reader of `update/state.json` only. As text, also whether the apply
+/// unit is active and the linger line; `json` prints the file's state and asks systemd nothing.
+pub fn status_text(root: &Path, l: &Layout, sys: &dyn Systemd, json: bool) -> anyhow::Result<String> {
+    let s = read_state(l)?;
+    if json {
+        return Ok(serde_json::to_string(&s)?);
+    }
+    let mut out = vec![match &s.current {
+        Some(v) => format!("current {v}"),
+        None => format!("no release installed in {} (`dat worker setup --local` from a release tarball)", l.home.display()),
+    }];
+    if let Some(v) = &s.previous {
+        out.push(format!("previous {v}"));
+    }
+    if let Some(r) = s.root.as_ref().filter(|r| std::fs::canonicalize(r).ok().as_deref() != Some(root)) {
+        out.push(format!("this install serves {}, not {}", r.display(), root.display()));
+    }
+    if let Some(v) = &s.asked {
+        out.push(format!("a laptop last asked for {v}"));
+    }
+    out.push(match &s.attempt {
+        Some(a) => attempt_line(a),
+        None => "no update in progress".into(),
+    });
+    out.extend(s.failed.iter().map(|(v, why)| format!("failed {v}: {why} (`dat worker update --to {v}` tries again)")));
+    out.extend(s.manual.iter().map(|(v, why)| format!("manual {v}: {why}")));
+    if let Some(r) = &s.repair {
+        out.push(format!("repair: {}", repair_text(r)));
+    }
+    out.push(format!("{UPDATE_UNIT} is {}", if sys.is_active(UPDATE_UNIT) { "active" } else { "not active" }));
+    out.push(crate::worker::connector::cli::linger_line(sys.linger()).into());
+    Ok(out.join("\n"))
+}
+
+/// `dat worker update` (spec §9.2, §10.3): refuses in `repair`, resolves the target (`--to`, else `asked`, decision
+/// 17), runs the downgrade checks on it, and hands the connector that exact version.
+pub async fn update_cli(root: &Path, to: Option<String>, allow_downgrade: bool, now: bool, yes: bool) -> anyhow::Result<String> {
+    let layout = Layout::for_process()?;
+    let mut ask = prompt;
+    let ask = std::io::stdin().is_terminal().then_some(&mut ask as &mut (dyn FnMut(&str) -> bool + Send));
+    let request = |to: String| crate::worker::connector::ctl::request_update(root, Some(to), allow_downgrade, now);
+    update_in(&layout, to, allow_downgrade, yes, ask, request).await
+}
+
+/// `update_cli` over its seams: the y/N (`None`: no terminal) and the connector's request for the resolved target.
+pub(crate) async fn update_in<F, Fut>(l: &Layout, to: Option<String>, allow_downgrade: bool, yes: bool,
+    ask: Option<&mut (dyn FnMut(&str) -> bool + Send)>, request: F) -> anyhow::Result<String>
+where
+    F: FnOnce(String) -> Fut,
+    Fut: std::future::Future<Output = anyhow::Result<serde_json::Value>>,
+{
+    let s = read_state(l)?;
+    if let Some(r) = &s.repair {
+        bail!("{}", repair_text(r));
+    }
+    let target = match to.or(s.asked) {
+        Some(t) => version::Release::parse(&t)?,
+        None => bail!("no laptop has asked for a release yet: `dat worker update --to <version>`"),
+    };
+    if let Some(cur) = s.current.as_deref().map(version::Release::parse).transpose()? {
+        if target < cur {
+            if !allow_downgrade {
+                bail!("{target} is older than the installed {cur}: add --allow-downgrade");
+            }
+            if !yes && l.release_info(&cur).is_some_and(|i| !i.rollback_to_previous) {
+                let q = format!("{cur} doesn't allow going back: {target} can't read what {cur} wrote; update anyway? [y/N]");
+                match ask {
+                    Some(ask) => {
+                        if !ask(&q) {
+                            bail!("not updated");
+                        }
+                    }
+                    None => bail!("{cur} doesn't allow going back: {target} can't read what {cur} wrote; add --yes to update anyway"),
+                }
+            }
+        }
+    }
+    let answer = request(target.as_str()).await?;
+    let a: state::Attempt = serde_json::from_value(answer.clone()).context("the connector's answer is no attempt")?;
+    if answer["cancelled"].as_bool() == Some(true) {
+        return Ok(format!("cancelled the update to {}", a.to));
+    }
+    Ok(attempt_line(&a))
+}
+
+/// `dat worker update apply <id>`: the apply unit's command (decision 11). Its outcome goes to stderr, the unit's
+/// journal. An ending recorded in state.json is a success of the unit; only an unrecorded one is an error.
+pub async fn apply_cli(root: &Path, attempt: &str) -> anyhow::Result<()> {
+    use crate::update::apply::Applied;
+    match crate::update::apply::apply_cli(root, attempt).await? {
+        Applied::Committed => eprintln!("attempt {attempt}: committed"),
+        Applied::Failed(why) => eprintln!("attempt {attempt}: failed: {why}"),
+        Applied::RolledBack(why) => eprintln!("attempt {attempt}: rolled back: {why}"),
+        Applied::Repair(why) => eprintln!("attempt {attempt}: needs a manual repair: {why}"),
+        Applied::NotOpen => eprintln!("attempt {attempt}: not open any more; nothing to do"),
+    }
+    Ok(())
 }
 
 /// At most `max` bytes of `path`; more is an error, not a truncation.
@@ -401,5 +544,114 @@ mod tests {
         let s = state::read(&l).unwrap();
         assert_eq!((s.current.as_deref(), s.previous.as_deref()), (Some("0.3.0"), Some("0.2.0")));
         assert_eq!(l.current(), Some(v("0.3.0")), "the link follows the state again");
+    }
+
+    #[test]
+    fn status_text_describes_the_attempt() {
+        use crate::update::state::{self, Attempt, By, Mode, State, Step};
+        use crate::update::sys::UPDATE_UNIT;
+        use crate::update::testing::FakeSystemd;
+
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout { home: d.path().join("home") };
+        let root = d.path().join("root");
+        state::write(&l, &State {
+            root: Some(root.clone()), current: Some("0.1.0".into()),
+            attempt: Some(Attempt { id: "1-0a0b0c0d".into(), to: "0.2.0".into(), from: "0.1.0".into(), step: Step::Draining,
+                mode: Mode::Optional, by: By::Owner, started_at: 5, staged: vec![], back: false, waiting_for: None, last_error: None }),
+            ..Default::default()
+        }).unwrap();
+        let mut sys = FakeSystemd::new(d.path().join("units"));
+        sys.linger = Some(false);
+        sys.active.lock().unwrap().insert(UPDATE_UNIT.into());
+        let text = status_text(&root, &l, &sys, false).unwrap();
+        assert!(text.contains("current 0.1.0"), "{text}");
+        assert!(text.contains("updating to 0.2.0: waiting for an idle moment"), "{text}");
+        assert!(text.contains("dat-worker-update is active"), "{text}");
+        assert!(text.contains(crate::worker::connector::cli::linger_line(Some(false))), "{text}");
+
+        // `--json`: state.json alone, and no systemd call at all.
+        let quiet = FakeSystemd::new(d.path().join("units"));
+        let json: serde_json::Value = serde_json::from_str(&status_text(&root, &l, &quiet, true).unwrap()).unwrap();
+        assert_eq!(json["current"], "0.1.0");
+        assert_eq!(json["attempt"]["step"], "draining");
+        assert!(quiet.calls.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn asked_based_downgrade_asks_first() {
+        use crate::update::manifest::ReleaseInfo;
+        use crate::update::state::{self, State};
+
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout { home: d.path().to_path_buf() };
+        state::write(&l, &State { current: Some("0.1.0".into()), asked: Some("0.0.9".into()), ..Default::default() }).unwrap();
+        let cur = l.release(&version::Release::parse("0.1.0").unwrap());
+        std::fs::create_dir_all(&cur).unwrap();
+        let info = ReleaseInfo { version: "0.1.0".into(), proto: 3, min_updater: "0.0.0".into(), auto: true, rollback_to_previous: false };
+        std::fs::write(cur.join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
+        let sent = std::sync::Mutex::new(Vec::<String>::new());
+        let request = |to: String| {
+            sent.lock().unwrap().push(to.clone());
+            async move {
+                Ok(json!({"id": "1-0a0b0c0d", "to": to, "from": "0.1.0", "step": "fetching", "mode": "optional", "by": "owner", "started_at": 1}))
+            }
+        };
+
+        // Without --allow-downgrade: refused before the connector hears of it.
+        let e = update_in(&l, None, false, false, None, request).await.unwrap_err();
+        assert!(format!("{e:#}").contains("0.0.9 is older than the installed 0.1.0: add --allow-downgrade"), "{e:#}");
+        assert!(sent.lock().unwrap().is_empty());
+
+        // With it: the warning first; a no sends nothing.
+        let asked = std::sync::Mutex::new(Vec::<String>::new());
+        let mut no = |q: &str| {
+            asked.lock().unwrap().push(q.into());
+            false
+        };
+        assert!(update_in(&l, None, true, false, Some(&mut no), request).await.is_err());
+        assert!(sent.lock().unwrap().is_empty());
+        let mut yes = |q: &str| {
+            asked.lock().unwrap().push(q.into());
+            true
+        };
+        let out = update_in(&l, None, true, false, Some(&mut yes), request).await.unwrap();
+        let asked = asked.lock().unwrap().clone();
+        assert_eq!(asked.len(), 2);
+        assert!(asked[1].contains("0.1.0 doesn't allow going back") && asked[1].contains("[y/N]"), "{asked:?}");
+        // The exact target the owner said yes to, not whatever `asked` says later.
+        assert_eq!(*sent.lock().unwrap(), ["0.0.9"]);
+        assert!(out.contains("updating to 0.0.9"), "{out}");
+
+        // No terminal and no --yes: refused, naming the flag.
+        let e = update_in(&l, None, true, false, None, request).await.unwrap_err();
+        assert!(format!("{e:#}").contains("--yes"), "{e:#}");
+        // --yes answers the warning.
+        update_in(&l, None, true, true, None, request).await.unwrap();
+        assert_eq!(sent.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn update_reads_repair_and_cancellations() {
+        use crate::update::state::{self, Repair, State};
+
+        let d = tempfile::tempdir().unwrap();
+        let l = Layout { home: d.path().to_path_buf() };
+        let request = |to: String| async move {
+            Ok(json!({"id": "1-0a0b0c0d", "to": to, "from": "0.1.0", "step": "fetching", "mode": "optional", "by": "owner",
+                "started_at": 1, "cancelled": true}))
+        };
+        // Decision 17: no `--to`, no ask.
+        let e = update_in(&l, None, false, false, None, request).await.unwrap_err();
+        assert!(format!("{e:#}").contains("no laptop has asked for a release yet: `dat worker update --to <version>`"), "{e:#}");
+        // An owner's `--to <current>` came back cancelled.
+        let out = update_in(&l, Some("0.2.0".into()), false, false, None, request).await.unwrap();
+        assert_eq!(out, "cancelled the update to 0.2.0");
+        // `repair`: refused with the fix, the connector never asked.
+        state::write(&l, &State { current: Some("0.2.0".into()), repair: Some(Repair { version: "0.2.0".into(), why: "no marker".into() }),
+            ..Default::default() }).unwrap();
+        let never = |_: String| async { Err(anyhow::anyhow!("the connector was asked")) };
+        let e = update_in(&l, Some("0.3.0".into()), false, false, None, never).await.unwrap_err();
+        assert!(format!("{e:#}").contains("run `dat worker setup --local` from a release tarball"), "{e:#}");
     }
 }

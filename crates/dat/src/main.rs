@@ -413,6 +413,24 @@ enum WorkerCmd {
         #[command(subcommand)]
         action: Option<ControllersCmd>,
     },
+    /// Self-update of this worker (on the worker): to the release a laptop asked for, or `--to`.
+    #[command(args_conflicts_with_subcommands = true)]
+    Update {
+        #[command(subcommand)]
+        action: Option<UpdateCmd>,
+        /// The release to install (default: the one a laptop last asked for).
+        #[arg(long)]
+        to: Option<String>,
+        /// Allow an older release than the installed one.
+        #[arg(long)]
+        allow_downgrade: bool,
+        /// Drain now: refuse new jobs until the running ones end (they are never killed).
+        #[arg(long)]
+        now: bool,
+        /// Answer yes to the downgrade warning.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Live status of the workers (all, or those named), each within 15 s, in parallel.
     /// Starts a worker's daemon if it isn't running.
     Status {
@@ -420,6 +438,18 @@ enum WorkerCmd {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum UpdateCmd {
+    /// What the updater is doing (reads update/state.json only).
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run by the dat-worker-update unit.
+    #[command(hide = true)]
+    Apply { attempt: String },
 }
 
 #[derive(Subcommand)]
@@ -555,7 +585,7 @@ impl WorkerCmd {
     /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
     fn on_worker(&self) -> bool {
         matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. }
-            | WorkerCmd::Setup { local: true, .. })
+            | WorkerCmd::Setup { local: true, .. } | WorkerCmd::Update { .. })
     }
 }
 
@@ -677,6 +707,17 @@ async fn main() -> Result<()> {
                     }
                     Ok(())
                 }
+                WorkerCmd::Update { action: Some(UpdateCmd::Status { json }), .. } => {
+                    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).unwrap_or_default();
+                    let sys = update::sys::RealSystemd { home };
+                    println!("{}", update::cli::status_text(&root, &update::layout::Layout::for_process()?, &sys, *json)?);
+                    Ok(())
+                }
+                WorkerCmd::Update { action: Some(UpdateCmd::Apply { attempt }), .. } => update::cli::apply_cli(&root, attempt).await,
+                WorkerCmd::Update { action: None, to, allow_downgrade, now, yes } => {
+                    println!("{}", update::cli::update_cli(&root, to.clone(), *allow_downgrade, *now, *yes).await?);
+                    Ok(())
+                }
                 _ => unreachable!("dispatched above"),
             };
         }
@@ -750,7 +791,7 @@ async fn main() -> Result<()> {
                     std::process::exit(1);
                 }
             }
-            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. }
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. } | WorkerCmd::Update { .. }
             | WorkerCmd::ReleaseInfo | WorkerCmd::ReleaseVerify { .. } | WorkerCmd::ReleasePolicy { .. } => {
                 unreachable!("dispatched above")
             }

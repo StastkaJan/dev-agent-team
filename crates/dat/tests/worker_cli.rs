@@ -662,3 +662,81 @@ fn setup_local_needs_a_root_and_stops_at_a_failing_docker_without_touching_the_s
     assert!(!user.join(".config/systemd").exists());
     assert!(!home.join("releases").exists() && !home.join("update").exists());
 }
+
+/// `dat --root R worker update …` with temp `DAT_WORKER_HOME` and `HOME`, and a `PATH` of only stubs that record
+/// their argv and exit 1. No connector runs; each run asserts no stub ran.
+struct UpdateFixture {
+    dirs: Vec<tempfile::TempDir>,
+}
+
+impl UpdateFixture {
+    fn new() -> UpdateFixture {
+        let f = UpdateFixture { dirs: (0..5).map(|_| tempfile::tempdir().unwrap()).collect() };
+        for name in ["docker", "systemctl", "systemd-run", "loginctl", "journalctl"] {
+            failing_stub(f.dirs[4].path(), name, &f.called());
+        }
+        f
+    }
+
+    fn home(&self) -> &Path {
+        self.dirs[1].path()
+    }
+
+    fn called(&self) -> std::path::PathBuf {
+        self.dirs[3].path().join("called")
+    }
+
+    fn state(&self, json: &str) {
+        std::fs::create_dir_all(self.home().join("update")).unwrap();
+        std::fs::write(self.home().join("update/state.json"), json).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        let out = Command::new(DAT).env_clear().env("PATH", self.dirs[4].path()).env("DAT_WORKER_HOME", self.home())
+            .env("HOME", self.dirs[2].path()).env("USER", "owner").stdin(Stdio::null())
+            .arg("--root").arg(self.dirs[0].path()).args(["worker", "update"]).args(args).output().unwrap();
+        assert_eq!(std::fs::read_to_string(self.called()).unwrap_or_default(), "", "no stub runs");
+        assert!(!self.dirs[2].path().join(".config/systemd").exists());
+        out
+    }
+}
+
+fn both(out: &std::process::Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+#[test]
+fn update_status_json_reads_state_json_only() {
+    let f = UpdateFixture::new();
+    f.state(r#"{"current":"0.1.0","previous":"0.0.9","asked":"0.2.0"}"#);
+    let out = f.run(&["status", "--json"]);
+    assert!(out.status.success(), "{}", both(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((v["current"].as_str(), v["previous"].as_str(), v["asked"].as_str()), (Some("0.1.0"), Some("0.0.9"), Some("0.2.0")));
+    assert!(v["attempt"].is_null());
+}
+
+#[test]
+fn update_in_repair_is_refused_with_the_fix() {
+    let f = UpdateFixture::new();
+    f.state(r#"{"current":"0.2.0","repair":{"version":"0.2.0","why":"no health marker"}}"#);
+    let out = f.run(&["--to", "0.3.0"]);
+    assert!(!out.status.success());
+    assert!(both(&out).contains("dat worker setup --local"), "{}", both(&out));
+}
+
+#[test]
+fn update_without_a_connector_says_how_to_start_it() {
+    let f = UpdateFixture::new();
+    let out = f.run(&["--to", "0.2.0"]);
+    assert!(!out.status.success());
+    assert!(both(&out).contains("the connector isn't running; `systemctl --user start dat-worker-connector`"), "{}", both(&out));
+}
+
+#[test]
+fn update_without_to_and_no_ask_names_the_flag() {
+    let f = UpdateFixture::new();
+    let out = f.run(&[]);
+    assert!(!out.status.success());
+    assert!(both(&out).contains("no laptop has asked for a release yet: `dat worker update --to <version>`"), "{}", both(&out));
+}

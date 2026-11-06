@@ -373,7 +373,6 @@ impl Run<'_, '_> {
 }
 
 /// `dat worker update apply <id>` (decision 11's unit): the real seams, the layout of this binary (decision 3).
-#[allow(dead_code)] // the clap command is Task 7's
 pub async fn apply_cli(root: &Path, id: &str) -> anyhow::Result<Applied> {
     let layout = Layout::for_process()?;
     let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).context("HOME is not set: the user units live under it")?;
