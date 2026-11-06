@@ -254,8 +254,9 @@ const MAX_DAY_ROOMS: usize = 100_000;
 pub(crate) struct DayMap {
     day: String,
     rooms: HashMap<String, u64>,
-    /// At most this many rooms: a new one past it evicts the room with the fewest bytes (its
-    /// cap is then counted from 0; reaching this takes that many rooms carrying bytes today).
+    /// At most this many rooms. A day's record is never dropped before the day ends (that
+    /// would reset its cap): once full, a room without a record counts as at its cap (no new
+    /// dialer, 4429; a pair's next message closes it) until UTC midnight.
     max: usize,
 }
 
@@ -272,6 +273,11 @@ impl DayMap {
             rooms: HashMap::new(),
             max: max.max(1),
         }
+    }
+
+    /// The day holds `max` rooms, none of them `room`.
+    fn full_without(&self, room: &str) -> bool {
+        self.rooms.len() >= self.max && !self.rooms.contains_key(room)
     }
 
     /// Makes `today` the map's day: an older day's records go.
@@ -312,15 +318,8 @@ impl Daily {
         let today = self.today();
         let mut days = locked(&self.days);
         days.roll(&today);
-        if days.rooms.len() >= days.max && !days.rooms.contains_key(&self.room) {
-            let fewest = days
-                .rooms
-                .iter()
-                .min_by_key(|(_, b)| **b)
-                .map(|(r, _)| r.clone());
-            if let Some(r) = fewest {
-                days.rooms.remove(&r);
-            }
+        if days.full_without(&self.room) {
+            return false;
         }
         let e = days.rooms.entry(self.room.clone()).or_insert(0);
         *e = e.saturating_add(n);
@@ -331,7 +330,9 @@ impl Daily {
     pub(crate) fn at_cap(&self) -> bool {
         let today = self.today();
         let days = locked(&self.days);
-        days.day == today && days.rooms.get(&self.room).is_some_and(|b| *b >= self.cap)
+        days.day == today
+            && (days.full_without(&self.room)
+                || days.rooms.get(&self.room).is_some_and(|b| *b >= self.cap))
     }
 }
 
@@ -695,18 +696,25 @@ mod tests {
     }
 
     #[test]
-    fn a_day_holds_at_most_max_rooms_the_fewest_bytes_go() {
+    fn a_full_day_refuses_new_rooms_and_never_frees_an_exhausted_one() {
         use dat_org::clock::TestClock;
         let clock = TestClock::new(1_900_108_800 - 3600);
-        let days: DayBytes = Arc::new(Mutex::new(DayMap::with_max(3)));
-        let room = |r: &str| Daily::new(days.clone(), r, 100, clock.clock());
-        assert!(room("a").add(5) && room("b").add(1) && room("c").add(9));
-        assert!(room("d").add(2));
-        let mut held: Vec<_> = locked(&days).rooms.keys().cloned().collect();
-        held.sort();
-        assert_eq!(held, vec!["a", "c", "d"]);
-        // A known room is never evicted for itself.
-        assert!(room("c").add(1));
-        assert_eq!(locked(&days).rooms.len(), 3);
+        let days: DayBytes = Arc::new(Mutex::new(DayMap::with_max(2)));
+        let room = |r: &str| Daily::new(days.clone(), r, 1, clock.clock());
+        // `a` is over its cap of 1 byte; `b` is under it.
+        assert!(!room("a").add(2) && room("a").at_cap());
+        assert!(room("b").add(0) && !room("b").at_cap());
+        // The day is full: a new room is refused (no dialer, no byte), and nothing it does
+        // frees a record.
+        for _ in 0..3 {
+            assert!(room("c").at_cap());
+            assert!(!room("c").add(1));
+        }
+        assert!(room("a").at_cap() && !room("a").add(0));
+        assert!(room("b").add(1), "a tracked room goes on");
+        assert_eq!(locked(&days).rooms.len(), 2);
+        // Until UTC midnight.
+        clock.advance(3600);
+        assert!(!room("c").at_cap() && room("c").add(1));
     }
 }
