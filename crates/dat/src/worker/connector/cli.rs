@@ -44,16 +44,32 @@ pub fn read_token_arg(path: &Path) -> Result<dat_org::wire::TokenFile> {
     Ok(tf)
 }
 
-/// A well-formed token that is no member's (decision 10).
+/// A well-formed, unexpired token of the org its file names, and no member's (decision 10).
 fn check_token(tf: &dat_org::wire::TokenFile) -> Result<()> {
-    if dat_org::token::org_of(&tf.token).is_none() {
+    let Some(org) = dat_org::token::org_of(&tf.token) else {
         bail!("not a dat org token (dat_org_<org>_<secret>)");
+    };
+    if tf.org_id.as_deref().is_some_and(|o| o != org) {
+        bail!("the token file's org_id is not the token's org: ask an org admin for the machine token's file again");
+    }
+    if let Some(at) = tf.expires_at.filter(|at| *at <= crate::db::now()) {
+        bail!("this token expired {}: an org admin mints a new machine token (`dat org token create --handle <name> --machine --out <f>`)",
+              dat_org::day::rfc3339(at));
     }
     if tf.handle.as_deref().is_some_and(|h| !h.starts_with(MACHINE_HANDLE)) {
         bail!("a member token belongs on a laptop: `dat org login`; this worker needs a machine token \
                (`dat org token create --handle <name> --machine --out <f>`)");
     }
     Ok(())
+}
+
+/// Printed after storing a token whose file names no handle (a bare token line, or JSON without one).
+const UNCHECKED: &str = "warning: the token file names no handle, so it can't be checked here as a machine token; \
+                         the relay refuses any other token (close 4411, see `dat worker connector relay show`)";
+
+/// `UNCHECKED`'s line for `tf`, with its leading newline; empty when the file names a handle.
+fn unchecked_note(tf: &dat_org::wire::TokenFile) -> String {
+    if tf.handle.is_none() { format!("\n{UNCHECKED}") } else { String::new() }
 }
 
 /// What to print once a token from `path` is stored: the file is no longer needed (not for stdin).
@@ -122,13 +138,18 @@ pub fn relay_init(root: &Path, url: &str, force: bool, token: Option<&dat_org::w
             bail!("a relay is set already (room {room}); --force makes a new room, and every laptop then needs \
                    `dat worker add <name> --update-endpoints <code>` from `dat worker pair --endpoints`");
         }
+        let kept = token.is_none() && old.as_ref().is_some_and(|o| o.token.is_some());
         let (token, token_id, token_expires_at) = match (token, old) {
             (Some(tf), _) => (Some(tf.token.clone()), tf.id.clone(), tf.expires_at),
             (None, Some(o)) => (o.token, o.token_id, o.token_expires_at),
             (None, None) => (None, None, None),
         };
         if token.is_some() {
-            token_url_ok(url)?;
+            token_url_ok(url).map_err(|e| match kept {
+                true => anyhow!("{e}; relay.json keeps its token across --force: for a token-free relay, remove {} \
+                                 and run `dat worker connector relay init <url>`", files::dir(root).join("relay.json").display()),
+                false => e,
+            })?;
         }
         let secret = URL_SAFE_NO_PAD.encode(dat_remote::noise::random32());
         let cfg = files::RelayCfg { url: url.to_string(), secret, token, token_id, token_expires_at };
@@ -136,7 +157,8 @@ pub fn relay_init(root: &Path, url: &str, force: bool, token: Option<&dat_org::w
         files::write_relay(root, &cfg)?;
         relay_lines(&cfg, &room)
     };
-    Ok(format!("{shown}\n{}", restart_connector(&real_systemd())))
+    let note = token.map(unchecked_note).unwrap_or_default();
+    Ok(format!("{shown}{note}\n{}", restart_connector(&real_systemd())))
 }
 
 /// Replaces the token, keeps the URL, room and secret, and restarts the connector (decision 4).
@@ -155,7 +177,7 @@ pub fn relay_token(root: &Path, token: &dat_org::wire::TokenFile) -> Result<Stri
         files::write_relay(root, &cfg)?;
         relay_lines(&cfg, &room)
     };
-    Ok(format!("{shown}\n{}", restart_connector(&real_systemd())))
+    Ok(format!("{shown}{}\n{}", unchecked_note(token), restart_connector(&real_systemd())))
 }
 
 use crate::update::layout::{Install, Layout};
@@ -903,10 +925,48 @@ mod tests {
         let p = d.path().join("t");
         std::fs::write(&p, format!("{}\n", dat_org::token::new_token("oaaaaaaaaaaaa"))).unwrap();
         let tf = read_token_arg(&p).unwrap();
-        relay_init(d.path(), "wss://relay.example", false, Some(&tf)).unwrap();
+        let out = relay_init(d.path(), "wss://relay.example", false, Some(&tf)).unwrap();
+        assert!(out.contains("can't be checked here") && out.contains("4411"), "a bare line is taken with a warning: {out}");
         assert!(relay_show(d.path()).unwrap().contains("token id and expiry unknown"));
+        // A JSON file without a handle: the same warning, from relay token too.
+        let out = relay_token(d.path(), &dat_org::wire::TokenFile { handle: None, ..token_file(None) }).unwrap();
+        assert!(out.contains("can't be checked here"), "{out}");
+        // A machine token's file names its handle: no warning.
+        assert!(!relay_token(d.path(), &token_file(None)).unwrap().contains("can't be checked here"));
         std::fs::write(&p, "not a token").unwrap();
         assert!(read_token_arg(&p).is_err());
+    }
+
+    #[test]
+    fn an_expired_or_foreign_token_file_is_refused_before_storing() {
+        let d = tempfile::tempdir().unwrap();
+        let past = dat_org::wire::TokenFile { expires_at: Some(crate::db::now() - 1), ..token_file(None) };
+        let e = relay_init(d.path(), "wss://relay.example", false, Some(&past)).unwrap_err().to_string();
+        assert!(e.contains("expired"), "{e}");
+        assert!(files::relay(d.path()).unwrap().is_none());
+        let foreign = dat_org::wire::TokenFile { org_id: Some("obbbbbbbbbbbb".into()), ..token_file(None) };
+        let e = relay_init(d.path(), "wss://relay.example", false, Some(&foreign)).unwrap_err().to_string();
+        assert!(e.contains("org"), "{e}");
+        assert!(files::relay(d.path()).unwrap().is_none());
+        relay_init(d.path(), "wss://relay.example", false, Some(&token_file(None))).unwrap();
+        let before = files::relay(d.path()).unwrap().unwrap();
+        assert!(relay_token(d.path(), &past).is_err() && relay_token(d.path(), &foreign).is_err());
+        assert_eq!(files::relay(d.path()).unwrap().unwrap().token, before.token, "nothing stored");
+        let p = d.path().join("past.json");
+        std::fs::write(&p, serde_json::to_vec(&past).unwrap()).unwrap();
+        assert!(read_token_arg(&p).is_err());
+    }
+
+    #[test]
+    fn force_onto_ws_with_a_token_says_how_to_drop_it() {
+        let d = tempfile::tempdir().unwrap();
+        relay_init(d.path(), "wss://relay.example", false, Some(&token_file(None))).unwrap();
+        let e = relay_init(d.path(), "ws://relay.example", true, None).unwrap_err().to_string();
+        let path = files::dir(d.path()).join("relay.json");
+        assert!(e.contains(&format!("remove {}", path.display())) && e.contains("relay init"), "{e}");
+        // As it says: without relay.json, a token-free relay on ws:// is R1's.
+        std::fs::remove_file(&path).unwrap();
+        relay_init(d.path(), "ws://relay.example", false, None).unwrap();
     }
 
     #[test]
