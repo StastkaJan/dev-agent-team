@@ -85,6 +85,9 @@ pub struct Running {
     drain: Mutex<Option<Slot>>,
     /// The daemon's running count while the open attempt drains.
     waiting: Mutex<Option<u64>>,
+    /// The draining attempt whose session the daemon ended (it restarted) and whose drain isn't set again yet: the
+    /// connector admits no laptop meanwhile (spec §9.4 step 3).
+    lost: Mutex<Option<String>>,
     /// Apply launches after the first, and the attempt they count for (decision 12).
     relaunches: Mutex<(String, u32)>,
     generation: AtomicU64,
@@ -96,6 +99,9 @@ pub struct Running {
     /// Taken by the next drain session opened, which pauses once the daemon set it and before it is published.
     #[cfg(test)]
     opened: Mutex<Option<Arc<Pause>>>,
+    /// Taken when a drain session is lost (the daemon restarted), which pauses before the drain is sent again.
+    #[cfg(test)]
+    lost_pause: Mutex<Option<Arc<Pause>>>,
     /// Paused inside state.lock, after the launch-failure checks passed and before the ending is written.
     #[cfg(test)]
     launch_failed: Option<Arc<Pause>>,
@@ -143,8 +149,8 @@ struct Slot {
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct Pause {
-    reached: tokio::sync::Notify,
-    go: tokio::sync::Notify,
+    pub(crate) reached: tokio::sync::Notify,
+    pub(crate) go: tokio::sync::Notify,
 }
 
 /// A driver's stop signal and the cancel flag of its fetch in flight. `stop` (supersede, cancel, `finish`) marks the
@@ -293,6 +299,22 @@ impl Updater {
     fn auto_off_for(&self, id: &str) -> bool {
         !self.settings().auto
             && state::read(&self.layout).is_ok_and(|s| s.attempt.is_some_and(|a| a.id == id && a.by == By::Controller))
+    }
+
+    /// A draining attempt lost its drain (the daemon restarted) and it isn't set again yet: the admission barrier is
+    /// closed meanwhile.
+    pub fn drain_lost(&self) -> bool {
+        self.running.lost.lock().unwrap().is_some()
+    }
+
+    /// Marks attempt `id`'s drain lost (`true`) or set again (`false`).
+    fn note_lost(&self, id: &str, lost: bool) {
+        let mut l = self.running.lost.lock().unwrap();
+        if lost {
+            *l = Some(id.to_string());
+        } else if l.as_deref() == Some(id) {
+            *l = None;
+        }
     }
 
     /// The daemon's running count while draining (`waiting_for`), for R2d's hello answers.
@@ -540,6 +562,14 @@ impl Updater {
             /// `poll` passed: the settings are read again.
             Tick,
         }
+        /// However the step ends (returned, or the driver aborted), a lost drain no longer closes admission.
+        struct Found<'a>(&'a Updater, &'a str);
+        impl Drop for Found<'_> {
+            fn drop(&mut self) {
+                self.0.note_lost(self.1, false);
+            }
+        }
+        let _found = Found(self, id);
         let (mut drained, mut n) = (false, None::<u64>);
         let mut session: Option<(bool, Arc<tokio::sync::Mutex<Drain>>)> = None;
         let mut delay = self.tuning.retry_first;
@@ -576,6 +606,7 @@ impl Updater {
                 Some(s) => s.clone(),
                 None => match self.session(&a).await {
                     Ok(Session::Open(if_idle, d)) => {
+                        self.note_lost(id, false);
                         (drained, n) = (false, None);
                         session = Some((if_idle, d.clone()));
                         (if_idle, d)
@@ -616,14 +647,24 @@ impl Updater {
                 Ev::Push(Some(DrainEvent::Drained)) => drained = true,
                 Ev::Push(Some(DrainEvent::Error(e))) => {
                     eprintln!("update: attempt {id}: the daemon ended the drain: {e}; sending it again");
+                    self.note_lost(id, true);
                     self.lift(id);
                     session = None;
                     tokio::time::sleep(self.tuning.poll).await;
                 }
                 // The daemon restarted: its drain went with the session.
                 Ev::Push(None) => {
+                    self.note_lost(id, true);
                     self.lift(id);
                     session = None;
+                    #[cfg(test)]
+                    {
+                        let p = self.running.lost_pause.lock().unwrap().take();
+                        if let Some(p) = p {
+                            p.reached.notify_one();
+                            p.go.notified().await;
+                        }
+                    }
                 }
             }
         }
@@ -831,6 +872,14 @@ impl Updater {
         self.give_up(a).await?;
         self.lift(id);
         Ok(false)
+    }
+
+    /// Tests: the next lost drain session pauses before the drain is sent again.
+    #[cfg(test)]
+    pub(crate) fn pause_when_drain_lost(&self) -> Arc<Pause> {
+        let p = Arc::new(Pause::default());
+        *self.running.lost_pause.lock().unwrap() = Some(p.clone());
+        p
     }
 
     /// Tests: `n` relaunches of attempt `id` were spent already.

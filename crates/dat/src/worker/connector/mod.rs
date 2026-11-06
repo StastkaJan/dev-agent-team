@@ -217,7 +217,8 @@ pub(crate) struct Ctx {
     /// The worker's updater: a layout install's connector has one; a checkout's (and every R1 test's) has none.
     pub(crate) update: Option<Arc<Updater>>,
     /// The admission barrier (decision 23): `false` until the daemon answered and the open attempt was resumed (a
-    /// `draining` attempt's drain re-sent). Meanwhile no laptop is welcomed. Always `true` without an updater.
+    /// `draining` attempt's drain re-sent). Meanwhile no laptop is welcomed. Always `true` without an updater. The
+    /// updater's `drain_lost` closes it too (spec §9.4 step 3).
     ready: watch::Sender<bool>,
 }
 
@@ -464,7 +465,8 @@ async fn admission<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(ctx: &Arc
         dat_remote::noise::Link::refuse(s.link_mut(), "unknown controller").await;
         bail!("unknown controller");
     };
-    if !*ctx.ready.borrow() {
+    // Closed until recovery resumed, and again while a draining attempt's drain is lost to a daemon restart.
+    if !*ctx.ready.borrow() || ctx.update.as_ref().is_some_and(|u| u.drain_lost()) {
         let r = barrier(ctx)?;
         ctx.refused(format!("refused {}: {}", noise::fingerprint(&key), r.detail));
         link::send_ctl(&mut s, &Ctl::Refuse(r)).await?;
@@ -2399,6 +2401,33 @@ mod tests {
         until_done(&w.daemon, "run1").await;
         eventually(|| fx.runs().len() == 1).await;
         assert_eq!(fx.state().attempt.unwrap().step, Step::Applying);
+    }
+
+    /// Spec §9.4 step 3: after a daemon restart during a drain, no laptop is admitted until the drain is set again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_daemon_restart_during_a_drain_closes_admission_until_it_is_re_sent() {
+        let mut fx = up_fx("0.1.0", "0.1.0");
+        fx.runs_stay_active();
+        fx.set(|s| s.attempt = Some(open_attempt(Step::Draining, Mode::Needed)));
+        let lost = fx.up.pause_when_drain_lost();
+        let d = fx.daemon("0.1.0").await;
+        let _ssh = fx.start_held("run1").await;
+        let w = fx.worker(d).await;
+        let laptop = Keypair::generate();
+        w.admit(&laptop, "laptop").await;
+        let mut c = open_when_ready(&w, &laptop).await;
+        assert!(try_start(&mut c, "s1").await.contains("updating: 0.2.0"));
+        // The daemon restarts (a crash, not an update path; its restart fails run1): the drain went with its session.
+        w.daemon.halt();
+        lost.reached.notified().await;
+        let _d2 = fx.daemon("0.1.0").await;
+        for _ in 0..3 {
+            let e = w.open(&laptop, &w.endpoints(true, false)).await.err().expect("never welcomed before the drain is re-sent");
+            assert!(refusal(&e).is_some_and(|r| r.kind == "updating" && r.extra["to"] == "0.2.0"), "{e:#}");
+        }
+        lost.go.notify_one();
+        let mut c = open_when_ready(&w, &laptop).await;
+        assert!(try_start(&mut c, "s2").await.contains("updating: 0.2.0"), "the re-sent drain refuses");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
