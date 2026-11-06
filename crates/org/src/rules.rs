@@ -122,25 +122,26 @@ fn check_expiry(expires_at: Option<i64>, now: i64) -> Result<(), Refusal> {
     }
 }
 
-/// Decision 3: the charset, `machine-` for machine handles and only those, `admin-reset-` never.
+/// Decision 3: the charset, `machine-` for machine handles and only those, `admin-reset-` never. The messages
+/// never echo the handle: a token pasted in its place must not come back.
 fn check_handle(handle: &str, kind: Kind) -> Result<(), Refusal> {
     if !token::valid_handle(handle) {
-        return Err(Refusal::invalid(format!(
-            "handle {handle:?}: use 1-64 of a-z, 0-9 and -, starting with a letter or digit"
-        )));
+        return Err(Refusal::invalid(
+            "a handle is 1-64 of a-z, 0-9 and -, starting with a letter or digit",
+        ));
     }
     if handle.starts_with(RESET_PREFIX) {
         return Err(Refusal::invalid(format!(
-            "handle {handle}: {RESET_PREFIX}* is reserved for the operator"
+            "handles starting with {RESET_PREFIX} are reserved for the operator"
         )));
     }
     let machine = handle.starts_with(MACHINE_PREFIX);
     match kind {
         Kind::Machine if !machine || handle.len() == MACHINE_PREFIX.len() => Err(Refusal::invalid(
-            format!("a machine handle is {MACHINE_PREFIX}<name>, not {handle}"),
+            format!("a machine handle is {MACHINE_PREFIX}<name>"),
         )),
         Kind::Member if machine => Err(Refusal::invalid(format!(
-            "handle {handle}: {MACHINE_PREFIX}* is for machine tokens only"
+            "handles starting with {MACHINE_PREFIX} are for machine tokens only"
         ))),
         _ => Ok(()),
     }
@@ -1206,6 +1207,16 @@ mod tests {
         assert!(db
             .tx_now(|tx| create_org(tx, "Globex Inc.", "admin", T0))
             .is_ok());
+        // A token pasted as the first admin's handle doesn't come back in the error (the operator's stderr).
+        let pasted = token::new_token("oaaaaaaaaaaaa");
+        let secret = pasted.rsplit('_').next().unwrap();
+        for h in [pasted.clone(), format!("admin-reset-{secret}")] {
+            let e = db
+                .tx_now(|tx| create_org(tx, "y", &h, T0))
+                .unwrap_err()
+                .message;
+            assert!(!e.contains(secret), "{e}");
+        }
     }
 
     #[test]

@@ -633,6 +633,32 @@ async fn a_404_never_echoes_the_id_or_handle() {
 }
 
 #[tokio::test]
+async fn a_refused_handle_is_never_echoed() {
+    let o = TestOrg::start().await;
+    let pasted = o.mint_member("alice", false).token;
+    let secret = pasted.rsplit('_').next().unwrap().to_string();
+    // The charset check, and the prefix checks on values that pass it.
+    for (handle, kind) in [
+        (pasted.clone(), "member"),
+        (pasted.clone(), "machine"),
+        (format!("admin-reset-{secret}"), "member"),
+        (format!("machine-{secret}"), "member"),
+        (format!("x{secret}"), "machine"),
+    ] {
+        let (s, v) = call(
+            &o,
+            &o.admin.token,
+            reqwest::Method::POST,
+            "/v1/tokens",
+            Some(json!({"handle": handle, "kind": kind})),
+        )
+        .await;
+        assert_eq!(s, 400, "{v}");
+        assert!(!v.to_string().contains(&secret), "{v}");
+    }
+}
+
+#[tokio::test]
 async fn a_chunked_body_over_the_limit_is_refused() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let o = TestOrg::start().await;

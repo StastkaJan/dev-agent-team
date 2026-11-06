@@ -23,7 +23,8 @@ fn resolve(tx: &Transaction, org: &str) -> Result<(String, String), Refusal> {
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .optional()?
-    .ok_or_else(|| Refusal::not_found(format!("no org with the id or name {org:?}")))
+    // Not echoed: a token pasted in its place must not come back.
+    .ok_or_else(|| Refusal::not_found("no org with that id or name"))
 }
 
 fn shown_once(out: &mut String, m: &crate::wire::Minted) {
