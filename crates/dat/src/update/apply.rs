@@ -324,18 +324,38 @@ impl Run<'_, '_> {
     }
 
     /// Step 8: one write ends the attempt with `failed[to]` and `repair` at the release the link points at (gate case
-    /// (c) closes with it); then, only when the daemon answers `to`, decision 20's wait and its stop.
+    /// (c) closes with it); then, only when the daemon answers `to`, decision 20's wait and its stop. The stop is
+    /// fenced: install.lock is held from before the Repair write through the stop, so the owner's `setup --local`
+    /// (which takes it first) can't repair the worker in between; and the state is read again right before the stop.
+    /// When `setup --local` holds install.lock already, the Repair is written and nothing is stopped.
     async fn repair(&self, why: String) -> anyhow::Result<Applied> {
-        let at = self.env.layout.current().unwrap_or_else(|| self.to.clone());
+        let l = self.env.layout;
+        let at = l.current().unwrap_or_else(|| self.to.clone());
+        let install = state::try_install_lock(l).unwrap_or_else(|e| {
+            self.say(format_args!("taking install.lock: {e:#}"));
+            None
+        });
         self.say(format_args!("repair on {at}: {}", why.lines().next().unwrap_or_default()));
-        if !self.end(Ending::Repair { why: why.clone(), at })? {
+        if !self.end(Ending::Repair { why: why.clone(), at: at.clone() })? {
             return Ok(Applied::NotOpen);
         }
+        let Some(_install) = install else {
+            self.say(format_args!("install.lock is held (`dat worker setup --local` runs): {DAEMON_UNIT} is not stopped"));
+            return Ok(Applied::Repair(why));
+        };
         if self.daemon_release().await == Some(self.to.as_str()) {
             self.wait_idle(&format!("stopping {DAEMON_UNIT}")).await;
-            self.say(format_args!("stop {DAEMON_UNIT}"));
-            if let Err(e) = self.env.systemd.systemctl(&["stop", DAEMON_UNIT]) {
-                self.say(format_args!("stop {DAEMON_UNIT} failed: {e:#}"));
+            let at = at.as_str();
+            let still = self.locked(|s| Ok(s.repair.as_ref().is_some_and(|r| r.version == at) && s.current.as_deref() == Some(at.as_str())));
+            match still {
+                Ok(true) => {
+                    self.say(format_args!("stop {DAEMON_UNIT}"));
+                    if let Err(e) = self.env.systemd.systemctl(&["stop", DAEMON_UNIT]) {
+                        self.say(format_args!("stop {DAEMON_UNIT} failed: {e:#}"));
+                    }
+                }
+                Ok(false) => self.say(format_args!("the repair on {at} changed meanwhile: {DAEMON_UNIT} is not stopped")),
+                Err(e) => self.say(format_args!("reading the state before the stop: {e:#}; {DAEMON_UNIT} is not stopped")),
             }
         }
         Ok(Applied::Repair(why))
@@ -1113,6 +1133,69 @@ mod tests {
         drop(held);
         assert_eq!(apply.await, Applied::RolledBack("no health marker within 120 s".into()));
         assert_eq!(daemon_calls(&fx), ["systemctl start dat-worker.service"]);
+    }
+
+    /// The Repair's stop is fenced by install.lock: a `setup --local` that repairs the worker meanwhile is never
+    /// undone by the old apply's stop, and one that holds install.lock at the Repair skips the stop.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_repair_never_stops_a_worker_its_owner_repaired_meanwhile() {
+        let fx = forward();
+        release_json(&fx.layout, "0.2.0", false);
+        fx.world.healthy.store(false, Ordering::SeqCst);
+        // At each stop: does state.json still say repair?
+        let stops = Arc::new(Mutex::new(vec![]));
+        let (s2, l) = (stops.clone(), fx.layout.clone());
+        *fx.on_stop.lock().unwrap() = Some(Box::new(move |u: &str| s2.lock().unwrap().push((u.to_string(), state::read(&l).unwrap().repair.is_some()))));
+        // The Repair's idle wait can't tell for a while (a transient admin-probe error).
+        let (paused, asked) = (Arc::new(AtomicBool::new(true)), Arc::new(tokio::sync::Notify::new()));
+        let (p2, a2, l) = (paused.clone(), asked.clone(), fx.layout.clone());
+        let running = move || -> BoxFut<'static, Option<u64>> {
+            let in_repair = state::read(&l).unwrap().repair.is_some();
+            let (p, a) = (p2.clone(), a2.clone());
+            Box::pin(async move {
+                if in_repair && p.load(Ordering::SeqCst) {
+                    a.notify_one();
+                    anyhow::bail!("the admin socket reset");
+                }
+                Ok(Some(0))
+            })
+        };
+        // The owner's `setup --local` meanwhile: install.lock, then the repair cleared and the worker restarted on 0.2.0.
+        let (l, p3, a3) = (fx.layout.clone(), paused.clone(), asked.clone());
+        let setup = tokio::spawn(async move {
+            a3.notified().await;
+            let mut repaired = false;
+            for _ in 0..15 {
+                if let Some(_install) = state::try_install_lock(&l).unwrap() {
+                    let _held = state::lock(&l, Duration::from_secs(5)).unwrap();
+                    let mut s = state::read(&l).unwrap();
+                    s.repair = None;
+                    state::write(&l, &s).unwrap();
+                    repaired = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            p3.store(false, Ordering::SeqCst);
+            repaired
+        });
+        let release = fx.release_probe();
+        assert!(matches!(fx.apply_with(&running, &release).await, Applied::Repair(_)));
+        let repaired = setup.await.unwrap();
+        let stops = stops.lock().unwrap().clone();
+        assert!(stops.iter().all(|(_, repair)| *repair), "a stop after the owner's repair: {stops:?}");
+        assert!(!repaired, "setup --local waits for the finalizer's install.lock");
+        assert_eq!(stops.len(), 1, "{stops:?}");
+
+        // install.lock held at the Repair (setup --local runs): the Repair is written, nothing is stopped.
+        let fx = forward();
+        release_json(&fx.layout, "0.2.0", false);
+        fx.world.healthy.store(false, Ordering::SeqCst);
+        let _install = state::try_install_lock(&fx.layout).unwrap().unwrap();
+        assert!(matches!(fx.apply().await, Applied::Repair(_)));
+        assert!(fx.state().repair.is_some());
+        assert_eq!(fx.calls(), RESTARTS, "no stop");
+        assert!(fx.logged("install.lock"), "{:?}", fx.logs.lock().unwrap());
     }
 
     #[tokio::test]
