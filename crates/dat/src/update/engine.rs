@@ -88,6 +88,8 @@ pub struct Running {
     /// Apply launches after the first, and the attempt they count for (decision 12).
     relaunches: Mutex<(String, u32)>,
     generation: AtomicU64,
+    /// The last `update:` problem logged (decision 18: logged when it changes).
+    problem: Mutex<Option<String>>,
     /// Paused between "drained and idle" and `advance(Applying)`.
     #[cfg(test)]
     granted: Option<Arc<Pause>>,
@@ -188,6 +190,9 @@ pub(crate) enum End {
     Fail(String),
     Manual(String),
     Abandon,
+    /// `update.auto` is off: abandons the attempt only if, under state.lock, it is still a controller's and auto is
+    /// still off (an owner who took it over meanwhile keeps it).
+    AutoOff,
 }
 
 /// Why a bounded fetch was cut (decision 7).
@@ -254,6 +259,26 @@ struct Ring {
 }
 
 impl Updater {
+    /// `update:` in the worker profile (re-read at each step); a problem is logged when it changes (decision 18).
+    pub fn settings(&self) -> settings::UpdateSettings {
+        let now = settings::read(&self.root);
+        let mut last = self.running.problem.lock().unwrap();
+        if *last != now.problem {
+            match &now.problem {
+                Some(p) => eprintln!("update: automatic updates are off: {p}"),
+                None => eprintln!("update: the worker profile's update settings read again"),
+            }
+            last.clone_from(&now.problem);
+        }
+        now
+    }
+
+    /// `update.auto` is off and attempt `id`, as state.json has it now, is a controller's.
+    fn auto_off_for(&self, id: &str) -> bool {
+        !self.settings().auto
+            && state::read(&self.layout).is_ok_and(|s| s.attempt.is_some_and(|a| a.id == id && a.by == By::Controller))
+    }
+
     /// The daemon's running count while draining (`waiting_for`), for R2d's hello answers.
     #[allow(dead_code)] // used by R2d
     pub fn waiting_for(&self) -> Option<u64> {
@@ -309,7 +334,7 @@ impl Updater {
     fn request_locked(self: &Arc<Self>, rt: &tokio::runtime::Handle, req: &Request) -> Result<Outcome, String> {
         let mut s = state::read(&self.layout).map_err(|e| format!("{e:#}"))?;
         let before = s.clone();
-        let settings = settings::read(&self.root);
+        let settings = self.settings();
         let now = (self.now)();
         let begun = attempt::begin(&mut s, &self.layout, &settings, req, now, || new_id(now))?;
         if s != before {
@@ -457,6 +482,8 @@ impl Updater {
         enum Ev {
             Upgrade,
             Push(Option<DrainEvent>),
+            /// `poll` passed: the settings are read again.
+            Tick,
         }
         let (mut drained, mut n) = (false, None::<u64>);
         let mut session: Option<(bool, Arc<tokio::sync::Mutex<Drain>>)> = None;
@@ -474,6 +501,19 @@ impl Updater {
                 }
             };
             delay = self.tuning.retry_first;
+            // Spec §9.2/§9.4: `update.auto` off abandons a controller's attempt at its next step, this one included.
+            if a.by == By::Controller && !self.settings().auto {
+                match self.end(id, End::AutoOff).await {
+                    Ok(true) => return Ok(false),
+                    // Taken over by the owner meanwhile, or gone: the next pass reads it again.
+                    Ok(false) => continue,
+                    Err(e) => {
+                        eprintln!("update: attempt {id}: abandoning it: {e:#}; trying again");
+                        tokio::time::sleep(self.tuning.poll).await;
+                        continue;
+                    }
+                }
+            }
             if drained && n == Some(0) {
                 break;
             }
@@ -500,8 +540,10 @@ impl Updater {
                 biased;
                 Some(()) = upgrades.recv() => Ev::Upgrade,
                 ev = async { drain.lock().await.next().await } => Ev::Push(ev),
+                () = tokio::time::sleep(self.tuning.poll) => Ev::Tick,
             };
             match ev {
+                Ev::Tick => {}
                 // Decision 10: a granted drain is as strong as a needed one, and a needed session stays; the mode is
                 // already recorded.
                 Ev::Upgrade if drained || !if_idle => {}
@@ -535,11 +577,19 @@ impl Updater {
             p.reached.notify_one();
             p.go.notified().await;
         }
-        // The on-disk gate closes with this write; the session stays in the slot (the daemon's restart ends it).
+        // The on-disk gate closes with this write; the session stays in the slot (the daemon's restart ends it). The
+        // last check of `update.auto` for a controller's attempt is made under the same lock.
         let moved = loop {
             let id2 = id.to_string();
             let r = self.locked(move |me, s| {
-                if !s.attempt.as_ref().is_some_and(|a| a.id == id2 && a.step == Step::Draining) {
+                let Some(a) = s.attempt.clone().filter(|a| a.id == id2 && a.step == Step::Draining) else { return Ok(false) };
+                if a.by == By::Controller && !me.settings().auto {
+                    stage::drop_tags(&*me.docker, &a.staged);
+                    attempt::abandon(s, &id2);
+                    state::write(&me.layout, s)?;
+                    me.lift(&id2);
+                    me.clean_up(&a, s);
+                    eprintln!("update: attempt {id2} to {} ended: automatic updates are off", a.to);
                     return Ok(false);
                 }
                 attempt::advance(s, &id2, Step::Applying)?;
@@ -753,6 +803,8 @@ impl Updater {
         let Some(a) = state::read(&self.layout)?.attempt else { return Ok(()) };
         match a.step {
             Step::Fetching | Step::Building => {}
+            // `update.auto` turned off while the connector was down: abandoned, never drained again.
+            Step::Draining if a.by == By::Controller && !self.settings().auto && self.end(&a.id, End::AutoOff).await? => return Ok(()),
             Step::Draining => self.redrain().await?,
             Step::Applying | Step::RollingBack | Step::Unknown => return Ok(()),
         }
@@ -918,10 +970,15 @@ impl Updater {
     async fn end(self: &Arc<Self>, id: &str, how: End) -> anyhow::Result<bool> {
         let id = id.to_string();
         self.locked(move |me, s| {
+            if let Some(a) = s.attempt.as_ref().filter(|a| a.id == id) {
+                if how == End::AutoOff && (a.by != By::Controller || me.settings().auto) {
+                    return Ok(false);
+                }
+            }
             let ended = match &how {
                 End::Fail(why) => attempt::fail(s, &id, why),
                 End::Manual(why) => attempt::manual(s, &id, why),
-                End::Abandon => attempt::abandon(s, &id),
+                End::Abandon | End::AutoOff => attempt::abandon(s, &id),
             };
             let Some(a) = ended else { return Ok(false) };
             state::write(&me.layout, s)?;
@@ -931,6 +988,14 @@ impl Updater {
             Ok(true)
         })
         .await
+    }
+
+    /// A step's ending: `false` (the driver is done), except for an `AutoOff` that found the attempt taken over by
+    /// its owner: `true`, the step runs again.
+    async fn end_step(self: &Arc<Self>, id: &str, how: End) -> anyhow::Result<bool> {
+        let again = how == End::AutoOff;
+        let ended = self.end(id, how).await?;
+        Ok(again && !ended)
     }
 
     /// Moves attempt `id` to `step` (clearing its `last_error`); `false` when it isn't open any more.
@@ -972,7 +1037,7 @@ impl Updater {
                 Work::Build => format!("couldn't build images for {h} h{last}"),
             }));
         }
-        (a.by == By::Controller && !settings::read(&self.root).auto).then_some(End::Abandon)
+        (a.by == By::Controller && !self.settings().auto).then_some(End::AutoOff)
     }
 
     /// Decision 7: `fut` raced against a watcher of the bound (and of `update.auto` for a controller's attempt),
@@ -982,7 +1047,8 @@ impl Updater {
             loop {
                 let cut = if attempt::out_of_time(a, (self.now)(), self.tuning.give_up) {
                     Some(Cut::Time)
-                } else if a.by == By::Controller && !settings::read(&self.root).auto {
+                } else if self.auto_off_for(&a.id) {
+                    // The attempt's owner as state.json has it now: an owner who took it over keeps it.
                     Some(Cut::AutoOff)
                 } else {
                     None
@@ -1013,16 +1079,12 @@ impl Updater {
         loop {
             let Some(a) = self.open(id)? else { return Ok(false) };
             if let Some(end) = self.due(&a, Work::Download) {
-                self.end(id, end).await?;
-                return Ok(false);
+                return self.end_step(id, end).await;
             }
             match self.download(&a, cancel).await {
                 Ok(Got::Ready) => return self.advance(id, Step::Building).await,
                 Ok(Got::Gone) => return Ok(false),
-                Ok(Got::End(end)) => {
-                    self.end(id, end).await?;
-                    return Ok(false);
-                }
+                Ok(Got::End(end)) => return self.end_step(id, end).await,
                 // A cancelled download is never a failure (R2a): whoever stopped the driver ends the attempt.
                 Err(_) if cancel.stopped() => return Ok(false),
                 Err(why) => {
@@ -1041,14 +1103,14 @@ impl Updater {
             let _ = std::fs::remove_dir_all(self.layout.partial(&to, &a.id));
             return Ok(self.policy(a, &to, &info).map_or(Got::Ready, Got::End));
         }
-        let settings = settings::read(&self.root);
+        let settings = self.settings();
         let partial = self.layout.partial(&to, &a.id);
         let cancel = cancel.fresh();
         let cut = |cut: Cut| {
             let _ = std::fs::remove_dir_all(&partial);
             Got::End(match cut {
                 Cut::Time => End::Fail(format!("couldn't download {to} within {} h", hours(self.tuning.give_up))),
-                Cut::AutoOff => End::Abandon,
+                Cut::AutoOff => End::AutoOff,
             })
         };
         let m = match self.bounded(a, &cancel, fetch_manifest(&*self.fetch, &settings.source, &to, &self.keys, &partial)).await {
@@ -1112,8 +1174,7 @@ impl Updater {
         loop {
             let Some(a) = self.open(id)? else { return Ok(false) };
             if let Some(end) = self.due(&a, Work::Build) {
-                self.end(id, end).await?;
-                return Ok(false);
+                return self.end_step(id, end).await;
             }
             let which = match self.to_build(&a, &to, &ctxs) {
                 Ok(w) => w,
@@ -1792,6 +1853,21 @@ mod tests {
         assert_eq!(fx.releases(), ["0.1.0"]);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_owner_takeover_survives_auto_off_during_its_fetch() {
+        let fx = fixture();
+        let tgz = publish_release(&fx.fetch, SRC, &fx.key, "0.2.0", POLICY);
+        fx.fetch.trickle(&fx.tarball_url("0.2.0"), tgz, Duration::from_millis(40));
+        let a = fx.start(req("0.2.0", By::Controller)).await;
+        fx.until_asked(&fx.tarball_url("0.2.0")).await;
+        assert!(matches!(fx.up.request(req("0.2.0", By::Owner)).await, Ok(Outcome::Same(o)) if o.id == a.id && o.by == By::Owner));
+        profile(&fx.root, "  auto: false\n");
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(fx.state().attempt.is_some_and(|o| o.id == a.id), "the owner's attempt stays");
+        let got = fx.until_step(Step::Draining).await;
+        assert_eq!((got.id.as_str(), got.by), (a.id.as_str(), By::Owner));
+    }
+
     /// A retained `previous` newer than `current` (after an owner's downgrade) is no return: its policy applies.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_newer_retained_previous_goes_through_its_policy() {
@@ -2219,6 +2295,71 @@ mod tests {
         assert_eq!(fx.state().attempt.unwrap().id, new.id);
         fx.end_op("run1");
         until_done(&d, "run1").await;
+    }
+
+    /// Spec §9.2/§9.4: `update.auto` off abandons a controller's attempt at its next step, the drain included, with
+    /// no other hello; an owner's attempt is not touched.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_off_abandons_a_controllers_drain_in_either_mode() {
+        for mode in [Mode::Optional, Mode::Needed] {
+            let fx = live(Running::default());
+            let d = daemon(&fx).await;
+            let mut c = fx.client().await;
+            fx.start_held(&mut c, "run1").await;
+            fx.start(Request { mode, ..req("0.2.0", By::Controller) }).await;
+            fx.until_waiting_for(1).await;
+            if mode == Mode::Needed {
+                until_refused(&mut c, "0.2.0").await;
+            }
+            profile(&fx.root, "  auto: false\n");
+            let s = fx.until_ended().await;
+            assert!(s.failed.is_empty() && s.manual.is_empty(), "{mode:?}: {s:?}");
+            until_admitted(&mut c).await;
+            assert!(fx.up.running.drain.lock().unwrap().is_none(), "{mode:?}");
+            fx.end_op("run1");
+            until_done(&d, "run1").await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            assert!(fx.runs().is_empty(), "{mode:?}: no apply");
+            assert!(fx.any_staging().is_empty(), "{mode:?}: {:?}", fx.any_staging());
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn auto_off_during_a_successful_build_never_applies() {
+        let fx = live(Running::default());
+        let _d = daemon(&fx).await;
+        let root = fx.root.clone();
+        *fx.docker.on_build.lock().unwrap() = Some(Box::new(move |_| profile(&root, "  auto: false\n")));
+        fx.start(needed("0.2.0", By::Controller)).await;
+        let s = fx.until_ended().await;
+        assert!(s.failed.is_empty() && s.manual.is_empty(), "{s:?}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(fx.runs().is_empty(), "no apply");
+        let mut c = fx.client().await;
+        assert!(!try_start(&mut c, "n1").await.contains("updating:"), "no drain left");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_restart_with_auto_off_abandons_a_controllers_drain_instead_of_resending_it() {
+        let fx = fixture();
+        let _d = daemon(&fx).await;
+        let mut s = fx.state();
+        s.attempt = Some(Attempt { mode: Mode::Needed, ..open("999-00000011", Step::Draining, T0) });
+        state::write(&fx.layout, &s).unwrap();
+        profile(&fx.root, "  auto: false\n");
+        fx.up.resume().await.unwrap();
+        let s = fx.state();
+        assert!(s.attempt.is_none() && s.failed.is_empty() && s.manual.is_empty(), "{s:?}");
+        let mut c = fx.client().await;
+        assert!(!try_start(&mut c, "n1").await.contains("updating:"));
+        assert!(fx.up.running.driver.lock().unwrap().is_none() && fx.up.running.drain.lock().unwrap().is_none());
+        // An owner's attempt is re-sent as before.
+        let mut s = fx.state();
+        s.attempt = Some(Attempt { mode: Mode::Needed, by: By::Owner, ..open("999-00000012", Step::Draining, T0) });
+        state::write(&fx.layout, &s).unwrap();
+        fx.up.resume().await.unwrap();
+        assert!(try_start(&mut c, "n2").await.contains("updating: 0.2.0"));
+        fx.up.stop_driver("999-00000012");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

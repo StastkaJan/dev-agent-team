@@ -207,11 +207,14 @@ pub struct FakeDocker {
     pub tags: Mutex<BTreeMap<String, (String, String)>>,
     pub calls: Mutex<Vec<String>>,
     pub fail_build: Mutex<HashMap<String, VecDeque<String>>>,
+    /// Runs at the start of each build, with its tag.
+    pub on_build: Mutex<Option<RestartHook>>,
 }
 
 impl FakeDocker {
     pub fn new() -> FakeDocker {
-        FakeDocker { tags: Mutex::new(BTreeMap::new()), calls: Mutex::new(Vec::new()), fail_build: Mutex::new(HashMap::new()) }
+        FakeDocker { tags: Mutex::new(BTreeMap::new()), calls: Mutex::new(Vec::new()), fail_build: Mutex::new(HashMap::new()),
+            on_build: Mutex::new(None) }
     }
 
     /// `tag` points at a fresh id labelled `label`.
@@ -235,6 +238,9 @@ impl Docker for FakeDocker {
         emit: &'a (dyn Fn(&str) + Send + Sync)) -> BoxFut<'a, ()> {
         Box::pin(async move {
             self.calls.lock().unwrap().push(format!("build {tag}"));
+            if let Some(f) = self.on_build.lock().unwrap().as_ref() {
+                f(tag);
+            }
             let failure = self.fail_build.lock().unwrap().get_mut(image).and_then(VecDeque::pop_front);
             if let Some(tail) = failure {
                 for line in tail.lines() {
