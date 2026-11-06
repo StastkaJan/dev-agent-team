@@ -344,7 +344,9 @@ ce bash -euo pipefail -c "cp -al /home/owner/src/$V1/dev-agent-team /home/owner/
 WHY=$T/why
 fail() { echo "$*" > "$WHY"; exit 1; }
 note() { echo "  checked: $*"; }
-PAIRED=0
+# Exists once the laptop L has paired: every later pairing replaces the key L pinned for w (a wipe gives the
+# worker a new one). A file, not a variable: each case runs in a subshell of its own.
+PAIRED=$T/paired
 
 # worker_profile <true|false>: connector.listen and update: of the worker root.
 worker_profile() {
@@ -368,10 +370,11 @@ setup_local() {
 }
 setup_ok() { grep '"done":true' <<<"$1" | grep -q '"ok":true'; }
 pair() { # [worker dat] (the connector may still be starting: three tries)
-  local wd=${1:-\$WDAT} out n
+  local wd=${1:-\$WDAT} out n replace=0
+  [ -e "$PAIRED" ] && replace=1
   for n in 1 2 3; do
-    if out=$(ow "\"\$E/pair.sh\" \"$wd\" $PAIRED"); then
-      PAIRED=1
+    if out=$(ow "\"\$E/pair.sh\" \"$wd\" $replace"); then
+      touch "$PAIRED"
       return 0
     fi
     sleep 5
