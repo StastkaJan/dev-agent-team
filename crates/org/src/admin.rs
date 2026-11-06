@@ -326,7 +326,8 @@ mod tests {
         assert!(e.contains("empty"), "{e}");
         // Only the generated shape (decision 24): 43 base64url characters, 32 bytes.
         let bad = [
-            "x".to_string(),
+            // Not "x": the error names the file, whose random temp path may contain any letter.
+            "!".to_string(),
             "a long pass phrase nobody would guess at all".to_string(),
             format!("{key}A"),
             key[..42].to_string(),
