@@ -44,10 +44,13 @@
 | 4 | `revoke --compromised` previews before the call: it lists the tokens it will revoke (the target, plus every live token of its handle for a member), and when no other live admin token would remain says "this leaves <org> with no admin token". It asks `[y/N]` on a terminal, and without a terminal requires `--yes`. After the call it prints the revoked ids, the cleared marks (none until spec B), the revoked tokens' audit actions (kind, time, subject), and the service's hint. | §7.5: "the CLI lists them and asks `y/N` first", "The CLI's `y/N` list says so". The preview is computed from `GET /v1/tokens` (an admin sees all). |
 | 5 | `logout --forget` asks `files::bound_items(root, org_id)`; R3's body reads `data/installed.json` when it exists (spec B §7.7: entries whose `source.store.org_id` equals the linked org) and returns their ids, and returns nothing for resumable runs (spec B §9 pins); plan B3 extends it. With items the refusal lists them, each with `dat store remove <id>`. | §12 asks for the refusal; the store doesn't exist in R3, but the seam and its test do. |
 | 6 | `login` refuses, before any network call: a token whose org prefix differs from a linked `org.json` ("this install is linked to org <name> (<id>); `dat org logout --forget` first"); then, after `whoami`: a `machine` token ("a machine token belongs on a worker: `dat worker connector relay token --token-file <f>` there"), and a `whoami.org_id` that differs from the token's prefix. | §7.5; D17 (laptops never hold `relay`). |
-| 7 | The org URL must be `https://`, or `http://` on `127.0.0.1`, `[::1]` or `localhost` (tests, and an operator on the host). | The bearer token must not cross the network in clear. |
+| 7 | The org URL must be `https://`, or `http://` on `127.0.0.1`, `[::1]` or `localhost` (tests, and an operator on the host). **Ruling (grill r1):** `OrgClient`'s reqwest client is built with `.no_proxy()` and `.redirect(Policy::none())`; a 3xx answer is an error naming the status. | The bearer token must not cross the network in clear, and reqwest would otherwise follow an https → http redirect on the same host with the `Authorization` header, or route loopback test calls through a developer's proxy (codex I2, claude-cd M9). |
 | 8 | `dat org` output is text by default; `whoami`, `token list`, `usage`, `audit` take `--json` (the wire types as they are). Errors print the service's `code` and `message` ("handle_live: … live tokens: t… (created by t…, last used …)"). | Consistent with `dat worker … --json`; the codes are stable (R3a decision 7). |
-| 9 | The deploy runs both services as one system user `dat` (created by `install.sh` when missing) with `StateDirectory=dat-org` / `dat-relay` (so `/var/lib/dat-org/org.db` and `/var/lib/dat-relay/admission.json`), the key through `LoadCredential=relay.key:<etc>/relay.key` (root-owned 0600 on disk), `dat-relay` → `dat-org` over `http://127.0.0.1:<org port>`, and `LogNamespace=dat` with `/etc/systemd/journald@dat.conf` `MaxRetentionSec=14day`. The Caddy example logs each site to its own file, kept 14 days (`roll_keep_for 336h`). | Spec §7.2 and §7.5: relay logs 14 days, IPs included (the proxy's access log has the IPs; the relay logs none); the operator runs `dat-org admin` as `dat` on the same database. |
+| 9 | **Ruling (grill r1):** the deploy runs the two services as **separate unprivileged system users**, `dat-org` and `dat-relay` (created by `install.sh` when missing, no login shell, no home), with `StateDirectory=dat-org` / `dat-relay` (so `/var/lib/dat-org/org.db` owned by `dat-org` and `/var/lib/dat-relay/admission.json` owned by `dat-relay`), `InaccessiblePaths=/var/lib/dat-org` on `dat-relay.service`, the key through `LoadCredential=relay.key:<etc>/relay.key` (root-owned 0600 on disk), `dat-relay` → `dat-org` over `http://127.0.0.1:<org port>`, and `LogNamespace=dat` with `/etc/systemd/journald@dat.conf` `MaxRetentionSec=14day`. The operator runs `sudo -u dat-org <prefix>/bin/dat-org admin --db /var/lib/dat-org/org.db …`. The Caddy example logs each site to its own file, kept 14 days (`roll_keep_for 336h`), and **never logs `X-Dat-Relay-Secret` or `Authorization`** (a `format filter` deleting both request headers on both sites). | Spec §7.2 and §7.5: relay logs 14 days, IPs included (the proxy's access log has the IPs; the relay logs none). The relay parses untrusted traffic: a compromise of it must not reach `org.db` (claude-cd I3, codex). Room secrets and tokens must not sit in log files (claude-cd I4). |
 | 10 | The script never installs or reloads the TLS proxy: it copies `Caddyfile.example` to `<etc>` and prints how to use it. | A host may already run a proxy for other sites; replacing its config is not ours to do. |
+| 12 | Login, logout and every read of the link take the store lock of `data/org/` (`dat_remote::server::store::lock`, `store.rs:58-69`). `login` checks the binding before the network call (fast refusal) **and again under the lock** when it commits, and writes `org.json` and `token` inside that one lock; `OrgClient::from_root` reads both under the lock and refuses a stored token whose org prefix differs from `org.json`'s. | Two concurrent logins for different orgs must never both bind, nor leave `org.json` of one org with the token of another (codex I10). |
+| 13 | **Ruling (grill r1), the remote installer:** `install.sh` starts with `set -eu`, resolves its own directory (`S=$(cd "$(dirname "$0")" && pwd)`) and uses only absolute source paths under `$S`; a `trap 'rm -rf "$S"' EXIT` always removes the staging dir with the key copy, on success and failure; the remote command adds `rc=$?; rm -rf "$REMOTE"; exit $rc` in case `sudo` itself fails. Before any restart it runs `"$S/bin/dat-org" --version` and `"$S/bin/dat-relay" --version` and aborts when either fails (a glibc mismatch). | claude-cd I2, M7; codex I11. |
+| 14 | Inputs are validated against a safe grammar instead of escaped: `PREFIX`/`ETC` match `^/[A-Za-z0-9._/-]+$` (no spaces, no shell or sed metacharacters), `HOST` matches `^[A-Za-z0-9][A-Za-z0-9._@:-]*$` (never starting with `-`), domains as before, ports 1-65535. `--config` is parsed line by line (`KEY=value`, only the listed keys, `#` comments), never `source`d. Every `ssh`/`scp` call puts `--` before the host. The script has `--help`. The build doesn't set `CARGO_HOME`, and binaries are taken from `${CARGO_TARGET_DIR:-target}/release`. A dry run always stages a placeholder key, never a copy of an existing key file. | codex I12; claude-cd M6, M7, M8. |
 | 11 | The hosted variant of `scripts/worker-relay-e2e.sh` (`RELAY_TOKENS=1`) starts `dat-org` and `dat-relay --admission-url` on loopback, creates an org, logs the laptop root in, mints a machine token with `dat org token create --machine --out`, and runs the existing faults; it is opt-in like the script itself (`DAT_WORKER_E2E=1`, Haiku credentials). | §12's integration rows through real binaries; the in-process test (R3c Task 4) covers the same without credentials. |
 
 ## Left to later plans
@@ -85,7 +88,8 @@
   pub fn dir(root: &Path) -> PathBuf;                       // <root>/data/org (0700)
   pub fn linked(root: &Path) -> Result<Option<Linked>>;     // org.json
   pub fn token(root: &Path) -> Result<Option<String>>;      // data/org/token
-  /// org.json and token, each written atomically with mode 0600.
+  /// org.json and token, each written atomically with mode 0600, both inside one store lock; refused when a
+  /// different org is linked by then (decision 12).
   pub fn save(root: &Path, l: &Linked, token: &str) -> Result<()>;
   /// Deletes the token only; Ok(false) when there was none.
   pub fn forget_token(root: &Path) -> Result<bool>;
@@ -98,11 +102,13 @@
   #[derive(Debug)]
   pub struct OrgError { pub status: u16, pub body: dat_org::wire::ErrorBody }   // Display: "<code>: <message>[ live tokens: …]"
   impl std::error::Error for OrgError {}
+  /// `http` is built with `.no_proxy()` and `.redirect(Policy::none())` (decision 7).
   pub struct OrgClient { url: String, token: String, http: reqwest::Client }
   impl OrgClient {
       /// Decision 7's URL check; trailing `/` trimmed.
       pub fn new(url: &str, token: &str) -> Result<OrgClient>;
-      /// From org.json and the stored token, with the "not linked" / "logged out" texts.
+      /// From org.json and the stored token, read under the store lock (decision 12), with the "not linked" /
+      /// "logged out" texts; a token of another org than org.json's is an error.
       pub fn from_root(root: &Path) -> Result<OrgClient>;
       pub async fn whoami(&self) -> Result<Whoami>;
       pub async fn mint(&self, r: &MintRequest) -> Result<Minted>;
@@ -227,7 +233,34 @@
       assert!(bound_items(root.path(), "oaaaaaaaaaaaa").unwrap().is_empty(), "no file: nothing installed");
   }
 
+  #[tokio::test]
+  async fn two_concurrent_logins_for_different_orgs_bind_once() {
+      let o = TestOrg::start().await;
+      let other = o.db.tx_now(|tx| dat_org::rules::create_org(tx, "globex", "boss", o.clock.now())).unwrap();
+      let root = tempfile::tempdir().unwrap();
+      let a = member_file(&o, "alice", root.path()).await;
+      let b = root.path().join("b.token");
+      std::fs::write(&b, serde_json::to_vec(&dat_org::wire::TokenFile::from(&other)).unwrap()).unwrap();
+      for _ in 0..10 {
+          let _ = logout(root.path(), true);
+          let (ra, rb) = tokio::join!(login(root.path(), &o.url, &a), login(root.path(), &o.url, &b));
+          assert!(ra.is_ok() != rb.is_ok(), "exactly one binds: {ra:?} {rb:?}");
+          let l = files::linked(root.path()).unwrap().unwrap();
+          let t = files::token(root.path()).unwrap().unwrap();
+          assert_eq!(dat_org::token::org_of(&t), Some(l.org_id.as_str()), "org.json and token agree");
+      }
+  }
+
   // client.rs
+  #[tokio::test]
+  async fn a_redirect_is_not_followed_with_the_token() {
+      // A loopback server answering `307 Location: http://127.0.0.1:<second>/v1/whoami`; the second counts hits.
+      let (first, second_hits) = redirecting_server().await;
+      let e = OrgClient::new(&format!("http://{first}"), "dat_org_x").unwrap().whoami().await.unwrap_err();
+      assert!(e.to_string().contains("307"), "{e:#}");
+      assert_eq!(second_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+  }
+
   #[test]
   fn org_urls_must_be_https_or_loopback() {
       for ok in ["https://org.example", "http://127.0.0.1:8788/", "http://[::1]:1", "http://localhost:2"] { assert!(OrgClient::new(ok, "t").is_ok(), "{ok}"); }
@@ -242,7 +275,7 @@
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat org::`
 Expected: FAIL (module `org` not found).
 
-- [ ] **Step 3: Implement.** Storage uses `dat_remote::server::store::{ensure_dir, write_atomic}` (0600 files in a 0700 dir, as the worker's files do, `worker/connector/files.rs:63-66`). `OrgClient` maps a non-2xx answer's `ApiError` body to `OrgError` (a body that doesn't parse becomes `OrgError { status, body: { code: "http", message: <status text> } }`). `main.rs` dispatches `Cmd::Org` right after the `Cmd::Remote` block, printing each function's text.
+- [ ] **Step 3: Implement.** (`redirecting_server()` in the test module: two `TcpListener`s on `127.0.0.1:0` answering raw HTTP/1.1, as R3b Task 2's helper.) Storage uses `dat_remote::server::store::{ensure_dir, lock, write_atomic}` under one lock per mutation (decision 12), (0600 files in a 0700 dir, as the worker's files do, `worker/connector/files.rs:63-66`). `OrgClient` maps a non-2xx answer's `ApiError` body to `OrgError` (a body that doesn't parse becomes `OrgError { status, body: { code: "http", message: <status text> } }`). `main.rs` dispatches `Cmd::Org` right after the `Cmd::Remote` block, printing each function's text.
 
 - [ ] **Step 4: Run the tests**
 
@@ -411,22 +444,45 @@ Expected: PASS.
   ```text
   scripts/deploy-org-relay.sh [--config <file>] [--host <ssh target>] [--relay-domain <name>] [--org-domain <name>]
                               [--key-file <local path>] [--prefix /opt/dat] [--etc /etc/dat]
-                              [--org-port 8788] [--relay-port 8787] [--no-build] [--dry-run]
+                              [--org-port 8788] [--relay-port 8787] [--no-build] [--dry-run] [--help]
   ```
 
-  `--config` reads `KEY=value` lines (`HOST`, `RELAY_DOMAIN`, `ORG_DOMAIN`, `KEY_FILE`, `PREFIX`, `ETC`, `ORG_PORT`, `RELAY_PORT`); flags override it. `HOST`, both domains and `KEY_FILE` are required; domains match `^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`, `PREFIX`/`ETC` are absolute paths, ports are 1-65535.
+  `--config` reads `KEY=value` lines (`HOST`, `RELAY_DOMAIN`, `ORG_DOMAIN`, `KEY_FILE`, `PREFIX`, `ETC`, `ORG_PORT`, `RELAY_PORT`) with `while IFS='=' read -r k v`, refusing any other key; it is never `source`d. Flags override it. `HOST`, both domains and `KEY_FILE` are required; validation per decision 14 (domains `^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$`). `--help` prints the usage and exits 0.
 
   Steps, each printed as `== <step>`:
-  1. **build** (skipped with `--no-build`): `run env CARGO_HOME="${CARGO_HOME:-/tmp/ch}" cargo build --release -p dat-org -p dat-relay`.
-  2. **key**: when `KEY_FILE` doesn't exist, `run target/release/dat-org admin relay-key "$KEY_FILE"` (in `--dry-run`: printed, and the staged key is a placeholder file `relay.key.dry-run`).
-  3. **stage** (always runs, locally, into `mktemp -d`): `bin/dat-org`, `bin/dat-relay` (in `--dry-run` with `--no-build` and no binaries: empty placeholder files), the two units and `Caddyfile.example` rendered with `sed` from the `.in` templates (placeholders `@PREFIX@`, `@ETC@`, `@ORG_PORT@`, `@RELAY_PORT@`, `@RELAY_DOMAIN@`, `@ORG_DOMAIN@`), `journald@dat.conf`, `relay.key`, and a generated `install.sh`.
-  4. **ship**: `run ssh "$HOST" 'mktemp -d /tmp/dat-deploy.XXXXXX'` (its output is the remote dir; `/tmp/dat-deploy.DRYRUN` in `--dry-run`), `run scp -rq "$STAGE/." "$HOST:$REMOTE/"`.
-  5. **install**: `run ssh -t "$HOST" "sudo sh $REMOTE/install.sh && rm -rf $REMOTE"`.
-  6. **next steps** (printed): put `Caddyfile.example` into the host's Caddy (decision 10); create an org with `ssh $HOST sudo -u dat $PREFIX/bin/dat-org admin --db /var/lib/dat-org/org.db create-org <name>`; read logs with `journalctl --namespace=dat -u dat-relay`.
+  1. **build** (skipped with `--no-build`): `run cargo build --release -p dat-org -p dat-relay` (the caller's `CARGO_HOME` and `CARGO_TARGET_DIR` as they are; binaries from `${CARGO_TARGET_DIR:-target}/release`).
+  2. **key**: when `KEY_FILE` doesn't exist, `run "$TARGET/release/dat-org" admin relay-key "$KEY_FILE"`. In `--dry-run` the staged key is **always** a placeholder `relay.key` holding `dry-run`, whether or not `KEY_FILE` exists (decision 14).
+  3. **stage** (always runs, locally, into `mktemp -d`): `bin/dat-org`, `bin/dat-relay` (in `--dry-run` with `--no-build` and no binaries: placeholder scripts that print a version), the two units and `Caddyfile.example` rendered with `sed` from the `.in` templates (placeholders `@PREFIX@`, `@ETC@`, `@ORG_PORT@`, `@RELAY_PORT@`, `@RELAY_DOMAIN@`, `@ORG_DOMAIN@`), `journald@dat.conf`, `relay.key`, and a generated `install.sh`.
+  4. **ship**: `run ssh -- "$HOST" 'umask 077 && mktemp -d /tmp/dat-deploy.XXXXXX'` (its output is the remote dir, checked against `^/tmp/dat-deploy\.[A-Za-z0-9]+$`; `/tmp/dat-deploy.DRYRUN` in `--dry-run`), `run scp -rq -- "$STAGE/." "$HOST:$REMOTE/"`.
+  5. **install**: `run ssh -t -- "$HOST" "sudo sh '$REMOTE/install.sh'; rc=\$?; rm -rf '$REMOTE'; exit \$rc"` (decision 13: the staging dir and its key copy go whatever happens).
+  6. **next steps** (printed): put `Caddyfile.example` into the host's Caddy (decision 10); create an org with `ssh -- $HOST sudo -u dat-org $PREFIX/bin/dat-org admin --db /var/lib/dat-org/org.db create-org <name>`; read logs with `journalctl --namespace=dat -u dat-relay`.
 
   `--dry-run` prints `+ <command>` for every `run` and `staged: <dir>` at the end, and keeps the staging dir; otherwise the staging dir is removed on exit (trap).
 
-  `install.sh` (generated, runs as root on the host): `id dat || useradd --system --no-create-home --shell /usr/sbin/nologin dat`; `install -d -m 0755 $PREFIX/bin $ETC`; `install -m 0755 bin/* $PREFIX/bin/`; `install -m 0600 -o root -g root relay.key $ETC/relay.key`; `install -m 0644 dat-org.service dat-relay.service /etc/systemd/system/`; `install -m 0644 journald@dat.conf /etc/systemd/journald@dat.conf`; `install -m 0644 Caddyfile.example $ETC/`; `systemctl daemon-reload`; `systemctl enable dat-org.service dat-relay.service`; `systemctl restart dat-org.service`; `systemctl restart dat-relay.service`; `systemctl is-active dat-org.service dat-relay.service`.
+  `install.sh` (generated, runs as root on the host; decision 13; `PREFIX`/`ETC` are written into it as validated literals, decision 14, and every expansion is quoted):
+
+  ```sh
+  #!/bin/sh
+  set -eu
+  S=$(cd "$(dirname "$0")" && pwd)
+  trap 'rm -rf "$S"' EXIT
+  "$S/bin/dat-org" --version >/dev/null
+  "$S/bin/dat-relay" --version >/dev/null
+  for u in dat-org dat-relay; do
+    id "$u" >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin "$u"
+  done
+  install -d -m 0755 '@PREFIX@/bin' '@ETC@'
+  install -m 0755 "$S/bin/dat-org" "$S/bin/dat-relay" '@PREFIX@/bin/'
+  install -m 0600 -o root -g root "$S/relay.key" '@ETC@/relay.key'
+  install -m 0644 "$S/dat-org.service" "$S/dat-relay.service" /etc/systemd/system/
+  install -m 0644 "$S/journald@dat.conf" /etc/systemd/journald@dat.conf
+  install -m 0644 "$S/Caddyfile.example" '@ETC@/'
+  systemctl daemon-reload
+  systemctl enable dat-org.service dat-relay.service
+  systemctl restart dat-org.service
+  systemctl restart dat-relay.service
+  systemctl is-active dat-org.service dat-relay.service
+  ```
 
   `dat-relay.service.in` (decision 9):
 
@@ -437,11 +493,12 @@ Expected: PASS.
   Wants=network-online.target dat-org.service
 
   [Service]
-  User=dat
+  User=dat-relay
   ExecStart=@PREFIX@/bin/dat-relay serve --listen 127.0.0.1:@RELAY_PORT@ --trust-forwarded --admission-url http://127.0.0.1:@ORG_PORT@/v1/relay/admission --admission-key-file ${CREDENTIALS_DIRECTORY}/relay.key --state-dir /var/lib/dat-relay
   LoadCredential=relay.key:@ETC@/relay.key
   StateDirectory=dat-relay
   StateDirectoryMode=0700
+  InaccessiblePaths=/var/lib/dat-org
   LogNamespace=dat
   Restart=always
   RestartSec=2
@@ -455,7 +512,7 @@ Expected: PASS.
   WantedBy=multi-user.target
   ```
 
-  `dat-org.service.in` is the same shape with `ExecStart=@PREFIX@/bin/dat-org serve --listen 127.0.0.1:@ORG_PORT@ --db /var/lib/dat-org/org.db --relay-key-file ${CREDENTIALS_DIRECTORY}/relay.key`, `StateDirectory=dat-org`, and no `After=dat-org.service`. `journald@dat.conf`: `[Journal]` `MaxRetentionSec=14day`. `Caddyfile.example.in`:
+  `dat-org.service.in` is the same shape with `ExecStart=@PREFIX@/bin/dat-org serve --listen 127.0.0.1:@ORG_PORT@ --db /var/lib/dat-org/org.db --relay-key-file ${CREDENTIALS_DIRECTORY}/relay.key`, `User=dat-org`, `StateDirectory=dat-org`, no `InaccessiblePaths`, and no `After=dat-org.service`. `journald@dat.conf`: `[Journal]` `MaxRetentionSec=14day`. `Caddyfile.example.in`:
 
   ```
   @RELAY_DOMAIN@ {
@@ -463,6 +520,14 @@ Expected: PASS.
       log {
           output file /var/log/caddy/dat-relay.log {
               roll_keep_for 336h
+          }
+          # Never on disk: room secrets and tokens (decision 9).
+          format filter {
+              wrap json
+              fields {
+                  request>headers>X-Dat-Relay-Secret delete
+                  request>headers>Authorization delete
+              }
           }
       }
   }
@@ -472,6 +537,12 @@ Expected: PASS.
       log {
           output file /var/log/caddy/dat-org.log {
               roll_keep_for 336h
+          }
+          format filter {
+              wrap json
+              fields {
+                  request>headers>Authorization delete
+              }
           }
       }
   }
@@ -514,17 +585,60 @@ Expected: PASS.
       let text = String::from_utf8_lossy(&out.stdout);
       assert!(out.status.success(), "{text}\n{}", String::from_utf8_lossy(&out.stderr));
       assert!(!d.path().join("calls").exists(), "a stub was called: {:?}", std::fs::read_to_string(d.path().join("calls")));
-      assert!(text.contains("+ ssh deploy@host.test") && text.contains("+ scp -rq"), "{text}");
+      assert!(text.contains("+ ssh -- deploy@host.test") && text.contains("+ scp -rq --"), "{text}");
       assert!(text.contains("admin relay-key"), "the key would be created: {text}");
       assert!(!key.exists(), "a dry run writes no key");
       let staged = PathBuf::from(text.lines().find_map(|l| l.strip_prefix("staged: ")).unwrap());
       let relay = std::fs::read_to_string(staged.join("dat-relay.service")).unwrap();
       assert!(relay.contains("ExecStart=/opt/x/bin/dat-relay serve --listen 127.0.0.1:8787 --trust-forwarded --admission-url http://127.0.0.1:8788/v1/relay/admission"), "{relay}");
       assert!(relay.contains("LoadCredential=relay.key:/etc/x/relay.key"));
+      assert!(relay.contains("User=dat-relay") && relay.contains("InaccessiblePaths=/var/lib/dat-org"), "{relay}");
+      assert!(std::fs::read_to_string(staged.join("dat-org.service")).unwrap().contains("User=dat-org"));
       let caddy = std::fs::read_to_string(staged.join("Caddyfile.example")).unwrap();
       assert!(caddy.contains("relay.example.test {") && caddy.contains("org.example.test {"));
-      assert!(!std::fs::read_to_string(staged.join("install.sh")).unwrap().contains('@'), "every placeholder rendered");
+      assert!(caddy.contains("request>headers>X-Dat-Relay-Secret delete") && caddy.matches("request>headers>Authorization delete").count() == 2);
+      let install = std::fs::read_to_string(staged.join("install.sh")).unwrap();
+      assert!(!install.contains("@PREFIX@") && !install.contains("@ETC@"), "every placeholder rendered");
+      assert!(install.contains("set -eu") && install.contains("trap 'rm -rf \"$S\"' EXIT"));
+      assert_eq!(std::fs::read_to_string(staged.join("relay.key")).unwrap().trim(), "dry-run", "never a real key in a dry run");
       std::fs::remove_dir_all(staged).unwrap();
+  }
+
+  #[test]
+  fn the_installer_uses_its_own_dir_and_always_removes_it() {
+      // Stage with a dry run, then run the staged install.sh from an unrelated cwd with stub id/useradd/install/
+      // systemctl that record their argv (and `install` exits 0, `systemctl` exits 0): every `install` source operand
+      // is an absolute path inside the staged dir, and the staged dir (with its key) is gone afterwards. A second run
+      // whose `systemctl` stub exits 1 fails and still leaves no staged dir.
+      let d = tempfile::tempdir().unwrap();
+      for fail in [false, true] {
+          let staged = stage_dry_run(d.path());
+          let (path, calls) = installer_stubs(d.path(), fail);
+          let out = Command::new("sh").arg(staged.join("install.sh")).env_clear().env("PATH", path)
+              .current_dir(d.path()).output().unwrap();
+          assert_eq!(out.status.success(), !fail);
+          let log = std::fs::read_to_string(&calls).unwrap();
+          for line in log.lines().filter(|l| l.starts_with("install ") && !l.starts_with("install -d")) {
+              let srcs: Vec<_> = line.split(' ').filter(|w| w.starts_with('/') && !w.starts_with("/opt/x") && !w.starts_with("/etc")).collect();
+              assert!(srcs.iter().all(|s| s.starts_with(staged.to_str().unwrap())), "{line}");
+          }
+          assert!(!staged.exists(), "the staging dir and its key are removed (fail={fail})");
+          std::fs::remove_file(calls).unwrap();
+      }
+  }
+
+  #[test]
+  fn unsafe_paths_and_hosts_are_refused() {
+      let d = tempfile::tempdir().unwrap();
+      for (flag, v) in [("--prefix", "/opt/dat release"), ("--prefix", "/opt/$(id)"), ("--etc", "relative"), ("--host", "-oProxyCommand=x")] {
+          let mut a = vec!["--dry-run", "--no-build", "--host", "h.test", "--relay-domain", "r.test", "--org-domain", "o.test", "--key-file", "/tmp/k"];
+          a.extend([flag, v]);
+          let out = deploy(d.path(), &a);
+          assert!(!out.status.success(), "{flag} {v}");
+      }
+      assert!(!d.path().join("calls").exists());
+      let help = deploy(d.path(), &["--help"]);
+      assert!(help.status.success() && String::from_utf8_lossy(&help.stdout).contains("--relay-domain"));
   }
 
   #[test]
@@ -545,7 +659,11 @@ Expected: PASS.
       std::fs::write(&cfg, format!("HOST=cfg@host.test\nRELAY_DOMAIN=r.test\nORG_DOMAIN=o.test\nKEY_FILE={}/k\nRELAY_PORT=9000\n", d.path().display())).unwrap();
       let out = deploy(d.path(), &["--dry-run", "--no-build", "--config", cfg.to_str().unwrap(), "--host", "flag@host.test"]);
       let text = String::from_utf8_lossy(&out.stdout);
-      assert!(out.status.success() && text.contains("+ ssh flag@host.test") && !text.contains("cfg@host.test"), "{text}");
+      assert!(out.status.success() && text.contains("+ ssh -- flag@host.test") && !text.contains("cfg@host.test"), "{text}");
+      // A config file is data: an unknown key, or a command, is refused and never run.
+      std::fs::write(&cfg, format!("HOST=h.test\nRELAY_DOMAIN=r.test\nORG_DOMAIN=o.test\nKEY_FILE=/tmp/k\ntouch {}/pwned\n", d.path().display())).unwrap();
+      assert!(!deploy(d.path(), &["--dry-run", "--no-build", "--config", cfg.to_str().unwrap()]).status.success());
+      assert!(!d.path().join("pwned").exists());
       let staged = PathBuf::from(text.lines().find_map(|l| l.strip_prefix("staged: ")).unwrap());
       assert!(std::fs::read_to_string(staged.join("dat-relay.service")).unwrap().contains("127.0.0.1:9000"));
       std::fs::remove_dir_all(staged).unwrap();
@@ -561,14 +679,14 @@ Expected: PASS.
   }
   ```
 
-  (`deploy.env.example` uses `example.test` names only. `HOME` points at the tempdir so `ssh` config can't leak in, and the stubs make any real call impossible.)
+  (`deploy.env.example` uses `example.test` names only. `HOME` points at the tempdir so `ssh` config can't leak in, and the stubs make any real call impossible. `stage_dry_run(dir)` runs the dry run above and returns the `staged:` path; `installer_stubs(dir, fail)` writes `id` (exit 1: users missing), `useradd`, `install`, `systemctl` (exit 1 when `fail`) stubs recording argv to `<dir>/calls`, and returns `(PATH, calls)` with `/usr/bin:/bin` after the stubs for `sh`, `dirname`, `rm`.)
 
 - [ ] **Step 2: Run them and check they fail**
 
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat-org --test deploy`
 Expected: FAIL (the script doesn't exist).
 
-- [ ] **Step 3: Implement** the script (`set -euo pipefail`; one `run() { if [ "$DRY" = 1 ]; then printf '+ %s\n' "$*"; else "$@"; fi; }`; argument parsing; validation; the steps above) and the templates. `chmod 0755 scripts/deploy-org-relay.sh` (commit the mode).
+- [ ] **Step 3: Implement** the script (`set -euo pipefail`; one `run() { if [ "$DRY" = 1 ]; then printf '+ %s\n' "$*"; else "$@"; fi; }`; argument parsing; decision 14's validation before anything else; the steps above) and the templates; `sed` substitutes only values that passed validation, so no escaping is needed. `chmod 0755 scripts/deploy-org-relay.sh` (commit the mode).
 
 - [ ] **Step 4: Run the tests**
 
@@ -587,7 +705,7 @@ Expected: PASS; no `calls` file anywhere; `ls /tmp | grep dat-deploy` shows noth
 
 - [ ] **Step 1: Write `docs/org.md`:**
   - **What `dat-org` is**: the org service of spec §7.5 (orgs, handles, member and machine tokens, scopes, expiry, revocation, the audit log, the relay's admission and usage). No web UI; the CLI is its client.
-  - **Running it**: `scripts/deploy-org-relay.sh` (every flag, the config file, `--dry-run`, what lands where on the host: `/var/lib/dat-org/org.db`, `/var/lib/dat-relay/admission.json`, `<etc>/relay.key`, the units, the journald namespace), the Caddy example, and the operator commands (`dat-org admin create-org|reset-admins|delete-org|quotas|list-orgs|relay-key`) run as `sudo -u dat … --db /var/lib/dat-org/org.db`.
+  - **Running it**: `scripts/deploy-org-relay.sh` (every flag, the config file, `--dry-run`, what lands where on the host: `/var/lib/dat-org/org.db` (user `dat-org`), `/var/lib/dat-relay/admission.json` (user `dat-relay`, which can't read `/var/lib/dat-org`), `<etc>/relay.key`, the units, the journald namespace), the Caddy example and why its log filter deletes `X-Dat-Relay-Secret` and `Authorization`, and the operator commands (`dat-org admin create-org|reset-admins|delete-org|quotas|list-orgs|relay-key`) run as `sudo -u dat-org … --db /var/lib/dat-org/org.db`.
   - **Tokens for people**: `dat org login`, rotation (`token self`, `login`, `token list`, `token revoke <old>`), recovery, `--compromised` and break glass.
   - **Tokens for workers**: `dat org token create --handle desk-pc --machine --out desk.token` → copy to the worker → `dat worker connector relay init <relay url> --token-file desk.token`; replacing it with `relay token`.
   - **Data kept and privacy** (spec §7.5 "Data kept", §7.1 "What any relay operator sees"): org names, handles and token metadata (no emails or names unless chosen as handles); relay usage per token per day for 13 months; the audit log for 1 year; relay and proxy logs for 14 days, with IP addresses; that this is personal data by IP only; that payloads are never visible to the relay; what the relay operator can see (both ends' IPs, room ids, the token and room secret in headers, timings and sizes). Deleting an org (`delete-org`) removes its rows at once; **backups of `org.db` must be rotated within 30 days**, so deleted data is gone from them too.
@@ -628,6 +746,10 @@ Expected: PASS; no `calls` file anywhere; `ls /tmp | grep dat-deploy` shows noth
 | §7.5 Data kept, privacy note | T4 `docs/org.md` |
 | §7.2 relay logs 14 days; TLS proxy | T3 `journald@dat.conf`, Caddy example (`roll_keep_for 336h`); T4 docs |
 | §14 R3 "hosted deployment" → bare-metal script (U2) | T3 all tests |
+| Ruling: separate users, absolute-path installer that always removes the key copy, no secrets in proxy logs | T3 `a_dry_run_renders_everything…`, `the_installer_uses_its_own_dir_and_always_removes_it`, decisions 9, 13 |
+| Unsafe deploy inputs refused; config never executed | T3 `unsafe_paths_and_hosts_are_refused`, `a_config_file_works…` |
+| Ruling: credential clients follow no redirect, ignore env proxy | T1 `a_redirect_is_not_followed_with_the_token`, decision 7 |
+| One org binding under concurrency | T1 `two_concurrent_logins_for_different_orgs_bind_once`, decision 12 |
 | §11 org administration is CLI only | no app change (T1-T2 are CLI) |
 | §12 Acceptance 7 (manual / opt-in) | T4 docs and the script's hosted mode; in-process in R3c T4 |
 

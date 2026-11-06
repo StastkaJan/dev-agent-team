@@ -63,6 +63,14 @@
 | 17 | Retention runs at `serve` start and every 6 h: usage rows whose `day` is before `utc_day(now − 395 days)` and audit rows older than 365 days are deleted. | §7.5 "13 months", "1 year". |
 | 18 | `testing::TestOrg` (feature `testing`) runs `serve` on `127.0.0.1:0` in-process with a temp database, a `TestClock`, a relay key, and one org with an admin token; helpers mint, revoke and read through `rules` directly. | R3b, R3c and R3d test against the real service without spawning a binary or touching the network beyond loopback. |
 | 19 | The schema is versioned with `PRAGMA user_version` (1 here); spec B's B3 adds version 2. | A single file shared by both specs needs ordered migrations. |
+| 20 | **Ruling (grill r1):** minting refuses `kind: machine` with `admin: true` (`400 invalid`) and any token that would hold both `relay` and `store`. `Caller::is_admin()` is `kind == Member && scopes ∋ admin`. `insert_token` refuses (an error, not only a `debug_assert!`) a machine token whose scopes aren't exactly `[relay]`, and a member token holding `relay`. | Spec §7.5 "machine: `relay` only", D17; a machine token is seen by the relay operator, so it must never carry `admin`. |
+| 21 | **Ruling (grill r1):** `TestOrg::stop` makes the service really unreachable: `TestOrg` serves with its own accept loop that spawns each connection into a `JoinSet`, and `stop` drops the listener **and** aborts the set, so a client's pooled keep-alive connection fails too. `TestOrg::set_usage_delay(d)` delays `POST /v1/relay/usage` answers (R3b's "a stalled usage route doesn't delay revocation" test). | axum spawns each connection as its own task (`axum-0.8.9/src/serve/mod.rs:389`); aborting `serve` alone leaves warm connections serving, which would make every outage test pass or fail for the wrong reason. |
+| 22 | Body limits: 16 KiB on every route except `POST /v1/relay/usage`, which takes up to 2 MiB and 10 000 counters (R3b batches at 1 000 counters per post). Unknown JSON fields are **accepted** (forward compatible with spec B); a body that doesn't parse is `400 invalid`. | Grill r1 (claude-ab I2, codex I7): one day's cumulative report can exceed 16 KiB. |
+| 23 | Quotas are validated when set (`admin quotas --set`): `room_rate ≥ 1`, `room_burst ≥ 65 536` (one Noise message), `rooms_per_token ≥ 1`, every `u32` field within `u32`; anything else is refused naming the field and the bound. | A zero rate would stall or crash the relay's bucket; a silently truncated value is a surprise. |
+| 24 | The relay key file is written as 43 chars plus a newline; both `dat-org serve --relay-key-file` and `dat-relay --admission-key-file` trim surrounding whitespace. | One file, two readers. |
+| 25 | `admin … <org>` accepts an org id or a name, and `create-org` refuses names of the org-id shape (`o` + 12 base32 chars), so the two never collide. `RESET_HINT` names the org **id** (`dat-org admin reset-admins o…`). | Break glass must never hit the wrong org (grill r1 M5); an id needs no quoting. |
+| 26 | A `rusqlite` error becomes `500 internal` with the message "internal error"; the detail goes to stderr only. | No SQL text to clients. |
+| 27 | Both binaries (`dat-org`, and R3b's `dat-relay`) answer `--version` (`#[command(version)]`); R3d's installer runs it on the host before restarting. | A binary built against a newer glibc must fail before the units restart. |
 
 ## Left to later plans
 
@@ -406,11 +414,12 @@ Expected: PASS. Also `CARGO_HOME=/tmp/ch cargo build -p dat-org --no-default-fea
   pub const LIVE: &str = "revoked_at IS NULL AND (expires_at IS NULL OR expires_at > :now)";
   #[derive(Debug, Clone, PartialEq)]
   pub struct Refusal { pub status: u16, pub code: &'static str, pub message: String, pub live: Vec<wire::LiveToken> }
-  impl From<rusqlite::Error> for Refusal { /* 500 "internal" with the error's text */ }
+  impl From<rusqlite::Error> for Refusal { /* 500 "internal", message "internal error"; the detail to stderr (decision 26) */ }
   /// The authenticated caller (a live token).
   #[derive(Debug, Clone, PartialEq)]
   pub struct Caller { pub token_id: String, pub org: String, pub handle: String, pub kind: wire::Kind, pub scopes: Vec<wire::Scope>, pub expires_at: Option<i64> }
-  impl Caller { pub fn is_admin(&self) -> bool; }
+  impl Caller { /// `kind == Member` and `scopes` contains `admin` (decision 20).
+                pub fn is_admin(&self) -> bool; }
 
   pub fn create_org(tx: &Transaction, name: &str, admin_handle: &str, now: i64) -> Result<wire::Minted, Refusal>;
   /// Bearer → Caller: 401 for malformed, unknown, revoked or expired; bumps last_used_at (decision 8).
@@ -463,7 +472,7 @@ Expected: PASS. Also `CARGO_HOME=/tmp/ch cargo build -p dat-org --no-default-fea
   CREATE INDEX usage_org_day ON usage(org, day);
   ```
 
-  `scopes` is a JSON array; a member gets `["store"]` or `["store","admin"]`, a machine `["relay"]`; a token row never has both `store` and `relay` (a `debug_assert!` in the one insert function, `insert_token`).
+  `scopes` is a JSON array; a member gets `["store"]` or `["store","admin"]`, a machine exactly `["relay"]`; `insert_token`, the one insert function, returns `500 internal` for any other combination (decision 20), so no path can store a machine token with `admin` or any token with `relay` and `store`.
 
 - [ ] **Step 1: Write the failing tests** in `rules.rs` (a `fixture()` opens a `Db` in a tempdir, runs `create_org("acme", "admin", T0)` and returns `(db, org_id, admin: Caller, admin_token)`; `T0 = 1_900_000_000`):
 
@@ -496,6 +505,10 @@ Expected: PASS. Also `CARGO_HOME=/tmp/ch cargo build -p dat-org --no-default-fea
           let e = db.tx_now(|tx| mint(tx, &admin, &req(h, k), T0)).unwrap_err();
           assert_eq!(e.status, 400, "{h}");
       }
+      // A machine token never gets admin (decision 20).
+      let e = db.tx_now(|tx| mint(tx, &admin, &MintRequest { admin: true, ..req("machine-desk", Kind::Machine) }, T0)).unwrap_err();
+      assert_eq!((e.status, e.code), (400, "invalid"));
+      assert!(!caller_of(&db, &m2).is_admin());
   }
 
   #[test]
@@ -572,7 +585,7 @@ Expected: FAIL (`rules` doesn't exist).
 
 - [ ] **Step 3: Implement** `db.rs` (open, pragmas, `user_version` migration loop, `tx`/`tx_now` with `TransactionBehavior::Immediate`), `audit.rs`, `marks.rs` (the empty body with its doc comment naming plan B3), and `rules.rs`:
   - `insert_token(tx, org, handle, kind, scopes, created_by, now, expires_at) -> Minted`: `token::new_id('t')`, `token::new_token(org)`, stores `token::hash`, never the token.
-  - `mint`: `by.is_admin()` else 403; `valid_handle` and the prefix rules (decision 3) else 400; expiry check (decision 6); member: existing handle → `handle_live` (with `live_tokens(tx, org, handle, now)`) or `handle_exists`; machine: existing handle of kind `member` → 400; insert the `handles` row when new; scopes per kind and `admin`; audit `token.minted` with `{handle, kind, scopes, expires_at}`, subject = the new token id.
+  - `mint`: `by.is_admin()` else 403; `valid_handle` and the prefix rules (decision 3) else 400; `kind: machine` with `admin: true` → 400 (decision 20); expiry check (decision 6); member: existing handle → `handle_live` (with `live_tokens(tx, org, handle, now)`) or `handle_exists`; machine: existing handle of kind `member` → 400; insert the `handles` row when new; scopes per kind and `admin`; audit `token.minted` with `{handle, kind, scopes, expires_at}`, subject = the new token id.
   - `mint_self`: `by.kind == Member` else 403; scopes = `by.scopes`; audit `token.self`.
   - `recover`: admin; handle must exist with kind `member` else 404 `not_found`; live tokens → `handle_live`; insert; append `{at, by}` to `handles.recovered`; audit `handle.recovered` with `{token, admin: req.admin}`.
   - `authenticate`: `token::org_of` else 401; lookup by hash with `LIVE` and matching `org`; else 401 "token invalid, expired or revoked"; `last_used_at` per decision 8.
@@ -603,13 +616,14 @@ Expected: PASS.
   pub fn reset_admins(tx: &Transaction, org: &str, now: i64) -> Result<wire::Minted, Refusal>;
   /// Live admin tokens of an org (the last-admin rule, the CLI's y/N preview reads the same through GET /v1/tokens).
   pub fn live_admins(tx: &Transaction, org: &str, now: i64) -> rusqlite::Result<Vec<String>>;
+  /// `<org>` is replaced by the org **id** (decision 25).
   pub const RESET_HINT: &str = "ask the operator for `dat-org admin reset-admins <org>`";
   ```
 
   Rules, in order:
   1. The target token must be in `by.org` (else 404, never 403: no probing of other orgs' ids).
   2. **Plain** (`compromised = false`): an admin may revoke any token of the org; a member only one of its own handle (else 403); a machine caller 403. Already revoked → `Revoked { revoked: [] }` (idempotent, 200). If the target is a live admin token and `live_admins` minus it is empty → `409 last_admin` "this is <org>'s last admin token; mint another admin first", **also when it is the caller's own**. Audit `token.revoked`.
-  3. **Compromised:** admin only (403 otherwise). Target member token → every **live** token of its handle plus the target itself (also when already revoked: "accepted on an already-revoked token"); machine token → that token only. Revoke them all with `revoked_at = now`; `cleared_marks = marks::clear_set_by(tx, org, all ids of the handle, revoked or not)` for a member target (the target alone for a machine); `actions = audit::by_actors(tx, org, those ids)`; `no_admin_left = live_admins(after).is_empty()`, with `hint = Some(RESET_HINT with the org's name)` when true. Audit `token.revoked_compromised` with `detail = {revoked, cleared_marks}`. The last-admin rule doesn't apply.
+  3. **Compromised:** admin only (403 otherwise). Target member token → every **live** token of its handle plus the target itself (also when already revoked: "accepted on an already-revoked token"); machine token → that token only. Revoke them all with `revoked_at = now`; `cleared_marks = marks::clear_set_by(tx, org, all ids of the handle, revoked or not)` for a member target (the target alone for a machine); `actions = audit::by_actors(tx, org, those ids)`; `no_admin_left = live_admins(after).is_empty()`, with `hint = Some(RESET_HINT with the org's id)` when true. Audit `token.revoked_compromised` with `detail = {revoked, cleared_marks}`. The last-admin rule doesn't apply.
   4. `reset_admins`: revoke every live admin token of the org; handle `admin-reset-<utc_day(now) without dashes>-<n>` (decision 16); insert the handle (member) and a `store`+`admin` token, `created_by = "operator"`; audit `admins.reset` (actor `operator`) with `{handle, revoked}`.
 
 - [ ] **Step 1: Write the failing tests** (§12 "org handles" bullets, one test each):
@@ -666,12 +680,12 @@ Expected: PASS.
 
   #[test]
   fn a_sole_admin_handle_with_two_tokens_compromised_revokes_both_and_hints_reset() {
-      let (db, _, admin, _) = fixture();
+      let (db, org, admin, _) = fixture();
       let second = db.tx_now(|tx| mint_self(tx, &admin, &SelfRequest::default(), T0)).unwrap();
       let r = db.tx_now(|tx| revoke(tx, &admin, &second.id, true, T0 + 1)).unwrap();
       assert_eq!(r.revoked.len(), 2);
       assert!(r.no_admin_left);
-      assert!(r.hint.as_deref().unwrap().contains("dat-org admin reset-admins acme"));
+      assert!(r.hint.as_deref().unwrap().contains(&format!("dat-org admin reset-admins {org}")), "the org id (decision 25)");
   }
 
   #[test]
@@ -746,7 +760,9 @@ Expected: PASS.
       pub admin: wire::Minted,         // handle "admin", store+admin
       pub relay_key: String,           // Task 5 serves it
       _dir: tempfile::TempDir,
+      /// The accept loop; it owns a JoinSet of connection tasks, aborted with it (decision 21).
       task: tokio::task::JoinHandle<()>,
+      usage_delay: std::sync::Arc<std::sync::Mutex<std::time::Duration>>,
   }
   impl TestOrg {
       pub async fn start() -> TestOrg;
@@ -755,9 +771,12 @@ Expected: PASS.
       pub fn mint_member(&self, handle: &str, admin: bool) -> wire::Minted;
       /// rules::revoke as the admin.
       pub fn revoke(&self, id: &str, compromised: bool) -> wire::Revoked;
-      /// Aborts the server (an unreachable org service); `restart` serves the same db on the same port again.
+      /// Makes the service unreachable (decision 21): drops the listener and aborts every accepted connection, so a
+      /// client's warm keep-alive connection fails too. `restart` serves the same db on the same port again.
       pub async fn stop(&mut self);
       pub async fn restart(&mut self);
+      /// Every `POST /v1/relay/usage` answer waits `d` first (`Duration::ZERO`: off).
+      pub fn set_usage_delay(&self, d: std::time::Duration);
   }
   impl Drop for TestOrg { /* aborts the task */ }
   ```
@@ -774,7 +793,7 @@ Expected: PASS.
   | `POST /v1/handles/{handle}/recover` | `rules::recover` → 201 `Minted` |
   | `GET /v1/audit?since=<unix>` | admin only; default `now − 30 days` → `AuditList` |
 
-  Unknown JSON fields are refused (`#[serde(deny_unknown_fields)]` is **not** used on the wire types, so the handler checks nothing extra: forward compatible with spec B); a body that doesn't parse → `400 invalid`. Request bodies are capped at 16 KiB (`DefaultBodyLimit`).
+  Unknown JSON fields are accepted (no `deny_unknown_fields` on the wire types: forward compatible with spec B); a body that doesn't parse → `400 invalid`. Request bodies are capped at 16 KiB (`DefaultBodyLimit`) except `POST /v1/relay/usage` (2 MiB, Task 5; decision 22).
 
 - [ ] **Step 1: Write the failing tests** in `crates/org/tests/api.rs` (each starts `TestOrg::start()` and uses `reqwest::Client`):
 
@@ -840,6 +859,17 @@ Expected: PASS.
   }
 
   #[tokio::test]
+  async fn stop_cuts_warm_connections_and_restart_serves_again() {
+      let mut o = TestOrg::start().await;
+      let (c, url, tok) = (reqwest::Client::new(), format!("{}/v1/whoami", o.url), o.admin.token.clone());
+      assert_eq!(c.get(&url).bearer_auth(&tok).send().await.unwrap().status(), 200); // now pooled
+      o.stop().await;
+      assert!(c.get(&url).bearer_auth(&tok).send().await.is_err(), "a warm keep-alive connection must fail after stop");
+      o.restart().await;
+      assert_eq!(c.get(&url).bearer_auth(&tok).send().await.unwrap().status(), 200);
+  }
+
+  #[tokio::test]
   async fn other_orgs_are_invisible() {
       let o = TestOrg::start().await;
       let other = o.db.tx_now(|tx| dat_org::rules::create_org(tx, "globex", "boss", o.clock.now())).unwrap();
@@ -855,7 +885,7 @@ Expected: PASS.
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat-org --features testing --test api`
 Expected: FAIL (`dat_org::testing` not found).
 
-- [ ] **Step 3: Implement** `api.rs`: a `Bearer` extractor (missing or non-`Bearer` header → 401), then `db.tx(move |tx| { let c = rules::authenticate(tx, &bearer, now)?; rules::…(tx, &c, …) })` — authentication and the action in **one** transaction, so a revoke between them can't slip through. `testing.rs` as in the Interfaces. Add `[[test]] name = "api" required-features = ["testing"]` to `Cargo.toml`.
+- [ ] **Step 3: Implement** `api.rs`: a `Bearer` extractor (missing or non-`Bearer` header → 401), then `db.tx(move |tx| { let c = rules::authenticate(tx, &bearer, now)?; rules::…(tx, &c, …) })` — authentication and the action in **one** transaction, so a revoke between them can't slip through. `testing.rs` as in the Interfaces: its accept loop owns a `JoinSet<()>`; each accepted `TcpStream` is served with `hyper_util::server::conn::auto::Builder` on `TowerToHyperService::new(app(cfg))` inside `conns.spawn(..)`; aborting the loop's task drops the set and aborts every connection (decision 21); `restart` binds the same address again. Add `hyper-util` (features `server-auto`, `tokio`, `service`) and `hyper` 1 as optional dependencies of the `testing` feature (both already in the lockfile through axum). Add `[[test]] name = "api" required-features = ["testing"]` to `Cargo.toml`.
 
 - [ ] **Step 4: Run the tests**
 
@@ -889,7 +919,7 @@ Expected: PASS.
   pub fn key_ok(configured: &str, presented: &str) -> bool;
   ```
 
-  Routes: `GET /v1/relay/admission` and `POST /v1/relay/usage` (bearer = relay key; 401 for a wrong key; 404 when no key is configured); `GET /v1/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` (admin; default the last 30 days through today; 400 for a bad day).
+  Routes: `GET /v1/relay/admission` and `POST /v1/relay/usage` (bearer = relay key; 401 for a wrong key; 404 when no key is configured; the usage route's body limit is 2 MiB, decision 22, and it honours `TestOrg::set_usage_delay`); `GET /v1/usage?from=YYYY-MM-DD&to=YYYY-MM-DD` (admin; default the last 30 days through today; 400 for a bad day).
 
   Upsert:
 
@@ -970,6 +1000,18 @@ Expected: PASS.
   }
 
   #[tokio::test]
+  async fn a_post_of_1000_counters_is_accepted() {
+      let o = TestOrg::start().await;
+      let m = o.mint_machine("desk", None);
+      let day = dat_org::day::utc_day(o.clock.now());
+      let counters: Vec<_> = (0..1000).map(|i| json!({"token_id": m.id, "room_prefix": format!("A{i:05}"), "bytes_in": 1, "bytes_out": 1, "splices": 1})).collect();
+      let (s, _) = call(&o, &o.relay_key, reqwest::Method::POST, USAGE_PATH, Some(json!({"relay_id": "r1", "day": day, "counters": counters}))).await;
+      assert_eq!(s, 200);
+      let (_, u) = call(&o, &o.admin.token, reqwest::Method::GET, &format!("/v1/usage?from={day}&to={day}"), None).await;
+      assert_eq!(u["days"][0]["splices"].as_u64(), Some(1000));
+  }
+
+  #[tokio::test]
   async fn usage_is_admin_only_and_posts_show_up() {
       let o = TestOrg::start().await;
       let m = o.mint_machine("desk", None);
@@ -1032,6 +1074,8 @@ Expected: PASS.
   pub fn run(tx: &Transaction, now: i64) -> rusqlite::Result<(usize, usize)>;
   ```
 
+  Both binaries' top-level commands have `--version` (decision 27). `--relay-key-file` is trimmed (decision 24). `quotas --set` validates per decision 23. `create-org` refuses an id-shaped name (decision 25).
+
   `serve` logs one line at start (`dat-org listening on <addr>`), one per retention run that deleted anything, and **no request lines** (no IPs, no tokens). A missing `--relay-key-file` logs "no relay key: /v1/relay/* answers 404".
 
 - [ ] **Step 1: Write the failing tests.** `retention.rs` unit test:
@@ -1058,8 +1102,11 @@ Expected: PASS.
   - `reset_admins_by_name_prints_a_fresh_handle`: stdout has `admin-reset-` and a new token; the old token is refused by `rules::authenticate` on the same file.
   - `quotas_set_and_show`: `quotas acme --set rooms_per_org=40` prints JSON with `"rooms_per_org": 40`; an unknown name exits non-zero naming the valid ones.
   - `delete_org_needs_yes`: without `--yes` exits non-zero and changes nothing; with it `list-orgs` is empty and the `tokens`, `handles`, `audit`, `usage` tables have no row of that org.
-  - `relay_key_is_0600_and_never_overwritten`: mode `0o600`, 43 base64url chars; a second call exits non-zero.
-  - `serve_answers_on_loopback`: spawns `serve --listen 127.0.0.1:0` … (the binary prints the bound address on stderr's first line; the test reads it), `GET /v1/whoami` with the created token answers 200; the child is killed and waited on at the end of the test (`kill_on_drop`).
+  - `relay_key_is_0600_and_never_overwritten`: mode `0o600`, 43 base64url chars plus a newline; a second call exits non-zero.
+  - `quotas_are_validated`: `--set room_rate=0`, `--set room_burst=1000`, `--set rooms_per_org=4294967296` each exit non-zero naming the field; `quotas acme` afterwards shows the defaults.
+  - `an_id_shaped_org_name_is_refused`: `create-org oaaaaaaaaaaaa` exits non-zero.
+  - `version_is_answered`: `dat-org --version` exits 0.
+  - `serve_answers_on_loopback`: spawns `serve --listen 127.0.0.1:0 --relay-key-file <the file relay-key wrote>` … (the binary prints the bound address on stderr's first line; the test reads it), `GET /v1/whoami` with the created token answers 200, and `GET /v1/relay/admission` with the file's trimmed content answers 200 (decision 24); the child is killed and waited on at the end of the test (`kill_on_drop`).
 
 - [ ] **Step 2: Run them and check they fail**
 
@@ -1117,9 +1164,12 @@ Expected: PASS. `pgrep -af dat-org` shows nothing afterwards.
 | §7.4 Snapshot `{issued_at, tokens:[{hash,id,org,quotas,expires_at}]}`, live relay tokens only | T5 `the_snapshot_holds_live_relay_tokens_only…`, `the_relay_endpoints_need_the_relay_key` |
 | §7.4 Usage: max per key, duplicates and lost posts count once, two rooms summed | T5 `a_duplicated_and_a_lost_post_count_once…` |
 | §12 "org handles" (each bullet) | T2/T3 tests named above; "logout --forget" is R3d |
+| Ruling: machine tokens never `admin`, never `relay`+`store` | T2 `an_admin_cannot_mint_a_second…` (machine+admin 400, `is_admin`), decision 20 |
+| Ruling: `TestOrg::stop` cuts warm connections | T4 `stop_cuts_warm_connections_and_restart_serves_again` |
+| Usage posts fit the body limit | T5 `a_post_of_1000_counters_is_accepted`, decision 22 |
 | Spec B seams: audit kinds, `store` scope, marks hook | T1 `Scope::Store`, T2 `audit::Kind` reserved variants, `marks::clear_set_by` |
 
 ## Execution order and parallelism
 
 - Tasks 1 → 2 → 3 → 4 → 5 → 6 → 7, in order (each extends `rules.rs` or the router).
-- R3b may start its Task 1 once this plan's Task 1 is merged into the branch (it needs only `dat_org::wire` and `clock`); its fetch and usage tasks need Task 5's `TestOrg` relay key. R3c's end-to-end task and R3d's client tasks need Task 5.
+- R3b may start its Task 1 once this plan's Task 1 is merged into the branch (it needs only `dat_org::wire` and `clock`); its fetch and usage tasks need Task 5's `TestOrg` relay key and `set_usage_delay`. R3d's client tasks need Task 5; R3c's end-to-end task needs **Task 6** (`admin::quotas`).

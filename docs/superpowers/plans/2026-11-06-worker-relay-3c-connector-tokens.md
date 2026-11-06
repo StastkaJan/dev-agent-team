@@ -29,7 +29,7 @@
 | §12 Acceptance 7 | automated in-process (Task 4); the manual run on a real network stays manual (R3d's docs) |
 | §12 Integration "pair … → a full op through the relay" (hosted variant) | Task 4 |
 
-**Depends on:** R3a (Task 1 for `read_token_file`; Task 5 for `TestOrg` in Task 4), R3b (Task 1's close-code constants and `Admission::Tokens` for Tasks 1 and 4; Tasks 2 and 5 for Task 4's fetch loop).
+**Depends on:** R3a (Task 1 for `read_token_file`; Tasks 5-6 for `TestOrg` and `admin::quotas` in Task 4), R3b (Task 1's close-code constants and `Admission::Tokens` for Tasks 1 and 4; Tasks 2 and 5 for Task 4's fetch loop).
 
 ## Decisions
 
@@ -45,6 +45,9 @@
 | 5 | Retry paces: 4411 → `Tuning.token_retry` (5 min), 4412 → `Tuning.admission_retry` (60 s), 4402 → `backoff_max` (30 s, by adding it to `slow_codes`). `Owner` gets `code_pauses: Vec<(u16, Duration)>`: a close with a listed code sleeps exactly that pause, and the doubling backoff is untouched by it. | §8's rows give the three paces; `slow_codes` alone can only say "backoff_max". |
 | 6 | Log lines (once per change, as `RelayState` does, `connector/mod.rs:773-805`): 4411 "the relay refused this worker's token (invalid, expired or revoked): an org admin mints a new one (`dat org token create --handle <name> --machine --out <f>`), then `dat worker connector relay token --token-file <f>`; retrying every 5 min"; 4412 "the relay can't check tokens now (its org service is unreachable); retrying every 60 s"; 4402 "relay quota exceeded (<reason>): close another connector using this token or org, or ask an org admin; retrying every 30 s". `connector-state.json`'s `relay` object gains `"code": <u16>` for a close. | §8: "logs a configuration error", "the connector's log and `relay show` on the worker name the cause". |
 | 7 | `welcome.relay_token` is `{"id": <id or null>, "expires_at": <unix>}`, sent only when the stored expiry is within 14 days of the worker's clock (or past). `dat worker status` appends "relay token expires <YYYY-MM-DD>" or "relay token expired <YYYY-MM-DD>"; the connector logs the same once at start. | §11 asks for a warning "when the connector reports one"; 14 days gives an admin time to mint and the owner to swap. |
+| 9 | **Ruling (grill r1, codex I1):** a machine token is only ever sent over `wss://`, or `ws://` to a loopback host (`127.0.0.1`, `[::1]`, `localhost`: tests and an operator on the relay's host). `relay init` with a token, `relay init --force` that keeps a token, and `relay token` refuse any other URL ("a relay token travels only over wss://"); the connector refuses to start its relay loop with a token on such a URL (a hand-edited `relay.json`) and logs why. Token-free self-hosted `ws://` behaviour is unchanged. The WebSocket dial follows no redirects and reads no proxy variables (tokio-tungstenite does neither), so no extra client setting is needed there. | The relay operator may see the token (spec §7.1), nobody else may. |
+| 10 | A JSON token file whose `handle` is present and doesn't start with `machine-` is refused ("a member token belongs on a laptop: `dat org login`"); after storing a token, `relay init|token` print "delete <file>: the token now lives in relay.json" (not for stdin). | A member token sent to the relay would show a `store`/`admin` credential to the relay operator (spec §7.5, D17; grill r1 claude-cd M4). |
+| 11 | Close reasons from the relay are cleaned with `paired.rs`'s `peer_text` (`paired.rs:171`, made `pub(crate)`: no control characters, at most 80 chars) before they are logged, written to `connector-state.json` or shown by `relay show`. | A hostile relay must not write terminal escapes into the journal or the owner's terminal (grill r1 claude-cd M5). |
 | 8 | The end-to-end test lives in `worker/paired.rs`'s test module (its helpers `laptop_and_worker`, `executor`, `job_with`, `until` are there, `paired.rs:385-440`), with a new `PairedWorker::start_hosted(&TestOrg)` in `worker/testing.rs`. | Reuse the established relay test harness. |
 
 ## Left to later plans
@@ -70,7 +73,7 @@
 ### Task 1: the connector's close codes 4402, 4411, 4412 and their retry paces
 
 **Files:**
-- Modify: `crates/remote/src/room.rs` (`Owner` :49-67; `run` :112-153; the test owner literal :277-285; a new test), `crates/remote/src/server/mod.rs` (the phone host's `Owner` literal :110-120: `code_pauses: vec![]`), `crates/dat/src/worker/connector/mod.rs` (`Tuning` :34-56; constants :77-84; `RelayState::on` :773-805; `start_loops`' `Owner` :981-992), `crates/dat/src/worker/testing.rs` (`FAST` :493-500)
+- Modify: `crates/dat/src/worker/paired.rs` (`peer_text` :171 becomes `pub(crate)`), `crates/remote/src/room.rs` (`Owner` :49-67; `run` :112-153; the test owner literal :277-285; a new test), `crates/remote/src/server/mod.rs` (the phone host's `Owner` literal :110-120: `code_pauses: vec![]`), `crates/dat/src/worker/connector/mod.rs` (`Tuning` :34-56; constants :77-84; `RelayState::on` :773-805; `start_loops`' `Owner` :981-992), `crates/dat/src/worker/testing.rs` (`FAST` :493-500)
 
 **Interfaces:**
 - Consumes: R3b's `dat_relay::{CLOSE_QUOTA, CLOSE_TOKEN, CLOSE_ADMISSION}`.
@@ -94,7 +97,8 @@
 - [ ] **Step 1: Write the failing tests.**
   - `room.rs`: `a_code_with_its_own_pause_is_retried_at_that_pause`: a test server (`tokio::net::TcpListener` on `127.0.0.1:0` + `tokio_tungstenite::accept_async`) that closes every socket with 4411 at once and records each accept's `Instant`; an `Owner` with `backoff_first: 10 ms`, `backoff_max: 50 ms`, `code_pauses: vec![(4411, Duration::from_millis(300))]`; after three accepts, each gap is ≥ 300 ms; and a second server closing with 4000 under the same owner settings shows gaps < 200 ms (doubling to 50 ms).
   - `connector/mod.rs` tests: `relay_close_codes_are_named_with_their_fix` — `RelayState::on` for `Event::Closed { code: 4411, reason: "token invalid, expired or revoked", registered: false }` writes `connector-state.json` with `{"relay": {"event": "closed 4411 token invalid, expired or revoked", "code": 4411, "at": …}}`, and the returned/logged line (factor the line into `fn relay_line(e: &Event) -> String`) contains `relay token --token-file`; 4412's line contains "org service is unreachable" and "60 s"; 4402's contains "quota" and the reason.
-  - `connector/mod.rs` tests: `a_connector_with_a_refused_token_records_4411` — a `dat_relay::run` with `Admission::Tokens(t)` where `t.install(Snapshot { issued_at: 0, tokens: vec![] }, now)`, a worker root whose `relay.json` has a well-formed token (`dat_org::token::new_token("oaaaaaaaaaaaa")`), the connector started with `serve_with(…, FAST, …)` (no daemon needed: with `update: None` the loops start only once the daemon answers, so spawn a test daemon as `PairedWorker::start_with` does); within 5 s `connector-state.json`'s `relay.code` is 4411.
+  - `connector/mod.rs` tests: `a_connector_with_a_refused_token_records_4411` — `let clock = TestClock::new(T0)` (`T0 = 1_900_000_000`), `let t = Tokens::with_timing(clock.clock(), Duration::from_secs(600), Duration::from_millis(20))`, `t.install(Snapshot { issued_at: T0, tokens: vec![] }, T0)` (fresh and empty: every token is unknown, so 4411, never 4412); a `dat_relay::run` with `Admission::Tokens(t)` on `127.0.0.1:0`; a worker root whose `relay.json` (written with `cli::relay_init(root, "ws://127.0.0.1:<port>", false, Some(&tf))`, `tf` a `TokenFile` of `dat_org::token::new_token("oaaaaaaaaaaaa")`) names it; a test daemon started as `PairedWorker::start_with` does (with `update: None` the connector's loops start only once the daemon answers); the connector started with `serve_with(…, FAST, …)`. Within 5 s `connector-state.json`'s `relay.code` is 4411.
+  - `connector/mod.rs` tests: `a_hostile_close_reason_is_cleaned` — `RelayState::on` with a 4402 reason holding `"\x1b[31m"` and 200 chars writes and logs a reason without control characters and at most 80 chars (decision 11).
 
 - [ ] **Step 2: Run them and check they fail**
 
@@ -111,7 +115,7 @@ Expected: FAIL (`code_pauses` is no field of `Owner`).
   }
   ```
 
-  where `end_code` is the close frame's code of this session (None for `Ended` and `Unreachable`). `RelayState::on` matches the three new constants per decision 6 and adds `"code"` to the state JSON for `Event::Closed`.
+  where `end_code` is the close frame's code of this session (None for `Ended` and `Unreachable`). `RelayState::on` matches the three new constants per decision 6, cleans every reason with `peer_text` (decision 11), and adds `"code"` to the state JSON for `Event::Closed`.
 
 - [ ] **Step 4: Run the tests**
 
@@ -125,7 +129,7 @@ Expected: PASS.
 ### Task 2: the machine token in `relay.json`: `relay init --token-file`, `relay token`, `relay show`
 
 **Files:**
-- Modify: `crates/dat/Cargo.toml` (`dat-org = { path = "../org", default-features = false }`; dev: `dat-org = { path = "../org", features = ["testing"] }`), `crates/dat/src/worker/connector/files.rs` (`RelayCfg` :38-51), `crates/dat/src/worker/connector/cli.rs` (`relay_init` :13-31; new `relay_token`; `relay_show` :240-257; tests near :630-640), `crates/dat/src/main.rs` (`ConnectorRelayCmd` :491-502; dispatch :684-689), `crates/dat/src/worker/testing.rs` (`assemble`'s `relay_init` call :563), `crates/dat/tests/worker_cli.rs` (help text)
+- Modify: `crates/dat/Cargo.toml` (`dat-org = { path = "../org", default-features = false }`; dev: `dat-org = { path = "../org", features = ["testing"] }`), `crates/dat/src/worker/connector/files.rs` (`RelayCfg` :38-51), `crates/dat/src/worker/connector/cli.rs` (`relay_init` :13-31; new `relay_token`; `relay_show` :240-257; tests near :630-640), `crates/dat/src/main.rs` (`ConnectorRelayCmd` :491-502; dispatch :684-689), `crates/dat/src/worker/testing.rs` (`assemble`'s `relay_init` call :563), the other `relay_init` callers in `crates/dat/src/worker/connector/mod.rs` tests (:1612, :2119, :2158, :2568: pass `None`), `crates/dat/src/worker/connector/mod.rs` (`start_loops` :965-1000: decision 9's refusal for a token on an insecure URL), `crates/dat/tests/worker_cli.rs` (help text)
 
 **Interfaces:**
 - Consumes: R3a's `dat_org::{token::read_token_file, wire::TokenFile, day::rfc3339}`.
@@ -143,8 +147,10 @@ Expected: PASS.
   }
 
   // cli.rs
-  /// A token file's content: `-` is stdin.
+  /// A token file's content: `-` is stdin. Refuses a member token (decision 10).
   pub fn read_token_arg(path: &Path) -> Result<dat_org::wire::TokenFile>;
+  /// Decision 9: Ok for `wss://`, or `ws://` to a loopback host.
+  pub fn token_url_ok(url: &str) -> Result<()>;
   /// `token`: a new token for the room (decision 3).
   pub fn relay_init(root: &Path, url: &str, force: bool, token: Option<&dat_org::wire::TokenFile>) -> Result<String>;
   /// Replaces the token, keeps url and secret, restarts the connector (decision 4).
@@ -194,12 +200,34 @@ Expected: PASS.
       assert!(!out.contains("--allow-room") && out.contains("token tabcdefghijkl"), "{out}");
       let cfg = files::relay(d.path()).unwrap().unwrap();
       assert_eq!((cfg.token.as_deref(), cfg.token_id.as_deref(), cfg.token_expires_at), (Some(tf.token.as_str()), Some("tabcdefghijkl"), Some(1_900_000_000)));
-      // --force makes a new room and keeps the token.
+      // --force makes a new room and keeps the token with its id and expiry.
       let room = cfg.room().unwrap();
       relay_init(d.path(), "wss://relay.example", true, None).unwrap();
       let again = files::relay(d.path()).unwrap().unwrap();
       assert_ne!(again.room().unwrap(), room);
-      assert_eq!(again.token, cfg.token);
+      assert_eq!((again.token, again.token_id, again.token_expires_at), (cfg.token, cfg.token_id, cfg.token_expires_at));
+  }
+
+  #[test]
+  fn a_token_travels_only_over_wss_or_loopback() {
+      let d = tempfile::tempdir().unwrap();
+      let e = relay_init(d.path(), "ws://relay.example", false, Some(&token_file(None))).unwrap_err().to_string();
+      assert!(e.contains("wss://"), "{e}");
+      assert!(files::relay(d.path()).unwrap().is_none());
+      relay_init(d.path(), "ws://127.0.0.1:9", false, Some(&token_file(None))).unwrap(); // loopback: tests, local operator
+      assert!(relay_init(d.path(), "ws://relay.example", true, None).is_err(), "--force keeping a token onto ws://");
+      let plain = tempfile::tempdir().unwrap();
+      relay_init(plain.path(), "ws://relay.example", false, None).unwrap(); // token-free self-hosted: unchanged
+      assert!(relay_token(plain.path(), &token_file(None)).is_err(), "a token onto an existing ws:// relay");
+  }
+
+  #[test]
+  fn a_member_token_file_is_refused() {
+      let d = tempfile::tempdir().unwrap();
+      let p = d.path().join("alice.token");
+      let tf = dat_org::wire::TokenFile { handle: Some("alice".into()), ..token_file(None) };
+      std::fs::write(&p, serde_json::to_vec(&tf).unwrap()).unwrap();
+      assert!(read_token_arg(&p).unwrap_err().to_string().contains("dat org login"));
   }
 
   #[test]
@@ -252,7 +280,7 @@ Expected: PASS.
 Run: `CARGO_HOME=/tmp/ch cargo test -p dat --bin dat worker::connector::cli`
 Expected: FAIL (`relay_init` takes 3 arguments).
 
-- [ ] **Step 3: Implement** the three functions, the `main.rs` variants and dispatch (`Token` → `println!("{}", relay_token(&root, &read_token_arg(token_file)?)?)`), and update `testing.rs`'s `relay_init(…, false)` call to pass `None`. `read_token_arg` reads stdin for `-` (`std::io::read_to_string(std::io::stdin())`).
+- [ ] **Step 3: Implement** the functions (with decisions 9 and 10: `relay_init`/`relay_token` call `token_url_ok` whenever the resulting `relay.json` holds a token, and print the "delete <file>" line when the token came from a file), the connector's start check (a token on a URL `token_url_ok` refuses: log "relay.json has a token for a non-wss URL; run `dat worker connector relay init <wss url> --force`" and start no relay loop; the direct listeners still run), the `main.rs` variants and dispatch (`Token` → `println!("{}", relay_token(&root, &read_token_arg(token_file)?)?)`), and update every existing `relay_init(…, false)` call (`testing.rs` :563, `connector/mod.rs` tests :1612, :2119, :2158, :2568) to pass `None`. `read_token_arg` reads stdin for `-` (`std::io::read_to_string(std::io::stdin())`).
 
 - [ ] **Step 4: Run the tests**
 
@@ -293,7 +321,7 @@ Expected: PASS.
   pub fn relay_token_text(v: &Value, now: i64) -> Option<String>;
   ```
 
-  `Ctx::answer` sets `relay_token` on a `Welcome` it returns (from the judge or `judge_r1`) with `relay_token_note(…, crate::db::now())`; refusals carry nothing new. `summary` appends `; <relay_token_text>`.
+  `Ctx::answer` sets `relay_token` on a `Welcome` it returns (from the judge or `judge_r1`) with `relay_token_note(…, crate::db::now())`; refusals carry nothing new. `summary` appends `; <relay_token_text>` in both branches, including the early "no capacity" return (`status.rs:713-716`).
 
   App (`Workers.tsx`): `WorkerStatus` gains `relay_token?: { id?: string | null; expires_at: number }`; `StatusCell` shows, under the update line, a `className="warn"` line "Relay token expires <date>: ask an org admin for a new machine token, then run `dat worker connector relay token --token-file <file>` on the worker." (or "expired"). The pairing help step (:334) becomes: "Still on the PC, naming its worker root: `dat --root … worker connector relay init <relay url> --token-file <file>` (the machine token from your org admin, for the hosted relay; leave `--token-file` out for a relay of your own)."
 
@@ -308,8 +336,8 @@ Expected: PASS.
     assert_eq!(relay_token_note(None, Some(now - 1), now), Some(json!({"id": null, "expires_at": now - 1})));
     ```
 
-  - `worker/paired.rs`: `a_welcome_reports_a_relay_token_about_to_expire` — `PairedWorker::start(true)`; before the connector starts (stop it, rewrite `relay.json` with `token_expires_at = crate::db::now() + 86_400` and a token, start it again — the Tokens-free test relay ignores the bearer); a `ToolConn::connect` has `relay_token["expires_at"]` equal to that value, and one without the field (a fresh worker) has `None`.
-  - `status.rs`: `a_paired_row_warns_about_the_relay_token` — `summary` of a reachable `WorkerStatus` with `relay_token: Some(json!({"expires_at": d}))` ends with `relay token expires <utc day of d>`; with a past `d`, `relay token expired <day>`.
+  - `worker/paired.rs`: `a_welcome_reports_a_relay_token_about_to_expire` — `PairedWorker::start(true)`; stop the connector, store a token with `cli::relay_token(w.root.path(), &TokenFile { expires_at: Some(crate::db::now() + 86_400), .. })` (the public path; `files::write_relay` is `pub(super)`; the relay URL is loopback `ws://`, so decision 9 allows it), start the connector again — the open test relay ignores the bearer; a `ToolConn::connect` has `relay_token["expires_at"]` equal to that value, and one without the field (a fresh worker) has `None`.
+  - `status.rs`: `a_paired_row_warns_about_the_relay_token` — `summary` of a reachable `WorkerStatus` with `relay_token: Some(json!({"expires_at": d}))` ends with `relay token expires <utc day of d>`; with a past `d`, `relay token expired <day>`; and a reachable row **without capacity** ("reachable, no status", the early return at `status.rs:713-716`) carries the warning too.
   - `link.rs`: the wire test (:788) still serialises a `Welcome` without `relay_token` as before (no new key).
 
 - [ ] **Step 2: Run them and check they fail**
@@ -334,7 +362,7 @@ Expected: PASS. A screenshot of the paired row with the warning (skill `dat-ui-s
 - Modify: `crates/dat/src/worker/testing.rs` (`PairedWorker`: `hosted: Option<JoinHandle<()>>`, `start_hosted`, `Drop` :703-712), `crates/dat/src/worker/paired.rs` (tests)
 
 **Interfaces:**
-- Consumes: R3a's `TestOrg` (`url`, `relay_key`, `clock`, `mint_machine`, `revoke`, `stop`, `restart`); R3b's `Admission::Tokens`, `Tokens::with_timing`, `TokensConfig`, `run_tokens`; Task 2's `relay_init`/`relay_token`.
+- Consumes: R3a's `TestOrg` (`url`, `relay_key`, `clock`, `mint_machine`, `revoke`, `stop` — which cuts warm connections, R3a decision 21 — `restart`) and R3a Task 6's `admin::quotas`; R3b's `Admission::Tokens`, `Tokens::with_timing`, `TokensConfig`, `run_tokens`; Task 2's `relay_init`/`relay_token`.
 - Produces:
 
   ```rust
@@ -351,7 +379,7 @@ Expected: PASS. A screenshot of the paired row with the warning (skill `dat-ui-s
   }
   ```
 
-  `start_hosted` builds the relay with `dat_relay::run(vec![l], Limits { admission: Admission::Tokens(t.clone()), ..Default::default() })` and spawns `run_tokens(t, TokensConfig { admission_url: format!("{}{}", org.url, dat_org::wire::ADMISSION_PATH), key: org.relay_key.clone(), state_file: <a tempdir of the worker>/relay-state/admission.json, every: Duration::from_millis(100) })`; both handles are aborted on `Drop`.
+  `start_hosted` creates the state file's directory (`relay-state/`, 0700; R3b's `save_state` does too) and calls `dat_relay::hosted::load_state` once before `run_tokens` (R3b decision 12). It builds the relay with `dat_relay::run(vec![l], Limits { admission: Admission::Tokens(t.clone()), ..Default::default() })` and spawns `run_tokens(t, TokensConfig { admission_url: format!("{}{}", org.url, dat_org::wire::ADMISSION_PATH), key: org.relay_key.clone(), state_file: <a tempdir of the worker>/relay-state/admission.json, every: Duration::from_millis(100) })`; both handles are aborted on `Drop`.
 
 - [ ] **Step 1: Write the failing tests** in `paired.rs`'s test module:
 
@@ -461,11 +489,14 @@ Expected: PASS every time.
 | §8 4402: registration refused, logged, retry 30 s, laptop "worker offline" | T1 (slow code), T4 `a_quota_close_reaches_the_connector_not_the_laptop` |
 | §8 4429 "worker offline (relay busy)" | unchanged laptop mapping (`paired.rs:339-348`), R3b T3 relay side |
 | §8 closing paragraph: causes look like "worker offline" from the laptop | T4 (all three tests assert `WorkerOffline`) |
+| Ruling: a machine token only over `wss://` (or loopback `ws://`) | T2 `a_token_travels_only_over_wss_or_loopback`, decision 9 |
+| D17: no member token on a worker | T2 `a_member_token_file_is_refused` |
+| Close reasons cleaned | T1 `a_hostile_close_reason_is_cleaned` |
 | §11 paired rows: the relay token's expiry warning | T3 `relay_token_note_warns_within_14_days`, `a_welcome_reports…`, `a_paired_row_warns…`, app |
 | §12 Acceptance 7 | T4 `a_revoked_machine_token…` (automated); the manual run is R3d's docs |
 | §12 Integration "pair → a full op through the relay" (hosted) | T4 `a_revoked_machine_token…` step 1 |
 
 ## Execution order and parallelism
 
-- Task 1 needs R3b Task 1; Task 2 needs R3a Task 1; Tasks 1 and 2 are independent (different files except `testing.rs`'s `FAST` vs `assemble`) and may run in parallel worktrees. Task 3 after Task 2 (`RelayCfg` fields). Task 4 after Tasks 1-3 and R3a Task 5, R3b Tasks 2 and 5. Task 5 last.
+- Task 1 needs R3b Task 1; Task 2 needs R3a Task 1 (Task 2's tests run without the service); Tasks 1 and 2 are independent (different files except `testing.rs`'s `FAST` vs `assemble`) and may run in parallel worktrees. Task 3 after Task 2 (`RelayCfg` fields). Task 4 after Tasks 1-3 and R3a **Task 6** (`admin::quotas`; Task 5's `TestOrg` alone isn't enough), R3b Tasks 2 and 5. Task 5 last.
 - This plan and R3d may run in parallel; R3d's docs describe this plan's commands, so R3d's docs task merges after this plan's Task 2.
