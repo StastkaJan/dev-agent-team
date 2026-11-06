@@ -568,6 +568,227 @@ pub fn list(tx: &Transaction, by: &Caller) -> Result<wire::TokenList, Refusal> {
     Ok(wire::TokenList { tokens })
 }
 
+/// `<org>` is replaced by the org **id** (decision 25).
+pub const RESET_HINT: &str = "ask the operator for `dat-org admin reset-admins <org>`";
+
+fn reset_hint(org: &str) -> String {
+    RESET_HINT.replace("<org>", org)
+}
+
+/// Live admin tokens of an org, oldest first (the last-admin rule; the CLI's y/N preview reads the
+/// same through GET /v1/tokens).
+pub fn live_admins(tx: &Transaction, org: &str, now: i64) -> rusqlite::Result<Vec<String>> {
+    let mut st = tx.prepare(&format!(
+        "SELECT id, scopes FROM tokens WHERE org = :org AND kind = 'member' AND {LIVE}
+         ORDER BY created_at, rowid"
+    ))?;
+    let rows = st.query_map(named_params! {":org": org, ":now": now}, |r| {
+        let scopes = scopes_of(&r.get::<_, String>(1)?).map_err(|e| {
+            rusqlite::Error::FromSqlConversionFailure(
+                1,
+                rusqlite::types::Type::Text,
+                e.message.into(),
+            )
+        })?;
+        Ok((r.get::<_, String>(0)?, scopes.contains(&Scope::Admin)))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, admin) = row?;
+        if admin {
+            out.push(id);
+        }
+    }
+    Ok(out)
+}
+
+/// Every token id of a handle, live or not, oldest first.
+fn handle_token_ids(tx: &Transaction, org: &str, handle: &str) -> Result<Vec<String>, Refusal> {
+    let mut st = tx.prepare(
+        "SELECT id FROM tokens WHERE org = ?1 AND handle = ?2 ORDER BY created_at, rowid",
+    )?;
+    let ids = st
+        .query_map(params![org, handle], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(ids)
+}
+
+/// Sets `revoked_at` on each id of the org that has none yet.
+fn mark_revoked(tx: &Transaction, org: &str, ids: &[String], now: i64) -> Result<(), Refusal> {
+    for id in ids {
+        tx.execute(
+            "UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND org = ?3 AND revoked_at IS NULL",
+            params![now, id, org],
+        )?;
+    }
+    Ok(())
+}
+
+/// DELETE /v1/tokens/{id}[?compromised=true] (spec §7.5 "Revocation").
+pub fn revoke(
+    tx: &Transaction,
+    by: &Caller,
+    id: &str,
+    compromised: bool,
+    now: i64,
+) -> Result<wire::Revoked, Refusal> {
+    let org = by.org.as_str();
+    // Scoped to the caller's org: another org's id is 404, never 403 (no probing).
+    let target = tx
+        .query_row(
+            &format!("SELECT {TOKEN_COLUMNS} FROM tokens WHERE id = ?1 AND org = ?2"),
+            params![id, org],
+            token_info,
+        )
+        .optional()?
+        .ok_or_else(|| Refusal::not_found(format!("no token {id:?} in this org")))?;
+    if compromised {
+        revoke_compromised(tx, by, target, now)
+    } else {
+        revoke_plain(tx, by, target, now)
+    }
+}
+
+fn revoke_plain(
+    tx: &Transaction,
+    by: &Caller,
+    target: wire::TokenInfo,
+    now: i64,
+) -> Result<wire::Revoked, Refusal> {
+    let org = by.org.as_str();
+    let own = by.kind == Kind::Member && target.handle == by.handle;
+    if !(by.is_admin() || own) {
+        return Err(Refusal::forbidden(
+            "an admin token revokes any token of the org, a member token only its own handle's",
+        ));
+    }
+    let mut out = wire::Revoked {
+        revoked: Vec::new(),
+        cleared_marks: Vec::new(),
+        actions: Vec::new(),
+        no_admin_left: false,
+        hint: None,
+    };
+    if target.revoked_at.is_some() {
+        return Ok(out);
+    }
+    let admins = live_admins(tx, org, now)?;
+    if admins.contains(&target.id) && admins.len() == 1 {
+        return Err(Refusal::new(
+            409,
+            "last_admin",
+            format!("this is {org}'s last admin token; mint another admin first"),
+        ));
+    }
+    mark_revoked(tx, org, std::slice::from_ref(&target.id), now)?;
+    audit::write(
+        tx,
+        org,
+        now,
+        &by.token_id,
+        audit::Kind::TokenRevoked,
+        &target.id,
+        json!({"handle": target.handle}),
+    )?;
+    out.revoked.push(target.id);
+    Ok(out)
+}
+
+fn revoke_compromised(
+    tx: &Transaction,
+    by: &Caller,
+    target: wire::TokenInfo,
+    now: i64,
+) -> Result<wire::Revoked, Refusal> {
+    if !by.is_admin() {
+        return Err(Refusal::forbidden(
+            "a compromised revoke takes an admin token",
+        ));
+    }
+    let org = by.org.as_str();
+    // A member's stolen token can mint successors (tokens/self): the whole handle goes. A machine
+    // token can't, so only it goes.
+    let (revoked, scope_ids) = match target.kind {
+        Kind::Member => {
+            let mut revoked: Vec<String> = live_tokens(tx, org, &target.handle, now)?
+                .into_iter()
+                .map(|l| l.id)
+                .collect();
+            if !revoked.contains(&target.id) {
+                revoked.insert(0, target.id.clone());
+            }
+            (revoked, handle_token_ids(tx, org, &target.handle)?)
+        }
+        Kind::Machine => (vec![target.id.clone()], vec![target.id.clone()]),
+    };
+    mark_revoked(tx, org, &revoked, now)?;
+    let cleared_marks = crate::marks::clear_set_by(tx, org, &scope_ids)?;
+    let actions = audit::by_actors(tx, org, &scope_ids)?;
+    let no_admin_left = live_admins(tx, org, now)?.is_empty();
+    audit::write(
+        tx,
+        org,
+        now,
+        &by.token_id,
+        audit::Kind::TokenRevokedCompromised,
+        &target.id,
+        json!({"revoked": revoked, "cleared_marks": cleared_marks}),
+    )?;
+    Ok(wire::Revoked {
+        revoked,
+        cleared_marks,
+        actions,
+        no_admin_left,
+        hint: no_admin_left.then(|| reset_hint(org)),
+    })
+}
+
+/// `dat-org admin reset-admins` (operator; no caller): revokes every live admin token of the org and
+/// mints one under a fresh `admin-reset-<yyyymmdd>-<n>` handle (decision 16). Returns the new admin token.
+pub fn reset_admins(tx: &Transaction, org: &str, now: i64) -> Result<Minted, Refusal> {
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM orgs WHERE id = ?1)",
+        [org],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Err(Refusal::not_found("no such org"));
+    }
+    let revoked = live_admins(tx, org, now)?;
+    mark_revoked(tx, org, &revoked, now)?;
+    let prefix = format!(
+        "{RESET_PREFIX}{}-",
+        crate::day::utc_day(now).replace('-', "")
+    );
+    let taken: i64 = tx.query_row(
+        "SELECT COUNT(*) FROM handles WHERE org = ?1 AND substr(handle, 1, ?2) = ?3",
+        params![org, prefix.len() as i64, prefix],
+        |r| r.get(0),
+    )?;
+    let handle = format!("{prefix}{}", taken + 1);
+    insert_handle(tx, org, &handle, Kind::Member, now)?;
+    let m = insert_token(
+        tx,
+        org,
+        &handle,
+        Kind::Member,
+        &member_scopes(true),
+        "operator",
+        now,
+        None,
+    )?;
+    audit::write(
+        tx,
+        org,
+        now,
+        "operator",
+        audit::Kind::AdminsReset,
+        &m.id,
+        json!({"handle": handle, "revoked": revoked}),
+    )?;
+    Ok(m)
+}
+
 /// The org's relay quotas.
 pub fn quotas(tx: &Transaction, org: &str) -> Result<wire::RelayQuotas, Refusal> {
     let q: Option<String> = tx
@@ -608,6 +829,7 @@ pub fn whoami(tx: &Transaction, by: &Caller, now: i64) -> Result<wire::Whoami, R
 mod tests {
     use super::*;
     use crate::audit;
+    use crate::day;
     use crate::test_support::*;
     use crate::token;
     use crate::wire::{Kind, MintRequest, RecoverRequest, Scope, SelfRequest};
@@ -686,7 +908,8 @@ mod tests {
     fn a_member_handle_without_a_live_token_is_recovered_not_minted() {
         let (db, _, admin, _) = fixture();
         let alice = mint_member(&db, &admin, "alice", false);
-        revoke_plain(&db, &admin, &alice.id); // Task 3's function; until then: UPDATE tokens SET revoked_at
+        db.tx_now(|tx| revoke(tx, &admin, &alice.id, false, T0))
+            .unwrap();
         let e = db
             .tx_now(|tx| mint(tx, &admin, &req("alice", Kind::Member), T0))
             .unwrap_err();
@@ -732,7 +955,8 @@ mod tests {
         assert_eq!((e.status, e.code), (409, "handle_live"));
         assert_eq!(e.live[0].id, a1.id);
         assert_eq!(e.live[0].created_by, admin.token_id);
-        revoke_plain(&db, &admin, &a1.id);
+        db.tx_now(|tx| revoke(tx, &admin, &a1.id, false, T0))
+            .unwrap();
         let r = db
             .tx_now(|tx| recover(tx, &admin, "alice", &RecoverRequest::default(), T0 + 5))
             .unwrap();
@@ -863,7 +1087,8 @@ mod tests {
         // The right secret under another org's prefix.
         let swapped = tok.replacen(&org, &other.org_id, 1);
         let alice = mint_member(&db, &admin, "alice", false);
-        revoke_plain(&db, &admin, &alice.id);
+        db.tx_now(|tx| revoke(tx, &admin, &alice.id, false, T0))
+            .unwrap();
         for t in [
             "",
             "garbage",
@@ -954,5 +1179,372 @@ mod tests {
         assert_eq!(used(T0 + 1), Some(T0 + 1));
         assert_eq!(used(T0 + 30), Some(T0 + 1));
         assert_eq!(used(T0 + 62), Some(T0 + 62));
+    }
+
+    #[test]
+    fn a_member_revokes_its_own_old_token_but_not_others_nor_compromised() {
+        let (db, _, admin, _) = fixture();
+        let a1 = mint_member(&db, &admin, "alice", false);
+        let alice = caller_of(&db, &a1);
+        let a2 = db
+            .tx_now(|tx| mint_self(tx, &alice, &SelfRequest::default(), T0))
+            .unwrap();
+        let bob = mint_member(&db, &admin, "bob", false);
+        let alice2 = caller_of(&db, &a2);
+        assert_eq!(
+            db.tx_now(|tx| revoke(tx, &alice2, &a1.id, false, T0))
+                .unwrap()
+                .revoked,
+            vec![a1.id.clone()]
+        );
+        assert_eq!(
+            db.tx_now(|tx| revoke(tx, &alice2, &bob.id, false, T0))
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert_eq!(
+            db.tx_now(|tx| revoke(tx, &alice2, &a2.id, true, T0))
+                .unwrap_err()
+                .status,
+            403
+        );
+    }
+
+    #[test]
+    fn compromised_revokes_the_successor_minted_with_tokens_self_then_recovery_succeeds() {
+        let (db, _, admin, _) = fixture();
+        let a1 = mint_member(&db, &admin, "alice", false);
+        let thief = caller_of(&db, &a1);
+        let succ = db
+            .tx_now(|tx| mint_self(tx, &thief, &SelfRequest::default(), T0))
+            .unwrap();
+        let r = db
+            .tx_now(|tx| revoke(tx, &admin, &a1.id, true, T0 + 1))
+            .unwrap();
+        let mut got = r.revoked.clone();
+        got.sort();
+        let mut want = vec![a1.id.clone(), succ.id.clone()];
+        want.sort();
+        assert_eq!(got, want);
+        assert_eq!(
+            r.actions
+                .iter()
+                .map(|e| e.kind.as_str())
+                .collect::<Vec<_>>(),
+            ["token.self"],
+            "the thief's mint is listed"
+        );
+        assert!(db
+            .tx_now(|tx| recover(tx, &admin, "alice", &RecoverRequest::default(), T0 + 2))
+            .is_ok());
+    }
+
+    #[test]
+    fn compromised_on_an_already_revoked_token_is_accepted_and_audited() {
+        let (db, org, admin, _) = fixture();
+        let a1 = mint_member(&db, &admin, "alice", false);
+        db.tx_now(|tx| revoke(tx, &admin, &a1.id, false, T0))
+            .unwrap();
+        let r = db
+            .tx_now(|tx| revoke(tx, &admin, &a1.id, true, T0 + 1))
+            .unwrap();
+        assert_eq!(r.revoked, vec![a1.id.clone()]);
+        assert!(r.cleared_marks.is_empty(), "no marks before spec B");
+        let last = db
+            .tx_now(|tx| Ok(audit::since(tx, &org, 0)?))
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(last.kind, "token.revoked_compromised");
+        assert_eq!(last.detail["cleared_marks"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn a_compromised_machine_token_revokes_that_token_only() {
+        let (db, _, admin, _) = fixture();
+        let m1 = db
+            .tx_now(|tx| mint(tx, &admin, &req("machine-desk", Kind::Machine), T0))
+            .unwrap();
+        let m2 = db
+            .tx_now(|tx| mint(tx, &admin, &req("machine-desk", Kind::Machine), T0))
+            .unwrap();
+        assert_eq!(
+            db.tx_now(|tx| revoke(tx, &admin, &m1.id, true, T0))
+                .unwrap()
+                .revoked,
+            vec![m1.id.clone()]
+        );
+        assert!(db.tx_now(|tx| authenticate(tx, &m2.token, T0)).is_ok());
+    }
+
+    #[test]
+    fn a_sole_admin_handle_with_two_tokens_compromised_revokes_both_and_hints_reset() {
+        let (db, org, admin, _) = fixture();
+        let second = db
+            .tx_now(|tx| mint_self(tx, &admin, &SelfRequest::default(), T0))
+            .unwrap();
+        let r = db
+            .tx_now(|tx| revoke(tx, &admin, &second.id, true, T0 + 1))
+            .unwrap();
+        assert_eq!(r.revoked.len(), 2);
+        assert!(r.no_admin_left);
+        assert!(
+            r.hint
+                .as_deref()
+                .unwrap()
+                .contains(&format!("dat-org admin reset-admins {org}")),
+            "the org id (decision 25)"
+        );
+    }
+
+    #[test]
+    fn the_same_handle_plain_revokes_the_first_but_not_the_last_admin_token() {
+        let (db, _, admin, _) = fixture();
+        let second = db
+            .tx_now(|tx| mint_self(tx, &admin, &SelfRequest::default(), T0))
+            .unwrap();
+        assert!(
+            db.tx_now(|tx| revoke(tx, &admin, &admin.token_id, false, T0))
+                .is_ok(),
+            "own first token"
+        );
+        let me2 = caller_of(&db, &second);
+        let e = db
+            .tx_now(|tx| revoke(tx, &me2, &second.id, false, T0))
+            .unwrap_err();
+        assert_eq!((e.status, e.code), (409, "last_admin"));
+    }
+
+    #[test]
+    fn reset_admins_mints_fresh_handles_and_the_new_admin_recovers_with_admin() {
+        let (db, org, _admin, tok) = fixture();
+        let r1 = db.tx_now(|tx| reset_admins(tx, &org, T0)).unwrap();
+        let r2 = db.tx_now(|tx| reset_admins(tx, &org, T0 + 10)).unwrap();
+        let day = day::utc_day(T0).replace('-', "");
+        assert_eq!(
+            (r1.handle.clone(), r2.handle.clone()),
+            (
+                format!("admin-reset-{day}-1"),
+                format!("admin-reset-{day}-2")
+            )
+        );
+        assert!(
+            db.tx_now(|tx| authenticate(tx, &tok, T0)).is_err(),
+            "the old admin is revoked"
+        );
+        let reset = caller_of(&db, &r2);
+        let back = db
+            .tx_now(|tx| {
+                recover(
+                    tx,
+                    &reset,
+                    "admin",
+                    &RecoverRequest {
+                        admin: true,
+                        expires_at: None,
+                    },
+                    T0 + 20,
+                )
+            })
+            .unwrap();
+        assert_eq!(back.scopes, vec![Scope::Store, Scope::Admin]);
+        let ev = db.tx_now(|tx| Ok(audit::since(tx, &org, 0)?)).unwrap();
+        let reset_ev = ev.iter().find(|e| e.kind == "admins.reset").unwrap();
+        assert_eq!(
+            (reset_ev.actor.as_str(), reset_ev.detail["handle"].as_str()),
+            ("operator", Some(r1.handle.as_str()))
+        );
+    }
+
+    #[test]
+    fn a_plain_revoke_is_idempotent_audited_and_refused_to_a_machine() {
+        let (db, org, admin, _) = fixture();
+        let a1 = mint_member(&db, &admin, "alice", false);
+        let m = caller_of(&db, &mint_machine(&db, &admin, "machine-a", None));
+        assert_eq!(
+            db.tx_now(|tx| revoke(tx, &m, &a1.id, false, T0))
+                .unwrap_err()
+                .status,
+            403
+        );
+        assert_eq!(
+            db.tx_now(|tx| revoke(tx, &m, &m.token_id, false, T0))
+                .unwrap_err()
+                .status,
+            403
+        );
+        let r = db
+            .tx_now(|tx| revoke(tx, &admin, &a1.id, false, T0 + 1))
+            .unwrap();
+        assert_eq!(
+            (r.revoked, r.no_admin_left, r.hint),
+            (vec![a1.id.clone()], false, None)
+        );
+        assert!(db
+            .tx_now(|tx| revoke(tx, &admin, &a1.id, false, T0 + 2))
+            .unwrap()
+            .revoked
+            .is_empty());
+        let ev = db.tx_now(|tx| Ok(audit::since(tx, &org, 0)?)).unwrap();
+        let revoked: Vec<_> = ev.iter().filter(|e| e.kind == "token.revoked").collect();
+        assert_eq!(revoked.len(), 1, "the idempotent repeat writes nothing");
+        assert_eq!(
+            (revoked[0].actor.as_str(), revoked[0].subject.as_str()),
+            (admin.token_id.as_str(), a1.id.as_str())
+        );
+        assert_eq!(
+            db.tx_now(|tx| revoke(tx, &admin, "tnosuchtoken0", false, T0))
+                .unwrap_err()
+                .status,
+            404
+        );
+    }
+
+    #[test]
+    fn a_compromised_revoke_lists_the_actions_of_every_token_of_the_handle() {
+        let (db, org, admin, _) = fixture();
+        let a1 = mint_member(&db, &admin, "alice", true);
+        let thief = caller_of(&db, &a1);
+        let succ = db
+            .tx_now(|tx| mint_self(tx, &thief, &SelfRequest::default(), T0))
+            .unwrap();
+        let carol = db
+            .tx_now(|tx| mint(tx, &thief, &req("carol", Kind::Member), T0))
+            .unwrap();
+        // The thief revokes the first token itself; the cascade still lists what that token did.
+        let succ_c = caller_of(&db, &succ);
+        db.tx_now(|tx| revoke(tx, &succ_c, &a1.id, false, T0))
+            .unwrap();
+        let r = db
+            .tx_now(|tx| revoke(tx, &admin, &succ.id, true, T0 + 1))
+            .unwrap();
+        assert_eq!(
+            r.revoked,
+            vec![succ.id.clone()],
+            "a1 was already revoked and isn't the target"
+        );
+        assert_eq!(
+            r.actions
+                .iter()
+                .map(|e| (e.kind.as_str(), e.subject.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("token.self", succ.id.as_str()),
+                ("token.minted", carol.id.as_str()),
+                ("token.revoked", a1.id.as_str())
+            ]
+        );
+        assert!(!r.no_admin_left && r.hint.is_none());
+        assert!(
+            db.tx_now(|tx| authenticate(tx, &carol.token, T0 + 2))
+                .is_ok(),
+            "the admin revokes carol by id"
+        );
+        let ev = db.tx_now(|tx| Ok(audit::since(tx, &org, 0)?)).unwrap();
+        let last = ev.last().unwrap();
+        assert_eq!(
+            (last.kind.as_str(), last.actor.as_str()),
+            ("token.revoked_compromised", admin.token_id.as_str())
+        );
+        assert_eq!(last.detail["revoked"], serde_json::json!([succ.id]));
+    }
+
+    #[test]
+    fn reset_admins_on_an_org_without_admins_only_mints_and_an_unknown_org_is_404() {
+        let (db, org, admin, _) = fixture();
+        db.tx_now(|tx| revoke(tx, &admin, &admin.token_id, true, T0))
+            .unwrap();
+        assert!(db
+            .tx_now(|tx| Ok(live_admins(tx, &org, T0)?))
+            .unwrap()
+            .is_empty());
+        let r = db.tx_now(|tx| reset_admins(tx, &org, T0 + 1)).unwrap();
+        assert_eq!(
+            (r.scopes.clone(), r.kind),
+            (vec![Scope::Store, Scope::Admin], Kind::Member)
+        );
+        assert_eq!(
+            db.tx_now(|tx| Ok(live_admins(tx, &org, T0 + 1)?)).unwrap(),
+            vec![r.id.clone()]
+        );
+        let ev = db.tx_now(|tx| Ok(audit::since(tx, &org, 0)?)).unwrap();
+        assert_eq!(ev.last().unwrap().detail["revoked"], serde_json::json!([]));
+        assert_eq!(
+            db.tx_now(|tx| reset_admins(tx, "onosuchorg000", T0))
+                .unwrap_err()
+                .status,
+            404
+        );
+    }
+
+    #[test]
+    fn another_orgs_admin_sees_and_touches_nothing_of_acme() {
+        let (db, org, admin, _) = fixture();
+        let alice = mint_member(&db, &admin, "alice", false);
+        let g = db
+            .tx_now(|tx| create_org(tx, "globex", "boss", T0))
+            .unwrap();
+        let boss = caller_of(&db, &g);
+        let listed = db.tx_now(|tx| list(tx, &boss)).unwrap();
+        assert_eq!(
+            listed
+                .tokens
+                .iter()
+                .map(|t| t.id.as_str())
+                .collect::<Vec<_>>(),
+            [g.id.as_str()]
+        );
+        assert_eq!(
+            db.tx_now(|tx| recover(tx, &boss, "alice", &RecoverRequest::default(), T0))
+                .unwrap_err()
+                .status,
+            404
+        );
+        for compromised in [false, true] {
+            for id in [&alice.id, &admin.token_id] {
+                let e = db
+                    .tx_now(|tx| revoke(tx, &boss, id, compromised, T0))
+                    .unwrap_err();
+                assert_eq!(e.status, 404, "never 403: no probing of other orgs' ids");
+            }
+        }
+        // Minting "alice" in globex makes globex's own handle; acme's alice is untouched.
+        let ga = db
+            .tx_now(|tx| mint(tx, &boss, &req("alice", Kind::Member), T0))
+            .unwrap();
+        assert_eq!(ga.org_id, g.org_id);
+        assert_eq!(caller_of(&db, &alice).org, org);
+        assert_eq!(
+            db.tx_now(|tx| list(tx, &admin)).unwrap().tokens.len(),
+            2,
+            "acme: admin, alice"
+        );
+        assert_eq!(
+            db.tx_now(|tx| Ok(live_admins(tx, &org, T0)?)).unwrap(),
+            vec![admin.token_id.clone()]
+        );
+    }
+
+    #[test]
+    fn a_stored_hash_presented_under_another_orgs_binding_is_unauthorized() {
+        let (db, org, admin, _) = fixture();
+        let other = db
+            .tx_now(|tx| create_org(tx, "globex", "boss", T0))
+            .unwrap();
+        let alice = mint_member(&db, &admin, "alice", false);
+        // The same secret under globex's prefix, and acme's row made to hold exactly that hash: only
+        // `org = :org` can refuse it.
+        let swapped = alice.token.replacen(&org, &other.org_id, 1);
+        assert_eq!(token::org_of(&swapped), Some(other.org_id.as_str()));
+        db.tx_now(|tx| {
+            Ok(tx.execute(
+                "UPDATE tokens SET hash = ?1 WHERE id = ?2",
+                rusqlite::params![token::hash(&swapped), alice.id],
+            )?)
+        })
+        .unwrap();
+        let e = db.tx_now(|tx| authenticate(tx, &swapped, T0)).unwrap_err();
+        assert_eq!((e.status, e.code), (401, "unauthorized"));
     }
 }

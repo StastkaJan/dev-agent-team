@@ -54,17 +54,3 @@ pub fn caller_of(db: &Db, m: &Minted) -> Caller {
     db.tx_now(|tx| rules::authenticate(tx, &m.token, T0))
         .unwrap()
 }
-
-/// Until Task 3's `rules::revoke`: marks the token revoked at `T0`.
-pub fn revoke_plain(db: &Db, admin: &Caller, id: &str) {
-    let (org, id) = (admin.org.clone(), id.to_string());
-    let n = db
-        .tx_now(|tx| {
-            Ok(tx.execute(
-                "UPDATE tokens SET revoked_at = ?1 WHERE id = ?2 AND org = ?3",
-                rusqlite::params![T0, id, org],
-            )?)
-        })
-        .unwrap();
-    assert_eq!(n, 1);
-}
