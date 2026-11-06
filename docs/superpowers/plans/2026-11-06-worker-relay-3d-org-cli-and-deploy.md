@@ -513,9 +513,18 @@ Expected: PASS.
   WantedBy=multi-user.target
   ```
 
-  `dat-org.service.in` is the same shape with `ExecStart=@PREFIX@/bin/dat-org serve --listen 127.0.0.1:@ORG_PORT@ --db /var/lib/dat-org/org.db --relay-key-file ${CREDENTIALS_DIRECTORY}/relay.key`, `User=dat-org`, `StateDirectory=dat-org`, no `InaccessiblePaths`, and no `After=dat-org.service`. `journald@dat.conf`: `[Journal]` `MaxRetentionSec=14day`. `Caddyfile.example.in`:
+  `dat-org.service.in` is the same shape with `ExecStart=@PREFIX@/bin/dat-org serve --listen 127.0.0.1:@ORG_PORT@ --db /var/lib/dat-org/org.db --relay-key-file ${CREDENTIALS_DIRECTORY}/relay.key --trusted-proxy 127.0.0.1` (Caddy is the only peer besides the relay; its `X-Forwarded-For` gives `dat-org`'s per-IP request cap the client's IP instead of one cap for all users), `User=dat-org`, `StateDirectory=dat-org`, no `InaccessiblePaths`, and no `After=dat-org.service`. `journald@dat.conf`: `[Journal]` `MaxRetentionSec=14day`. `Caddyfile.example.in`:
 
   ```
+  # Merge into the host's global options: a request body must arrive within 10 s (slow bodies never reach dat-org).
+  {
+      servers {
+          timeouts {
+              read_body 10s
+          }
+      }
+  }
+
   @RELAY_DOMAIN@ {
       reverse_proxy 127.0.0.1:@RELAY_PORT@
       log {
@@ -534,7 +543,16 @@ Expected: PASS.
   }
 
   @ORG_DOMAIN@ {
-      reverse_proxy 127.0.0.1:@ORG_PORT@
+      # dat-org's largest body is the relay's 2 MiB usage report, which never comes through here.
+      request_body {
+          max_size 64KB
+      }
+      reverse_proxy 127.0.0.1:@ORG_PORT@ {
+          # Whole bodies only: a trickled body is held here, not in one of dat-org's request slots.
+          request_buffers 64KB
+          # Exactly the client's IP, the entry dat-org --trusted-proxy 127.0.0.1 reads.
+          header_up X-Forwarded-For {remote_host}
+      }
       log {
           output file /var/log/caddy/dat-org.log {
               roll_keep_for 336h
@@ -594,8 +612,11 @@ Expected: PASS.
       assert!(relay.contains("ExecStart=/opt/x/bin/dat-relay serve --listen 127.0.0.1:8787 --trust-forwarded --admission-url http://127.0.0.1:8788/v1/relay/admission"), "{relay}");
       assert!(relay.contains("LoadCredential=relay.key:/etc/x/relay.key"));
       assert!(relay.contains("User=dat-relay") && relay.contains("InaccessiblePaths=/var/lib/dat-org"), "{relay}");
-      assert!(std::fs::read_to_string(staged.join("dat-org.service")).unwrap().contains("User=dat-org"));
+      let org_unit = std::fs::read_to_string(staged.join("dat-org.service")).unwrap();
+      assert!(org_unit.contains("User=dat-org") && org_unit.contains("--trusted-proxy 127.0.0.1"), "{org_unit}");
       let caddy = std::fs::read_to_string(staged.join("Caddyfile.example")).unwrap();
+      assert!(caddy.contains("read_body 10s") && caddy.contains("request_buffers") && caddy.contains("max_size"), "{caddy}");
+      assert!(caddy.contains("header_up X-Forwarded-For {remote_host}"), "{caddy}");
       assert!(caddy.contains("relay.example.test {") && caddy.contains("org.example.test {"));
       assert!(caddy.contains("request>headers>X-Dat-Relay-Secret delete") && caddy.matches("request>headers>Authorization delete").count() == 2);
       let install = std::fs::read_to_string(staged.join("install.sh")).unwrap();
@@ -728,7 +749,7 @@ Expected: PASS; no `calls` file anywhere; `ls /tmp | grep dat-deploy` shows noth
   - **Tokens for workers**: `dat org token create --handle desk-pc --machine --out desk.token` → copy to the worker → `dat worker connector relay init <relay url> --token-file desk.token`; replacing it with `relay token`.
   - **Data kept and privacy** (spec §7.5 "Data kept", §7.1 "What any relay operator sees"): org names, handles and token metadata (no emails or names unless chosen as handles); relay usage per token per day for 13 months; the audit log for 1 year; relay and proxy logs for 14 days, with IP addresses; that this is personal data by IP only; that payloads are never visible to the relay; what the relay operator can see (both ends' IPs, room ids, the token and room secret in headers, timings and sizes). Deleting an org (`delete-org`) removes its rows at once; **backups of `org.db` must be rotated within 30 days**, so deleted data is gone from them too.
 - [ ] **Step 2: Update `docs/relay.md`, `docs/features/workers.md`, `docs/MANUAL.md`:** the worker's hosted steps (an admin mints a machine token; `relay init <url> --token-file <f>`; no `--allow-room`); `relay show` and what 4402/4411/4412 mean for the owner; the laptop's "worker offline" for all of them (spec §8); the expiry warning in Settings → Workers and `dat worker status`; acceptance 7 as a manual check (revoke, wait 60 s, see "worker offline" and the connector's log, `relay token`, back on the same room, pairing untouched). `MANUAL.md` "Org tokens": every `dat org` command with one example each.
-- [ ] **Step 3: `scripts/worker-relay-e2e.sh` hosted mode** (decision 11): with `RELAY_TOKENS=1`, build `dat-org` too; start `dat-org serve --listen 127.0.0.1:$OPORT --db $T/org.db --relay-key-file $T/relay.key` (key from `dat-org admin relay-key`), `dat-org admin --db $T/org.db create-org e2e --handle admin` (its token into `$T/admin.token`, mode 0600), `dat --root $L org login --url http://127.0.0.1:$OPORT --token-file $T/admin.token`, `dat --root $L org token create --handle w --machine --out $T/w.token`; `relay init … --token-file $T/w.token`; `relay_up` runs `dat-relay serve --listen 127.0.0.1:$PORT --admission-url http://127.0.0.1:$OPORT/v1/relay/admission --admission-key-file $T/relay.key --state-dir $T/relay-state`; the cleanup kills `dat-org` by its pid file as it does the relay. After the existing faults, the hosted mode adds acceptance 7: `dat --root $L org token revoke <id>`, wait ≤ 90 s for `dat --root $W worker connector relay show` to print `closed 4411`, mint a new machine token, `relay token --token-file`, restart the connector process, and `dat worker status w --json` says `"via":"relay"` again. Document the variable in the header.
+- [ ] **Step 3: `scripts/worker-relay-e2e.sh` hosted mode** (decision 11): with `RELAY_TOKENS=1`, build `dat-org` too; start `dat-org serve --listen 127.0.0.1:$OPORT --db $T/org.db --relay-key-file $T/relay.key` (key from `dat-org admin relay-key`), `dat-org admin --db $T/org.db --create create-org e2e --handle admin` (its token into `$T/admin.token`, mode 0600; `--create` because `serve` may not have opened the db yet, and the script then waits for `$OPORT` to answer before `org login`), `dat --root $L org login --url http://127.0.0.1:$OPORT --token-file $T/admin.token`, `dat --root $L org token create --handle w --machine --out $T/w.token`; `relay init … --token-file $T/w.token`; `relay_up` runs `dat-relay serve --listen 127.0.0.1:$PORT --admission-url http://127.0.0.1:$OPORT/v1/relay/admission --admission-key-file $T/relay.key --state-dir $T/relay-state`; the cleanup kills `dat-org` by its pid file as it does the relay. After the existing faults, the hosted mode adds acceptance 7: `dat --root $L org token revoke <id>`, wait ≤ 90 s for `dat --root $W worker connector relay show` to print `closed 4411`, mint a new machine token, `relay token --token-file`, restart the connector process, and `dat worker status w --json` says `"via":"relay"` again. Document the variable in the header.
 - [ ] **Step 4: Check the docs against the code:** every command and flag named in the changed docs exists (`dat org --help`, `dat worker connector relay --help`, `dat-relay serve --help`, `dat-org --help`, `scripts/deploy-org-relay.sh --help`); `bash -n scripts/worker-relay-e2e.sh`; the script is **not** run (it spends credentials) unless the user asks — say so in the PR body.
 - [ ] **Step 5: Commit** `docs(org): operating dat-org and the hosted relay, worker tokens, privacy`.
 

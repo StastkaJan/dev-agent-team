@@ -436,8 +436,10 @@ Expected: PASS. A screenshot of the paired row with the warning (skill `dat-ui-s
   #[tokio::test]
   async fn a_quota_close_reaches_the_connector_not_the_laptop() {
       let org = dat_org::testing::TestOrg::start().await;
-      // The org may own no room at all: every registration is over its quota.
-      dat_org::admin::quotas(&org.db, &org.org_id, &[("rooms_per_org".into(), 0)], org.clock.now()).unwrap();
+      // The org may own one room, and another worker of the org holds it: this registration is over the quota.
+      // (Never 0: dat-org refuses a zero quota, R3a decision 23.)
+      dat_org::admin::quotas(&org.db, &org.org_id, &[("rooms_per_org".into(), 1)], org.clock.now()).unwrap();
+      let (_holder, _h) = PairedWorker::start_hosted(&org).await;
       let (w, _t) = PairedWorker::start_hosted_unregistered(&org).await;
       let laptop = tempfile::tempdir().unwrap();
       w.admit(&laptop_key(laptop.path()).unwrap(), "laptop").await;

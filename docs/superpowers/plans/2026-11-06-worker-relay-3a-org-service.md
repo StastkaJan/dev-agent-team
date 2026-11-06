@@ -66,7 +66,7 @@
 | 20 | **Ruling (grill r1):** minting refuses `kind: machine` with `admin: true` (`400 invalid`) and any token that would hold both `relay` and `store`. `Caller::is_admin()` is `kind == Member && scopes ∋ admin`. `insert_token` refuses (an error, not only a `debug_assert!`) a machine token whose scopes aren't exactly `[relay]`, and a member token holding `relay`. | Spec §7.5 "machine: `relay` only", D17; a machine token is seen by the relay operator, so it must never carry `admin`. |
 | 21 | **Ruling (grill r1):** `TestOrg::stop` makes the service really unreachable: `TestOrg` serves with its own accept loop that spawns each connection into a `JoinSet`, and `stop` drops the listener **and** aborts the set, so a client's pooled keep-alive connection fails too. `TestOrg::set_usage_delay(d)` delays `POST /v1/relay/usage` answers (R3b's "a stalled usage route doesn't delay revocation" test). | axum spawns each connection as its own task (`axum-0.8.9/src/serve/mod.rs:389`); aborting `serve` alone leaves warm connections serving, which would make every outage test pass or fail for the wrong reason. |
 | 22 | Body limits: 16 KiB on every route except `POST /v1/relay/usage`, which takes up to 2 MiB and 10 000 counters (R3b batches at 1 000 counters per post). Unknown JSON fields are **accepted** (forward compatible with spec B); a body that doesn't parse is `400 invalid`. | Grill r1 (claude-ab I2, codex I7): one day's cumulative report can exceed 16 KiB. |
-| 23 | Quotas are validated when set (`admin quotas --set`): `room_rate ≥ 1`, `room_burst ≥ 65 536` (one Noise message), `rooms_per_token ≥ 1`, every `u32` field within `u32`; anything else is refused naming the field and the bound. | A zero rate would stall or crash the relay's bucket; a silently truncated value is a surprise. |
+| 23 | Quotas are validated when set (`admin quotas --set`, and the merged quotas before they are stored) and the defaults at `create-org`: **every quota > 0** (`≥ 1`), `room_burst ≥ 65 536` (one Noise message), every `u32` field within `u32`; anything else is refused naming the field and the bound. `RelayQuotas::zero_field` names a zero field. | The relay drops a snapshot entry whose quotas have a zero field (R3b decision 20), which would cut off every machine token of the org; a zero rate would stall the relay's bucket; a silently truncated value is a surprise. To refuse an org rooms, exhaust a positive limit. |
 | 24 | The relay key file is written as 43 chars plus a newline; both `dat-org serve --relay-key-file` and `dat-relay --admission-key-file` trim surrounding whitespace. | One file, two readers. |
 | 25 | `admin … <org>` accepts an org id or a name, and `create-org` refuses names of the org-id shape (`o` + 12 base32 chars), so the two never collide. `RESET_HINT` names the org **id** (`dat-org admin reset-admins o…`). | Break glass must never hit the wrong org (grill r1 M5); an id needs no quoting. |
 | 26 | A `rusqlite` error becomes `500 internal` with the message "internal error"; the detail goes to stderr only. | No SQL text to clients. |
@@ -1052,8 +1052,8 @@ Expected: PASS.
 - Produces:
 
   ```text
-  dat-org serve --listen <addr> --db <path> [--relay-key-file <path>]
-  dat-org admin --db <path> create-org <name> [--handle <h>]          # prints org id, token id and the token once
+  dat-org serve --listen <addr> --db <path> [--relay-key-file <path>] [--trusted-proxy <ip>]…   # creates the db when missing
+  dat-org admin --db <path> [--create] create-org <name> [--handle <h>]  # prints org id, token id and the token once
   dat-org admin --db <path> reset-admins <org>                         # <org>: id or name; prints the new handle and token once
   dat-org admin --db <path> delete-org <org> --yes
   dat-org admin --db <path> quotas <org> [--set <name>=<value>]…       # prints the quotas as JSON; names are RelayQuotas fields
@@ -1074,7 +1074,7 @@ Expected: PASS.
   pub fn run(tx: &Transaction, now: i64) -> rusqlite::Result<(usize, usize)>;
   ```
 
-  Both binaries' top-level commands have `--version` (decision 27). `--relay-key-file` is trimmed (decision 24). `quotas --set` validates per decision 23. `create-org` refuses an id-shaped name (decision 25).
+  Every `admin` command refuses a missing `--db` file, naming the path (a mistyped path must not start a new, empty database); `serve` creates it, and `admin --create` creates it for a first `create-org` before `serve` ever ran. `--trusted-proxy <ip>` (repeatable, none by default): only from such a peer is the client IP for the per-IP request cap the last `X-Forwarded-For` entry. Both binaries' top-level commands have `--version` (decision 27). `--relay-key-file` is trimmed and must hold a key of the generated shape (decision 24). `quotas --set` validates per decision 23. `create-org` refuses an id-shaped name (decision 25).
 
   `serve` logs one line at start (`dat-org listening on <addr>`), one per retention run that deleted anything, and **no request lines** (no IPs, no tokens). A missing `--relay-key-file` logs "no relay key: /v1/relay/* answers 404".
 
@@ -1098,7 +1098,7 @@ Expected: PASS.
   ```
 
   `tests/cli.rs` runs the binary (`env!("CARGO_BIN_EXE_dat-org")`) on a tempdir database:
-  - `create_org_prints_the_token_once_and_list_orgs_shows_it`: `admin --db D create-org acme` exits 0; stdout has `org o…`, `token dat_org_o…`; `list-orgs` lists `acme` with `1` live token and never prints a token.
+  - `create_org_prints_the_token_once_and_list_orgs_shows_it`: `admin --db D --create create-org acme` exits 0; stdout has `org o…`, `token dat_org_o…`; `list-orgs` lists `acme` with `1` live token and never prints a token.
   - `reset_admins_by_name_prints_a_fresh_handle`: stdout has `admin-reset-` and a new token; the old token is refused by `rules::authenticate` on the same file.
   - `quotas_set_and_show`: `quotas acme --set rooms_per_org=40` prints JSON with `"rooms_per_org": 40`; an unknown name exits non-zero naming the valid ones.
   - `delete_org_needs_yes`: without `--yes` exits non-zero and changes nothing; with it `list-orgs` is empty and the `tokens`, `handles`, `audit`, `usage` tables have no row of that org.
