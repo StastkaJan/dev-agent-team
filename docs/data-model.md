@@ -1,0 +1,103 @@
+# Data model
+
+Decision: [ADR 0011](adr/0011-sqlite-event-log-per-member.md).
+
+## Stores
+| Store | Where | Holds |
+|---|---|---|
+| `data/state.db` (SQLite, WAL) | Member's machine | Runs, events, jobs, inbox, usage, subscriptions state, chat, requests |
+| `data/jobs/<job>/` | Member's machine | Job input, output, transcript, gate logs |
+| `data/cache/` | Member's machine | Last tracker/VC lists, team profile, connection test results |
+| Secret store | Keyring or `.env` | Tokens (never in the DB) |
+| Team server DB | Team server | org (members, tokens, audit), knowledge (assets, facts), relay usage |
+| Code index | Team server | Per repo revision; store chosen later |
+
+## Member tables (target)
+```sql
+CREATE TABLE runs (
+  key         TEXT PRIMARY KEY,          -- ABC-12, repo#41, chat-…
+  track       TEXT NOT NULL,             -- issue | review
+  source      TEXT NOT NULL,             -- tracker | vc | chat
+  state       TEXT NOT NULL,
+  suspension  TEXT,                      -- JSON {reason, resume, since, detail} or NULL
+  package     TEXT NOT NULL,             -- id@version, pinned
+  engine      TEXT NOT NULL,
+  machine     TEXT,                      -- current placement
+  ctx         TEXT NOT NULL,             -- JSON, typed groups (below)
+  created_at  INTEGER NOT NULL,
+  updated_at  INTEGER NOT NULL
+);
+CREATE TABLE events (
+  seq INTEGER PRIMARY KEY, ts INTEGER NOT NULL, run TEXT, job TEXT,
+  kind TEXT NOT NULL, json TEXT NOT NULL
+);
+CREATE INDEX events_run ON events(run, seq);
+CREATE TABLE jobs (
+  id TEXT PRIMARY KEY, run TEXT NOT NULL, role TEXT NOT NULL, machine TEXT,
+  op_id TEXT UNIQUE, model TEXT, assets TEXT,          -- JSON [name@version]
+  started_at INTEGER, finished_at INTEGER, outcome TEXT
+);
+CREATE TABLE usage (
+  job TEXT PRIMARY KEY REFERENCES jobs(id), model TEXT, input_tokens INTEGER,
+  output_tokens INTEGER, cache_read INTEGER, cache_write INTEGER, cost_usd REAL, subscription TEXT
+);
+CREATE TABLE inbox (
+  id TEXT PRIMARY KEY, run TEXT NOT NULL, kind TEXT NOT NULL, title TEXT NOT NULL,
+  body TEXT NOT NULL, actions TEXT NOT NULL, state TEXT NOT NULL,   -- open | answered | closed
+  answer TEXT, answered_by TEXT, created_at INTEGER NOT NULL, answered_at INTEGER
+);
+CREATE TABLE requests (                       -- member commands for serve: stop, move, retry
+  id INTEGER PRIMARY KEY, run TEXT NOT NULL, kind TEXT NOT NULL, json TEXT, created_at INTEGER NOT NULL
+);
+CREATE TABLE cleanup (                        -- intents written with the end state
+  id INTEGER PRIMARY KEY, run TEXT NOT NULL, machine TEXT, json TEXT NOT NULL, done_at INTEGER
+);
+CREATE TABLE subscriptions (                  -- model subscriptions state (tokens in secret store)
+  id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
+  five_hour REAL, seven_day REAL, five_hour_reset INTEGER, seven_day_reset INTEGER,
+  exhausted_until INTEGER, observed_at INTEGER
+);
+CREATE TABLE quota_samples (subscription TEXT, ts INTEGER, five_hour REAL, seven_day REAL);
+CREATE TABLE findings (run TEXT, id TEXT, json TEXT, PRIMARY KEY (run, id));
+CREATE TABLE seen (source TEXT, id TEXT, hash TEXT, PRIMARY KEY (source, id));  -- poller dedupe
+CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT, model TEXT, created_at INTEGER, updated_at INTEGER);
+CREATE TABLE messages (conversation TEXT, seq INTEGER, role TEXT, json TEXT, PRIMARY KEY (conversation, seq));
+CREATE TABLE conversation_runs (conversation TEXT, run TEXT, PRIMARY KEY (conversation, run));
+```
+Changes from `main`: `issues` → `runs` with explicit `track`, `source`, `suspension`, `engine`,
+`machine`; `stop_requests` + `move_requests` → `requests`; `credentials` → `subscriptions`;
+inbox carries its `actions`.
+
+## Write rules
+- State change + its events + cleanup intent: one transaction (`BEGIN IMMEDIATE`).
+- Events are append-only; never updated.
+- One writer: `dat serve`. The app writes only `inbox.answer`/`state` and `requests`, which serve
+  consumes.
+- Migrations: numbered, forward-only, run at serve start; additive within a release.
+
+## Run context (`runs.ctx`)
+```rust
+struct Ctx {
+    issue: IssueCtx,        // issue, acceptance, fields, answers, instructions, brief
+    plan: PlanCtx,          // plan or spec, lead_output, planning_rounds, feedback
+    chunk: Option<ChunkCtx>,// idx, step, base
+    repo: RepoCtx,          // repo, worktree, branch, base_sha, synced_sha, pushed_sha
+    pr: Option<PrCtx>,      // pr, body, existing, commented, seen
+    ci: Option<CiCtx>,      // since, seen, fix, next_check
+    review: Option<ReviewCtx>,  // review track only
+    op: Option<OpCtx>,      // remote op, stopped op
+    note: Option<String>,
+}
+```
+Groups map to `main`'s 44 flat fields; serialised with `#[serde(flatten)]` only if importing old
+rows is ever needed.
+
+## Event kinds (initial)
+`state_changed`, `suspended`, `resumed`, `job_started`, `job_finished`, `gate`, `check_opened`,
+`check_answered`, `intent_executed` (pr, pr_updated, comment, review_posted, transition),
+`ci`, `out_of_turns`, `review_round`, `asset_used`, `fact_proposed`, `connection_failed`,
+`egress_denied`, `budget_hit`.
+
+## Migration from `main`
+**(confirm)** No import of old `state.db`: finish or stop in-flight runs on `main`, start the
+rebuild with a fresh DB. Subscriptions and connections are re-entered (secrets stay where they are).

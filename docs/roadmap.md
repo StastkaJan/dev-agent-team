@@ -1,0 +1,85 @@
+# Roadmap
+
+Rebuild in milestones. Each ends in something runnable with a pass/fail **exit check**. Code is
+ported from `main` per part ([ADR 0001](adr/0001-rebuild-and-port-per-part.md)); port its tests
+with it. Durations are not estimated until M0 shows the pace.
+
+## M0. Skeleton and harness
+- Cargo workspace with empty crates from [02-containers](architecture/02-containers.md).
+- `scripts/check`: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, dependency-rule
+  test (`cargo metadata`), `cargo deny check`.
+- CI runs `scripts/check`; `AGENTS.md` in place.
+- **Exit:** a fresh agent clones, runs `scripts/check`, gets green; breaking a dependency rule turns it red.
+
+## M1. Local end to end (no network)
+- `core` types, `workflow` state machine (issue track, team + single-agent engines, suspension,
+  checks from package), `store` (schema, migrations, transactional save).
+- Local tracker and local VC connectors; `repo` runtime on this machine (Docker), egress proxy,
+  gates; agent runner (Claude CLI stream parsing); model subscription pool.
+- CLI only: `dat serve`, `dat start`, `dat inbox`, `dat answer`, `dat stop`.
+- Port from `main`: `crates/core`, `flow.rs` handlers (decide/execute split), `runner.rs`,
+  `gates.rs`, `git.rs`, `pool.rs`, `crates/proxy`, `tracker.rs`/`vcs.rs` local parts,
+  `prompts/`, `schemas/`, `config/agents.yaml`.
+- **Exit:** sandbox e2e: a local ticket reaches a local PR through plan approve and local review,
+  using Haiku; restart mid-run resumes; transition-table test walks every edge.
+
+## M2. Real connectors and the review track
+- Connections model, auth resolution, whoami + scope tests, `dat doctor`.
+- Jira (API + `acli`), hosted VC (GitHub, GitLab, Bitbucket), CI status, write-back.
+- Review track (context, loop, my review, watch).
+- **Exit:** one real ticket → draft PR on a test repo per VC provider; one real review drafted
+  and submitted; expired token shows `expired` before a run starts.
+
+## M3. UI
+- `api` crate, Tauri shell, hash routes, Needs you, Runs, Run detail, Start, Usage, Settings
+  (Connections with repo picker, Subscriptions, Packages).
+- Inbox items rendered from data.
+- **Exit:** a new member connects Jira + VC and starts a run without editing YAML; axe passes on
+  every screen; app RSS measured and recorded in ADR 0005.
+
+## M4. Compute units
+- Compute daemon with tmux sessions (local first, then remote over LAN and relay), placement,
+  move, drain, update; Terminals shows all sessions; attach to running jobs.
+- `box` runtime (compose stacks) on any unit.
+- Port: `worker/`, `crates/remote`, `crates/relay`, `stack.rs`, `boxshell/`, `update/`.
+- **Exit:** a job on a remote worker survives a dropped link and returns its result; member
+  attaches to it from the phone.
+
+## M5. Chat
+- Conversations, model adapters, read-only chat runtime, start/follow runs, answer checks in chat,
+  draft a package → `asset_approve` → install.
+- **Exit:** a chat request becomes a run that reaches local review; a chat-drafted package passes
+  `package check` and installs after approval.
+
+## M6. Team layer
+- org (members, tokens, scopes, audit), team profile, shared machines with admission and
+  per-member usage, workflow catalogue.
+- Port: `crates/org`, org-relay deploy.
+- **Exit:** two members share one machine; neither can attach to or read the other's sessions;
+  a team profile change reaches both.
+
+## M7. Knowledge server
+- Asset manifest, gateway tools (`search_assets`, `get_asset`, `get_facts`, `propose_fact`,
+  `search_code`), assets mounted at job start with pinned versions, signed hooks/MCP configs.
+- Learned facts with 3-confirmation rule.
+- Code index: storage chosen after repo count/size are known (ADR to write then).
+- **Exit:** an agent finds a function in another company repo via `search_code`; a hook returned
+  by `get_asset` is never executed (test); jobs record assets used.
+
+## M8. Crawl runtimes and borrowed ideas
+- `own-site-crawl` and `web-crawl` runtimes (Playwright image).
+- EGM: skills in chat (can start at M5), design-first package, drift check before local review.
+- TokenEconomizer: failure-loop judge behind a measurement, gateway tool pruning.
+- **Exit:** judge kept only if sandbox e2e shows lower cost per run at equal or better pass rate.
+
+## Threat-model checks per milestone
+| Check (threat model #) | Milestone |
+|---|---|
+| Runtime holds no secret but its model token (1, 11) | M1 |
+| Egress denied outside allowlist (2) | M1 |
+| No outbound write outside allowed states (3) | M1 |
+| Gates come from profile, not worktree (4) | M1 |
+| Pairing and attach scope (6, 7) | M4, M6 |
+| Hooks never fetched by agents (5) | M7 |
+| Knowledge filtered by repo access (9) | M7 |
+| Every check answer evented (10) | M1 |

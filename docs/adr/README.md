@@ -1,0 +1,20 @@
+# Architecture decision records
+
+One file per hard-to-reverse decision. Statuses: proposed, accepted, rejected, deprecated,
+superseded. Never edit an accepted ADR; write a new one that supersedes it.
+All below are **proposed** and agent-drafted from the design conversation of 2026-11-09; the
+team accepts or rejects each.
+
+| # | Decision | Status |
+|---|---|---|
+| [0001](0001-rebuild-and-port-per-part.md) | Rebuild on a branch, port code from `main` per part | proposed |
+| [0002](0002-orchestrator-per-member.md) | One orchestrator per member, shared team layer | proposed |
+| [0003](0003-deterministic-workflows-stateless-agents.md) | Pure state machine, stateless agents, intents | proposed |
+| [0004](0004-checks-in-packages-one-suspension.md) | User checks declared by packages; one suspension mechanism | proposed |
+| [0005](0005-keep-tauri-react.md) | Keep Tauri + React for the UI | proposed |
+| [0006](0006-connections-cli-logins-no-oauth.md) | Connections via secret store or vendor CLI login; no own OAuth | proposed |
+| [0007](0007-compute-units-tmux-sessions.md) | One compute daemon per machine; tasks are tmux sessions | proposed |
+| [0008](0008-knowledge-via-gateway.md) | Knowledge only through the MCP gateway; executable assets only at job start | proposed |
+| [0009](0009-borrow-ideas-natively.md) | Build TokenEconomizer and EGM ideas natively, not as plugins | proposed |
+| [0010](0010-model-subscriptions-per-member.md) | Model subscriptions stay per member, unchanged | proposed |
+| [0011](0011-sqlite-event-log-per-member.md) | SQLite with an event log per member as source of truth | proposed |

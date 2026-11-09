@@ -7,7 +7,7 @@ review).
 **Status:** this `refactor` branch is a rebuild from scratch. It holds the target design only; no
 code yet. The previous, working app (code, manual, reference docs) is on `main`.
 
-**Design:** [docs/VISION.md](docs/VISION.md): the parts, what exists on `main`, what is missing,
-and the refactor order.
+**Design:** [docs/VISION.md](docs/VISION.md) for the picture, [docs/README.md](docs/README.md) for
+the full documentation (architecture, part specs, ADRs, roadmap). Agents: [AGENTS.md](AGENTS.md).
 
 License: see [LICENSE](LICENSE).

@@ -156,13 +156,6 @@ Settings (Workspace, Connections, Subscriptions, Packages + Workflows, Machines,
 routes (`#/runs/KEY`) for back button and deep links; desktop and mobile share routes. Stay on
 Tauri + React.
 
-## Refactor order (first steps)
-1. Split `flow.rs` into `flow/` submodules (no behaviour change).
-2. Flow: track split → suspend/resume → engine once → transition table.
-3. GUI: router → Runs page → nav regroup → inbox table.
-4. Connections: shared auth → `connections:` → whoami/scope checks → GUI connect + repo picker.
-5. Compute units: worker jobs in tmux sessions.
-6. Chat starts and follows runs; then chat-authored workflows.
-7. Knowledge server: asset manifest + MCP tool contract first; server and RAG after.
-8. EGM skills in Chat → design-first package → drift check.
-9. Failure-loop judge behind a measurement; learned repo facts once the knowledge server exists.
+## Build order
+The rebuild runs in milestones M0–M8 with exit checks: see [roadmap.md](roadmap.md). Details per
+part: [docs/README.md](README.md).

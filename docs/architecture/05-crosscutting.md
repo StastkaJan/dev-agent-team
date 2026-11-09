@@ -1,0 +1,56 @@
+# 05. Cross-cutting concerns
+
+## Secrets and credentials
+| Secret | Lives in | Who uses it | Never in |
+|---|---|---|---|
+| Tracker, VC tokens | Member's secret store (OS keyring or `.env` fallback), or the vendor CLI's own login | Orchestrator connectors | Runtimes, logs, events, UI |
+| Model subscription tokens | Member's secret store | Passed to one job's runtime as its only credential | Other jobs, logs, events |
+| External MCP credentials | Gateway config | Gateway | Runtimes |
+| Knowledge member token | Secret store | Gateway | Runtimes |
+| Machine token | Compute unit | Compute daemon (relay `relay` scope only) | Orchestrator DB, runtimes |
+| Box-only secrets | Per repo secret files | Mounted into that repo's box only | Agent job env, logs |
+
+Rules: secrets are passed by stdin or file, never argv; every captured log passes the redactor
+(longest secret first); tokens for people and tokens for machines are separate (a relay operator
+seeing a machine token can't act in the org).
+
+## State
+- One SQLite DB per member is the source of truth. State change, its events and any cleanup
+  intent are written in **one transaction** (no dual writes).
+- The run context is typed and grouped (issue, plan, chunk, pr, ci, host, op), stored as JSON;
+  additive changes only, old rows must still load (serde defaults/aliases).
+- Job artefacts (input, output, transcript) on disk under `data/jobs/<job>/`, referenced by id.
+- See [data-model.md](../data-model.md).
+
+## Errors, bounds and suspension
+- Error classes: `quota` → suspend `quota`; `host` → suspend `host`; out of turns → continue
+  next round with committed work; anything else → suspend `escalation` with the reason.
+- Bounds per role and per run (rounds, turns, wall clock, tokens, **(confirm)** cost). A bound
+  hit is an escalation, never a silent retry.
+- One retry layer per boundary (see [04](04-deployment.md)); backoff with jitter.
+
+## Observability
+- Every job emits one wide event at the end: run, role, model, machine, package version, assets
+  used, tokens, cost, duration, outcome.
+- Usage views read events; nothing is counted twice.
+- Live view = the job's tmux session (attachable).
+- Logs carry run key and job id; secrets redacted.
+
+## Configuration
+Layers, later wins: built-in defaults → team profile (from the team server, read-only locally) →
+member profile → per-repo overrides. Connections are configuration plus a secret reference.
+Saving settings is applied after current steps finish (no mid-step config change).
+
+## Versioning
+- Workflow packages and AI assets: semver; a run pins exact versions at start.
+- State and context schema: additive; a removed state keeps parsing to its successor.
+- Orchestrator ↔ daemon ↔ relay protocol: version negotiated at connect; incompatible → refused
+  with an "update needed" status, never half-working.
+- `api` commands shared by desktop and phone: additive; removing one needs a new app version.
+
+## Cost control
+- Cheap model for cheap roles (triage, PR text); expensive only where judgment matters.
+- Per-run budget and per-role turn caps.
+- Failure-loop judge before hard bounds (experiment, ADR 0009).
+- Tool pruning in the gateway: expose only tools a role used before.
+- Learned repo facts injected at job start to skip rediscovery (knowledge server).
