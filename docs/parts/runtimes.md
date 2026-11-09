@@ -16,15 +16,15 @@ struct RuntimeSpec {
     tools: Vec<String>,                 // agent CLI tools allowed
     gateway_grants: Vec<Grant>,         // MCP tools incl. knowledge
     limits: Limits,                     // cpu, memory, wall clock
-    secrets: Vec<SecretRef>,            // model token; box-only files
+    secrets: Vec<SecretRef>,            // box-only dev files; model credential is injected by the proxy
 }
 ```
 
 ## Kinds
 | Kind | Provides | Egress | Mounts |
 |---|---|---|---|
-| `repo` | Worktree of the run's branch | Model API, package mirrors from the repo's allowlist | Worktree (rw for implementer, ro for reviewers), `/job` |
-| `box` | `repo` + the project's docker compose stack running, agent shell into it | Same + stack-internal network | Same + stack volumes, box-only secrets |
+| `repo` | Worktree of the run's branch | Model API via the proxy (credential injected, foreign keys refused); registries only through the read-only caching mirror | Worktree (rw for implementer, ro for reviewers), `/job` |
+| `box` | `repo` + the project's docker compose stack running, agent shell into it | Same + stack-internal network | Same + stack volumes, box-only secrets (dev/test only) |
 | `own-site-crawl` | Headless browser pointed at the project's site (preview/UAT URL or the box's app) | That site + model API | `/job`; worktree read-only if the role needs both |
 | `web-crawl` | Headless browser for the open web | Allowlist per job, or broad web with **no private mounts** | `/job` only, never repo or kb |
 | `chat` | Read-only repos, scratch dir | Model API | Repos ro, scratch rw |
@@ -36,6 +36,10 @@ data (threat model #2). Results come back as JSON for another job to use.
 Deterministic checks run as code in the `repo`/`box` runtime: `test`, `lint`, `typecheck`,
 `build` from the repo's profile entry, never from files the agent edited. Red-test check before
 implementation (tests must fail first) when the repo has a test gate.
+
+The command comes from the profile, but it still runs repo files (package.json scripts, test and
+CI config, lockfiles). An agent edit to any file a gate executes becomes a **local-review
+finding** the member sees before approving (threat model #12).
 
 ## Lifecycle
 1. Placement picks a compute unit ([compute-units.md](compute-units.md)).

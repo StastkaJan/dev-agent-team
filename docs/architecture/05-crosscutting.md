@@ -4,11 +4,11 @@
 | Secret | Lives in | Who uses it | Never in |
 |---|---|---|---|
 | Tracker, VC tokens | Member's secret store (OS keyring or `.env` fallback), or the vendor CLI's own login | Orchestrator connectors | Runtimes, logs, events, UI |
-| Model subscription tokens | Member's secret store | Passed to one job's runtime as its only credential | Other jobs, logs, events |
+| Model subscription tokens | Member's secret store | Injected by the egress proxy into the job's model API calls ((confirm) for CLI OAuth tokens; else passed to the runtime, ADR 0012) | Runtimes (target), other jobs, logs, events |
 | External MCP credentials | Gateway config | Gateway | Runtimes |
 | Knowledge member token | Secret store | Gateway | Runtimes |
 | Machine token | Compute unit | Compute daemon (relay `relay` scope only) | Orchestrator DB, runtimes |
-| Box-only secrets | Per repo secret files | Mounted into that repo's box only | Agent job env, logs |
+| Box-only secrets | Per repo secret files, marked `dev_only` | Mounted into that repo's box only; **dev/test credentials only, never production** (the agent has a shell in the box) | Agent job env, logs, other repos' boxes |
 
 Rules: secrets are passed by stdin or file, never argv; every captured log passes the redactor
 (longest secret first); tokens for people and tokens for machines are separate (a relay operator

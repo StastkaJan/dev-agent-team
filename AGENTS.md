@@ -26,7 +26,10 @@ milestone and exit checks: [docs/roadmap.md](docs/roadmap.md).
 - State change + events + cleanup intent in one SQLite transaction. Events are append-only.
 
 ## Security invariants (tests enforce them)
-- No tracker, VC, MCP or knowledge credential inside a runtime; only the job's model token.
+- No tracker, VC, MCP or knowledge credential inside a runtime. The proxy injects the model
+  credential and refuses foreign keys; registries only through the read-only mirror. Box secrets
+  are dev/test only. Residual risk: docs/adr/0012.
+- Packages never go below the team's check floor; edits to files gates execute are a review finding.
 - Secrets via stdin or files, never argv or logs; all captured output goes through the redactor.
 - Agents return intents; only the orchestrator calls outside systems, and only in allowed states.
 - Gate commands come from the profile, never from files in the worktree.

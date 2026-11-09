@@ -18,3 +18,4 @@ team accepts or rejects each.
 | [0009](0009-borrow-ideas-natively.md) | Build TokenEconomizer and EGM ideas natively, not as plugins | proposed |
 | [0010](0010-model-subscriptions-per-member.md) | Model subscriptions stay per member, unchanged | proposed |
 | [0011](0011-sqlite-event-log-per-member.md) | SQLite with an event log per member as source of truth | proposed |
+| [0012](0012-accepted-risk-model-channel.md) | Accepted risk: the model API channel in repo runtimes | proposed |

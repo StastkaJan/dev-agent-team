@@ -99,7 +99,11 @@ bounds: { planning_rounds: 3, chunk_review_rounds: 2, gate_fix_rounds: 3, budget
 assets: [skills/repo-conventions@^1]
 ```
 - `package check` validates: schema, every referenced role/prompt/schema exists, bounds present,
-  tools within the allowed set, checks valid for the engine.
+  tools within the allowed set, checks valid for the engine, and checks **not below the team's
+  check floor**.
+- **Check floor:** the team profile sets the minimum checks (e.g. `local_review: true` for every
+  issue-track package). Packages may add checks but never lower them; installs of a package below
+  the floor are refused, including chat-drafted ones (threat model #14).
 - A run pins `id@version`; upgrades apply to new runs only.
 - Built-in: `team`, `light` (single-agent). Installed: from Git or the team catalogue.
 

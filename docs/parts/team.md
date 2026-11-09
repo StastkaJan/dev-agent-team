@@ -16,7 +16,7 @@ tracker comments, chat conversations.
 | org | Members, handles, member tokens, machine tokens, scopes, expiry, revocation, audit log | Orchestrators, relay, machines |
 | relay | Connections between phones, orchestrators and machines | Everyone, no ports opened |
 | knowledge | AI assets, workflow catalogue, facts, code index | Gateways (member tokens) |
-| team profile | Conventions, repo list, default packages, connection templates (no secrets) | Orchestrators (read-only, cached) |
+| team profile | Conventions, repo list, default packages, connection templates (no secrets), **check floor** (minimum user checks packages can't lower) | Orchestrators (read-only, cached) |
 
 ## Scopes
 - Member token: `store` (read/write own data, use catalogue, knowledge), optional `admin`.

@@ -75,8 +75,11 @@ with it. Durations are not estimated until M0 shows the pace.
 ## Threat-model checks per milestone
 | Check (threat model #) | Milestone |
 |---|---|
-| Runtime holds no secret but its model token (1, 11) | M1 |
-| Egress denied outside allowlist (2) | M1 |
+| Runtime holds no credential; proxy injects the model credential (CLI OAuth spike result in ADR 0012) (1, 11) | M1 |
+| Egress denied outside allowlist; foreign model key refused; registries only via mirror (2) | M1 |
+| Edits to gate-executed files become a local-review finding (12) | M1 |
+| Package below the check floor refused (14) | M1 |
+| Fact needs distinct-source confirmations + approval for team-wide (13) | M7 |
 | No outbound write outside allowed states (3) | M1 |
 | Gates come from profile, not worktree (4) | M1 |
 | Pairing and attach scope (6, 7) | M4, M6 |

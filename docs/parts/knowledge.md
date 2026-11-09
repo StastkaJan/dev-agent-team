@@ -48,7 +48,10 @@ Names are placeholders until the server API is designed.
 
 ## Learned facts (from TokenEconomizer)
 - Candidate facts come from job outcomes (e.g. the test command that actually worked).
-- A fact is served after **3 independent confirming runs**; contradicted facts are retired.
+- A fact is served after **3 confirming runs from distinct sources** (different tickets or PRs;
+  runs on the same ticket count once); contradicted facts are retired.
+- A fact stays local to the repo's runs until a member approves it for the whole team (threat
+  model #13: one injected ticket can't confirm its own fact).
 - Facts for a repo are injected at job start for roles that `applies_to` them, so agents skip
   rediscovery. Measure cost per run before and after.
 

@@ -16,24 +16,36 @@ Sensitive data: tracker/VC/MCP tokens, model subscriptions, private source code,
 member identity.
 
 The core risk is the **lethal trifecta**: an agent that reads untrusted input (tickets, PRs, web
-pages), sees private data (code) and has a way out. dat removes the third leg: no credentials in
-runtimes, egress allowlisted, outbound actions only as intents executed by code after checks.
+pages), sees private data (code) and has a way out. A repo runtime has all three: it must read
+the ticket and the code, and it must reach the model API and package registries. dat narrows the
+way out as far as it can:
+- **No credential in the runtime.** The egress proxy adds the model credential itself
+  (`ANTHROPIC_BASE_URL` → proxy), so the agent holds nothing it could reuse, and the proxy refuses
+  model API requests that carry any other key (an attacker's account). **(confirm)** that the
+  Claude/Codex CLIs run with a dummy token while the proxy injects a subscription OAuth token;
+  if not, the token stays in the runtime ([ADR 0012](../adr/0012-accepted-risk-model-channel.md)).
+- **Registries only through a read-only caching mirror**, so request paths can't carry data to
+  an attacker-controlled host.
+- **Outbound actions only as intents** executed by code after checks.
+
+What remains is the model API itself: the provider sees what the agent sends. That is inherent to
+using a hosted model and is an accepted risk ([ADR 0012](../adr/0012-accepted-risk-model-channel.md)).
 
 ## 2. What can go wrong?
 | Element | S | T | R | I | D | E |
 |---|---|---|---|---|---|---|
 | B1 app/phone → orchestrator | Stolen phone pairing | Forged inbox answer | Who approved? | Tokens shown in UI | Command flood | Phone calls desktop-only command |
-| B2 runtime | — | Agent edits gates/tests to pass | — | Agent reads secrets from env/mounts | Runaway job cost | Container escape; Docker socket |
-| B3 gateway/proxy | Job uses another job's key | Tool output injection | Unaudited tool call | Exfiltration via allowed host | Tool call storm | Write tool used without intent |
+| B2 runtime | — | Agent edits gates/tests to pass; edits repo scripts the gates execute | — | Agent reads secrets from env/mounts | Runaway job cost | Container escape; Docker socket |
+| B3 gateway/proxy | Job uses another job's key; agent uses its own model key | Tool output injection | Unaudited tool call | Exfiltration via allowed host (registry paths, model API with a foreign key) | Tool call storm | Write tool used without intent |
 | B4 compute unit | Fake machine pairs | Result tampered | — | Shared machine sees other member's code | Machine hogged | Session attached by wrong member |
-| B5 team server | Forged member token | Poisoned asset/skill or hook | Who published? | Index leaks repos to non-members | Server down | Member gets admin scope |
+| B5 team server | Forged member token | Poisoned asset/skill or hook; poisoned learned fact | Who published? | Index leaks repos to non-members | Server down | Member gets admin scope; package lowers the team's checks |
 | B6 tracker/VC input | — | Prompt injection in ticket/PR | — | Agent quotes secrets into PR text | Huge PR/diff | Injected text triggers write intent |
 
 ## 3. What are we going to do about it?
 | # | Threat | Decision | Fix | Check |
 |---|---|---|---|---|
-| 1 | Secrets reachable in runtime | Eliminate | Only the job's model token enters; others never mounted; env scrubbed | Test per runtime kind: env + mounts contain no known secret |
-| 2 | Exfiltration via egress | Mitigate | Per-job allowlist; default deny; crawl runtimes have no private code mounted | Proxy test; crawl runtime spec forbids repo mounts |
+| 1 | Secrets reachable in runtime | Eliminate | No tracker/VC/MCP/knowledge credential; model credential injected by the proxy ((confirm) for CLI OAuth tokens, else ADR 0012); env scrubbed. Box-only secrets are dev/test credentials only, never production | Test per runtime kind: env + mounts contain no known secret except box secrets marked `dev_only` |
+| 2 | Exfiltration via egress | Mitigate | Per-job allowlist; default deny; proxy refuses model API calls with a key it didn't inject; registries only via a read-only caching mirror; crawl runtimes have no private code mounted. Residual: the model provider itself (ADR 0012) | Proxy tests (foreign key refused, registry host refused); crawl runtime spec forbids repo mounts |
 | 3 | Injected write actions | Mitigate | Agents return intents; code validates against schema and run state; outbound only at allowed states; user checks before push/post | State machine tests: no VC/tracker write outside allowed states |
 | 4 | Agent weakens gates | Mitigate | Gate commands come from profile, not the worktree; red-test check before implementation | Gate test with a tampered repo |
 | 5 | Poisoned AI asset / hook | Mitigate | Hooks and MCP configs only at job start from approved, signed versions; agent-fetched assets are text only | Test: hook from `get_asset` is never executed |
@@ -43,9 +55,13 @@ runtimes, egress allowlisted, outbound actions only as intents executed by code 
 | 9 | Index leaks repos | Mitigate | Knowledge queries filtered by the member's repo access | Query test as a member without access |
 | 10 | Approval repudiation | Mitigate | Every user check answer is an event with member, time, item | Event exists for every transition out of a check |
 | 11 | Docker socket abuse | Eliminate | Runtimes never get the Docker socket; only the daemon does | Mount test |
+| 12 | Gates execute agent-edited repo files (package.json scripts, test/CI config, lockfiles) | Mitigate | Edits to files gates execute are a local-review finding the member must see; box secrets dev-only (#1) | Test: a diff touching `scripts` in package.json produces the finding |
+| 13 | Poisoned learned fact (all confirmations from runs on one injected ticket) | Mitigate | A fact counts only confirmations from distinct runs with different sources (tickets/PRs); team-wide only after a member approves it | Test: 3 confirmations from one source don't publish the fact |
+| 14 | Package lowers checks (e.g. chat-drafted `local_review: false`) | Mitigate | Team profile sets a check floor; `package check` refuses packages below it | `package check` test with a package under the floor |
 
 ## 4. Did we do a good job?
 - [x] Every trust boundary has rows.
 - [ ] Every "mitigate" has a check implemented (track in roadmap exit criteria).
-- [ ] Accepted risks written as ADRs (none accepted yet).
-- [x] No role has private data + untrusted input + an exfiltration path.
+- [ ] Accepted risks written as ADRs: [ADR 0012](../adr/0012-accepted-risk-model-channel.md) (proposed).
+- [ ] No role has private data + untrusted input + an exfiltration path. **Not met** for repo
+  runtimes: narrowed to the model API channel, accepted in ADR 0012.

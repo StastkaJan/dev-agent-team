@@ -49,8 +49,8 @@ flowchart TB
 | `dat-app` / mobile | Show state, collect decisions (inbox answers, reviews, starts) | No (calls `dat` for anything credentialed) | `dat serve` (local) or relay (phone) |
 | `state.db` | Source of truth for one member: runs, events, inbox, usage | Not tokens (those are in the secret store) | — |
 | MCP gateway | Expose MCP tools to jobs per grant; audit calls | External MCP and knowledge credentials | Runtimes, MCP servers, knowledge server |
-| Egress proxy | Allowlist per job key | No | Runtimes, internet |
-| Runtime | Where one job works | Only the model token the job runs on, plus box-only secrets | Gateway, proxy |
+| Egress proxy | Allowlist per job key; injects the model credential and refuses foreign keys; read-only caching registry mirror | Model subscriptions (in memory, per job) | Runtimes, model API, registries |
+| Runtime | Where one job works | None (the proxy injects the model credential; ADR 0012); boxes get dev-only box secrets | Gateway, proxy |
 | Compute daemon | Own tmux sessions on one machine; start runtimes; report results | Machine token | Orchestrator (LAN/relay) |
 | Team server | Org, relay, knowledge, catalogue | Its own keys | Members' orchestrators, machines |
 
