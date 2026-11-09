@@ -12,6 +12,8 @@ export interface RemoteStatus {
   via?: "direct" | "relay" | null;
   /// The active saved host's id (`SavedHost.id`); none while unpaired.
   host_id?: string | null;
+  /// Goes up with every status the phone sends: of two, the higher one is current.
+  seq: number;
 }
 
 /// A host this phone has paired with (`remote_hosts` + the `remote-hosts` event), oldest first.
@@ -39,20 +41,23 @@ export function useSavedHosts() {
   return { hosts, error };
 }
 
+/// The status from events and from command answers alike; `offer` keeps the newest by `seq`, so a
+/// late answer can't undo the events after it.
 export function useRemoteStatus() {
   const [status, setStatus] = useState<RemoteStatus | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const offer = (s: RemoteStatus) => setStatus((cur) => (cur && cur.seq >= s.seq ? cur : s));
   useEffect(() => {
     let live = true;
-    const unlisten = listen<RemoteStatus>("remote-status", (e) => setStatus(e.payload));
+    const unlisten = listen<RemoteStatus>("remote-status", (e) => offer(e.payload));
     setError(null);
     invoke<RemoteStatus>("remote_status")
-      .then((s) => live && setStatus((cur) => cur ?? s))
+      .then((s) => live && offer(s))
       .catch((e) => live && setError(String(e)));
     return () => { live = false; unlisten.then((f) => f()); };
   }, [attempt]);
-  return { status, setStatus, error, retry: () => setAttempt((n) => n + 1) };
+  return { status, offer, error, retry: () => setAttempt((n) => n + 1) };
 }
 
 export const STATE_LABEL: Record<RemoteStatus["state"], string> = {
@@ -70,7 +75,7 @@ export default function Connect({ status, onStatus, onPaired, onBack }: {
   status: RemoteStatus | null;
   /// The status after a forget: the next saved host, or unpaired.
   onStatus: (s: RemoteStatus) => void;
-  /// `remote_pair`'s or `remote_select`'s answer; the `remote-status` events after it are the truth.
+  /// `remote_pair`'s or `remote_select`'s answer, kept unless a newer status (by `seq`) came first.
   onPaired: (s: RemoteStatus) => void;
   onBack?: () => void;
 }) {

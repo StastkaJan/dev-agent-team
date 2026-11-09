@@ -95,11 +95,13 @@ pub struct PhoneStatus {
     pub host_id: Option<String>,
     /// "direct" or "relay" while connected.
     pub via: Option<&'static str>,
+    /// Goes up with every status sent, so the UI can tell a stale answer from a newer event.
+    pub seq: u64,
 }
 
 impl PhoneStatus {
     fn unpaired() -> PhoneStatus {
-        PhoneStatus { state: "unpaired", detail: None, host_name: None, host_id: None, via: None }
+        PhoneStatus { state: "unpaired", detail: None, host_name: None, host_id: None, via: None, seq: 0 }
     }
 
     fn of(s: &Status, host: &PairedHost) -> PhoneStatus {
@@ -121,6 +123,7 @@ impl PhoneStatus {
             host_name: Some(host.host_name.clone()),
             host_id: Some(host.host_pubkey.clone()),
             via,
+            seq: 0,
         }
     }
 }
@@ -133,19 +136,22 @@ pub struct PhoneCore {
     /// The saved hosts as the UI lists them, sent on every change of the list or the active one.
     listed: watch::Sender<Vec<SavedHost>>,
     status: watch::Sender<PhoneStatus>,
-    events: broadcast::Sender<(String, Value)>,
+    /// Tagged with the generation of the Remote they came from.
+    events: broadcast::Sender<(u64, String, Value)>,
     /// Serializes `pair`, `select` and `forget`, so a forget during a pair undoes it.
     pairing: tokio::sync::Mutex<()>,
     /// Bumped (under the `remote` lock) whenever the Remote is replaced or dropped, so the
     /// forwarders of an old Remote can't touch the status or the events any more.
-    generation: AtomicU64,
+    generation: Arc<AtomicU64>,
 }
 
 impl PhoneCore {
     /// Loads the key (created on first use) and `hosts.json` (or a legacy `host.json`, moved
     /// into it); connects to the active host if there is one. An unreadable key is set aside
     /// with the hosts paired to it, and the phone starts unpaired under a new key; an unreadable
-    /// host list is set aside too. Needs a tokio runtime when paired.
+    /// host list is set aside too. An active host that can't be connected to stops being the
+    /// active one, the others stay. Saving here never fails the open. Needs a tokio runtime
+    /// when paired.
     pub fn open(dir: &Path) -> anyhow::Result<Arc<PhoneCore>> {
         std::fs::create_dir_all(dir)?;
         let key_path = dir.join(KEY_FILE);
@@ -196,26 +202,41 @@ impl PhoneCore {
             status: watch::channel(PhoneStatus::unpaired()).0,
             events: broadcast::channel(64).0,
             pairing: tokio::sync::Mutex::new(()),
-            generation: AtomicU64::new(0),
+            generation: Arc::new(AtomicU64::new(0)),
         });
-        if let Some(h) = hosts.active() {
-            if core.connect(h).is_err() {
-                unreadable = true;
-                core.set_hosts(Hosts::default());
+        let mut dropped = false;
+        if let Some(h) = hosts.active().cloned() {
+            if core.connect(&h).is_err() {
+                dropped = true;
+                hosts.active = None;
+                core.set_hosts(hosts.clone());
             }
         }
         if bad_key {
-            core.status.send_replace(PhoneStatus {
+            core.set_status(PhoneStatus {
                 detail: Some("this phone's key was unreadable; pair again".into()),
                 ..PhoneStatus::unpaired()
             });
         } else if unreadable {
             // Kept for diagnosis; the app starts unpaired instead of failing.
             let _ = set_aside(dir, from);
-            core.status.send_replace(PhoneStatus { detail: Some(UNREADABLE.into()), ..PhoneStatus::unpaired() });
-        } else if from == LEGACY_FILE {
-            core.save(&hosts)?;
-            std::fs::remove_file(dir.join(LEGACY_FILE))?;
+            core.set_status(PhoneStatus { detail: Some(UNREADABLE.into()), ..PhoneStatus::unpaired() });
+        } else {
+            if dropped {
+                core.set_status(PhoneStatus { detail: Some(UNREADABLE.into()), ..PhoneStatus::unpaired() });
+            }
+            if from == LEGACY_FILE || dropped {
+                // On failure the old file stays, and the next launch tries again.
+                match core.save(&hosts) {
+                    Ok(()) if from == LEGACY_FILE => {
+                        if let Err(e) = std::fs::remove_file(dir.join(LEGACY_FILE)) {
+                            eprintln!("phone: can't remove {LEGACY_FILE}: {e}");
+                        }
+                    }
+                    Ok(()) => {}
+                    Err(e) => eprintln!("phone: can't save {HOSTS_FILE}: {e}"),
+                }
+            }
         }
         Ok(core)
     }
@@ -235,7 +256,7 @@ impl PhoneCore {
             if let Some(old) = slot.replace(remote) {
                 old.stop();
             }
-            self.status.send_replace(PhoneStatus::of(&Status::Connecting, h));
+            self.set_status(PhoneStatus::of(&Status::Connecting, h));
             g
         };
         tokio::spawn(forward_status(Arc::downgrade(self), generation, h.clone(), st));
@@ -250,7 +271,15 @@ impl PhoneCore {
         if let Some(old) = slot.take() {
             old.stop();
         }
-        self.status.send_replace(PhoneStatus { detail, ..PhoneStatus::unpaired() });
+        self.set_status(PhoneStatus { detail, ..PhoneStatus::unpaired() });
+    }
+
+    /// Sends `s` as the status, numbered after the one before.
+    fn set_status(&self, mut s: PhoneStatus) {
+        self.status.send_modify(|cur| {
+            s.seq = cur.seq + 1;
+            *cur = s;
+        });
     }
 
     fn save(&self, hosts: &Hosts) -> std::io::Result<()> {
@@ -316,7 +345,8 @@ impl PhoneCore {
         if !next.hosts.iter().any(|h| h.host_pubkey == id) {
             return Err("unknown host".into());
         }
-        if next.active.as_deref() == Some(id) {
+        // Already the one connected to (not just marked active, as after a failed connect).
+        if next.active.as_deref() == Some(id) && self.status.borrow().host_id.as_deref() == Some(id) {
             return Ok(self.status.borrow().clone());
         }
         next.active = Some(id.into());
@@ -324,8 +354,8 @@ impl PhoneCore {
     }
 
     /// Removes the saved host `id` (the phone key stays). If it was the active one, connects to
-    /// the first host left, or goes unpaired. Waits for a pair in flight, then can undo it. An
-    /// unknown id is not an error.
+    /// the first host left (none is active if that fails), or goes unpaired. Waits for a pair
+    /// in flight, then can undo it. An unknown id is not an error.
     pub async fn forget(self: &Arc<Self>, id: &str) -> Result<(), String> {
         let _one_at_a_time = self.pairing.lock().await;
         let mut next = self.hosts.lock().unwrap().clone();
@@ -339,12 +369,16 @@ impl PhoneCore {
         }
         self.save(&next).map_err(|e| format!("can't forget the host: {e}"))?;
         let fallback = next.active().cloned();
-        self.set_hosts(next);
+        self.set_hosts(next.clone());
         if was_active {
             match fallback {
                 Some(h) => {
                     if self.connect(&h).is_err() {
                         self.disconnect(Some(UNREADABLE.into()));
+                        next.active = None;
+                        // The host is forgotten either way; a failed save only leaves it active on disk.
+                        let _ = self.save(&next);
+                        self.set_hosts(next);
                     }
                 }
                 None => self.disconnect(None),
@@ -370,9 +404,12 @@ impl PhoneCore {
     /// Like a broadcast receiver, but when the link is already Connected the first event is a
     /// synthetic `inbox-changed`, so a late subscriber still refreshes.
     pub fn subscribe_events(&self) -> CoreEvents {
+        // Under the `remote` lock, so the generation and the status go together.
+        let _slot = self.remote.lock().unwrap();
         let rx = self.events.subscribe();
-        let pending = (self.status.borrow().state == "connected").then(|| ("inbox-changed".to_string(), Value::Null));
-        CoreEvents { pending, rx }
+        let g = self.generation.load(Ordering::SeqCst);
+        let pending = (self.status.borrow().state == "connected").then(|| (g, "inbox-changed".to_string(), Value::Null));
+        CoreEvents { pending, rx, generation: self.generation.clone() }
     }
 
     pub async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
@@ -392,17 +429,30 @@ impl PhoneCore {
     }
 }
 
-/// A subscription to the core's events.
+/// A subscription to the core's events. Events of a Remote that has since been replaced (another
+/// host, or a new pairing) are dropped.
 pub struct CoreEvents {
-    pending: Option<(String, Value)>,
-    rx: broadcast::Receiver<(String, Value)>,
+    pending: Option<(u64, String, Value)>,
+    rx: broadcast::Receiver<(u64, String, Value)>,
+    generation: Arc<AtomicU64>,
 }
 
 impl CoreEvents {
     pub async fn recv(&mut self) -> Result<(String, Value), broadcast::error::RecvError> {
-        match self.pending.take() {
-            Some(e) => Ok(e),
-            None => self.rx.recv().await,
+        self.recv_tagged().await.map(|(_, name, payload)| (name, payload))
+    }
+
+    /// Like `recv`, with the generation of the Remote the event came from: a new one means
+    /// another link, maybe to another host.
+    pub async fn recv_tagged(&mut self) -> Result<(u64, String, Value), broadcast::error::RecvError> {
+        loop {
+            let e = match self.pending.take() {
+                Some(e) => e,
+                None => self.rx.recv().await?,
+            };
+            if e.0 == self.generation.load(Ordering::SeqCst) {
+                return Ok(e);
+            }
         }
     }
 }
@@ -419,10 +469,10 @@ async fn forward_status(core: Weak<PhoneCore>, generation: u64, host: PairedHost
             if core.generation.load(Ordering::SeqCst) != generation {
                 return;
             }
-            core.status.send_replace(PhoneStatus::of(&now, &host));
-        }
-        if now.is_connected() && !last.is_connected() {
-            let _ = core.events.send(("inbox-changed".into(), Value::Null));
+            core.set_status(PhoneStatus::of(&now, &host));
+            if now.is_connected() && !last.is_connected() {
+                let _ = core.events.send((generation, "inbox-changed".into(), Value::Null));
+            }
         }
         last = now;
         drop(core);
@@ -436,12 +486,14 @@ async fn forward_status(core: Weak<PhoneCore>, generation: u64, host: PairedHost
 async fn forward_events(core: Weak<PhoneCore>, generation: u64, mut ev: broadcast::Receiver<(String, Value)>) {
     loop {
         match ev.recv().await {
-            Ok(e) => {
+            Ok((name, payload)) => {
                 let Some(core) = core.upgrade() else { return };
+                // Under the `remote` lock, like the status.
+                let _slot = core.remote.lock().unwrap();
                 if core.generation.load(Ordering::SeqCst) != generation {
                     return;
                 }
-                let _ = core.events.send(e);
+                let _ = core.events.send((generation, name, payload));
             }
             Err(broadcast::error::RecvError::Lagged(_)) => {}
             Err(broadcast::error::RecvError::Closed) => return,
@@ -449,11 +501,14 @@ async fn forward_events(core: Weak<PhoneCore>, generation: u64, mut ev: broadcas
     }
 }
 
-/// Whether an `inbox-changed` payload (the count) should notify: only a count above the last
-/// one seen. Returns that, and the count to remember (unchanged if the payload isn't a count).
-pub fn should_notify(last: Option<u64>, payload: &Value) -> (bool, Option<u64>) {
+/// Whether an `inbox-changed` payload (the count) from the Remote of `generation` should
+/// notify: only a count above the last one seen from that same Remote. Returns that, and the
+/// (generation, count) to remember; a payload that isn't a count keeps the count, but only
+/// within one generation.
+pub fn should_notify(last: Option<(u64, u64)>, generation: u64, payload: &Value) -> (bool, Option<(u64, u64)>) {
+    let last = last.filter(|(g, _)| *g == generation);
     match payload.as_u64() {
-        Some(n) => (n > last.unwrap_or(0), Some(n)),
+        Some(n) => (n > last.map_or(0, |(_, c)| c), Some((generation, n))),
         None => (false, last),
     }
 }
@@ -542,11 +597,47 @@ mod tests {
 
     #[test]
     fn notifies_only_for_a_higher_count() {
-        assert_eq!(should_notify(None, &json!(2)), (true, Some(2)));
-        assert_eq!(should_notify(Some(2), &json!(2)), (false, Some(2)));
-        assert_eq!(should_notify(Some(2), &json!(1)), (false, Some(1)));
-        assert_eq!(should_notify(Some(1), &json!(3)), (true, Some(3)));
-        assert_eq!(should_notify(Some(1), &json!("x")), (false, Some(1)));
-        assert_eq!(should_notify(None, &Value::Null), (false, None));
+        assert_eq!(should_notify(None, 1, &json!(2)), (true, Some((1, 2))));
+        assert_eq!(should_notify(Some((1, 2)), 1, &json!(2)), (false, Some((1, 2))));
+        assert_eq!(should_notify(Some((1, 2)), 1, &json!(1)), (false, Some((1, 1))));
+        assert_eq!(should_notify(Some((1, 1)), 1, &json!(3)), (true, Some((1, 3))));
+        assert_eq!(should_notify(Some((1, 1)), 1, &json!("x")), (false, Some((1, 1))));
+        assert_eq!(should_notify(None, 1, &Value::Null), (false, None));
+    }
+
+    #[test]
+    fn another_link_starts_the_count_over() {
+        // Host A had 5 waiting; B's first count is measured against nothing, not A's 5.
+        assert_eq!(should_notify(Some((1, 5)), 2, &json!(3)), (true, Some((2, 3))));
+        assert_eq!(should_notify(Some((1, 5)), 2, &json!(0)), (false, Some((2, 0))));
+        // B's connect (null payload) drops A's count, so B's later 2 is news.
+        let (_, last) = should_notify(Some((1, 5)), 2, &Value::Null);
+        assert_eq!(last, None);
+        assert_eq!(should_notify(last, 2, &json!(2)), (true, Some((2, 2))));
+    }
+
+    #[tokio::test]
+    async fn events_of_a_replaced_link_are_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = PhoneCore::open(dir.path()).unwrap();
+        let mut ev = core.subscribe_events();
+        let g = core.generation.load(Ordering::SeqCst);
+        // Queued by the old link, then the link is replaced before they're read.
+        core.events.send((g, "inbox-changed".into(), json!(4))).unwrap();
+        core.disconnect(None);
+        let g2 = core.generation.load(Ordering::SeqCst);
+        core.events.send((g2, "inbox-changed".into(), json!(1))).unwrap();
+        assert_eq!(ev.recv_tagged().await.unwrap(), (g2, "inbox-changed".to_string(), json!(1)));
+    }
+
+    #[test]
+    fn every_status_has_a_higher_seq() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = PhoneCore::open(dir.path()).unwrap();
+        let a = core.status.borrow().seq;
+        core.disconnect(None);
+        let b = core.status.borrow().seq;
+        core.disconnect(None);
+        assert!(a < b && b < core.status.borrow().seq);
     }
 }

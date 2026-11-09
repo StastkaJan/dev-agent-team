@@ -195,12 +195,10 @@ async fn unreadable_saved_state_starts_unpaired() {
     let list = |key: &str| format!(r#"{{"active":"{key}","hosts":[{}]}}"#, host(key));
     for (file, body) in [
         ("hosts.json", "not json".to_string()),
-        ("hosts.json", list("!!")),
-        // Good base64, but 16 bytes: not a host key.
-        ("hosts.json", list("AAAAAAAAAAAAAAAAAAAAAA==")),
+        ("hosts.json", r#"{"active":null,"hosts":"x"}"#.to_string()),
         // The same in a legacy host.json.
         ("host.json", "not json".to_string()),
-        ("host.json", host("!!")),
+        ("host.json", r#"{"addr":"127.0.0.1:1"}"#.to_string()),
     ] {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join(file), &body).unwrap();
@@ -214,6 +212,112 @@ async fn unreadable_saved_state_starts_unpaired() {
         assert!(core.hosts().borrow().is_empty());
         assert_eq!(core.call("inbox", json!({})).await.unwrap_err(), "not paired");
     }
+    // A list that reads but whose active host can't be used: the list stays, nothing is active.
+    for (file, body) in [
+        ("hosts.json", list("!!")),
+        // Good base64, but 16 bytes: not a host key.
+        ("hosts.json", list("AAAAAAAAAAAAAAAAAAAAAA==")),
+        ("host.json", host("!!")),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(file), &body).unwrap();
+        let core = PhoneCore::open(dir.path()).unwrap();
+        let st = core.status().borrow().clone();
+        assert_eq!((st.state, st.host_id), ("unpaired", None), "{file}: {body}");
+        assert_eq!(st.detail.as_deref(), Some("the saved host was unreadable; pair again"));
+        assert!(!dir.path().join(format!("{file}.bad")).exists(), "{file}: {body}");
+        assert!(!dir.path().join("host.json").exists());
+        let all = saved(dir.path());
+        assert_eq!(all["active"], Value::Null);
+        assert_eq!(all["hosts"].as_array().unwrap().len(), 1);
+        assert_eq!(listed(&core).len(), 1);
+        assert!(!listed(&core)[0].2);
+        assert_eq!(core.call("inbox", json!({})).await.unwrap_err(), "not paired");
+    }
+}
+
+#[tokio::test]
+async fn an_active_host_that_cant_connect_keeps_the_others() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let core = PhoneCore::open(dir.path()).unwrap();
+        core.pair(&code_with(&t, &addr, &key, 600), "pixel").await.unwrap();
+        connected_to(&core, &key).await;
+    }
+    let mut all = saved(dir.path());
+    let good = all["hosts"][0].clone();
+    let bad = json!({ "addr": "127.0.0.1:1", "host_pubkey": "!!", "host_name": "h", "device_name": "d" });
+    all = json!({ "active": "!!", "hosts": [good, bad] });
+    std::fs::write(dir.path().join("hosts.json"), serde_json::to_vec(&all).unwrap()).unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    assert_eq!(core.status().borrow().state, "unpaired");
+    assert_eq!(listed(&core), vec![(id(&key), "pixel".to_string(), false), ("!!".to_string(), "d".to_string(), false)]);
+    assert_eq!(saved(dir.path())["hosts"].as_array().unwrap().len(), 2);
+    assert_eq!(saved(dir.path())["active"], Value::Null);
+    assert!(!dir.path().join("hosts.json.bad").exists());
+    // The good one is still a tap away.
+    core.select(&id(&key)).await.unwrap();
+    connected_to(&core, &key).await;
+}
+
+#[tokio::test]
+async fn a_failed_save_of_the_migration_still_opens() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let core = PhoneCore::open(dir.path()).unwrap();
+        core.pair(&code_with(&t, &addr, &key, 600), "pixel").await.unwrap();
+        state(&core, "connected").await;
+    }
+    let host = saved(dir.path())["hosts"][0].clone();
+    std::fs::remove_file(dir.path().join("hosts.json")).unwrap();
+    std::fs::write(dir.path().join("host.json"), serde_json::to_vec_pretty(&host).unwrap()).unwrap();
+    // A directory where write_private puts its temp file: the save fails (even as root).
+    let tmp = dir.path().join(format!("hosts.{}.tmp", std::process::id()));
+    std::fs::create_dir(&tmp).unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    connected_to(&core, &key).await;
+    assert_eq!(listed(&core), vec![(id(&key), "pixel".to_string(), true)]);
+    assert!(!dir.path().join("hosts.json").exists());
+    assert!(dir.path().join("host.json").exists(), "kept for the next launch");
+    // The next launch, able to save, finishes the move.
+    drop(core);
+    std::fs::remove_dir(&tmp).unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    connected_to(&core, &key).await;
+    assert!(!dir.path().join("host.json").exists());
+    assert_eq!(saved(dir.path())["active"], json!(id(&key)));
+}
+
+#[tokio::test]
+async fn forgetting_the_active_host_when_the_next_cant_connect_leaves_none_active() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let core = PhoneCore::open(dir.path()).unwrap();
+        core.pair(&code_with(&t, &addr, &key, 600), "pixel").await.unwrap();
+        connected_to(&core, &key).await;
+    }
+    // A broken host listed first, so it's the fallback.
+    let good = saved(dir.path())["hosts"][0].clone();
+    let bad = json!({ "addr": "127.0.0.1:1", "host_pubkey": "!!", "host_name": "h", "device_name": "d" });
+    let all = json!({ "active": id(&key), "hosts": [bad, good] });
+    std::fs::write(dir.path().join("hosts.json"), serde_json::to_vec(&all).unwrap()).unwrap();
+    let core = PhoneCore::open(dir.path()).unwrap();
+    connected_to(&core, &key).await;
+    core.forget(&id(&key)).await.unwrap();
+    let st = core.status().borrow().clone();
+    assert_eq!((st.state, st.host_id), ("unpaired", None));
+    assert_eq!(st.detail.as_deref(), Some("the saved host was unreadable; pair again"));
+    assert_eq!(listed(&core), vec![("!!".to_string(), "d".to_string(), false)]);
+    assert_eq!(saved(dir.path())["active"], Value::Null);
+    // Connect on it tries again (and fails again) instead of answering "already active".
+    assert!(core.select("!!").await.is_err());
+    assert_eq!(core.status().borrow().state, "unpaired");
 }
 
 #[tokio::test]

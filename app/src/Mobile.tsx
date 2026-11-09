@@ -14,7 +14,7 @@ const GRACE_MS = 3000;
 /// The Android app: the connection gate, then Inbox, Reviews, Workflows and Terminals in a bottom bar.
 /// Every call here is one the host forwards (dat_remote::REMOTE_COMMANDS / TERM_COMMANDS).
 export default function MobileApp() {
-  const { status, setStatus, error, retry } = useRemoteStatus();
+  const { status, offer, error, retry } = useRemoteStatus();
   const [showHost, setShowHost] = useState(false);
   const [tab, setTab] = useState<Tab>("inbox");
   const connected = status?.state === "connected";
@@ -34,10 +34,8 @@ export default function MobileApp() {
   const gate = status.state === "unpaired" || status.state === "refused" || status.state === "incompatible" || away;
   if (gate || showHost) {
     return <div className="app mobile">
-      <main><Connect status={status} onStatus={(s) => { setStatus(s); if (s.state === "unpaired") setShowHost(false); }}
-        // An event may already have moved past the pairing's (or switch's) answer: only fill in
-        // a still-unpaired state or one for another host.
-        onPaired={(s) => setStatus((cur) => (!cur || cur.state === "unpaired" || cur.host_id !== s.host_id ? s : cur))}
+      <main><Connect status={status} onStatus={(s) => { offer(s); if (s.state === "unpaired") setShowHost(false); }}
+        onPaired={offer}
         onBack={gate ? undefined : () => setShowHost(false)} /></main>
     </div>;
   }

@@ -96,22 +96,18 @@ fn notify(app: &AppHandle, open: u64) {
 /// The host's events under their own names (and a notification when the inbox grew), every
 /// status change as `remote-status` and every change of the saved hosts as `remote-hosts`.
 fn forward(app: &AppHandle, core: &Arc<PhoneCore>) {
-    let (a, mut events, status) = (app.clone(), core.events(), core.status());
+    let (a, mut events) = (app.clone(), core.events());
     tauri::async_runtime::spawn(async move {
-        // The count seen last, from the host it came from: another host starts over.
-        let (mut last, mut host) = (None, None);
+        // The count seen last, with the link it came from: another link (host) starts over.
+        let mut last = None;
         loop {
-            match events.recv().await {
-                Ok((name, payload)) => {
+            match events.recv_tagged().await {
+                Ok((generation, name, payload)) => {
                     if name == "inbox-changed" {
-                        let now = status.borrow().host_id.clone();
-                        if now != host {
-                            (last, host) = (None, now);
-                        }
-                        let (yes, seen) = should_notify(last, &payload);
+                        let (yes, seen) = should_notify(last, generation, &payload);
                         last = seen;
-                        if yes {
-                            notify(&a, seen.unwrap_or_default());
+                        if let (true, Some((_, n))) = (yes, seen) {
+                            notify(&a, n);
                         }
                     }
                     let _ = a.emit(&name, payload);
