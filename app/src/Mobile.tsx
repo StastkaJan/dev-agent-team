@@ -35,12 +35,14 @@ export default function MobileApp() {
   if (gate || showHost) {
     return <div className="app mobile">
       <main><Connect status={status} onStatus={(s) => { setStatus(s); if (s.state === "unpaired") setShowHost(false); }}
-        // An event may already have moved past the pairing's answer: only fill in a still-unpaired state.
-        onPaired={(s) => setStatus((cur) => (!cur || cur.state === "unpaired" ? s : cur))}
+        // An event may already have moved past the pairing's (or switch's) answer: only fill in
+        // a still-unpaired state or one for another host.
+        onPaired={(s) => setStatus((cur) => (!cur || cur.state === "unpaired" || cur.host_id !== s.host_id ? s : cur))}
         onBack={gate ? undefined : () => setShowHost(false)} /></main>
     </div>;
   }
-  return <Home status={status} tab={tab} setTab={setTab} onHost={() => setShowHost(true)} />;
+  // Keyed by host: switching hosts reloads features, inbox and terminals from the new one.
+  return <Home key={status.host_id ?? ""} status={status} tab={tab} setTab={setTab} onHost={() => setShowHost(true)} />;
 }
 
 function Home({ status, tab, setTab, onHost }: { status: RemoteStatus; tab: Tab; setTab: (t: Tab) => void; onHost: () => void }) {
