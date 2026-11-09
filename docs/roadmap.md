@@ -59,19 +59,22 @@ with it. Durations are not estimated until M0 shows the pace.
   `package check` and installs after approval.
 
 ## M6. Team layer
-- org (members, tokens, scopes, audit), team profile, shared machines with admission and
-  per-member usage, workflow catalogue.
+- org (members, tokens, scopes, audit), shared machines with admission and per-member usage.
+- Team profile and workflow catalogue start as **git repos** (ADR 0015); signed tags and
+  `allowed_signers`/`revoked` for executable assets (ADR 0016).
 - Port: `crates/org`, org-relay deploy.
 - **Exit:** two members share one machine; neither can attach to or read the other's sessions;
   a team profile change reaches both.
 
 ## M7. Knowledge server
-- Asset manifest, gateway tools (`search_assets`, `get_asset`, `get_facts`, `propose_fact`,
+- Starts as the git catalogue + grep behind the gateway; a server only when numbers call for it.
+- Asset manifest (`manifest: 1`), gateway tools (`search_assets`, `get_asset`, `get_facts`, `propose_fact`,
   `search_code`), assets mounted at job start with pinned versions, signed hooks/MCP configs.
 - Learned facts with 3-confirmation rule.
 - Code index: access per ADR 0014 (confirm at M7); storage chosen after repo count/size are known.
 - **Exit:** an agent finds a function in another company repo via `search_code`; a hook returned
-  by `get_asset` is never executed (test); jobs record assets used.
+  by `get_asset` is never executed (test); unsigned or revoked hook refused (test); jobs record
+  assets used.
 
 ## M8. Crawl runtimes and borrowed ideas
 - `own-site-crawl` and `web-crawl` runtimes (Playwright image).

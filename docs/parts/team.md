@@ -24,7 +24,9 @@ tracker comments, chat conversations.
 - Shared machine admission: by member scope and capacity; usage recorded per member.
 
 ## Team profile flow
-1. Admin edits the team profile (repos, conventions, default checks, connection templates).
+1. The team profile is a **git repo** (start of M6; a service only if needed). Admin changes it by
+   reviewed PR: repos, conventions, check floor, connection templates, `allowed_signers` and
+   `revoked` (ADR 0016).
 2. Members' orchestrators fetch it on start and every **(confirm)** 10 min; cached for offline.
 3. Member overrides live locally and win (except fields the team marks locked).
 

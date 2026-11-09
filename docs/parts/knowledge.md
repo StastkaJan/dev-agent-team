@@ -2,6 +2,11 @@
 
 VISION part 8. Decision: [ADR 0008](../adr/0008-knowledge-via-gateway.md).
 
+## Start small
+At M7 the "server" is a **git repo** (one directory per asset, tags `name@version` as versions,
+signed tags as signatures) and the gateway tools are a local clone + grep. A real server with a
+DB and RAG comes only when search on grep is too slow or the numbers call for it (ADR 0015).
+
 ## Responsibility
 A remote team service holding everything knowledge-related, which agents query while they work:
 AI assets, code knowledge across company repos, learned facts. Agents reach it only through the
@@ -19,14 +24,16 @@ MCP gateway.
 | `fact` | "api-data tests need `npm run pacing-test`" | append + confirmations | No |
 | code index | Chunks/symbols/embeddings per repo revision | per repo SHA | No |
 
-Asset manifest:
+Asset manifest ([ADR 0015](../adr/0015-asset-manifest-git-catalogue.md); a public contract,
+additive within a `manifest` version):
 ```yaml
+manifest: 1
 name: repo-conventions
 kind: skill
 version: 1.2.0
 applies_to: { repos: ["api-*"], roles: [implementer, code_reviewer] }
 files: [SKILL.md, examples.md]
-signature: …          # required for hook and mcp
+# hook, mcp and workflow assets: published as a signed git tag name@version (ADR 0016)
 ```
 
 ## Agent-facing tools (MCP, via gateway)
