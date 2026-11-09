@@ -27,10 +27,10 @@
 | **Connection** | A named, tested account a connector uses (`jira`, `bitbucket`, …), with auth and status. |
 | **Model subscription** | A Claude/Codex login or API key agents run on. Per member, rotated, quota-aware. |
 | **MCP gateway** | Process that gives agents MCP tools while holding the tools' credentials itself. |
-| **Egress proxy** | Per-job network allowlist for runtimes. |
+| **Egress proxy** | Per-job network allowlist for runtimes; injects the model credential and refuses foreign keys; read-only registry mirror. |
 | **Knowledge server** | Team-level remote service with AI assets, code RAG and learned facts. Reached by agents only through the MCP gateway. |
 | **AI asset** | A skill, agent definition, prompt, hook, MCP config or workflow package, with a manifest and version. |
 | **Team server** | The shared services a team runs: org (members, tokens, audit), relay, knowledge server, catalogue. |
 | **Relay** | Service that connects members' apps and machines across networks without opening ports. |
 | **Profile** | Team or member conventions: branch names, PR sections, tracker queries, review rules, repo list. |
-| **Event** | An append-only record of something that happened. The event log is the source of truth for state, UI, cost and learning. |
+| **Event** | An append-only record of something that happened. The current state lives in `runs`; events are its history, committed in the same transaction (ADR 0011). UI timelines, cost and learning read events. |

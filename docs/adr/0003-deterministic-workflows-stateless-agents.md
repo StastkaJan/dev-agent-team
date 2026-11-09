@@ -1,6 +1,8 @@
 # 0003. Pure state machine, stateless agents, intents
 
-- Status: proposed
+- Status: accepted
+- Accepted 2026-11-09 by delegation from Jan Šťástka after review (delegation relayed by session
+  dev-agent-team-e0)
 - Date: 2026-11-09
 - Deciders: Jan Šťástka (agent-drafted)
 

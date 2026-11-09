@@ -44,7 +44,7 @@ with the orchestrator; no flow logic.
 
 ### 2. Workflows
 How work becomes a change: roles, order, bounds, and which user checks apply. Versioned packages
-(`team`, `opus-light`, installed, chat-made); a deterministic state machine runs them; agents
+(`team`, `light`, installed, chat-made); a deterministic state machine runs them; agents
 return intents, code executes them.
 - Today: `flow.rs`, `review.rs`, `packages.rs`, `prompts/`, `schemas/`, `IssueState` in `crates/core`.
 - Missing: issue/review tracks split; one suspend/resume for quota/host/escalation; engine chosen
@@ -123,9 +123,9 @@ READMEs only, code not reviewed.
 Built natively, not as the plugin: its state lives in `~/.tokeneconomizer` on one machine, while
 dat agents are stateless containers.
 - Micro-skills (repo facts injected after 3 confirming sessions) → part 8: learned per-repo facts
-  as knowledge-server content, shared by the team, same 3-confirmation rule.
-- Tool pruning → part 5: roles already have explicit tool lists; the gain is MCP tools — the
-  gateway exposes only tools a role used in past runs.
+  as knowledge-server content, shared by the team; 3 confirmations from distinct sources.
+- Tool pruning → part 5: roles already have explicit tool lists; the gain is MCP tools — each
+  role keeps a base set, and the gateway hides only MCP extras the role never used in past runs.
 - Failure-loop judge (redirect note, never stops a turn) → runner: a soft step before the hard
   bounds (`OutOfTurns`, max rounds) so fewer runs escalate. Cheap model; its cost shows in Usage.
 - Gate: measure first. Sandbox e2e with and without the judge, compare per-job cost and pass rate.

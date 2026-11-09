@@ -23,7 +23,7 @@ providers through OpenAI-compatible APIs (API keys in the secret store). Chooser
 
 ## Data
 `conversations(id, title, model, created_at, updated_at)`, `messages(conversation, seq, role, json)`,
-`conversation_runs(conversation, run_key)`. Transcripts on disk like jobs.
+`conversation_runs(conversation, run)`. Transcripts on disk like jobs.
 
 ## Rules
 - Chat never pushes, posts or writes to the tracker; it can only ask for a run or an install.

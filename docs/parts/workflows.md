@@ -42,7 +42,8 @@ stateDiagram-v2
     LocalReview --> PrDraft: approve
     PrDraft --> CiWait
     CiWait --> RemoteReview
-    CiWait --> Chunks: CI fix
+    CiWait --> Chunks: CI fix (team)
+    CiWait --> Planning: CI fix (single-agent)
     RemoteReview --> Planning: changes requested
     RemoteReview --> Done: merged / dismissed
   }
@@ -61,7 +62,8 @@ stateDiagram-v2
   }
 ```
 
-Every non-terminal state may suspend (see below) or end with `stop`.
+Every non-terminal state may suspend (see below) or end with `stop`. Single-agent runs have no
+`Chunks`: their edges into it go to `Planning` instead.
 
 Transition table: `fn allowed(track, from) -> &[State]`, checked on every save (debug assert +
 test that walks all decisions). The diagrams above are generated from it.
@@ -86,8 +88,10 @@ Chosen once at run start from the package and stored on the run:
   gates, chunk_reviewer) → CodeReview (code_reviewer, gap_hunter, verifier).
 - `single-agent`: Planning runs one `lead` role that implements; gates; then CodeReview is a
   single review role. No Chunks state.
-- `design-first` (later, from EGM): Planning becomes brainstorm → draft spec → fresh-context
-  review loop → resolve; PlanApprove approves the spec; a drift check runs before LocalReview.
+
+`design-first` (later, from EGM) is a **package on the `team` engine**, not an engine: it sets
+`planning: design-first`, so Planning becomes brainstorm → draft spec → fresh-context review loop
+→ resolve; PlanApprove approves the spec; a drift check runs before LocalReview.
 
 ## Packages
 ```yaml
@@ -110,7 +114,8 @@ assets: [skills/repo-conventions@^1]
   issue-track package). Packages may add checks but never lower them; installs of a package below
   the floor are refused, including chat-drafted ones (threat model #14).
 - A run pins `id@version`; upgrades apply to new runs only.
-- Built-in: `team`, `light` (single-agent). Installed: from Git or the team catalogue.
+- Built-in: `team`, `light` (single-agent; `opus-light` on `main`, renamed now while the rebuild
+  starts with a fresh DB and no run pins the old id). Installed: from Git or the team catalogue.
 
 ## User checks
 | Check | Track | When | Answers | Nothing happens before it |

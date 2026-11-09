@@ -18,7 +18,7 @@ seeing a machine token can't act in the org).
 - One SQLite DB per member is the source of truth. State change, its events and its effects
   (outbox rows) are written in **one transaction** (no dual writes); an executor runs effects
   afterwards with idempotency keys (ADR 0013).
-- The run context is typed and grouped (issue, plan, chunk, pr, ci, host, op), stored as JSON;
+- The run context is typed and grouped (issue, plan, chunk, repo, pr, ci, review, op; see data-model.md), stored as JSON;
   additive changes only, old rows must still load (serde defaults/aliases).
 - Job artefacts (input, output, transcript) on disk under `data/jobs/<job>/`, referenced by id.
 - See [data-model.md](../data-model.md).
@@ -33,7 +33,8 @@ seeing a machine token can't act in the org).
 ## Observability
 - Every job emits one wide event at the end: run, role, model, machine, package version, assets
   used, tokens, cost, duration, outcome.
-- Usage views read events; nothing is counted twice.
+- Usage views read the `usage` table (one row per job, written with its `job_finished` event);
+  nothing is counted twice.
 - Live view = the job's tmux session (attachable).
 - Logs carry run key and job id; secrets redacted.
 
@@ -53,5 +54,6 @@ Saving settings is applied after current steps finish (no mid-step config change
 - Cheap model for cheap roles (triage, PR text); expensive only where judgment matters.
 - Per-run budget and per-role turn caps.
 - Failure-loop judge before hard bounds (experiment, ADR 0009).
-- Tool pruning in the gateway: expose only tools a role used before.
+- Tool pruning in the gateway: each role keeps a fixed base tool set; only MCP extras it never
+  used in past runs are hidden.
 - Learned repo facts injected at job start to skip rediscovery (knowledge server).

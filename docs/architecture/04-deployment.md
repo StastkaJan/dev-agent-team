@@ -4,7 +4,7 @@
 
 | Machine | Runs | Notes |
 |---|---|---|
-| Member's machine | `dat serve`, `dat-app`, gateway, proxy, local compute daemon, Docker | Orchestrator and compute daemon need **Linux, macOS or WSL2** (decided, ADR 0007); only `dat-app` runs natively on Windows, talking to dat inside WSL2; the orchestrator works without the team server (offline mode: no relay, no shared knowledge). |
+| Member's machine | `dat serve`, `dat-app`, gateway, proxy, local compute daemon, Docker | Orchestrator and compute daemon need **Linux, macOS or WSL2** (decided, ADR 0007); only `dat-app` runs natively on Windows, talking to dat inside WSL2 (**(confirm)** through `api` over a socket, not by opening `state.db` across the WSL boundary, where SQLite locking is unreliable); the orchestrator works without the team server (offline mode: no relay, no shared knowledge). |
 | Personal worker | Compute daemon, Docker (Linux, macOS or WSL2) | Paired to one member. LAN or relay. |
 | Shared team machine | Compute daemon, Docker | Paired to the org; admits members by scope; per-member usage. |
 | Team server | org, relay, knowledge server, indexer | One host to start (systemd units, like `main`'s org-relay deploy). Split only for a named reason (e.g. indexer load). |
