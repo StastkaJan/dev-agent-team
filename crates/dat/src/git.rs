@@ -566,6 +566,16 @@ pub fn push_ref(source: &Path, local_ref: &str, remote: &str) -> Result<()> {
     git(source, &["push", "-q", "--force-with-lease", "origin", &format!("{local_ref}:refs/heads/{remote}")]).map(drop)
 }
 
+/// Run commits need `user.name` and `user.email` in `source` (its own config or this
+/// machine's global one). Workers read no global config: theirs come from here (spec §11a),
+/// so this one check covers them too.
+pub fn commit_identity(source: &Path) -> Result<()> {
+    let missing: Vec<&str> = ["user.name", "user.email"].into_iter().filter(|k| config_get(source, k).is_none()).collect();
+    ensure!(missing.is_empty(), "{} has no {} for commits; set it with `git -C {} config <key> <value>` \
+        (or `git config --global`), then retry", source.display(), missing.join(" or "), source.display());
+    Ok(())
+}
+
 /// A git config value of `dir`; `None` when unset or empty.
 pub fn config_get(dir: &Path, key: &str) -> Option<String> {
     git(dir, &["config", "--get", key]).ok().filter(|v| !v.is_empty())
@@ -609,6 +619,21 @@ mod tests {
         git(dir, &["init", "-q", "-b", branch]).unwrap();
         git(dir, &["config", "user.email", "test@example.invalid"]).unwrap();
         git(dir, &["config", "user.name", "Test"]).unwrap();
+    }
+
+    #[test]
+    fn commit_identity_needs_a_name_and_an_email() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("r");
+        init_repo(&dir, "main");
+        commit_identity(&dir).unwrap();
+        // Empty overrides whatever this machine's global config holds.
+        git(&dir, &["config", "user.email", ""]).unwrap();
+        let err = format!("{:#}", commit_identity(&dir).unwrap_err());
+        assert!(err.contains("user.email") && err.contains(&dir.display().to_string()), "{err}");
+        git(&dir, &["config", "user.email", "test@example.invalid"]).unwrap();
+        git(&dir, &["config", "user.name", ""]).unwrap();
+        assert!(format!("{:#}", commit_identity(&dir).unwrap_err()).contains("user.name"));
     }
 
     /// Grill round 2: a job's commit doesn't adopt changes to its role's read-only paths that

@@ -1076,6 +1076,7 @@ binary built locally on a newer host must be built in `rust:1-bookworm` (see
 | App says "has `dat serve` run yet?" | Start `dat serve` once; it creates `data/state.db` |
 | `repository checkout is missing` | Local repo (`vcs: local`) without its folder. Hosted repos clone automatically |
 | `could not clone …` | No token and no SSH key for that host: add a token in Settings → Secrets |
+| `… has no user.name or user.email for commits` | dat's clone (or your checkout) has no git identity: run the `git -C <path> config` the message shows, or `git config --global user.name/user.email`. Workers take it from this machine |
 | `Jira not connected` | `acli jira auth login --web`, or set JIRA_EMAIL + JIRA_TOKEN |
 | `PR provider returned 401/403` | Token lacks access to that repository; check its scopes |
 | Run stuck in WAITING_QUOTA | All subscriptions are exhausted; it resumes when quota returns, or add a subscription |
