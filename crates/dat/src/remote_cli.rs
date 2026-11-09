@@ -154,7 +154,7 @@ pub fn systemd_unit(dat: &str, root: &str) -> String {
 }
 
 /// A path a unit's `ExecStart` takes verbatim: no whitespace, `%`, quotes, `$` or backslash.
-fn unit_path(p: &Path) -> Result<&str> {
+pub(crate) fn unit_path(p: &Path) -> Result<&str> {
     let s = p.to_str().context("path is not UTF-8")?;
     if s.is_empty() || s.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '%' | '"' | '\'' | '$' | '\\')) {
         bail!("{s:?} has whitespace or characters a systemd unit can't take; move dat or the root, or write the unit by hand");
@@ -248,7 +248,7 @@ fn unreachable_addr(a: &str) -> bool {
 }
 
 /// Local `YYYY-MM-DD HH:MM`, or the raw seconds when `date` is missing.
-fn local_time(ts: i64) -> String {
+pub(crate) fn local_time(ts: i64) -> String {
     std::process::Command::new("date")
         .args(["-d", &format!("@{ts}"), "+%Y-%m-%d %H:%M"])
         .output()

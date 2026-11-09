@@ -2,7 +2,7 @@
 use crate::endpoint::{self, Endpoints, Via};
 use crate::frames::FrameIo;
 use crate::msg::{Msg, PairRequest};
-use crate::noise::{self, Keypair};
+use crate::noise::{self, Keypair, Purpose};
 use crate::pair::PairCode;
 use crate::wire::Frame;
 use crate::ws;
@@ -106,7 +106,7 @@ impl Client {
         opts: ClientOptions,
     ) -> Result<Client> {
         let secure = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            noise::connect_ik(ws::dial_path(addr, &opts.path).await?, me, host).await
+            noise::connect_ik(ws::dial_path(addr, &opts.path).await?, me, host, Purpose::Phone).await
         })
         .await
         .map_err(|_| anyhow!("connect timed out"))??;
@@ -122,7 +122,7 @@ impl Client {
         opts: ClientOptions,
     ) -> Result<(Client, Via)> {
         let (secure, via) = tokio::time::timeout(CONNECT_TIMEOUT, async {
-            endpoint::connect(eps, &opts.path, |link| noise::connect_ik(link, me, host)).await
+            endpoint::connect(eps, &opts.path, |link| noise::connect_ik(link, me, host, Purpose::Phone)).await
         })
         .await
         .map_err(|_| anyhow!("connect timed out"))??;
@@ -396,6 +396,10 @@ async fn run<F: FrameIo>(
                         }
                     }
                 }
+                Ok(Some(Frame::Stream(_))) => {
+                    eprintln!("dat-remote: unexpected stream frame from the host; closing");
+                    break;
+                }
                 Ok(None) | Err(_) => break,
             },
             m = rx.recv() => match m {
@@ -539,6 +543,18 @@ mod tests {
         assert_eq!(ended.expect("the stream ends on detach"), None);
         answer(&mut host, id, Value::Null).await;
         detaching.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_stream_frame_from_the_host_ends_the_connection() {
+        let (a, b) = pipe();
+        let cl = Client::start(Plain::new(a), ClientOptions::default());
+        let mut host = Plain::new(b);
+        host.send(&Frame::Stream(vec![1])).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), cl.closed())
+            .await
+            .expect("the client ends the connection");
+        assert!(cl.is_closed());
     }
 
     #[tokio::test]

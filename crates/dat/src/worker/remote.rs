@@ -8,7 +8,7 @@
 use super::proto::{self, Line, Msg, SeqGate, LINE_MAX};
 use super::mcp_relay;
 use super::tunnel;
-use super::{VersionMismatch, WorkerLost, WorkerRestarted};
+use super::{WorkerLost, WorkerRestarted};
 use crate::executor::{BoxFut, Executor, FetchSpec, GateKind, GateSpec, GitOp, GitOut, JobSpec, LineSink, Reaped, ShippedFile, SyncSpec, WorktreeSpec};
 use crate::gates::GateResult;
 use crate::runner::{self, Outcome};
@@ -34,6 +34,18 @@ const PING_EVERY: Duration = ms(200, 10_000);
 const SILENCE_LIMIT: Duration = ms(3_000, 25_000);
 /// One message that takes longer than this to write: the connection is hung.
 const WRITE_STALL: Duration = ms(2_000, 25_000);
+/// A paired transport's silence limit on its decrypted-message clock: past the connector's
+/// 30 s ping, since a slow outgoing line holds back the daemon's pong (spec §6.2).
+pub(crate) const PAIRED_SILENCE_LIMIT: Duration = if cfg!(test) { Duration::from_millis(5_000) } else { RELEASE_PAIRED_SILENCE };
+const RELEASE_PAIRED_SILENCE: Duration = Duration::from_secs(45);
+/// Half the 1 Mbit/s floor; 256 KiB/s in tests (decision 11).
+const PAIRED_RATE: u64 = if cfg!(test) { 256 << 10 } else { RELEASE_PAIRED_RATE };
+const RELEASE_PAIRED_RATE: u64 = 64 << 10;
+// The release values, whichever build this is: the silence limit outlasts the pump's 30 s
+// ping (whose pong advances the clock) by a margin, and the laptop scales its deadlines at the
+// daemon's rate, so neither side gives up on a transfer the other still allows.
+const _: () = assert!(RELEASE_PAIRED_SILENCE.as_secs() >= super::link::RELEASE_PING_EVERY.as_secs() + 10);
+const _: () = assert!(RELEASE_PAIRED_RATE == super::daemon::RELEASE_SCALE_RATE);
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
 /// Chunks queued for one tunnel's local end.
 pub const TUNNEL_CAP: usize = 64;
@@ -62,9 +74,27 @@ pub enum Transport {
     /// A process speaking the RPC on its stdio: `ssh … dat worker rpc --root …`, or
     /// `dat worker rpc --root <dir>` itself for loopback.
     Command(Vec<String>),
+    /// In-process Noise to a paired worker's connector: direct first, then its relay (relay spec §4.2).
+    Paired(PairedTarget),
     /// The daemon socket directly (in-process tests).
     #[cfg(test)]
     Unix(PathBuf),
+}
+
+/// A paired worker as its profile entry pins it.
+#[derive(Debug, Clone)]
+pub struct PairedTarget {
+    pub entry: crate::profile::Paired,
+}
+
+impl Transport {
+    /// The transport for profile entry `w`.
+    pub fn of(w: &crate::profile::Worker) -> Transport {
+        match &w.paired {
+            Some(p) => Transport::Paired(PairedTarget { entry: p.clone() }),
+            None => Transport::Command(w.transport_argv()),
+        }
+    }
 }
 
 /// Reconnect backoff (`base`, doubling up to `max`) and how long a worker may stay unreachable.
@@ -83,6 +113,34 @@ impl Default for Timing {
 
 fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+}
+
+/// `max(base, ceil(encoded_bytes / rate))`: the bytes as they travel (a line as written,
+/// a blob as base64). R1a's daemon-side `scaled_by` takes **raw** bytes and encodes inside;
+/// this one doesn't, hence the other name.
+fn scaled_encoded(base: Duration, encoded_bytes: u64, rate: u64) -> Duration {
+    base.max(Duration::from_secs(encoded_bytes.div_ceil(rate)))
+}
+
+/// One line's write deadline: `WRITE_STALL`, or scaled on a paired connection.
+fn write_deadline(len: usize, scaled: bool) -> Duration {
+    if scaled { scaled_encoded(WRITE_STALL, len as u64, super::scale_rate(PAIRED_RATE)) } else { WRITE_STALL }
+}
+
+/// The blob collector's limit: 600 s, or scaled by the base64 size on a paired connection.
+fn blob_deadline(size: u64, scaled: bool) -> Duration {
+    let base = Duration::from_secs(600);
+    if scaled { scaled_encoded(base, size.div_ceil(3) * 4, super::scale_rate(PAIRED_RATE)) } else { base }
+}
+
+/// `TUNNEL_BYTES_MAX` and `TUNNEL_TOTAL_MAX`; their release values in a test that asked for
+/// the release scaling (`worker::release_scaling`).
+fn tunnel_caps() -> (usize, u64) {
+    #[cfg(test)]
+    if super::release_scaling() {
+        return (64 << 20, 2 << 30);
+    }
+    (TUNNEL_BYTES_MAX, TUNNEL_TOTAL_MAX)
 }
 
 /// A tunnel's queue between the reader and the tunnel's (bounded) local end.
@@ -129,6 +187,12 @@ pub struct Conn {
     follows: Semaphore,
     dead: AtomicBool,
     heard_ms: AtomicU64,
+    /// A paired transport's clock: the ms (unix) of the last message that decrypted, which
+    /// also counts the connector's pings and bytes of a line still arriving (spec §6.2).
+    alive: Option<Arc<AtomicU64>>,
+    /// A paired transport: write and blob deadlines scale with size, and the silence limit
+    /// is `PAIRED_SILENCE_LIMIT` (spec §6.2).
+    scaled: bool,
     tasks: Mutex<Vec<tokio::task::AbortHandle>>,
     child: Mutex<Option<tokio::process::Child>>,
     /// The transport's pid file and the pid in it.
@@ -139,12 +203,12 @@ pub struct Conn {
 
 impl Conn {
     fn spawn(r: BufReader<BoxRead>, w: BoxWrite, child: Option<tokio::process::Child>, pid_file: Option<(PathBuf, String)>,
-        relay: Option<Arc<mcp_relay::Relay>>) -> Arc<Conn> {
+        alive: Option<Arc<AtomicU64>>, relay: Option<Arc<mcp_relay::Relay>>) -> Arc<Conn> {
         let (tx, rx) = mpsc::channel(super::daemon::OUT_CAP);
         let conn = Arc::new(Conn {
             tx, subs: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()), asks: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()),
             fwds: Mutex::new(HashMap::new()), follows: Semaphore::new(FOLLOWS),
-            dead: AtomicBool::new(false), heard_ms: AtomicU64::new(now_ms()), tasks: Mutex::new(vec![]), child: Mutex::new(child),
+            dead: AtomicBool::new(false), heard_ms: AtomicU64::new(now_ms()), scaled: alive.is_some(), alive, tasks: Mutex::new(vec![]), child: Mutex::new(child),
             pid_file, relay,
         });
         let (c1, c2, c3) = (conn.clone(), conn.clone(), conn.clone());
@@ -157,11 +221,12 @@ impl Conn {
             c2.kill();
         });
         // Apart from the writer: a write blocked on a hung peer can't hide the silence.
+        let limit = if conn.scaled { PAIRED_SILENCE_LIMIT } else { SILENCE_LIMIT };
         let watchdog = tokio::spawn(async move {
             loop {
                 tokio::time::sleep(PING_EVERY).await;
-                let silent = now_ms().saturating_sub(c3.heard_ms.load(Ordering::SeqCst));
-                if silent > SILENCE_LIMIT.as_millis() as u64 {
+                let silent = now_ms().saturating_sub(c3.last_heard());
+                if silent > limit.as_millis() as u64 {
                     eprintln!("worker connection: silent for {:.1} s, reconnecting", silent as f32 / 1000.0);
                     c3.kill();
                     return;
@@ -170,6 +235,18 @@ impl Conn {
         });
         conn.tasks.lock().unwrap().extend([reader.abort_handle(), writer.abort_handle(), watchdog.abort_handle()]);
         conn
+    }
+
+    /// The line clock and (paired) the decrypted-message clock, in ms (unix).
+    #[cfg(test)]
+    pub(crate) fn clocks(&self) -> (u64, Option<u64>) {
+        (self.heard_ms.load(Ordering::SeqCst), self.alive.as_ref().map(|a| a.load(Ordering::SeqCst)))
+    }
+
+    /// When the worker was last heard from: a whole line, or (paired) any message that decrypted.
+    fn last_heard(&self) -> u64 {
+        let line = self.heard_ms.load(Ordering::SeqCst);
+        self.alive.as_ref().map_or(line, |a| line.max(a.load(Ordering::SeqCst)))
     }
 
     /// Every line is capped at `LINE_MAX`: an over-long one ends this connection (only).
@@ -193,6 +270,7 @@ impl Conn {
     }
 
     async fn write(&self, mut w: BoxWrite, mut rx: mpsc::Receiver<Msg>) {
+        use tokio::io::AsyncWriteExt;
         let mut ping = tokio::time::interval(PING_EVERY);
         ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         ping.tick().await; // the first tick fires at once
@@ -208,11 +286,18 @@ impl Conn {
                     Msg::Ping(n)
                 }
             };
-            match tokio::time::timeout(WRITE_STALL, proto::write_msg(&mut w, &m)).await {
+            let mut line = proto::encode(&m);
+            line.push('\n');
+            let deadline = write_deadline(line.len(), self.scaled);
+            let write = async {
+                w.write_all(line.as_bytes()).await?;
+                w.flush().await
+            };
+            match tokio::time::timeout(deadline, write).await {
                 Ok(Ok(())) => {}
                 Ok(Err(_)) => return,
                 Err(_) => {
-                    eprintln!("worker connection: a write stalled for {} s, reconnecting", WRITE_STALL.as_secs_f32());
+                    eprintln!("worker connection: a write stalled for {} s, reconnecting", deadline.as_secs_f32());
                     return;
                 }
             }
@@ -244,7 +329,15 @@ impl Conn {
                 Some(r) => r.spawn(self.clone(), call),
                 None => eprintln!("worker connection: an MCP call (request {}) on a connection without a relay", call.req),
             },
-            Msg::Error(e) => eprintln!("worker: {e}"),
+            Msg::Error(e) => {
+                eprintln!("worker: {e}");
+                // The daemon's answer to a cancel names its op: whoever confirms that cancel hears it.
+                if let Some((op, _)) = e.strip_prefix("cancel ").and_then(|r| r.split_once(": ")) {
+                    if let Some(subs) = self.subs.lock().unwrap().get_mut(op) {
+                        subs.retain(|tx| tx.send(Msg::Error(e.clone())).is_ok());
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -266,12 +359,13 @@ impl Conn {
             Ok(b) => b,
             Err(e) => return self.fail_tunnel(&mut fwds, &id, &format!("{e:#}")),
         };
-        if f.queued.load(Ordering::SeqCst) + bytes.len() > TUNNEL_BYTES_MAX {
-            return self.fail_tunnel(&mut fwds, &id, &format!("its local end is over {} MiB behind", TUNNEL_BYTES_MAX >> 20));
+        let (bytes_max, total_max) = tunnel_caps();
+        if f.queued.load(Ordering::SeqCst) + bytes.len() > bytes_max {
+            return self.fail_tunnel(&mut fwds, &id, &format!("its local end is over {} MiB behind", bytes_max >> 20));
         }
         f.total += bytes.len() as u64;
-        if f.total > TUNNEL_TOTAL_MAX {
-            return self.fail_tunnel(&mut fwds, &id, &format!("the worker sent over {} MiB through it", TUNNEL_TOTAL_MAX >> 20));
+        if f.total > total_max {
+            return self.fail_tunnel(&mut fwds, &id, &format!("the worker sent over {} MiB through it", total_max >> 20));
         }
         f.queued.fetch_add(bytes.len(), Ordering::SeqCst);
         let _ = f.tx.send(Some(bytes));
@@ -295,7 +389,7 @@ impl Conn {
         self.tunnels.lock().unwrap().remove(id);
     }
 
-    fn is_dead(&self) -> bool {
+    pub(crate) fn is_dead(&self) -> bool {
         self.dead.load(Ordering::SeqCst)
     }
 
@@ -381,7 +475,9 @@ impl Conn {
     /// first, `Some(Err(e))` when the worker's verdict is `e`. The one start, follow
     /// (from `from_seq`), event and result loop: `RemoteExecutor::call_on` and the blob
     /// helpers all run it. `on_event` sees each event with its seq. A `"follow refused"` is
-    /// this side's failure (the op runs on), so it is an `Err` here, never the op's verdict.
+    /// this side's failure (the op runs on), so it is an `Err` here, never the op's verdict;
+    /// so is the daemon's refusal (`updating:`, `repair:`, `forbidden:`: spec §6.5) of
+    /// worker `who`'s op (`start_refused`, `result_forbidden`).
     #[allow(clippy::type_complexity)]
     pub(crate) async fn op_once(self: &Arc<Self>, who: &str, id: &str, op: &str, args: &Value, from_seq: u64,
         on_event: &mut (dyn FnMut(&Arc<Conn>, u64, &Value) -> Result<()> + Send)) -> Result<Option<Result<Value, String>>> {
@@ -391,6 +487,9 @@ impl Conn {
         async {
             let Some(started) = self.start_op(id, op, args).await else { return Ok(None) };
             if let Msg::Started { status, .. } = &started {
+                if let Some(refused) = start_refused(who, id, status) {
+                    return Err(refused);
+                }
                 if let Some(e) = status.strip_prefix("error: ") {
                     return Ok(Some(Err(format!("{op}: {e}"))));
                 }
@@ -405,7 +504,10 @@ impl Conn {
                         return match err {
                             // Not about the op, which runs on: this side's failure.
                             Some(e) if e.starts_with("follow refused") => bail!("worker {who}: {e}"),
-                            Some(e) => Ok(Some(Err(e))),
+                            Some(e) => match result_forbidden(who, &e) {
+                                Some(refused) => Err(refused),
+                                None => Ok(Some(Err(e))),
+                            },
                             None => Ok(Some(Ok(ok.unwrap_or(Value::Null)))),
                         };
                     }
@@ -416,18 +518,19 @@ impl Conn {
         }.await
     }
 
-    /// Uploads `data` as a new blob on this connection (`blob_put`). `None`: the connection
-    /// died first. `Err`: the worker refused it (size, digest, slots), or its tunnel failed
-    /// (`Transient`). The upload's chunks come from its session only, so a dead connection
-    /// leaves the worker nothing to finish.
-    pub(crate) async fn upload_blob(self: &Arc<Self>, data: Arc<Vec<u8>>) -> Result<Option<proto::BlobRef>> {
+    /// Uploads `data` as a new blob on worker `who`'s connection (`blob_put`). `None`: the
+    /// connection died first. `Err`: the worker refused it (size, digest, slots; or the
+    /// daemon's refusal, typed, with no op to cancel), or its tunnel failed (`Transient`). The
+    /// upload's chunks come from its session only, so a dead connection leaves the worker
+    /// nothing to finish.
+    pub(crate) async fn upload_blob(self: &Arc<Self>, who: &str, data: Arc<Vec<u8>>) -> Result<Option<proto::BlobRef>> {
         ensure!(data.len() as u64 <= proto::BLOB_MAX, "{} bytes is over the 256 MiB blob limit", data.len());
         let r = proto::BlobRef::of(&runner::random_key()?, &data);
         let op = runner::random_key()?;
         let mut cancel = CancelOnDrop { conn: self.clone(), op: op.clone(), armed: true };
         // The attempt's chunk sender: it stops with the attempt, however that ends.
         let mut sender = AbortOnDrop(None);
-        let res = self.op_once("blob_put", &op, "blob_put", &serde_json::to_value(&r)?, 0, &mut |conn, _, ev| {
+        let res = self.op_once(who, &op, "blob_put", &serde_json::to_value(&r)?, 0, &mut |conn, _, ev| {
             if let Some(e) = ev.get("tunnel_error") {
                 return Err(Transient(format!("the blob tunnel failed: {}", e["error"].as_str().unwrap_or_default())).into());
             }
@@ -448,6 +551,10 @@ impl Conn {
             Ok(())
         }).await;
         drop(sender);
+        // The daemon's refusal: no op was created (or it is another laptop's), nothing to cancel.
+        if res.as_ref().is_err_and(refused) {
+            cancel.armed = false;
+        }
         match res? {
             Some(Ok(_)) => {
                 cancel.armed = false;
@@ -461,9 +568,10 @@ impl Conn {
         }
     }
 
-    /// A blob through a tunnel named by a new op (`blob_get` with `args`), size and digest
-    /// checked. `None`: the connection died first. An incomplete or changed blob is `Transient`.
-    pub(crate) async fn download_blob(self: &Arc<Self>, args: Value, r: &proto::BlobRef) -> Result<Option<Vec<u8>>> {
+    /// A blob through a tunnel named by a new op (`blob_get` with `args`) on worker `who`'s
+    /// connection, size and digest checked. `None`: the connection died first. An incomplete
+    /// or changed blob is `Transient`; the daemon's refusal is its typed error.
+    pub(crate) async fn download_blob(self: &Arc<Self>, who: &str, args: Value, r: &proto::BlobRef) -> Result<Option<Vec<u8>>> {
         r.check()?;
         let id = runner::random_key()?;
         let (tx, mut rx) = mpsc::channel(TUNNEL_CAP);
@@ -481,8 +589,18 @@ impl Conn {
             Ok::<_, anyhow::Error>(out)
         };
         let mut no_events = |_: &Arc<Conn>, _: u64, _: &Value| Ok(());
-        let run = self.op_once("blob_get", &id, "blob_get", &args, 0, &mut no_events);
-        let (bytes, verdict) = tokio::join!(tokio::time::timeout(Duration::from_secs(600), collect), run);
+        let run = async {
+            let v = self.op_once(who, &id, "blob_get", &args, 0, &mut no_events).await;
+            // No bytes will come (a refusal, a failure): `collect` ends now, not at its deadline.
+            if !matches!(v, Ok(Some(Ok(_)))) {
+                self.close_tunnel(&id);
+            }
+            v
+        };
+        let (bytes, verdict) = tokio::join!(tokio::time::timeout(blob_deadline(r.size, self.scaled), collect), run);
+        if verdict.as_ref().is_err_and(refused) {
+            cancel.armed = false;
+        }
         let verdict = verdict?;
         cancel.armed = false;
         match (verdict, bytes) {
@@ -555,6 +673,47 @@ pub fn remote_error(worker: &str, err: &str) -> anyhow::Error {
     }
 }
 
+/// The daemon's refusal of the `start` of op `id`, read from its `Started` status and only from
+/// where the daemon puts it (spec §6.5): `error: updating: …` is `WorkerUpdating` naming `id`
+/// (no such op was created), `error: forbidden: …` goes through `worker::forbidden`. Any other
+/// `error: …` is a verdict about the op.
+fn start_refused(worker: &str, id: &str, status: &str) -> Option<anyhow::Error> {
+    let e = status.strip_prefix("error: ")?;
+    if e.starts_with(proto::UPDATING) {
+        return Some(super::updating_at_start(worker, id, e).into());
+    }
+    if let Some(text) = e.strip_prefix(proto::REPAIR) {
+        let text = text.trim_start().to_string();
+        return Some(super::WorkerRefused { worker: worker.into(), kind: "update_failed".into(), text, op: Some(id.into()) }.into());
+    }
+    e.starts_with(proto::FORBIDDEN).then(|| super::forbidden(worker, e))
+}
+
+/// A follow's `Result.err` that is the daemon's `forbidden:` (it begins with it), never a job's
+/// own failure text that merely contains the word.
+fn result_forbidden(worker: &str, err: &str) -> Option<anyhow::Error> {
+    err.starts_with(proto::FORBIDDEN).then(|| super::forbidden(worker, err))
+}
+
+/// `call_on`'s error is the daemon's refusal (`start_refused`, `result_forbidden`), its only
+/// errors that aren't verdicts: nothing to cancel (no op was created, or it is another
+/// laptop's, whose cancel would be refused too), and the connection is fine.
+fn refused(e: &anyhow::Error) -> bool {
+    !super::settled_err(e)
+}
+
+/// A start refused (a drain's `updating:` or a `repair:`) before the agent op `op`'s own start (its
+/// `files:` or big input going up): the agent op was never created either, so the refusal names it.
+/// Only the prelaunch uploads call this; a refused fetch after the launch keeps its own id.
+fn retag(mut e: anyhow::Error, op: &str) -> anyhow::Error {
+    if let Some(u) = e.downcast_mut::<super::WorkerUpdating>().filter(|u| u.op.is_some()) {
+        u.op = Some(op.into());
+    } else if let Some(r) = e.downcast_mut::<super::WorkerRefused>().filter(|r| r.op.is_some()) {
+        r.op = Some(op.into());
+    }
+    e
+}
+
 /// The worker's verdict on an op.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -611,7 +770,7 @@ pub struct RemoteExecutor {
     root: PathBuf,
     transport: Transport,
     timing: Timing,
-    pub(crate) relay_exe: PathBuf,
+    pub(crate) pipe_exe: PathBuf,
     /// Agent jobs at once on this worker (its `jobs:`); `--max-jobs` doesn't count them.
     jobs: Semaphore,
     current: Mutex<Option<Arc<Conn>>>,
@@ -645,7 +804,7 @@ impl RemoteExecutor {
     pub fn new(name: &str, root: &Path, transport: Transport, jobs: usize) -> Result<Self> {
         Ok(Self {
             name: name.into(), root: root.to_path_buf(), transport, timing: Timing::default(),
-            relay_exe: std::env::current_exe()?, jobs: Semaphore::new(jobs.max(1)),
+            pipe_exe: std::env::current_exe()?, jobs: Semaphore::new(jobs.max(1)),
             current: Mutex::new(None), connecting: tokio::sync::Mutex::new(()),
             lost_since: Mutex::new(None),
             refs_sent: Mutex::new(HashMap::new()), refs_turns: Mutex::new(HashMap::new()),
@@ -663,8 +822,8 @@ impl RemoteExecutor {
     }
 
     #[cfg(test)]
-    pub fn with_relay_exe(mut self, exe: PathBuf) -> Self {
-        self.relay_exe = exe;
+    pub fn with_pipe_exe(mut self, exe: PathBuf) -> Self {
+        self.pipe_exe = exe;
         self
     }
 
@@ -679,7 +838,7 @@ impl RemoteExecutor {
         super::client_id(&self.root)
     }
 
-    fn live_conn(&self) -> Option<Arc<Conn>> {
+    pub(crate) fn live_conn(&self) -> Option<Arc<Conn>> {
         self.current.lock().unwrap().clone().filter(|c| !c.is_dead())
     }
 
@@ -691,8 +850,9 @@ impl RemoteExecutor {
     }
 
     async fn open(&self) -> Result<Arc<Conn>> {
-        type Opened = (BoxRead, BoxWrite, Option<tokio::process::Child>, Option<(PathBuf, String)>);
-        let (r, mut w, child, pid_file): Opened = match &self.transport {
+        type Opened = (BoxRead, BoxWrite, Option<tokio::process::Child>, Option<(PathBuf, String)>, Option<Arc<AtomicU64>>);
+        let mut via = None;
+        let (r, mut w, child, pid_file, alive): Opened = match &self.transport {
             Transport::Command(argv) => {
                 let (prog, rest) = argv.split_first().context("empty worker command")?;
                 let mut child = tokio::process::Command::new(prog).args(rest)
@@ -704,12 +864,17 @@ impl RemoteExecutor {
                 std::fs::write(dir.join("rpc.pid"), &pid)?;
                 let r = child.stdout.take().context("transport stdout")?;
                 let w = child.stdin.take().context("transport stdin")?;
-                (Box::new(r), Box::new(w), Some(child), Some((dir.join("rpc.pid"), pid)))
+                (Box::new(r), Box::new(w), Some(child), Some((dir.join("rpc.pid"), pid)), None)
+            }
+            Transport::Paired(t) => {
+                let o = super::paired::open(&self.root, &self.name, &t.entry).await?;
+                via = Some(o.via);
+                (o.r, o.w, None, None, Some(o.heard))
             }
             #[cfg(test)]
             Transport::Unix(p) => {
                 let (r, w) = tokio::net::UnixStream::connect(p).await.with_context(|| p.display().to_string())?.into_split();
-                (Box::new(r), Box::new(w), None, None)
+                (Box::new(r), Box::new(w), None, None, None)
             }
         };
         let mut r = BufReader::new(r);
@@ -728,7 +893,23 @@ impl RemoteExecutor {
             }
             return Err(e);
         }
-        Ok(Conn::spawn(r, w, child, pid_file, Some(self.relay.clone())))
+        if let Some(via) = via {
+            self.record_link(via);
+        }
+        Ok(Conn::spawn(r, w, child, pid_file, alive, Some(self.relay.clone())))
+    }
+
+    /// `data/workers/<name>/link.json` `{via, at}` (`at` in unix s): how the runs' connection
+    /// reaches the worker. Only this executor's connections write it, never a status probe's.
+    fn record_link(&self, via: dat_remote::endpoint::Via) {
+        let dir = self.root.join("data/workers").join(&self.name);
+        let body = json!({ "via": via.as_str(), "at": crate::db::now() }).to_string();
+        let tmp = dir.join(format!("link.json.{}.tmp", std::process::id()));
+        let r = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&tmp, body)).and_then(|_| std::fs::rename(&tmp, dir.join("link.json")));
+        if let Err(e) = r {
+            let _ = std::fs::remove_file(&tmp);
+            eprintln!("worker {}: couldn't write link.json: {e}", self.name);
+        }
     }
 
     /// One handshake within `limit`, outside `conn`'s reconnect loop (run host spec §3.5). A
@@ -798,7 +979,7 @@ impl RemoteExecutor {
                     stale::save(&self.root, &self.name, &all);
                 }
                 let st = stale::only(&all, needed);
-                (!st.is_empty()).then(|| stale::why(&self.name, &st))
+                (!st.is_empty()).then(|| stale::why_for(&self.name, &st, matches!(self.transport, Transport::Paired(_))))
             }
             Verdict::Unknown(cause) => Some(stale::unknown_why(&self.name, &cause)),
         })
@@ -839,7 +1020,8 @@ impl RemoteExecutor {
                     self.resend_pending_cancels(&c);
                     return Ok(c);
                 }
-                Err(e) if e.downcast_ref::<VersionMismatch>().is_some() => return Err(e),
+                // Spec §6.5: these need a person; waits (offline, updating) are retried below.
+                Err(e) if super::escalates(&e) => return Err(e),
                 Err(e) => {
                     let since = *self.lost_since.lock().unwrap().get_or_insert_with(Instant::now);
                     let lost = since.elapsed();
@@ -867,20 +1049,40 @@ impl RemoteExecutor {
     }
 
     /// Sends `Cancel` for `op` and follows it to its end in the background: only the worker's
-    /// result for it settles the pending cancel (and the op's seq).
+    /// result for it settles the pending cancel (and the op's seq). The daemon refusing the
+    /// cancel or its follow (`forbidden:`: another controller's op) says nothing about the op
+    /// either: both stay, and the pending file holds why (spec §6.5).
     fn spawn_cancel(&self, c: &Arc<Conn>, op: &str) {
         let Ok(rt) = tokio::runtime::Handle::try_current() else { return }; // the next connect sends it
         let (c, op, pending, seq) = (c.clone(), op.to_string(), self.pending_dir().join(op), self.seq_file(op));
+        let name = self.name.clone();
         rt.spawn(async move {
-            // The cancel itself waits for no follow permit; only its confirmation does.
-            if !c.send(Msg::Cancel { id: op.clone() }).await {
-                return;
-            }
-            let Ok(_follow) = c.follows.acquire().await else { return };
+            // Before the cancel goes out: its refusal comes back at once.
             let mut rx = c.subscribe(&op);
+            // The cancel itself waits for no follow permit; only its confirmation does.
+            let sent = c.send(Msg::Cancel { id: op.clone() }).await;
+            let follow = match sent {
+                true => c.follows.acquire().await.ok(),
+                false => None,
+            };
             // Past every event: the follow answers with the op's result alone.
-            if c.send(Msg::Follow { id: op.clone(), from_seq: u64::MAX }).await {
+            if follow.is_some() && c.send(Msg::Follow { id: op.clone(), from_seq: u64::MAX }).await {
                 while let Some(m) = rx.recv().await {
+                    let refusal = match &m {
+                        Msg::Error(e) => e.split_once(": ").map(|(_, r)| r).filter(|r| r.starts_with(proto::FORBIDDEN)),
+                        Msg::Result { err: Some(e), .. } => Some(e.as_str()).filter(|e| e.starts_with(proto::FORBIDDEN)),
+                        _ => None,
+                    };
+                    if let Some(r) = refusal {
+                        let why = format!("{}; the cancel of {op} stays pending (sent again on each connect): the op runs on there \
+                            until it ends, or until the worker's owner removes the controller it belongs to (`dat worker controllers rm`)",
+                            super::forbidden(&name, r));
+                        eprintln!("{why}");
+                        if let Err(e) = std::fs::write(&pending, &why) {
+                            eprintln!("worker {name}: {}: {e}", pending.display());
+                        }
+                        break;
+                    }
                     match m {
                         // Says nothing about the op: it stays pending for the next connect.
                         Msg::Result { err: Some(e), .. } if e.starts_with("follow refused") => break,
@@ -893,7 +1095,7 @@ impl RemoteExecutor {
                     }
                 }
             }
-            drop(rx);
+            drop((rx, follow));
             c.unsubscribe(&op);
         });
     }
@@ -952,7 +1154,8 @@ impl RemoteExecutor {
     }
 
     /// One attempt on `conn`: the worker's verdict, `Ok(None)` when the connection died
-    /// first, or an error of this side's own (the op still runs then).
+    /// first, the daemon's refusal (`updating:`, `forbidden:`: never a verdict, spec §6.5), or
+    /// an error of this side's own (the op still runs then).
     #[allow(clippy::too_many_arguments)]
     async fn call_on(&self, conn: &Arc<Conn>, id: &str, op: &str, args: &Value, gate: &mut SeqGate, mut state: Option<&mut OpState>,
         on_event: &mut (dyn FnMut(&Arc<Conn>, &Value) -> Result<Option<u64>> + Send)) -> Result<Option<Verdict>> {
@@ -994,8 +1197,13 @@ impl RemoteExecutor {
                     return Err(e);
                 }
             };
-            // An error here is this side's: the guard cancels the op on the worker.
-            match self.call_on(&conn, id, op, args, &mut gate, Some(&mut state), on_event).await? {
+            // An error here is this side's: the guard cancels the op on the worker. A refusal
+            // is returned as it is, on the same connection: no cancel, no kill, no retry.
+            let r = self.call_on(&conn, id, op, args, &mut gate, Some(&mut state), on_event).await;
+            if r.as_ref().is_err_and(refused) {
+                guard.armed = false;
+            }
+            match r? {
                 Some(v) => {
                     guard.armed = false;
                     if keep {
@@ -1051,7 +1259,11 @@ impl RemoteExecutor {
             }
         };
         let mut gate = SeqGate::new(0);
-        match self.call_on(&conn, id, op, args, &mut gate, None, &mut |c, v| on_event(c, v).map(|()| None)).await? {
+        let r = self.call_on(&conn, id, op, args, &mut gate, None, &mut |c, v| on_event(c, v).map(|()| None)).await;
+        if r.as_ref().is_err_and(refused) {
+            guard.armed = false;
+        }
+        match r? {
             Some(v) => {
                 guard.armed = false;
                 self.inline(self.verdict(v)?).await
@@ -1077,13 +1289,15 @@ impl RemoteExecutor {
         let mut last = None;
         for _ in 0..3 {
             let conn = self.conn().await?;
-            match conn.upload_blob(data.clone()).await {
+            match conn.upload_blob(&self.name, data.clone()).await {
                 Ok(Some(r)) => return Ok(r),
                 Ok(None) => {
                     conn.kill();
                     last = Some(anyhow::anyhow!("worker {}: the connection dropped during blob_put", self.name));
                 }
                 Err(e) if e.downcast_ref::<Transient>().is_some() => last = Some(anyhow::anyhow!("worker {}: {e:#}", self.name)),
+                // The daemon's refusal (`updating:`, `repair:`, `forbidden:`), as it is: the caller retags it.
+                Err(e) if refused(&e) => return Err(e),
                 // A refusal (size, digest, slots): another attempt can't help.
                 Err(e) => return Err(remote_error(&self.name, &format!("{e:#}"))),
             }
@@ -1098,13 +1312,15 @@ impl RemoteExecutor {
         let mut last = None;
         for _ in 0..3 {
             let conn = self.conn().await?;
-            match conn.download_blob(json!({"op": r.id}), r).await {
+            match conn.download_blob(&self.name, json!({"op": r.id}), r).await {
                 Ok(Some(b)) => return Ok(b),
                 Ok(None) => {
                     conn.kill();
                     last = Some(anyhow::anyhow!("worker {}: the connection dropped during blob_get", self.name));
                 }
                 Err(e) if e.downcast_ref::<Transient>().is_some() => last = Some(anyhow::anyhow!("worker {}: {e:#}", self.name)),
+                // The daemon's refusal (a drain's `updating:`): a wait naming this `blob_get`, as it is.
+                Err(e) if refused(&e) => return Err(e),
                 Err(e) => return Err(remote_error(&self.name, &format!("{e:#}"))),
             }
         }
@@ -1136,7 +1352,8 @@ impl RemoteExecutor {
         if let Some(input) = big_input {
             // The job starts only with a complete, checked input. A retry before launch uploads
             // again (a new op); a resume after launch never does (the op is known).
-            args["input_blob"] = serde_json::to_value(self.put_blob(Arc::new(input)).await?)?;
+            // A drain's refusal here names `op`, which was never created either (spec §6.5).
+            args["input_blob"] = serde_json::to_value(self.put_blob(Arc::new(input)).await.map_err(|e| retag(e, op))?)?;
         }
         let dir = self.root.join("data/jobs").join(job);
         std::fs::create_dir_all(&dir)?;
@@ -1181,11 +1398,12 @@ impl RemoteExecutor {
         Ok(serde_json::from_value(out)?)
     }
 
-    /// An outcome or an error the run takes as settled (`settled_err`) ends agent op `op`'s MCP
-    /// grant before the run forgets the op (run host spec §6.2): after that, no recorded op
-    /// would lead a restarted serve to it. A lost worker's error keeps it: the op runs on.
+    /// An outcome or an error after which the run forgets agent op `op` (`forgets`: a settled
+    /// error, or the daemon's refusal of `op`'s own start, so no op was created) ends its MCP
+    /// grant first (run host spec §6.2): after that, no recorded op would lead a restarted
+    /// serve to it. A lost worker's error, or a wait on another op, keeps it: the op runs on.
     fn revoke_if_settled(&self, op: &str, out: &Result<Outcome>) {
-        if out.as_ref().err().is_none_or(super::settled_err) {
+        if out.as_ref().err().is_none_or(|e| super::forgets(Some(op), e)) {
             self.relay.revoke(op);
         }
     }
@@ -1198,12 +1416,12 @@ impl RemoteExecutor {
         let sock = tmp.path().join("t.sock");
         let listener = tokio::net::UnixListener::bind(&sock)?;
         let id = runner::random_key()?;
-        let url = tunnel::ext_url(&tunnel::relay_argv(&self.relay_exe, &sock, &id));
+        let url = tunnel::ext_url(&tunnel::pipe_argv(&self.pipe_exe, &sock, &id));
         let fetch = tunnel::fetch(&spec.source, &url, refspecs, None);
         let serve = self.serve_fetch_back(listener, &id, spec);
         tokio::pin!(fetch, serve);
         // A git that fails first drops `serve`: its tunnel closes and its op is cancelled.
-        // A `serve` that fails first closes the relay's socket, and git fails soon after.
+        // A `serve` that fails first closes the git-pipe's socket, and git fails soon after.
         let mut fetched = None;
         let served = tokio::select! {
             s = &mut serve => s,
@@ -1221,21 +1439,21 @@ impl RemoteExecutor {
         fetched
     }
 
-    /// The laptop's end of one fetch-back tunnel: the relay git started on `listener`, and
+    /// The laptop's end of one fetch-back tunnel: the git-pipe git started on `listener`, and
     /// the worker's `upload_pack` op (tunnel id = op id) to its result.
     async fn serve_fetch_back(&self, listener: tokio::net::UnixListener, id: &str, spec: &FetchSpec) -> Result<()> {
         let (stream, _) = tokio::time::timeout(Duration::from_secs(60), listener.accept()).await
-            .map_err(|_| anyhow::anyhow!("git did not start the relay"))??;
+            .map_err(|_| anyhow::anyhow!("git did not start the git-pipe"))??;
         drop(listener);
         let (r, w) = stream.into_split();
         let mut r = BufReader::new(r);
         let header = match tokio::time::timeout(Duration::from_secs(30), proto::read_line_capped(&mut r, LINE_MAX)).await
-            .map_err(|_| anyhow::anyhow!("relay: no header"))?? {
+            .map_err(|_| anyhow::anyhow!("git-pipe: no header"))?? {
             Line::Text(l) => l,
-            other => bail!("relay: no header ({other:?})"),
+            other => bail!("git-pipe: no header ({other:?})"),
         };
-        let Msg::Relay { id: got, git_protocol } = proto::decode(&header)? else { bail!("relay: unexpected header {header:?}") };
-        ensure!(got == id, "relay for tunnel {got:?}, expected {id}");
+        let Msg::Pipe { id: got, git_protocol } = proto::decode(&header)? else { bail!("git-pipe: unexpected header {header:?}") };
+        ensure!(got == id, "git-pipe for tunnel {got:?}, expected {id}");
         let conn = self.conn().await?;
         let Ok(_follow) = conn.follows.acquire().await else { bail!("lost the worker connection during fetch-back") };
         let (tx, rx) = mpsc::channel(TUNNEL_CAP);
@@ -1249,6 +1467,10 @@ impl RemoteExecutor {
         let args = json!({"repo": spec.repo, "branch": spec.branch, "git_protocol": git_protocol});
         let started = conn.start_op(id, "upload_pack", &args).await.context("lost the worker connection")?;
         if let Msg::Started { status, .. } = &started {
+            if let Some(refused) = start_refused(&self.name, id, status) {
+                cancel.armed = false;
+                return Err(refused);
+            }
             if let Some(e) = status.strip_prefix("error: ") {
                 cancel.armed = false;
                 bail!("worker {}: upload_pack: {e}", self.name);
@@ -1261,7 +1483,7 @@ impl RemoteExecutor {
                 Some(Msg::Result { err: Some(e), .. }) if e.starts_with("follow refused") => bail!("worker {}: {e}", self.name),
                 Some(Msg::Result { err: Some(e), .. }) => {
                     cancel.armed = false;
-                    return Err(remote_error(&self.name, &e));
+                    return Err(result_forbidden(&self.name, &e).unwrap_or_else(|| remote_error(&self.name, &e)));
                 }
                 Some(Msg::Result { .. }) => {
                     cancel.armed = false;
@@ -1394,7 +1616,7 @@ fn forward_box(sink: &crate::stack::Sink, data: &Value) {
 }
 
 /// One tunnel's local end on this machine. Dropped, it closes the tunnel and stops its
-/// tasks (and so the process they hold: upload-pack, or the relay's socket).
+/// tasks (and so the process they hold: upload-pack, or the git-pipe's socket).
 struct LocalTunnel {
     conn: Arc<Conn>,
     id: String,
@@ -1485,7 +1707,7 @@ impl Executor for RemoteExecutor {
                 let mut served: Option<LocalTunnel> = None;
                 let r = self.call_once(&op, "sync_code", &args, |conn, data| {
                     if let Some(t) = data.get("tunnel") {
-                        // The daemon's relay ids are good once: one tunnel per attempt.
+                        // The daemon's pipe ids are good once: one tunnel per attempt.
                         ensure!(served.is_none(), "worker {}: a second tunnel in one code sync", self.name);
                         served = Some(serve_upload_pack(conn, t["id"].as_str().unwrap_or_default(), &git_dir, &show)?);
                     }
@@ -1553,7 +1775,8 @@ impl Executor for RemoteExecutor {
             // for a gate, and the shell's gate names the manifest of the bytes shipped.
             if let Some(shell) = spec.shell.as_mut().filter(|s| !s.gate.files.is_empty()) {
                 let (manifest, data) = super::files::read_for_shipping(&shell.gate.files)?;
-                self.ship_files(&shell.gate.key, &manifest, Arc::new(data)).await?;
+                // Before `op`'s start: a drain's refusal names `op` (never created either).
+                self.ship_files(&shell.gate.key, &manifest, Arc::new(data)).await.map_err(|e| retag(e, op))?;
                 shell.gate.files = manifest;
             }
             let input = serde_json::to_vec(&spec.input)?;
@@ -1724,14 +1947,14 @@ mod tests {
         assert_eq!(ready(set(&["dat/egress"])).await.as_deref(), Some("images out of date on w (dat/egress) — run `dat worker setup w`"));
         assert_eq!(ready(set(&["dat/box"])).await, None);
         let all = set(crate::worker::status::SETUP_IMAGES);
-        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all).as_deref(),
+        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all, false).as_deref(),
             Some("images out of date on w (dat/egress, dat/agent-base) — run `dat worker setup w`"), "the whole list is kept for `dat hosts`");
         // Setup rebuilt them: the answer stands for a while, then the worker is asked again.
         crate::worker::testing::set_labels(bin.path(), &crate::worker::stale::expected(laptop.path(), "w"));
         assert_eq!(ready(base.clone()).await.as_deref(), Some(why.as_str()));
         tokio::time::sleep(IMAGES_FRESH).await;
         assert_eq!(ready(base.clone()).await, None);
-        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all), None);
+        assert_eq!(crate::worker::stale::load(laptop.path(), "w", &all, false), None);
     }
 
     #[tokio::test]
@@ -1741,7 +1964,7 @@ mod tests {
         crate::worker::stale::save(laptop.path(), "w", &["dat/agent-base".into()]);
         let why = r.images_ready(Duration::from_secs(5), &set(&["dat/agent-base"])).await.unwrap();
         assert_eq!(why.as_deref(), Some("couldn't check the images on w: its Docker isn't answering"));
-        assert!(crate::worker::stale::load(laptop.path(), "w", &set(&["dat/agent-base"])).is_some(), "not saved over");
+        assert!(crate::worker::stale::load(laptop.path(), "w", &set(&["dat/agent-base"]), false).is_some(), "not saved over");
     }
 
     /// A worker that answers the handshake, then each status ask with the next of `answers`
@@ -1944,7 +2167,7 @@ mod tests {
         let exec: &dyn Executor = &r;
         let started = Instant::now();
         let e = exec.head(Path::new("/w")).await.unwrap_err();
-        assert!(e.downcast_ref::<VersionMismatch>().is_some(), "{e:#}");
+        assert!(e.downcast_ref::<crate::worker::VersionMismatch>().is_some(), "{e:#}");
         assert!(e.to_string().starts_with("update dat on old"), "{e}");
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(!crate::worker::settled_err(&e));
@@ -2037,8 +2260,9 @@ mod tests {
         assert!(gone(&laptop.path().join("data/workers/w/pending-cancels/op-p")).await);
     }
 
-    #[tokio::test]
-    async fn a_refused_follow_does_not_confirm_a_cancel() {
+    /// A worker that answers every follow with a result whose `err` is `err`, and nothing else
+    /// but pongs; a cancel of `op-r` (seq 3) is pending. Returns once both went out.
+    async fn refusing_follow(err: &'static str) -> (tempfile::TempDir, RemoteExecutor) {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("busy.sock");
         let listener = tokio::net::UnixListener::bind(&sock).unwrap();
@@ -2053,8 +2277,7 @@ mod tests {
                 let m = proto::decode(&l).unwrap();
                 match &m {
                     Msg::Follow { id, .. } => {
-                        let err = Some("follow refused: this connection already runs 64 follows".to_string());
-                        proto::write_msg(&mut w, &Msg::Result { id: id.clone(), ok: None, err }).await.unwrap();
+                        proto::write_msg(&mut w, &Msg::Result { id: id.clone(), ok: None, err: Some(err.into()) }).await.unwrap();
                     }
                     Msg::Ping(n) => proto::write_msg(&mut w, &Msg::Pong(*n)).await.unwrap(),
                     _ => {}
@@ -2064,6 +2287,7 @@ mod tests {
         });
         let r = RemoteExecutor::new("busy", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
         r.conn().await.unwrap();
+        r.save_state("op-r", &OpState { next: 3, ..Default::default() }).unwrap();
         r.cancel_or_defer("op-r").unwrap();
         let mut got = vec![];
         while got.len() < 2 {
@@ -2074,7 +2298,22 @@ mod tests {
         }
         assert_eq!(got, [Msg::Cancel { id: "op-r".into() }, Msg::Follow { id: "op-r".into(), from_seq: u64::MAX }]);
         tokio::time::sleep(Duration::from_millis(300)).await; // the refusal has arrived
+        (tmp, r)
+    }
+
+    #[tokio::test]
+    async fn a_refused_follow_does_not_confirm_a_cancel() {
+        let (_tmp, r) = refusing_follow("follow refused: this connection already runs 64 follows").await;
         assert!(r.pending_dir().join("op-r").exists(), "a refusal is no confirmation");
+    }
+
+    /// A follow's `forbidden:` result alone (no `cancel <id>: forbidden:` before it) keeps both too.
+    #[tokio::test]
+    async fn a_forbidden_follow_does_not_confirm_a_cancel() {
+        let (_tmp, r) = refusing_follow("forbidden: op op-r belongs to another laptop").await;
+        let why = std::fs::read_to_string(r.pending_dir().join("op-r")).expect("still pending");
+        assert!(why.starts_with("worker busy refused: forbidden: op op-r belongs to another laptop") && why.contains("stays pending"), "{why}");
+        assert_eq!(r.load_state("op-r").unwrap().next, 3, "the seq stays");
     }
 
     #[tokio::test]
@@ -2480,7 +2719,7 @@ mod tests {
         let local = LocalExecutor { root: worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
         let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
         let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
-            .with_timing(fast()).with_relay_exe(dat);
+            .with_timing(fast()).with_pipe_exe(dat);
         let exec: &dyn Executor = &r;
         let sync = |want: &str| SyncSpec { repo: "calc".into(), wants: vec![want.into()], depth: 20,
             author_name: Some("Laptop User".into()), author_email: Some("me@example.invalid".into()), export: String::new(), source: src.clone(), branches: None };
@@ -2525,7 +2764,7 @@ mod tests {
             assert!(exec.fetch_commits(&bad).await.is_err());
         }
         let d = &_d.daemon;
-        assert!(d.tunnels.lock().unwrap().is_empty() && d.relays.lock().unwrap().is_empty(), "no tunnel outlives its op");
+        assert!(d.tunnels.lock().unwrap().is_empty() && d.pipes.lock().unwrap().is_empty(), "no tunnel outlives its op");
     }
 
     /// A hostile worker asks the laptop's upload-pack for protocol v2, whose `fetch` would serve
@@ -2545,9 +2784,9 @@ mod tests {
         let secret = git(&src, &["rev-parse", "HEAD"]);
         let bare = tmp.path().join("evil.git");
         tunnel::init_bare(&bare).unwrap();
-        let (rpc_sock, relay_sock) = (tmp.path().join("rpc.sock"), tmp.path().join("relay.sock"));
+        let (rpc_sock, pipe_sock) = (tmp.path().join("rpc.sock"), tmp.path().join("pipe.sock"));
         let rpc = tokio::net::UnixListener::bind(&rpc_sock).unwrap();
-        let relay = tokio::net::UnixListener::bind(&relay_sock).unwrap();
+        let pipe = tokio::net::UnixListener::bind(&pipe_sock).unwrap();
         let (fetched_tx, fetched_rx) = oneshot::channel::<bool>();
         let (evil_bare, evil_secret) = (bare.clone(), secret.clone());
         tokio::spawn(async move {
@@ -2563,7 +2802,7 @@ mod tests {
                 }
             });
             let (to_git, to_git_rx) = mpsc::unbounded_channel::<Option<Vec<u8>>>();
-            let mut once = Some((to_git_rx, fetched_tx, relay));
+            let mut once = Some((to_git_rx, fetched_tx, pipe));
             let mut lines = BufReader::new(r).lines();
             while let Ok(Some(l)) = lines.next_line().await {
                 match proto::decode(&l).unwrap() {
@@ -2571,13 +2810,13 @@ mod tests {
                     Msg::Ping(n) => out.send(Msg::Pong(n)).unwrap(),
                     Msg::Start { id, .. } => out.send(Msg::Started { id, status: "running".into(), seq: 0 }).unwrap(),
                     Msg::Follow { id, .. } => {
-                        let (out, relay_sock, dat, bare, secret) = (out.clone(), relay_sock.clone(), dat.clone(), evil_bare.clone(), evil_secret.clone());
-                        let (mut to_git_rx, fetched_tx, relay) = once.take().unwrap();
+                        let (out, pipe_sock, dat, bare, secret) = (out.clone(), pipe_sock.clone(), dat.clone(), evil_bare.clone(), evil_secret.clone());
+                        let (mut to_git_rx, fetched_tx, pipe) = once.take().unwrap();
                         // Its own task: the reader goes on routing the laptop's chunks.
                         tokio::spawn(async move {
-                        let accept = relay.accept();
+                        let accept = pipe.accept();
                         // A v2 client; `fetch` adds `ext::` and fsck, nothing that refuses v2.
-                        let url = tunnel::ext_url(&tunnel::relay_argv(&dat, &relay_sock, "t1"));
+                        let url = tunnel::ext_url(&tunnel::pipe_argv(&dat, &pipe_sock, "t1"));
                         let mut fetch = tokio::process::Command::new("git");
                         fetch.arg("-C").arg(&bare).args(["-c", "protocol.version=2", "-c", "protocol.ext.allow=always", "fetch", "-q", "--no-tags"])
                             .arg(&url).arg(format!("+{secret}:refs/stolen")).stdin(std::process::Stdio::null()).kill_on_drop(true);
@@ -2585,7 +2824,7 @@ mod tests {
                         tokio::pin!(child);
                         let (stream, _) = tokio::select! {
                             a = accept => a.unwrap(),
-                            _ = &mut child => panic!("git never ran the relay"),
+                            _ = &mut child => panic!("git never ran the git-pipe"),
                         };
                         let (rr, mut rw) = stream.into_split();
                         let mut rr = BufReader::new(rr);
@@ -2637,7 +2876,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_sync_leaves_no_exports_behind() {
         use crate::worker::testing::{git, repo_with_commits};
-        let (laptop, _worker, d, r) = pair().await; // its relay exe doesn't exist: every fetch fails
+        let (laptop, _worker, d, r) = pair().await; // its pipe exe doesn't exist: every fetch fails
         let src = laptop.path().join("src");
         let base = repo_with_commits(&src, 2);
         let exec: &dyn Executor = &r;
@@ -2648,7 +2887,7 @@ mod tests {
             assert!(format!("{e:#}").contains("failed three times"), "{e:#}");
             assert_eq!(git(&src, &["for-each-ref", "refs/dat-export"]), "", "{repo}: exports are removed on errors too");
         }
-        assert!(d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.relays.lock().unwrap().is_empty());
+        assert!(d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.pipes.lock().unwrap().is_empty());
         let bad = SyncSpec { repo: "calc".into(), wants: vec!["HEAD".into()], depth: 20, author_name: None, author_email: None,
             export: String::new(), source: src.clone(), branches: None };
         assert!(exec.sync_code(&bad).await.is_err(), "wants are commit ids");
@@ -2709,7 +2948,7 @@ mod tests {
         let local = LocalExecutor { root: worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
         let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
         let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
-            .with_timing(fast()).with_relay_exe(dat);
+            .with_timing(fast()).with_pipe_exe(dat);
         let exec: &dyn Executor = &r;
         let refs = |branches: &[(&str, &str)]| {
             let branches: BTreeMap<String, String> = branches.iter().map(|(b, s)| (b.to_string(), s.to_string())).collect();
@@ -2751,7 +2990,7 @@ mod tests {
         let tip = repo_with_commits(&src, 2);
         let _d = daemon::spawn(worker.path(), "w", Arc::new(FakeExecutor), dat.clone()).await.unwrap();
         let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
-            .with_timing(fast()).with_relay_exe(dat);
+            .with_timing(fast()).with_pipe_exe(dat);
         let spec = SyncSpec { repo: "ui".into(), wants: vec![tip.clone()], depth: crate::executor::REFS_DEPTH, author_name: None,
             author_email: None, export: String::new(), source: src.join(".git"), branches: Some(BTreeMap::from([("master".into(), tip.clone())])) };
         r.sync_code(&spec).await.unwrap();
@@ -2861,7 +3100,7 @@ exit 0
         let dat = test_dat_exe();
         let argv = vec!["env".into(), format!("PATH={}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default()),
             dat.display().to_string(), "--root".into(), worker.path().display().to_string(), "worker".into(), "rpc".into()];
-        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_relay_exe(dat);
+        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_pipe_exe(dat);
         let exec: &dyn Executor = &r;
         let src = laptop.path().join("aym");
         repo_with_commits(&src, 1);
@@ -2905,6 +3144,322 @@ exit 0
 
         exec.teardown("K-1").await.unwrap();
         assert!(!staged.exists() && !copy.exists(), "teardown drops the staging and the box's copies");
+    }
+
+    /// The admin session's drain, held (needed mode) until `admin` is dropped.
+    async fn hold_drain(worker: &Path, to: &str) -> crate::worker::testing::Client {
+        let mut admin = crate::worker::testing::Client::admin(&daemon::connector_socket_path(worker), json!({"drain": {"to": to}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "held"}))));
+        assert_eq!(admin.recv().await, Some(Msg::Drained(true)));
+        admin
+    }
+
+    fn pending_cancels(laptop: &Path) -> usize {
+        std::fs::read_dir(laptop.join("data/workers/w/pending-cancels")).map_or(0, |d| d.count())
+    }
+
+    #[tokio::test]
+    async fn an_updating_start_is_a_wait_on_the_same_connection_with_no_cancel_queued() {
+        let (laptop, worker, d, r) = pair().await;
+        let r = Arc::new(r);
+        let running = {
+            let r = r.clone();
+            tokio::spawn(async move { r.call("long1", "agent_job", &serde_json::to_value(job(&lines(30), 50)).unwrap(), |_, _| Ok(())).await })
+        };
+        assert_eq!(status_becomes(&d, "long1", "running").await, "running");
+        let before = r.live_conn().unwrap();
+        let admin = hold_drain(worker.path(), "0.1.0-alpha.7").await;
+        let e = r.git(Path::new("/x"), GitOp::Head).await.unwrap_err();
+        let u = e.downcast_ref::<crate::worker::WorkerUpdating>().unwrap_or_else(|| panic!("a typed wait: {e:#}"));
+        assert!(u.op.is_some() && u.why == "updating dat to 0.1.0-alpha.7, waiting for 1 job", "{u}");
+        assert!(!crate::worker::settled_err(&e) && crate::worker::refused_op(&e).is_some());
+        assert!(Arc::ptr_eq(&before, &r.live_conn().unwrap()), "the connection stayed up");
+        assert_eq!(pending_cancels(laptop.path()), 0, "nothing to cancel");
+        assert!(running.await.unwrap().is_ok(), "the running op's follow was never interrupted");
+        drop(admin);
+    }
+
+    #[tokio::test]
+    async fn forbidden_escalates_without_a_cancel_or_a_reconnect() {
+        let (laptop, worker, _d, r) = pair().await;
+        let principal = crate::worker::proto::key_principal(&[9u8; 32]);
+        let mut other = crate::worker::testing::Client::via(&daemon::connector_socket_path(worker.path()), &principal).await;
+        other.send(&Msg::Start { id: "theirs".into(), op: "agent_job".into(), args: serde_json::to_value(job(&lines(30), 50)).unwrap() }).await;
+        other.recv().await;
+        let before = {
+            r.probe(Duration::from_secs(5)).await.unwrap();
+            r.live_conn().unwrap()
+        };
+        let e = r.call("theirs", "agent_job", &Value::Null, |_, _| Ok(())).await.unwrap_err();
+        assert!(e.downcast_ref::<crate::worker::Forbidden>().is_some() && crate::worker::escalates(&e), "{e:#}");
+        assert!(Arc::ptr_eq(&before, &r.live_conn().unwrap()));
+        assert!(!laptop.path().join("data/workers/w/pending-cancels/theirs").exists());
+        // `call_once` too.
+        let e = r.call_once("theirs", "agent_job", &Value::Null, |_, _| Ok(())).await.unwrap_err();
+        assert!(e.downcast_ref::<crate::worker::Forbidden>().is_some(), "{e:#}");
+        assert!(Arc::ptr_eq(&before, &r.live_conn().unwrap()));
+        assert_eq!(pending_cancels(laptop.path()), 0);
+    }
+
+    /// Only the daemon's own placements are refusals: a job whose failure text says "is
+    /// forbidden:" (kubectl's) failed like any other, a verdict about its op.
+    #[tokio::test]
+    async fn forbidden_in_a_jobs_own_failure_is_an_ordinary_failure() {
+        let (_laptop, _worker, _d, r) = pair().await;
+        let mut spec = job(&lines(1), 0);
+        spec.input["fail_with"] = json!("Error from server (Forbidden): pods is forbidden: User \"x\" cannot list pods");
+        let e = r.call("kube", "agent_job", &serde_json::to_value(spec).unwrap(), |_, _| Ok(())).await.unwrap_err();
+        assert!(e.downcast_ref::<crate::worker::Forbidden>().is_none() && crate::worker::settled_err(&e), "{e:#}");
+        assert!(format!("{e:#}").contains("pods is forbidden"), "{e:#}");
+    }
+
+    #[test]
+    fn refusals_match_only_the_daemons_anchored_placements() {
+        let started = |s: &str| start_refused("w", "op1", s).map(|e| e.to_string());
+        assert_eq!(started("error: updating: 0.1.0-alpha.7, waiting for 2 jobs").as_deref(), Some("w is updating dat to 0.1.0-alpha.7, waiting for 2 jobs"));
+        assert!(start_refused("w", "op1", "error: forbidden: op op1 belongs to another laptop").is_some_and(|e| e.is::<crate::worker::Forbidden>()));
+        let e = start_refused("w", "op1", "error: repair: 0.2.0 needs a manual repair on w: its owner runs it").unwrap();
+        let r = e.downcast_ref::<crate::worker::WorkerRefused>().unwrap();
+        assert_eq!((r.kind.as_str(), r.op.as_deref(), r.text.as_str()), ("update_failed", Some("op1"), "0.2.0 needs a manual repair on w: its owner runs it"));
+        assert!(crate::worker::escalates(&e) && crate::worker::forgets(Some("op1"), &e));
+        for s in ["running", "done", "error: unknown op", "error: agent_job: pods is forbidden: User x", "error: git: updating: nothing",
+                  "forbidden: x", "updating: x", " error: forbidden: x", "repair: x", "error: git: repair: x"] {
+            assert_eq!(started(s), None, "{s}");
+        }
+        assert!(result_forbidden("w", "forbidden: op o1 belongs to another laptop").is_some_and(|e| e.is::<crate::worker::Forbidden>()));
+        for s in ["agent failed: pods is forbidden: User x", "follow refused: x", "updating: x", "error: forbidden: x"] {
+            assert!(result_forbidden("w", s).is_none(), "{s}");
+        }
+    }
+
+    #[tokio::test]
+    async fn escalations_leave_conn_at_once_and_waits_end_as_worker_lost() {
+        use base64::{engine::general_purpose::STANDARD as B64, Engine};
+        let laptop = tempfile::tempdir().unwrap();
+        let w = crate::worker::testing::PairedWorker::start(true).await; // this laptop isn't admitted
+        let (url, room) = w.relay.clone().unwrap();
+        let p = crate::profile::Paired { key: B64.encode(&w.key.public), relay: Some(url), room: Some(room), direct: None };
+        let exec = |p: crate::profile::Paired, give_up: Duration| RemoteExecutor::new("desk", laptop.path(), Transport::Paired(PairedTarget { entry: p }), 1).unwrap()
+            .with_timing(Timing { base: Duration::from_millis(50), max: Duration::from_millis(100), give_up });
+        let r = exec(p.clone(), Duration::from_secs(600));
+        let t = Instant::now();
+        let e = r.conn().await.err().unwrap();
+        assert!(e.is::<crate::worker::Unpaired>(), "{e:#}");
+        assert!(t.elapsed() < Duration::from_secs(5), "no retries for an escalation");
+        // A room nobody owns: WorkerOffline, retried, then WorkerLost carrying it.
+        let gone = crate::profile::Paired { room: Some("AAAAAAAAAAAAAAAAAAAAAA".into()), ..p.clone() };
+        let e = exec(gone, Duration::from_millis(400)).conn().await.err().unwrap();
+        let lost = e.downcast_ref::<WorkerLost>().unwrap_or_else(|| panic!("waits end as WorkerLost: {e:#}"));
+        assert!(lost.last.contains("offline"), "{}", lost.last);
+        // Admitted, then removed a moment ago: the daemon's tombstone (`forbidden: … was just
+        // revoked`) is a wait, not an escalation.
+        let me = crate::worker::paired::laptop_key(laptop.path()).unwrap();
+        w.admit(&me, "laptop").await;
+        crate::worker::connector::cli::cancel_principal(w.root.path(), &crate::worker::proto::key_principal(&me.public)).await.unwrap();
+        let e = exec(p, Duration::from_millis(400)).conn().await.err().unwrap();
+        let lost = e.downcast_ref::<WorkerLost>().unwrap_or_else(|| panic!("the tombstone waits: {e:#}"));
+        assert!(lost.last.contains("was just revoked"), "{}", lost.last);
+    }
+
+    /// A finished agent op whose result is spilled, fetched while a drain is held: the refused
+    /// op is the `blob_get`, so the agent op and its verdict are kept for the resume.
+    #[tokio::test]
+    async fn a_spilled_result_is_fetched_during_a_drain_and_the_op_is_kept() {
+        let (laptop, worker, d, r) = pair().await;
+        let r = Arc::new(r);
+        // `FakeExecutor` returns `input.output`: over BLOB_INLINE_MAX, so the daemon spills it.
+        // 10 lines 200 ms apart: the drain is certainly set while the job still runs.
+        let mut spec = job(&lines(10), 200);
+        spec.input["output"] = json!({"big": "b".repeat(1_200_000)});
+        let follow = {
+            let r = r.clone();
+            tokio::spawn(async move { r.agent_job(spec, "big-op", &mut |_: &str, _: &Signal| {}, Arc::new(|_: &str, _: Value| {})).await })
+        };
+        assert_eq!(status_becomes(&d, "big-op", "running").await, "running");
+        let mut admin = hold_drain(worker.path(), "x").await;
+        assert_eq!(admin.recv().await, Some(Msg::Running(1)), "the drain was set while big-op ran");
+        // The job ends; fetching its spilled result is a new op, refused like any other (R1a decision 3).
+        let e = follow.await.unwrap().unwrap_err();
+        assert_eq!(d.daemon.ops.status("big-op").unwrap().map(|s| s.as_str()), Some("done"));
+        let refused = crate::worker::refused_op(&e).unwrap_or_else(|| panic!("a start-time refusal: {e:#}")).to_string();
+        assert_ne!(refused, "big-op", "the refused op is the blob_get, not the agent op");
+        assert!(!crate::worker::forgets(Some("big-op"), &e), "Flow keeps the agent op");
+        assert!(laptop.path().join("data/workers/ops/big-op.seq").exists(), "its verdict is kept for the resume");
+        assert_eq!(pending_cancels(laptop.path()), 0);
+        // After the update the resume fetches the result without starting the job again.
+        drop(admin);
+        let mut out = None;
+        for _ in 0..50 {
+            match r.resume_job("big-op", "job-1", &mut |_: &str, _: &Signal| {}, Arc::new(|_: &str, _: Value| {})).await {
+                Err(e) if crate::worker::refused_op(&e).is_some() => tokio::time::sleep(Duration::from_millis(50)).await,
+                o => {
+                    out = Some(o);
+                    break;
+                }
+            }
+        }
+        assert_eq!(out.expect("the drain lifted").unwrap().output.unwrap()["big"].as_str().map(str::len), Some(1_200_000));
+    }
+
+    /// Uploads made before the agent op's own start (a big input's `blob_put`, a shell's
+    /// `box_files`) refused by a drain: the agent op was never created either, so the error
+    /// names it and Flow forgets it. Not retried (a drain is a wait), nothing to cancel.
+    #[tokio::test]
+    async fn an_upload_refused_before_the_agent_start_names_the_agent_op() {
+        let (laptop, worker, _d, r) = pair().await;
+        let admin = hold_drain(worker.path(), "0.1.0-alpha.7").await;
+        let mut big = job(&lines(1), 0);
+        big.input["pad"] = json!("p".repeat(proto::BLOB_INLINE_MAX + 1));
+        let e = r.agent_job(big, "op-big", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap_err();
+        assert_eq!(crate::worker::refused_op(&e), Some("op-big"), "{e:#}");
+        assert!(crate::worker::forgets(Some("op-big"), &e));
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(laptop.path().join(".env.local"), "A=1\n").unwrap();
+        let shell = crate::worker::testing::shell_job(&wt, vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: laptop.path().join(".env.local") }]);
+        let e = r.agent_job(shell, "op-shell", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap_err();
+        assert_eq!(crate::worker::refused_op(&e), Some("op-shell"), "{e:#}");
+        let ops = std::fs::read_dir(worker.path().join("data/worker/ops")).map_or(0, |d| d.count());
+        assert_eq!(ops, 0, "no op was created");
+        assert_eq!(pending_cancels(laptop.path()), 0);
+        drop(admin);
+    }
+
+    /// The same for a `repair:` refusal (a broken update state on the worker): the upload's refusal names the
+    /// never-started agent op, so Flow forgets it, and after the repair the job starts fresh with its own args.
+    #[tokio::test]
+    async fn an_upload_refused_for_a_repair_names_the_agent_op() {
+        let (laptop, worker, gate) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = gate.path().join("state.json");
+        std::fs::write(&state, "{not json").unwrap();
+        let _d = daemon::spawn_gated(worker.path(), state.clone()).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 2).unwrap().with_timing(fast());
+        let mut big = job(&lines(1), 0);
+        big.input["pad"] = json!("p".repeat(proto::BLOB_INLINE_MAX + 1));
+        let e = r.agent_job(big.clone(), "op-big", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap_err();
+        assert!(e.downcast_ref::<crate::worker::WorkerRefused>().is_some(), "{e:#}");
+        assert_eq!(crate::worker::refused_op(&e), Some("op-big"), "{e:#}");
+        assert!(crate::worker::forgets(Some("op-big"), &e));
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        std::fs::write(laptop.path().join(".env.local"), "A=1\n").unwrap();
+        let files = vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: laptop.path().join(".env.local") }];
+        let shell = crate::worker::testing::shell_job(&wt, files.clone());
+        let e = r.agent_job(shell, "op-shell", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap_err();
+        assert_eq!(crate::worker::refused_op(&e), Some("op-shell"), "{e:#}");
+        assert!(crate::worker::forgets(Some("op-shell"), &e));
+        let ops = std::fs::read_dir(worker.path().join("data/worker/ops")).map_or(0, |d| d.count());
+        assert_eq!(ops, 0, "no op was created");
+        assert_eq!(pending_cancels(laptop.path()), 0);
+        // Repaired: the same ops start fresh, with their input and files.
+        std::fs::remove_file(&state).unwrap();
+        let out = r.agent_job(big, "op-big", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap();
+        assert!(out.output.is_some(), "{out:?}");
+        let shell = crate::worker::testing::shell_job(&wt, files);
+        r.agent_job(shell, "op-shell", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap();
+    }
+
+    #[test]
+    fn paired_deadlines_scale_with_size() {
+        let rate = 64 << 10;
+        let stall = Duration::from_secs(25);
+        assert_eq!(scaled_encoded(stall, 1 << 20, rate), stall, "a 1 MiB line keeps 25 s");
+        assert_eq!(scaled_encoded(stall, 4 << 20, rate).as_secs(), 64, "a 4 MiB line at the floor");
+        let blob = scaled_encoded(Duration::from_secs(600), (256u64 << 20).div_ceil(3) * 4, rate); // ceil(5461.3)
+        assert_eq!(blob.as_secs(), 5462, "a 256 MiB blob, as base64");
+        assert_eq!(write_deadline(1 << 20, false), WRITE_STALL);
+        assert_eq!(blob_deadline(1 << 20, false), Duration::from_secs(600));
+        assert_eq!(write_deadline(4 << 20, false), WRITE_STALL, "ssh and command: never scale");
+        assert_eq!(blob_deadline(256 << 20, false), Duration::from_secs(600));
+        assert_eq!(write_deadline(4 << 20, true), scaled_encoded(WRITE_STALL, 4 << 20, PAIRED_RATE));
+        assert_eq!(blob_deadline(256 << 20, true), scaled_encoded(Duration::from_secs(600), (256u64 << 20).div_ceil(3) * 4, PAIRED_RATE));
+    }
+
+    /// Bytes of one line arrive slowly: a paired connection whose clock moves stays up, a plain one dies.
+    #[tokio::test]
+    async fn a_paired_connection_lives_on_decrypted_bytes_not_lines() {
+        for paired in [true, false] {
+            let (ours, mut theirs) = tokio::io::duplex(1 << 16);
+            let (r, w) = tokio::io::split(ours);
+            let alive = paired.then(|| Arc::new(AtomicU64::new(now_ms())));
+            let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), None, None, alive.clone(), None);
+            let feed = tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                for _ in 0..25 {
+                    let _ = theirs.write_all(b"xxxx").await; // never a newline
+                    if let Some(a) = &alive {
+                        a.store(now_ms(), Ordering::SeqCst)
+                    }
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                }
+                theirs
+            });
+            tokio::time::sleep(SILENCE_LIMIT + Duration::from_secs(1)).await;
+            assert_eq!(c.is_dead(), !paired, "paired: {paired}");
+            c.kill();
+            drop(feed.await.unwrap());
+        }
+    }
+
+    /// The connector pings every 30 s and a slow outgoing line holds back the daemon's pong:
+    /// a paired connection's clock gets `PAIRED_SILENCE_LIMIT` (45 s), not `SILENCE_LIMIT`.
+    #[tokio::test]
+    async fn a_paired_connection_gets_the_longer_silence_limit() {
+        assert!(PAIRED_SILENCE_LIMIT > SILENCE_LIMIT + Duration::from_secs(1));
+        let (ours, _theirs) = tokio::io::duplex(1 << 16);
+        let (r, w) = tokio::io::split(ours);
+        let alive = Some(Arc::new(AtomicU64::new(now_ms())));
+        let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), None, None, alive, None);
+        tokio::time::sleep(SILENCE_LIMIT + Duration::from_millis(500)).await;
+        assert!(!c.is_dead(), "past SILENCE_LIMIT, within the paired one");
+        tokio::time::sleep(PAIRED_SILENCE_LIMIT - SILENCE_LIMIT + Duration::from_millis(500)).await;
+        assert!(c.is_dead(), "past the paired silence limit");
+        c.kill();
+    }
+
+    /// A 2 MiB line toward a reader at 512 KiB/s takes 4 s: past WRITE_STALL (2 s in tests), within the scaled 8 s.
+    #[tokio::test]
+    async fn a_paired_write_gets_the_scaled_deadline() {
+        for paired in [true, false] {
+            let (ours, theirs) = tokio::io::duplex(64 << 10);
+            let (r, w) = tokio::io::split(ours);
+            let alive = paired.then(|| Arc::new(AtomicU64::new(now_ms())));
+            let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), None, None, alive.clone(), None);
+            let (mut tr, mut tw) = tokio::io::split(theirs);
+            // Reads the slow way: 64 KiB every 125 ms, 512 KiB/s.
+            let reader = tokio::spawn(async move {
+                use tokio::io::AsyncReadExt;
+                let mut buf = vec![0u8; 64 << 10];
+                loop {
+                    if matches!(tr.read(&mut buf).await, Ok(0) | Err(_)) {
+                        return;
+                    }
+                    tokio::time::sleep(Duration::from_millis(125)).await;
+                }
+            });
+            // Keeps both silence clocks fresh, so only the write deadline can end the connection:
+            // a complete line every 500 ms, and the paired clock every 100 ms.
+            let keep = tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                for i in 0..60u64 {
+                    if i % 5 == 0 && tw.write_all(b"{\"pong\":1}\n").await.is_err() {
+                        return;
+                    }
+                    if let Some(a) = &alive {
+                        a.store(now_ms(), Ordering::SeqCst)
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+            });
+            assert!(c.send(Msg::Error("e".repeat(2 << 20))).await);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            assert_eq!(c.is_dead(), !paired, "paired: {paired}");
+            c.kill();
+            for h in [reader, keep] {
+                h.abort();
+                let _ = h.await;
+            }
+        }
     }
 
     /// A worker grant on the laptop for server `loki` (deadline `deadline` s), as flow makes it.

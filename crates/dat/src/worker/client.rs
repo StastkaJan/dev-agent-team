@@ -111,6 +111,13 @@ pub struct ToolConn {
     pub worker: String,
     /// One ping's round trip, right after the handshake.
     pub rtt: Duration,
+    /// A paired worker's path for this connection; `None` for ssh and `command:`.
+    pub via: Option<dat_remote::endpoint::Via>,
+    /// A paired worker's release and update state from its welcome; `None` for ssh and `command:`.
+    pub release: Option<String>,
+    pub update: Option<serde_json::Value>,
+    /// A paired worker's relay token about to expire (decision 7): `{"id", "expires_at"}`.
+    pub relay_token: Option<serde_json::Value>,
     tx: mpsc::Sender<Msg>,
     rx: mpsc::Receiver<Msg>,
     stderr: Arc<Mutex<Vec<u8>>>,
@@ -133,8 +140,18 @@ impl Drop for ToolConn {
 
 impl ToolConn {
     /// Opens worker `w`'s transport (`Worker::transport_argv`), its stderr redacted of
-    /// `transport_secrets`. Every caller that has a `Worker` uses this.
-    pub async fn connect(name: &str, w: &Worker, client: &str) -> Result<ToolConn> {
+    /// `transport_secrets`; a paired worker through `paired::open` (no child process, never
+    /// `link.json`), with `via` set. Every caller that has a `Worker` uses this.
+    pub async fn connect(root: &std::path::Path, name: &str, w: &Worker, client: &str) -> Result<ToolConn> {
+        if let Some(p) = &w.paired {
+            let o = super::paired::open(root, name, p).await?;
+            let mut c = Self::over_group(name, o.r, o.w, client, None, Default::default()).await?;
+            c.via = Some(o.via);
+            c.release = o.welcome.release;
+            c.update = o.welcome.update;
+            c.relay_token = o.welcome.relay_token;
+            return Ok(c);
+        }
         Self::open_redacting(name, &w.transport_argv(), client, transport_secrets(w)).await
     }
 
@@ -227,7 +244,7 @@ impl ToolConn {
                 }
             }
         });
-        let mut c = ToolConn { worker, rtt: Duration::ZERO, tx, rx, stderr, secrets: vec![], tail_cap: STDERR_TAIL, asked: 0,
+        let mut c = ToolConn { worker, rtt: Duration::ZERO, via: None, release: None, update: None, relay_token: None, tx, rx, stderr, secrets: vec![], tail_cap: STDERR_TAIL, asked: 0,
             _child: child, tasks: vec![writer.abort_handle(), reader.abort_handle()] };
         let sent = Instant::now();
         c.send(Msg::Ping(1)).await?;
@@ -282,8 +299,14 @@ impl ToolConn {
     /// Op `op` on this connection, to its result; `on_event` sees each event. When an event
     /// is `{"context": "send"}`, `data` goes as chunks of the op.
     #[allow(dead_code)] // only tests call ops: setup builds over the owner's shell, not an op
-    pub async fn call(&mut self, op: &str, args: Value, data: Option<Arc<Vec<u8>>>, mut on_event: impl FnMut(&Value)) -> Result<Value> {
+    pub async fn call(&mut self, op: &str, args: Value, data: Option<Arc<Vec<u8>>>, on_event: impl FnMut(&Value)) -> Result<Value> {
         let id = crate::runner::random_key()?;
+        self.call_as(&id, op, args, data, on_event).await
+    }
+
+    /// `call` under the caller's op `id` (`dat worker e2e-op`): an id the worker knows is followed, not started again.
+    pub async fn call_as(&mut self, id: &str, op: &str, args: Value, data: Option<Arc<Vec<u8>>>, mut on_event: impl FnMut(&Value)) -> Result<Value> {
+        let id = id.to_string();
         self.send(Msg::Start { id: id.clone(), op: op.into(), args }).await?;
         self.send(Msg::Follow { id: id.clone(), from_seq: 0 }).await?;
         let mut sender: Option<tokio::task::JoinHandle<()>> = None;
@@ -364,7 +387,7 @@ mod tests {
             let mut lines = BufReader::new(r).lines();
             while let Ok(Some(l)) = lines.next_line().await {
                 let replies = match proto::decode(&l).unwrap() {
-                    Msg::Hello { .. } => vec![Msg::Ok(json!({"version": proto::VERSION, "worker": "w"}))],
+                    Msg::Hello { .. } => vec![Msg::Ok(json!({"version": proto::VERSION, "worker": "w", "release": null}))],
                     Msg::Ping(n) => vec![Msg::Pong(n)],
                     Msg::Status(a) => answer(a["id"].as_u64().unwrap()),
                     _ => vec![],

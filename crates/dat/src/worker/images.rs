@@ -250,11 +250,11 @@ const SETUP_LOG_LINES: usize = 4000;
 
 /// `docker build` of a setup context on stdin: §6.2's rules (default builder, no network flag,
 /// no mounts, secrets or SSH), tagged as dat's own image.
-pub fn setup_build_args(image: &str, digest: &str, root_labels: &[String]) -> Vec<String> {
+pub fn setup_build_args(_image: &str, tag: &str, digest: &str, root_labels: &[String]) -> Vec<String> {
     let mut a: Vec<String> = ["build", "--builder", "default", "--progress=plain", "--label"].map(String::from).to_vec();
     a.push(format!("dat.setup={digest}"));
     a.extend(root_labels.iter().cloned());
-    a.extend(["-t".into(), image.into(), "-".into()]);
+    a.extend(["-t".into(), tag.into(), "-".into()]);
     a
 }
 
@@ -298,10 +298,10 @@ pub(crate) async fn pump(r: impl tokio::io::AsyncRead + Unpin, emit: &(dyn Fn(&s
     Ok(())
 }
 
-/// Builds setup image `image` from `tar`, passing each output line to `emit`.
-pub async fn setup_build(docker: &str, root: &Path, image: &str, digest: &str, tar: &Path,
+/// Builds setup image `image` from `tar` as `tag`, passing each output line to `emit`.
+pub async fn setup_build(docker: &str, root: &Path, image: &str, tag: &str, digest: &str, tar: &Path,
     emit: &(dyn Fn(&str) + Send + Sync)) -> Result<()> {
-    let mut child = tokio::process::Command::new(docker).args(setup_build_args(image, digest, &crate::runner::root_labels(root)))
+    let mut child = tokio::process::Command::new(docker).args(setup_build_args(image, tag, digest, &crate::runner::root_labels(root)))
         .env_remove("DOCKER_CONTEXT").env_remove("BUILDX_BUILDER")
         .stdin(std::fs::File::open(tar)?).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped())
         .kill_on_drop(true).spawn()?;
@@ -323,6 +323,16 @@ pub async fn setup_build(docker: &str, root: &Path, image: &str, digest: &str, t
     Ok(())
 }
 
+/// `data/worker/build` (created, 0700) with `image`'s build lock held: one build of an image at a time.
+pub(crate) async fn lock_build_dir(root: &Path, image: &str) -> Result<(PathBuf, std::fs::File)> {
+    let dir = root.join("data/worker/build");
+    std::fs::create_dir_all(&dir)?;
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
+    let lock = std::fs::File::create(dir.join(format!("{}.lock", image.replace('/', "_"))))?;
+    let lock = tokio::task::spawn_blocking(move || lock.lock().map(|_| lock)).await??;
+    Ok((dir, lock))
+}
+
 /// `dat worker setup-image <image> <digest>` (spec §9), run on the worker through its owner's
 /// shell, never through the daemon (§11a: a laptop on the RPC builds no image the worker host
 /// runs). Reads the context tar on `input`, at most `SETUP_CONTEXT_MAX`, checks it against
@@ -337,17 +347,13 @@ pub async fn setup_image(root: &Path, docker: &str, image: &str, digest: &str, i
     ensure!(data.len() as u64 <= SETUP_CONTEXT_MAX, "the context is over {} MiB", SETUP_CONTEXT_MAX >> 20);
     ensure!(!data.is_empty(), "no context on stdin");
     ensure!(crate::worker::digest(&data) == digest, "the context doesn't match its digest {digest}");
-    let dir = root.join("data/worker/build");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
     // The lock `build` takes for the same image: one build of a tag at a time.
-    let lock = std::fs::File::create(dir.join(format!("{}.lock", image.replace('/', "_"))))?;
-    let _lock = tokio::task::spawn_blocking(move || lock.lock().map(|_| lock)).await??;
+    let (dir, _lock) = lock_build_dir(root, image).await?;
     // `ctx-`: a killed run leaves it for the daemon's `sweep_contexts`.
     let tar = tempfile::Builder::new().prefix("ctx-setup-").suffix(".tar").tempfile_in(&dir)?;
     std::fs::write(tar.path(), &data)?;
     drop(data);
-    setup_build(docker, root, image, digest, tar.path(), emit).await
+    setup_build(docker, root, image, image, digest, tar.path(), emit).await
 }
 
 /// From (tag, created) of an image's labelled tags: the `dat-*` tags beyond the newest `keep`.
@@ -394,11 +400,7 @@ pub async fn build(root: &Path, bare: &Path, base: &str, image: &str, context: &
     build_args: &BTreeMap<String, String>, files: &[(PathBuf, String)]) -> Result<String> {
     check_entry(&PreloadImage::Built { image: image.into(), context: context.into(), build_args: build_args.clone() })?;
     let tree = context_tree(bare, base, context)?;
-    let dir = root.join("data/worker/build");
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let lock = std::fs::File::create(dir.join(format!("{}.lock", image.replace('/', "_"))))?;
-    let lock = tokio::task::spawn_blocking(move || lock.lock().map(|_| lock)).await??;
+    let (dir, lock) = lock_build_dir(root, image).await?;
     if let Some(id) = crate::stack::host_labelled(image, &tree)? {
         return Ok(id);
     }
@@ -512,6 +514,13 @@ mod tests {
         let failing = build_docker(bin.path(), true);
         let e = setup_image(tmp.path(), &failing, "dat/egress", &digest, tar.as_slice(), &quiet).await.unwrap_err().to_string();
         assert!(e.contains("docker build of dat/egress failed"), "{e}");
+    }
+
+    #[test]
+    fn setup_build_args_tag_what_they_are_told() {
+        let a = setup_build_args("dat/box", "dat/box:staging-a1", "0123456789abcdef", &[]);
+        assert!(a.ends_with(&["-t".into(), "dat/box:staging-a1".into(), "-".into()]), "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["--label", "dat.setup=0123456789abcdef"]), "{a:?}");
     }
 
     #[tokio::test]

@@ -1,12 +1,12 @@
 //! `dat worker rpc` and `dat worker daemon` as processes (spec §4.1). Its presence also makes
-//! cargo build target/debug/dat, which unit tests use as the git tunnel's relay.
+//! cargo build target/debug/dat, which unit tests use as the git tunnel's git-pipe.
 
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const DAT: &str = env!("CARGO_BIN_EXE_dat");
-const HELLO: &str = r#"{"op":"hello","version":3,"client":"test"}"#;
+const HELLO: &str = r#"{"op":"hello","version":4,"client":"test"}"#;
 
 /// A `PATH` whose `docker` (in `dir`) does nothing: the daemons these tests start must never
 /// touch the host's Docker.
@@ -73,7 +73,7 @@ fn rpc_starts_the_daemon_on_demand_and_reuses_it() {
     let _stop = StopDaemon(&root);
     let mut p = Pipe::open(&root, &path);
     let hello = p.ask(HELLO);
-    assert_eq!(hello["ok"]["version"], 3, "{hello}");
+    assert_eq!(hello["ok"]["version"], 4, "{hello}");
     assert_eq!(p.ask(r#"{"ping":7}"#), serde_json::json!({"pong": 7}));
     p.close();
     let pid = std::fs::read_to_string(root.join("data/worker/daemon.pid")).unwrap();
@@ -83,7 +83,7 @@ fn rpc_starts_the_daemon_on_demand_and_reuses_it() {
     assert_eq!(mode(&root.join("data/worker")), 0o700);
     // The daemon outlived the pipe (an SSH drop kills only the pipe); the next pipe reaches it.
     let mut p = Pipe::open(&root, &path);
-    assert_eq!(p.ask(HELLO)["ok"]["version"], 3);
+    assert_eq!(p.ask(HELLO)["ok"]["version"], 4);
     p.close();
     assert_eq!(std::fs::read_to_string(root.join("data/worker/daemon.pid")).unwrap(), pid);
 }
@@ -115,7 +115,7 @@ fn root_is_a_global_flag() {
     writeln!(stdin, "{HELLO}").unwrap();
     let mut reply = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut reply).unwrap();
-    assert!(reply.contains(r#""version":3"#), "{reply}");
+    assert!(reply.contains(r#""version":4"#), "{reply}");
     drop(stdin);
     assert!(child.wait().unwrap().success());
     assert!(root.join("data/worker/daemon.pid").exists());
@@ -131,11 +131,23 @@ fn worker_processes_need_a_root() {
 }
 
 #[test]
-fn worker_help_hides_the_relay_and_setup_image() {
+fn worker_help_hides_the_git_pipe_and_setup_image() {
     let out = Command::new(DAT).args(["worker", "--help"]).output().unwrap();
     let help = String::from_utf8_lossy(&out.stdout);
     assert!(help.contains("daemon") && help.contains("rpc"), "{help}");
-    assert!(!help.contains("relay") && !help.contains("setup-image") && !help.contains("setup-labels"), "{help}");
+    assert!(!help.lines().any(|l| l.trim_start().starts_with("relay ")) && !help.contains("git-pipe") && !help.contains("setup-image") && !help.contains("setup-labels"), "{help}");
+}
+
+#[test]
+fn connector_relay_help_lists_token() {
+    let out = Command::new(DAT).args(["worker", "connector", "relay", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    for cmd in ["init", "token", "show"] {
+        assert!(help.lines().any(|l| l.trim_start().starts_with(cmd)), "{cmd}: {help}");
+    }
+    let out = Command::new(DAT).args(["worker", "connector", "relay", "init", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("--token-file"), "{help}");
 }
 
 /// A laptop bundle with profile `t`, whose local layer is `local`.
@@ -541,4 +553,228 @@ fn images_not_built_from_this_laptop_are_stale_and_the_worker_unavailable() {
         "images out of date on loop (dat/proxy: this laptop's dat-proxy changed, dat/agent-base) — run `dat worker setup loop`");
     let human = dat(&l, &path).env_remove("DAT_PROFILE").arg("hosts").output().unwrap();
     assert!(String::from_utf8_lossy(&human.stdout).contains("loop (unavailable: images out of date on loop"), "{}", String::from_utf8_lossy(&human.stdout));
+}
+
+#[test]
+fn release_info_says_what_this_build_speaks_and_trusts() {
+    let out = Command::new(DAT).args(["worker", "release-info"]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["proto"], 4, "worker::proto::VERSION");
+    assert_eq!(v["arch"], std::env::consts::ARCH);
+    assert!(v["release"].is_null() || v["release"].is_string());
+    assert!(v["release_raw"].is_null() || v["release_raw"].is_string());
+    assert!(v["keys"].is_array() && v["test_key"].is_boolean());
+}
+
+#[test]
+fn release_verify_refuses_an_unsigned_manifest() {
+    let d = tempfile::tempdir().unwrap();
+    std::fs::write(d.path().join("m.json"), "{}").unwrap();
+    std::fs::write(d.path().join("m.sig"), "not a signature").unwrap();
+    let out = Command::new(DAT)
+        .args(["worker", "release-verify"])
+        .arg(d.path().join("m.json"))
+        .arg(d.path().join("m.sig"))
+        .arg("0.1.0")
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("release key") || err.contains("signature"), "refused by the verifier, not by clap: {err}");
+
+    let out = Command::new(DAT)
+        .args(["worker", "release-verify"])
+        .arg(d.path().join("m.json"))
+        .arg(d.path().join("m.sig"))
+        .arg("0.1.0")
+        .arg("--tarball")
+        .arg(d.path().join("t.tar.gz"))
+        .output()
+        .unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success() && (err.contains("release key") || err.contains("signature")), "--tarball is accepted: {err}");
+}
+
+#[test]
+fn release_policy_reads_the_trees_policy_as_the_updater_does() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let run = |root: &std::path::Path, v: &str| Command::new(DAT).args(["worker", "release-policy"]).arg(root).arg(v).output().unwrap();
+    let out = run(&root, "0.1.0");
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((v["auto"].as_bool(), v["rollback_to_previous"].as_bool()), (Some(true), Some(true)));
+    let d = tempfile::tempdir().unwrap();
+    std::fs::create_dir(d.path().join("release")).unwrap();
+    std::fs::write(d.path().join("release/policy.json"), r#"{"min_updater":"0.0.0","not_auto":{"v0.3.0":"typo"}}"#).unwrap();
+    let bad = run(d.path(), "0.3.0");
+    assert!(!bad.status.success() && String::from_utf8_lossy(&bad.stderr).contains("v0.3.0"));
+    std::fs::write(d.path().join("release/policy.json"), r#"{"min_updater":"0.0.0","not_auto":{"0.3.0":"fmt"}}"#).unwrap();
+    let v: serde_json::Value = serde_json::from_slice(&run(d.path(), "0.3.0").stdout).unwrap();
+    assert_eq!((v["auto"].as_bool(), v["rollback_to_previous"].as_bool()), (Some(false), Some(true)));
+    assert!(!run(d.path(), "v0.3.0").status.success(), "a tag is not a version");
+}
+
+#[test]
+fn setup_needs_a_name_or_local() {
+    let out = Command::new(DAT).args(["worker", "setup"]).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("required"), "{err}");
+    let out = Command::new(DAT).args(["worker", "setup", "x", "--local"]).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("cannot be used with"), "{err}");
+    // With a root, so only clap's rules can refuse these.
+    let root = tempfile::tempdir().unwrap();
+    for extra in ["--allow-downgrade", "--yes"] {
+        let out = Command::new(DAT).arg("--root").arg(root.path()).args(["worker", "setup", "x", extra])
+            .env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+        assert!(!out.status.success(), "{extra} needs --local");
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(err.contains(&format!("{extra} requires --local")), "{extra}: {err}");
+    }
+    let out = Command::new(DAT).args(["worker", "setup", "--local", "--restart"]).env_remove("DAT_ROOT").stdin(Stdio::null()).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("cannot be used with"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// A stub in `bin` named `name`: appends `name argv` to `called` and exits 1.
+fn failing_stub(bin: &Path, name: &str, called: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let script = bin.join(name);
+    std::fs::write(&script, format!("#!/bin/sh\necho \"{name} $*\" >> '{}'\nexit 1\n", called.display())).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[test]
+fn setup_local_needs_a_root_and_stops_at_a_failing_docker_without_touching_the_system() {
+    let dirs: Vec<_> = (0..5).map(|_| tempfile::tempdir().unwrap()).collect();
+    let (root, home, user, log, bin) = (dirs[0].path(), dirs[1].path(), dirs[2].path(), dirs[3].path(), dirs[4].path());
+    let called = log.join("called");
+    for name in ["docker", "systemctl", "systemd-run", "loginctl", "journalctl"] {
+        failing_stub(bin, name, &called);
+    }
+    let path = bin.display().to_string();
+    let local = || {
+        let mut c = Command::new(DAT);
+        c.env_clear().env("PATH", &path).env("DAT_WORKER_HOME", home).env("HOME", user).env("USER", "owner").stdin(Stdio::null());
+        c
+    };
+
+    let out = local().args(["worker", "setup", "--local"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("needs --root"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let out = local().arg("--root").arg(root).args(["worker", "setup", "--local", "--systemd"]).output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(!out.status.success(), "{text}");
+    let docker = text.lines().find(|l| l.contains("Docker")).unwrap_or_else(|| panic!("no Docker step: {text}"));
+    assert!(docker.starts_with("FIX"), "{text}");
+    assert!(!text.lines().any(|l| l.contains("exclusion")), "stops at step 0: {text}");
+    let calls = std::fs::read_to_string(&called).unwrap_or_default();
+    assert!(calls.lines().all(|l| l.starts_with("docker ")), "{calls}");
+    assert!(!user.join(".config/systemd").exists());
+    assert!(!home.join("releases").exists() && !home.join("update").exists());
+}
+
+/// `dat --root R worker update …` with temp `DAT_WORKER_HOME` and `HOME`, and a `PATH` of only stubs that record
+/// their argv and exit 1. No connector runs; each run asserts no stub ran.
+struct UpdateFixture {
+    dirs: Vec<tempfile::TempDir>,
+}
+
+impl UpdateFixture {
+    fn new() -> UpdateFixture {
+        let f = UpdateFixture { dirs: (0..5).map(|_| tempfile::tempdir().unwrap()).collect() };
+        for name in ["docker", "systemctl", "systemd-run", "loginctl", "journalctl"] {
+            failing_stub(f.dirs[4].path(), name, &f.called());
+        }
+        f
+    }
+
+    fn home(&self) -> &Path {
+        self.dirs[1].path()
+    }
+
+    fn called(&self) -> std::path::PathBuf {
+        self.dirs[3].path().join("called")
+    }
+
+    fn state(&self, json: &str) {
+        std::fs::create_dir_all(self.home().join("update")).unwrap();
+        std::fs::write(self.home().join("update/state.json"), json).unwrap();
+    }
+
+    fn run(&self, args: &[&str]) -> std::process::Output {
+        let out = Command::new(DAT).env_clear().env("PATH", self.dirs[4].path()).env("DAT_WORKER_HOME", self.home())
+            .env("HOME", self.dirs[2].path()).env("USER", "owner").stdin(Stdio::null())
+            .arg("--root").arg(self.dirs[0].path()).args(["worker", "update"]).args(args).output().unwrap();
+        assert_eq!(std::fs::read_to_string(self.called()).unwrap_or_default(), "", "no stub runs");
+        assert!(!self.dirs[2].path().join(".config/systemd").exists());
+        out
+    }
+}
+
+fn both(out: &std::process::Output) -> String {
+    format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr))
+}
+
+#[test]
+fn update_status_json_reads_state_json_only() {
+    let f = UpdateFixture::new();
+    f.state(r#"{"current":"0.1.0","previous":"0.0.9","asked":"0.2.0"}"#);
+    let out = f.run(&["status", "--json"]);
+    assert!(out.status.success(), "{}", both(&out));
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!((v["current"].as_str(), v["previous"].as_str(), v["asked"].as_str()), (Some("0.1.0"), Some("0.0.9"), Some("0.2.0")));
+    assert!(v["attempt"].is_null());
+}
+
+#[test]
+fn update_in_repair_is_refused_with_the_fix() {
+    let f = UpdateFixture::new();
+    f.state(r#"{"current":"0.2.0","repair":{"version":"0.2.0","why":"no health marker"}}"#);
+    let out = f.run(&["--to", "0.3.0"]);
+    assert!(!out.status.success());
+    assert!(both(&out).contains("dat worker setup --local"), "{}", both(&out));
+}
+
+#[test]
+fn update_without_a_connector_says_how_to_start_it() {
+    let f = UpdateFixture::new();
+    let out = f.run(&["--to", "0.2.0"]);
+    assert!(!out.status.success());
+    assert!(both(&out).contains("the connector isn't running; `systemctl --user start dat-worker-connector`"), "{}", both(&out));
+}
+
+#[test]
+fn update_without_to_and_no_ask_names_the_flag() {
+    let f = UpdateFixture::new();
+    let out = f.run(&[]);
+    assert!(!out.status.success());
+    assert!(both(&out).contains("no laptop has asked for a release yet: `dat worker update --to <version>`"), "{}", both(&out));
+}
+
+#[test]
+fn org_help_lists_the_commands() {
+    let out = Command::new(DAT).args(["org", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    for c in ["login", "logout", "whoami", "token", "usage", "audit"] {
+        assert!(help.lines().any(|l| l.trim_start().starts_with(&format!("{c} "))), "{c}: {help}");
+    }
+    let out = Command::new(DAT).args(["org", "login", "--help"]).output().unwrap();
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(help.contains("--token-file") && !help.contains("--token "), "{help}");
+}
+
+#[test]
+fn org_compromised_revoke_without_a_terminal_needs_yes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let l = laptop(tmp.path(), "");
+    let out = Command::new(DAT).arg("--root").arg(&l)
+        .args(["org", "token", "revoke", "taaaaaaaaaaaa", "--compromised"])
+        .stdin(Stdio::null()).output().unwrap();
+    assert!(!out.status.success());
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("--compromised asks y/N: run it in a terminal, or pass --yes"), "{err}");
 }

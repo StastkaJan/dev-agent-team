@@ -68,6 +68,21 @@ async fn worker_setup(name: String, on_event: tauri::ipc::Channel<Value>) -> Res
     host().worker_setup(name, move |e| { let _ = on_event.send(e); }).await
 }
 
+/// Streams `dat worker add --pair=- --json` (the code on its stdin) into `on_event`; returns
+/// the final `{"done": true, "ok": …}` line (`"cancelled": true` once `attempt` was cancelled).
+#[tauri::command]
+async fn worker_pair(name: String, attempt: String, code: String, jobs: u32, on_event: tauri::ipc::Channel<Value>) -> Result<Value, String> {
+    host().worker_pair(name, attempt, code, jobs, move |e| { let _ = on_event.send(e); }).await
+}
+
+/// Cancels pairing `attempt` of `name`, started or not yet.
+#[tauri::command]
+fn worker_pair_cancel(name: String, attempt: String) -> Result<(), String> { host().worker_pair_cancel(name, attempt) }
+
+/// `dat worker add --update-endpoints=<code> -- <name>`.
+#[tauri::command]
+async fn worker_update_endpoints(name: String, code: String) -> Result<String, String> { host().worker_update_endpoints(name, code).await }
+
 /// Open config file: the active profile's local file in the system editor, made first if
 /// missing (as `{}`: an empty overlay would replace the whole profile).
 #[tauri::command]
@@ -214,7 +229,7 @@ pub fn run() {
         .invoke_handler(commands::shared_handler![
             refresh_creds, mcp_status, mcp_login_origins, mcp_login, mcp_add, mcp_tools, mcp_allow, open_url, tickets, start_ticket, start_chat, ticket, log_ui_error,
             chat, chat_stop, chat_providers, chat_skills, settings, settings_action, worker_status, worker_check,
-            worker_setup, open_config, update_dat, usage, usage_actions, usage_series, quota_series,
+            worker_setup, worker_pair, worker_pair_cancel, worker_update_endpoints, open_config, update_dat, usage, usage_actions, usage_series, quota_series,
             terms::term_roots, terms::term_list, terms::term_creds, terms::term_new, terms::term_kill, terms::term_attach,
             terms::term_input, terms::term_input_bytes, terms::term_resize, terms::term_detach,
             terms::term_reset, remote_devices, remote_pair, remote_revoke,

@@ -99,6 +99,15 @@ impl Executor for FakeExecutor {
             if spec.input["fail_with_token"] == true {
                 bail!("agent died holding {}", spec.token.1);
             }
+            if let Some(why) = spec.input["fail_with"].as_str() {
+                bail!("{why}");
+            }
+            // `hold`: runs until that path exists (a test ends the job when it wants).
+            if let Some(p) = spec.input["hold"].as_str() {
+                while !Path::new(p).exists() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }
             let gap = spec.input["gap_ms"].as_u64().unwrap_or(0);
             for line in spec.input["lines"].as_array().cloned().unwrap_or_default() {
                 let line = line.as_str().unwrap_or_default().to_string();
@@ -351,6 +360,26 @@ impl Client {
         Self::hello_as(sock, "test").await
     }
 
+    /// connector.sock: `via` (controller "test-laptop"), then `hello` as `client`.
+    pub async fn via_as(sock: &Path, principal: &str, client: &str) -> Client {
+        let mut c = Self::connect(sock).await;
+        c.send(&Msg::Via { principal: principal.into(), controller: "test-laptop".into() }).await;
+        c.send(&Msg::Hello { version: proto::VERSION, client: client.into() }).await;
+        assert!(matches!(c.recv().await, Some(Msg::Ok(_))));
+        c
+    }
+
+    pub async fn via(sock: &Path, principal: &str) -> Client {
+        Self::via_as(sock, principal, "test").await
+    }
+
+    /// connector.sock: an `admin` first line; no reply is read.
+    pub async fn admin(sock: &Path, req: Value) -> Client {
+        let mut c = Self::connect(sock).await;
+        c.send(&Msg::Admin(req)).await;
+        c
+    }
+
     pub async fn send(&mut self, m: &Msg) {
         proto::write_msg(&mut self.w, m).await.unwrap();
     }
@@ -361,9 +390,13 @@ impl Client {
         let _ = self.w.flush().await;
     }
 
-    /// The next message, or `None` once the daemon closed the connection.
+    /// The next message, or `None` once the daemon closed the connection. A reset is a close
+    /// with our input unread; any other read error panics.
     pub async fn recv(&mut self) -> Option<Msg> {
-        let line = tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await.expect("no message within 20 s").unwrap();
+        let line = match tokio::time::timeout(Duration::from_secs(20), self.lines.next_line()).await.expect("no message within 20 s") {
+            Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => None,
+            r => r.unwrap(),
+        };
         line.map(|l| proto::decode(&l).unwrap())
     }
 
@@ -640,4 +673,371 @@ pub fn labelled_docker(dir: &Path) -> std::path::PathBuf {
 pub fn set_labels(dir: &Path, labels: &std::collections::BTreeMap<String, String>) {
     let lines: String = labels.iter().map(|(i, l)| format!("{i} {l}\n")).collect();
     std::fs::write(dir.join("labels"), lines).unwrap();
+}
+
+/// The connector's tuning in tests: a 2 s handshake, a 50 ms daemon poll and relay backoff.
+pub(crate) const FAST: crate::worker::connector::Tuning = crate::worker::connector::Tuning {
+    handshake: Duration::from_secs(2),
+    daemon_poll: Duration::from_millis(50),
+    relay_ping: Duration::from_secs(30),
+    relay_idle: Duration::from_secs(90),
+    backoff_first: Duration::from_millis(50),
+    backoff_max: Duration::from_millis(200),
+    token_retry: Duration::from_millis(400),
+    admission_retry: Duration::from_millis(300),
+    token_fresh_retry: Duration::from_millis(100),
+};
+
+/// A worker with a daemon, a connector on 127.0.0.1:0 and, maybe, a relay of its own.
+pub(crate) struct PairedWorker {
+    pub root: tempfile::TempDir,
+    pub daemon: crate::worker::daemon::Handle,
+    /// The worker's (connector) key.
+    pub key: dat_remote::noise::Keypair,
+    pub direct: String,
+    /// The relay's URL and the worker's room on it.
+    pub relay: Option<(String, String)>,
+    relay_task: Option<(std::net::SocketAddr, tokio::task::JoinHandle<()>)>,
+    connector: Option<tokio::task::JoinHandle<anyhow::Result<()>>>,
+    ctx: Option<std::sync::Arc<crate::worker::connector::Ctx>>,
+    /// The connector's updater (`None`: R1's connector, as a checkout's).
+    update: Option<std::sync::Arc<crate::update::engine::Updater>>,
+    /// The connector's hello judge (`None`: R1's answer).
+    judge: Option<std::sync::Arc<crate::update::judge::Judge>>,
+    /// A hosted relay's snapshot fetch from a `TestOrg` (`start_hosted`).
+    hosted: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl PairedWorker {
+    /// Daemon, relay (when `relay`), connector on 127.0.0.1:0.
+    pub async fn start(relay: bool) -> PairedWorker {
+        PairedWorker::start_with(relay, |_| std::sync::Arc::new(FakeExecutor), "/nonexistent/dat".into()).await
+    }
+
+    /// `start`, with the daemon's executor made from the worker root by `exec` and `dat` as its
+    /// `dat` binary (a real `LocalExecutor` for git: code sync, fetch-back).
+    pub async fn start_with(relay: bool, exec: impl FnOnce(&Path) -> std::sync::Arc<dyn crate::executor::Executor>, dat: PathBuf) -> PairedWorker {
+        let root = tempfile::tempdir().unwrap();
+        let daemon = crate::worker::daemon::spawn(root.path(), "w", exec(root.path()), dat).await.unwrap();
+        PairedWorker::assemble(root, daemon, relay, None, None).await
+    }
+
+    /// A connector on 127.0.0.1:0 with `update` and its hello judge, in `root` beside `daemon` (a test's gated
+    /// daemon, up or halted), without a relay: the test set up `root`'s asset home and state.json first. Returns once
+    /// the connector's loops are up, which with an updater is before the daemon answers.
+    pub async fn start_updating(root: tempfile::TempDir, daemon: crate::worker::daemon::Handle,
+                                update: std::sync::Arc<crate::update::engine::Updater>) -> PairedWorker {
+        let judge = std::sync::Arc::new(crate::update::judge::Judge::of(&update));
+        PairedWorker::assemble(root, daemon, false, Some(update), Some(judge)).await
+    }
+
+    /// A connector with `judge` and no updater (a checkout's), in `root` beside `daemon`, without a relay.
+    pub async fn start_judged(root: tempfile::TempDir, daemon: crate::worker::daemon::Handle,
+                              judge: std::sync::Arc<crate::update::judge::Judge>) -> PairedWorker {
+        PairedWorker::assemble(root, daemon, false, None, Some(judge)).await
+    }
+
+    /// The connector stopped and started again on the same address with `update` (a new release's updater) and a
+    /// judge of it, as the apply unit's restart of the connector unit does.
+    pub async fn restart_updating(&mut self, update: std::sync::Arc<crate::update::engine::Updater>) {
+        self.stop_connector().await;
+        self.judge = Some(std::sync::Arc::new(crate::update::judge::Judge::of(&update)));
+        self.update = Some(update);
+        self.start_connector().await;
+    }
+
+    async fn assemble(root: tempfile::TempDir, daemon: crate::worker::daemon::Handle, relay: bool,
+                      update: Option<std::sync::Arc<crate::update::engine::Updater>>,
+                      judge: Option<std::sync::Arc<crate::update::judge::Judge>>) -> PairedWorker {
+        use crate::worker::connector::{cli, files};
+        let relay_task = if relay {
+            let (addr, h) = run_relay(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap());
+            cli::relay_init(root.path(), &format!("ws://{addr}"), false, None).unwrap();
+            Some((addr, h))
+        } else {
+            None
+        };
+        let relay = files::relay(root.path()).unwrap().map(|c| (c.url.clone(), c.room().unwrap()));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct = l.local_addr().unwrap().to_string();
+        let profile = root.path().join("config/local/worker/profile.yaml");
+        std::fs::create_dir_all(profile.parent().unwrap()).unwrap();
+        std::fs::write(&profile, format!("connector:\n  listen: [\"{direct}\"]\n")).unwrap();
+        let key = dat_remote::noise::Keypair::load_or_create(&files::key_path(root.path())).unwrap();
+        let mut w = PairedWorker { root, daemon, key, direct, relay, relay_task, connector: None, ctx: None, update, judge, hosted: None };
+        w.spawn_connector(l, true).await;
+        w
+    }
+
+    /// Daemon, a Tokens-mode relay fed by `org` every 100 ms (fail-open 600 s by `org.clock`, sweep 20 ms), a machine
+    /// token for `machine-w` stored by `relay_init(…, Some(&token))`, and the connector; returns once the room is
+    /// registered.
+    pub async fn start_hosted(org: &dat_org::testing::TestOrg) -> (PairedWorker, dat_org::wire::Minted) {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("relay-state");
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&state_dir).unwrap();
+        }
+        let t = dat_relay::Tokens::with_timing(org.clock.clock(), Duration::from_secs(600), Duration::from_millis(20));
+        let state_file = state_dir.join("admission.json");
+        dat_relay::hosted::load_state(&t, &state_file).unwrap();
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let limits = dat_relay::Limits { admission: dat_relay::Admission::Tokens(t.clone()), ..Default::default() };
+        let relay = tokio::spawn(async move {
+            let _ = dat_relay::run(vec![l], limits).await;
+        });
+        let cfg = dat_relay::TokensConfig {
+            admission_url: format!("{}{}", org.url, dat_org::wire::ADMISSION_PATH),
+            key: org.relay_key.clone(),
+            state_file,
+            every: Duration::from_millis(100),
+        };
+        let hosted = tokio::spawn(dat_relay::run_tokens(t, cfg));
+        let (mut w, minted) = PairedWorker::hosted_on(org, root, &format!("ws://{addr}"), true).await;
+        w.relay_task = Some((addr, relay));
+        w.hosted = Some(hosted);
+        (w, minted)
+    }
+
+    /// A second hosted worker on `beside`'s relay, with its own machine token, without waiting for its room to
+    /// register (a quota may refuse it).
+    pub async fn start_hosted_beside(org: &dat_org::testing::TestOrg, beside: &PairedWorker) -> (PairedWorker, dat_org::wire::Minted) {
+        let url = beside.relay.as_ref().expect("a hosted worker").0.clone();
+        PairedWorker::hosted_on(org, tempfile::tempdir().unwrap(), &url, false).await
+    }
+
+    /// A daemon, relay.json for `url` with a new machine token of `org`, and the connector.
+    async fn hosted_on(org: &dat_org::testing::TestOrg, root: tempfile::TempDir, url: &str, wait: bool) -> (PairedWorker, dat_org::wire::Minted) {
+        use crate::worker::connector::{cli, files};
+        let daemon = crate::worker::daemon::spawn(root.path(), "w", std::sync::Arc::new(FakeExecutor), "/nonexistent/dat".into()).await.unwrap();
+        let minted = org.mint_machine("w", None);
+        cli::relay_init(root.path(), url, false, Some(&dat_org::wire::TokenFile::from(&minted))).unwrap();
+        let relay = files::relay(root.path()).unwrap().map(|c| (c.url.clone(), c.room().unwrap()));
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let direct = l.local_addr().unwrap().to_string();
+        let key = dat_remote::noise::Keypair::load_or_create(&files::key_path(root.path())).unwrap();
+        let mut w = PairedWorker { root, daemon, key, direct, relay, relay_task: None, connector: None, ctx: None, update: None, judge: None,
+                                   hosted: None };
+        w.spawn_connector(l, wait).await;
+        (w, minted)
+    }
+
+    /// `start_connector` without waiting for "connected".
+    pub async fn spawn_without_waiting(&mut self) {
+        let l = tokio::net::TcpListener::bind(&self.direct).await.unwrap();
+        self.spawn_connector(l, false).await;
+    }
+
+    /// The connector's connector-state.json `relay` object, as last written.
+    pub fn relay_state(&self) -> Option<Value> {
+        let v: Value = serde_json::from_slice(&std::fs::read(self.state_file()).ok()?).ok()?;
+        v.get("relay").cloned()
+    }
+
+    /// Admits `laptop` as a controller named `name` (writes controllers.json as pairing
+    /// does) and has the running connector reload its controllers (`controllers_changed`).
+    pub async fn admit(&self, laptop: &dat_remote::noise::Keypair, name: &str) {
+        use crate::worker::connector::{ctl, files};
+        files::controllers(&files::dir(self.root.path())).add(name, &laptop.public, crate::db::now()).unwrap();
+        let told = tokio::time::timeout(Duration::from_secs(10), ctl::notify_changed(self.root.path())).await.expect("controllers_changed answered in 10 s");
+        assert!(told.unwrap(), "the connector runs");
+    }
+
+    pub fn endpoints(&self, direct: bool, relay: bool) -> dat_remote::endpoint::Endpoints {
+        dat_remote::endpoint::Endpoints {
+            direct: direct.then(|| self.direct.clone()),
+            relay: if relay { self.relay.clone() } else { None },
+        }
+    }
+
+    /// `link::open_client` as `laptop`, pinning this worker's key, within 30 s.
+    pub async fn open(&self, laptop: &dat_remote::noise::Keypair, eps: &dat_remote::endpoint::Endpoints) -> anyhow::Result<crate::worker::link::Opened> {
+        self.open_with(laptop, eps, &crate::worker::link::Hello { proto: proto::VERSION, ..Default::default() }).await
+    }
+
+    /// `open` with this connector hello.
+    pub async fn open_with(&self, laptop: &dat_remote::noise::Keypair, eps: &dat_remote::endpoint::Endpoints,
+                           hello: &crate::worker::link::Hello) -> anyhow::Result<crate::worker::link::Opened> {
+        let key: [u8; 32] = self.key.public.clone().try_into().unwrap();
+        tokio::time::timeout(Duration::from_secs(30), crate::worker::link::open_client(eps, &key, laptop, hello))
+            .await
+            .map_err(|_| anyhow::anyhow!("open: no connection within 30 s"))?
+    }
+
+    /// The running connector's shared state.
+    pub(crate) fn ctx(&self) -> &crate::worker::connector::Ctx {
+        self.ctx.as_ref().expect("the connector runs")
+    }
+
+    /// The running connector's shared state, as its tasks hold it.
+    pub(crate) fn ctx_arc(&self) -> std::sync::Arc<crate::worker::connector::Ctx> {
+        self.ctx.clone().expect("the connector runs")
+    }
+
+    pub async fn stop_connector(&mut self) {
+        self.ctx = None;
+        if let Some(h) = self.connector.take() {
+            h.abort();
+            let _ = tokio::time::timeout(Duration::from_secs(5), h).await.expect("the connector stops");
+            // Its tasks are aborted with it, but each goes only when next polled: until then
+            // connector-ctl.sock still takes a connection, and resets it.
+            let ctl = crate::worker::connector::files::ctl_path(self.root.path());
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while tokio::net::UnixStream::connect(&ctl).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("connector-ctl.sock is closed within 5 s");
+        }
+    }
+
+    /// A connector on the same address again, with the key file as it is now.
+    pub async fn start_connector(&mut self) {
+        use crate::worker::connector::files;
+        self.key = dat_remote::noise::Keypair::load_or_create(&files::key_path(self.root.path())).unwrap();
+        let l = tokio::net::TcpListener::bind(&self.direct).await.unwrap();
+        self.spawn_connector(l, true).await;
+    }
+
+    /// A connector whose direct listener is on a new 127.0.0.1 port: the old direct address
+    /// refuses connections from now on (`direct` keeps naming it).
+    pub async fn start_connector_elsewhere(&mut self) {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        self.spawn_connector(l, true).await;
+    }
+
+    /// The relay's address (none for a worker without one).
+    pub fn relay_addr(&self) -> Option<std::net::SocketAddr> {
+        self.relay_task.as_ref().map(|(a, _)| *a)
+    }
+
+    /// Aborts the relay and runs a new one on the same address; returns once the room is registered again.
+    pub async fn restart_relay(&mut self) {
+        let (addr, h) = self.relay_task.take().expect("a worker with a relay");
+        h.abort();
+        let _ = tokio::time::timeout(Duration::from_secs(5), h).await.expect("the relay stops");
+        let _ = std::fs::remove_file(self.state_file());
+        self.relay_task = Some(run_relay(tokio::net::TcpListener::bind(addr).await.unwrap()));
+        self.registered().await;
+    }
+
+    fn state_file(&self) -> PathBuf {
+        crate::worker::connector::files::dir(self.root.path()).join("connector-state.json")
+    }
+
+    /// Starts the connector on `l`; with `wait` and a relay, returns once the room is registered.
+    async fn spawn_connector(&mut self, l: tokio::net::TcpListener, wait: bool) {
+        use crate::worker::connector::{serve_with, Listen};
+        let _ = std::fs::remove_file(self.state_file());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let (root, update, judge) = (self.root.path().to_path_buf(), self.update.clone(), self.judge.clone());
+        self.connector = Some(tokio::spawn(async move { serve_with(&root, Listen::Bound(vec![l]), FAST, Some(tx), update, judge).await }));
+        let ctx = tokio::time::timeout(Duration::from_secs(5), rx).await.expect("the connector starts within 5 s");
+        self.ctx = Some(ctx.expect("the connector started"));
+        if wait && self.relay.is_some() {
+            self.registered().await;
+        }
+    }
+
+    /// Waits (5 s) for the connector to write that the relay registered its room.
+    async fn registered(&self) {
+        let file = self.state_file();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let event = std::fs::read(&file).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).map(|v| v["relay"]["event"].clone());
+                if event == Some(json!("connected")) {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the relay registers the room within 5 s");
+    }
+}
+
+impl Drop for PairedWorker {
+    fn drop(&mut self) {
+        if let Some(h) = self.connector.take() {
+            h.abort();
+        }
+        if let Some((_, h)) = self.relay_task.take() {
+            h.abort();
+        }
+        if let Some(h) = self.hosted.take() {
+            h.abort();
+        }
+    }
+}
+
+/// The owner's `dat worker pair` without a terminal: a `pair_wait` session and a fresh code;
+/// the task answers each attempt with the next of `answers` (then no) and ends at the commit,
+/// or after 30 s without a message.
+pub(crate) async fn owner_confirms(root: &Path, replace: bool, answers: Vec<bool>)
+    -> (crate::worker::paircode::WorkerCode, tokio::task::JoinHandle<Vec<crate::worker::connector::ctl::CtlMsg>>) {
+    use crate::worker::connector::{cli, ctl::{self, CtlMsg}};
+    let mut s = tokio::time::timeout(Duration::from_secs(5), ctl::PairSession::open(root, replace)).await.unwrap().unwrap();
+    let opts = cli::PairOpts { replace, endpoints_only: false, direct: None, json: true };
+    let code = cli::make_code(root, &opts, crate::db::now()).unwrap();
+    let h = tokio::spawn(async move {
+        let (mut seen, mut answers) = (vec![], answers.into_iter());
+        while let Ok(Ok(Some(m))) = tokio::time::timeout(Duration::from_secs(30), s.next()).await {
+            seen.push(m.clone());
+            match m {
+                CtlMsg::PairPending { attempt, .. } => s.confirm(attempt, answers.next().unwrap_or(false)).await.unwrap(),
+                CtlMsg::Paired { .. } => break,
+                _ => {}
+            }
+        }
+        seen
+    });
+    (code, h)
+}
+
+/// A dat-relay on `l`, open to any room.
+fn run_relay(l: tokio::net::TcpListener) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    let addr = l.local_addr().unwrap();
+    let h = tokio::spawn(async move {
+        let _ = dat_relay::run(vec![l], dat_relay::Limits::default()).await;
+    });
+    (addr, h)
+}
+
+/// A daemon.sock in `root` that answers every hello `{"ok":{"version":<version>}}`, as a
+/// running older (or newer) daemon does.
+pub(crate) fn old_daemon(root: &Path, version: u32) -> tokio::task::JoinHandle<()> {
+    let p = crate::worker::daemon::socket_path(root);
+    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+    let l = tokio::net::UnixListener::bind(&p).unwrap();
+    tokio::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            let (r, mut w) = s.into_split();
+            let mut r = BufReader::new(r);
+            let _ = proto::read_line_capped(&mut r, proto::LINE_MAX).await;
+            let _ = proto::write_msg(&mut w, &Msg::Ok(json!({"version": version, "worker": "w"}))).await;
+        }
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A daemon that closes with the client's bytes unread resets the connection: that reads
+    /// as the close it is, not a panic.
+    #[tokio::test]
+    async fn a_reset_reads_as_closed() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("s.sock");
+        let l = tokio::net::UnixListener::bind(&p).unwrap();
+        let mut c = Client::connect(&p).await;
+        let (s, _) = l.accept().await.unwrap();
+        c.send_raw(b"unread\n").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        drop(s);
+        assert_eq!(c.recv().await, None);
+    }
 }

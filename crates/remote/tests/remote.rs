@@ -35,7 +35,7 @@ async fn start_with(t: &TestHost, tune: impl FnOnce(Server) -> Server) -> (Strin
 
 /// A phone at the protocol level: we decide when it reads.
 async fn raw(addr: &str, me: &Keypair, key: &[u8]) -> Secure<WsLink<MaybeTlsStream<TcpStream>>> {
-    noise::connect_ik(ws::dial(addr).await.unwrap(), me, key)
+    noise::connect_ik(ws::dial(addr).await.unwrap(), me, key, noise::Purpose::Phone)
         .await
         .unwrap()
 }
@@ -727,6 +727,7 @@ async fn a_replayed_handshake_is_refused() {
         Tap(ws::dial(&addr).await.unwrap(), sent.clone()),
         &phone,
         &key,
+        noise::Purpose::Phone,
     )
     .await
     .unwrap();
@@ -757,7 +758,7 @@ async fn a_replayed_handshake_shows_as_refused() {
     // A stamp far in the future: the phone's own later handshakes look like replays.
     let future = dat_remote::noise::stamp_now().map(|_| 0xff);
     drop(
-        noise::connect_ik_at(ws::dial(&addr).await.unwrap(), &phone, &key, future)
+        noise::connect_ik_at(ws::dial(&addr).await.unwrap(), &phone, &key, future, noise::Purpose::Phone)
             .await
             .unwrap(),
     );
@@ -839,6 +840,31 @@ async fn an_unknown_message_is_skipped_not_fatal() {
         .unwrap();
     assert_eq!(reply, Some(Frame::Json(json!({"id": 1, "ok": []}))));
     logged(&t, "skipped a message from", Duration::from_secs(2)).await;
+}
+
+#[tokio::test]
+async fn a_stream_frame_ends_only_that_phone_connection() {
+    let t = TestHost::new();
+    let (addr, key) = start(&t).await;
+    let (a, b) = (Keypair::generate(), Keypair::generate());
+    pair(&code(&t, &addr, &key), &a, "pixel").await.unwrap();
+    pair(&code(&t, &addr, &key), &b, "tablet").await.unwrap();
+    let mut sa = raw(&addr, &a, &key).await;
+    let mut sb = raw(&addr, &b, &key).await;
+    sa.send(&Frame::Stream(vec![1])).await.unwrap();
+    let next = tokio::time::timeout(Duration::from_secs(5), sa.recv())
+        .await
+        .expect("the host must end the connection, not hang");
+    assert!(matches!(next, Ok(None) | Err(_)), "{next:?}");
+    logged(&t, "unexpected stream frame", Duration::from_secs(2)).await;
+    sb.send(&Frame::Json(json!({"id": 1, "call": "inbox", "args": {}})))
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(5), sb.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reply, Some(Frame::Json(json!({"id": 1, "ok": []}))));
 }
 
 fn local_host(t: &TestHost) -> Arc<dat_api::Host> {

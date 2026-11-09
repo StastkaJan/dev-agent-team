@@ -37,7 +37,7 @@ impl Host {
 }
 
 /// Worker names reach dat as argv after `--`; this keeps them to dat's own rule.
-fn worker_name(name: &str) -> Result<(), String> {
+pub(crate) fn worker_name(name: &str) -> Result<(), String> {
     if (1..=128).contains(&name.len()) && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') { Ok(()) }
     else { Err(format!("invalid worker name {name:?}")) }
 }
@@ -52,18 +52,31 @@ fn local_profile_file(root: &Path, profile: &str) -> Result<PathBuf, String> {
 
 /// Why a `dat worker setup` ended without its `done` line: the exit status and the end of
 /// dat's own stderr (at most 2 KiB).
-fn setup_failure(status: &str, stderr: &str) -> String {
+fn setup_failure(status: &str, stderr: &str) -> String { command_failure("dat worker setup", status, stderr) }
+
+fn command_failure(command: &str, status: &str, stderr: &str) -> String {
     let err = stderr.trim().trim_start_matches("Error: ");
     let mut cut = err.len().saturating_sub(2048);
     while !err.is_char_boundary(cut) { cut += 1; }
     let tail = &err[cut..];
-    let mut msg = format!("dat worker setup ended without a result ({status})");
+    let mut msg = format!("{command} ended without a result ({status})");
     if !tail.is_empty() {
         msg.push_str(": ");
         if cut > 0 { msg.push('…'); }
         msg.push_str(tail);
     }
     msg
+}
+
+/// A worker code as dat takes it: `dat-worker-pair:v1:` and base64, at most 4 KiB, no whitespace inside.
+fn worker_code(code: &str) -> Result<&str, String> {
+    let code = code.trim();
+    let body = code.strip_prefix("dat-worker-pair:v1:").ok_or("not a worker pairing code")?;
+    if code.len() > 4096 { return Err("the pairing code is too long".into()); }
+    if body.is_empty() || !body.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'=')) {
+        return Err("the pairing code has characters a code never has".into());
+    }
+    Ok(code)
 }
 
 // Caller values reach dat's argv as data: option values joined with `=`, positionals after
@@ -85,6 +98,50 @@ fn on_arg(host: Option<String>) -> Option<String> {
 
 /// How much of a chat's stderr is kept for its error.
 const STDERR_TAIL: usize = 8 << 10;
+
+type PairingChild = std::sync::Arc<std::sync::Mutex<std::process::Child>>;
+
+/// One pairing attempt, named by the app so that a cancel reaches only the attempt it meant.
+struct Attempt {
+    name: String,
+    id: String,
+    /// `worker_pair` runs it; else a cancel that overtook its start, remembered for it.
+    started: bool,
+    cancelled: bool,
+    /// Spawned (under `PAIRING`'s lock) only while not cancelled. It stays here, un-reaped,
+    /// until its owner has seen it exit under its lock, so a cancel never signals a reused pid.
+    child: Option<PairingChild>,
+}
+
+/// The pairing attempts: one started per worker name, and up to `EARLY_CANCELS` cancels of
+/// attempts that haven't started yet.
+static PAIRING: std::sync::Mutex<Vec<Attempt>> = std::sync::Mutex::new(Vec::new());
+const EARLY_CANCELS: usize = 16;
+/// The most agent jobs at once a pairing asks for (the dialog says so too).
+const MAX_PAIR_JOBS: u32 = 64;
+
+fn pairing() -> std::sync::MutexGuard<'static, Vec<Attempt>> {
+    PAIRING.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// An attempt id as the app makes one (a UUID): it names a `PAIRING` entry, nothing else.
+fn attempt_id(id: &str) -> Result<(), String> {
+    if (1..=64).contains(&id.len()) && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-') { Ok(()) }
+    else { Err(format!("invalid pairing attempt {id:?}")) }
+}
+
+/// Drops an attempt's entry however the pairing ends (a panic included).
+struct PairingEntry(String, String);
+impl Drop for PairingEntry {
+    fn drop(&mut self) {
+        pairing().retain(|a| !(a.name == self.0 && a.id == self.1));
+    }
+}
+
+/// A pairing's end when its attempt was cancelled; `code_used`: dat had been started with it.
+fn pairing_cancelled(code_used: bool) -> Value {
+    serde_json::json!({"done": true, "ok": false, "cancelled": true, "code_used": code_used, "error": "Cancelled"})
+}
 
 /// Running chat: dat's PID and, for Claude, its container.
 static CHAT: std::sync::Mutex<Option<(u32, Option<String>)>> = std::sync::Mutex::new(None);
@@ -148,6 +205,111 @@ impl Host {
         RUNNING.lock().unwrap().retain(|x| x != &name);
         result?
     }
+
+    /// Streams `dat worker add --pair=- --jobs=<n> --json -- <name>`, the code on its stdin
+    /// (never in argv: it carries the PSK), into `on_event` (`{"fingerprint", "worker"}` first);
+    /// returns its `{"done": true, "ok", "error"?}` line. One pairing per name. `attempt` names
+    /// this pairing for `worker_pair_cancel`: once cancelled it ends with `"cancelled": true`
+    /// (and `"code_used"`: whether dat had been started with the code), unless it had already
+    /// paired.
+    pub async fn worker_pair(&self, name: String, attempt: String, code: String, jobs: u32, on_event: impl Fn(Value) + Send + 'static) -> Result<Value, String> {
+        worker_name(&name)?;
+        attempt_id(&attempt)?;
+        if !(1..=MAX_PAIR_JOBS).contains(&jobs) { return Err(format!("jobs must be 1 to {MAX_PAIR_JOBS}")); }
+        let code = worker_code(&code)?.to_string();
+        // Registered before any work is scheduled, so a cancel from now on is seen.
+        {
+            let mut all = pairing();
+            if all.iter().any(|a| a.name == name && a.started && a.id != attempt) {
+                return Err(format!("{name} is already being paired"));
+            }
+            if let Some(i) = all.iter().position(|a| a.name == name && a.id == attempt) {
+                if all[i].started {
+                    return Err(format!("{name} is already being paired"));
+                }
+                // Its cancel came first.
+                all.remove(i);
+                return Ok(pairing_cancelled(false));
+            }
+            all.push(Attempt { name: name.clone(), id: attempt.clone(), started: true, cancelled: false, child: None });
+        }
+        let _entry = PairingEntry(name.clone(), attempt.clone());
+        let (n, id) = (name, attempt);
+        let (root, bin) = (self.root.clone(), self.bin.clone());
+        tokio::task::spawn_blocking(move || {
+            use std::io::{BufRead, Read, Write};
+            use std::process::{Command, Stdio};
+            let cancelled = || pairing().iter().any(|a| a.name == n && a.id == id && a.cancelled);
+            // Spawned under the lock a cancel takes: it sees either the flag here or the child.
+            let (child, mut stdin, stdout, mut stderr) = {
+                let mut all = pairing();
+                let a = all.iter_mut().find(|a| a.name == n && a.id == id).ok_or_else(|| "pairing attempt lost".to_string())?;
+                if a.cancelled {
+                    return Ok(pairing_cancelled(false));
+                }
+                let mut child = Command::new(&bin).arg("--root").arg(&root)
+                    .args(["worker", "add", "--pair=-"]).arg(format!("--jobs={jobs}")).args(["--json", "--"]).arg(&n)
+                    .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+                let (stdin, stdout, stderr) = (child.stdin.take().unwrap(), child.stdout.take().unwrap(), child.stderr.take().unwrap());
+                let child: PairingChild = std::sync::Arc::new(std::sync::Mutex::new(child));
+                a.child = Some(child.clone());
+                (child, stdin, stdout, stderr)
+            };
+            // The code and a newline, then closed. A dat that exits first leaves a broken pipe: its exit says why.
+            let _ = stdin.write_all(format!("{code}\n").as_bytes());
+            drop(stdin);
+            let drain = std::thread::spawn(move || { let mut s = String::new(); let _ = stderr.read_to_string(&mut s); s });
+            let mut done = Value::Null;
+            for line in std::io::BufReader::new(stdout).lines().map_while(Result::ok) {
+                let Ok(e) = serde_json::from_str::<Value>(&line) else { continue };
+                if e["done"] == true { done = e; } else { on_event(e); }
+            }
+            // Reaped under the lock a cancel signals under.
+            let status = loop {
+                if let Some(st) = child.lock().unwrap().try_wait().map_err(|e| e.to_string())? { break st; }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            };
+            let err = drain.join().unwrap_or_default();
+            // A cancel that came too late to stop the pairing doesn't hide it.
+            if done["ok"] != true && cancelled() { return Ok(pairing_cancelled(true)); }
+            if status.success() && !done.is_null() { Ok(done) } else { Err(command_failure("dat worker add", &status.to_string(), &err)) }
+        }).await.map_err(|e| e.to_string())?
+    }
+
+    /// Cancels pairing attempt `attempt` of `name`: kills its dat if one runs, and keeps it from
+    /// starting if it hasn't yet (the cancel overtook it).
+    pub fn worker_pair_cancel(&self, name: String, attempt: String) -> Result<(), String> {
+        worker_name(&name)?;
+        attempt_id(&attempt)?;
+        let mut all = pairing();
+        let Some(a) = all.iter_mut().find(|a| a.name == name && a.id == attempt) else {
+            // Not started yet: remembered for it, among the latest few.
+            if all.iter().filter(|a| !a.started).count() >= EARLY_CANCELS {
+                let oldest = all.iter().position(|a| !a.started).unwrap();
+                all.remove(oldest);
+            }
+            all.push(Attempt { name, id: attempt, started: false, cancelled: true, child: None });
+            return Ok(());
+        };
+        a.cancelled = true;
+        if let Some(child) = &a.child {
+            let mut child = child.lock().unwrap();
+            // Still un-reaped, so the pid is ours.
+            if child.try_wait().map_err(|e| e.to_string())?.is_none() {
+                std::process::Command::new("kill").args(["-TERM", &child.id().to_string()]).status().map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    }
+
+    /// `dat worker add --update-endpoints=- -- <name>`, the code on stdin.
+    pub async fn worker_update_endpoints(&self, name: String, code: String) -> Result<String, String> {
+        worker_name(&name)?;
+        let code = worker_code(&code)?;
+        // On stdin like a pairing: a full code carries the PSK, which argv would show to every process.
+        self.dat_input(vec!["worker".into(), "add".into(), "--update-endpoints=-".into(), "--".into(), name], Some(format!("{code}\n"))).await
+    }
+
 
     /// Open config file: the active profile's local file, made first if missing (as `{}`: an
     /// empty overlay would replace the whole profile).
@@ -437,6 +599,81 @@ mod tests {
         let long = format!("{}é{}", "a".repeat(10), "b".repeat(2047));
         let m = setup_failure("signal: 9", &long);
         assert!(m.ends_with(&"b".repeat(2047)) && m.contains(": …"), "{m}");
+    }
+
+    #[tokio::test]
+    async fn worker_pairing_commands_reach_dat_as_data() {
+        let t = TestHost::new();
+        // The fake reads its stdin into `$root/stdin`, so the test sees the code arrive there.
+        t.fake_dat_recording(r#"cat > "$root/stdin"; echo '{"fingerprint":"ab12-cd34","worker":"desk-pc"}'; echo '{"done":true,"ok":true}'"#);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let s = seen.clone();
+        let code = "dat-worker-pair:v1:eyJ4IjoxfQ==";
+        let done = t.host.worker_pair("desk".into(), "x1".into(), code.into(), 2, move |e| s.lock().unwrap().push(e)).await.unwrap();
+        assert_eq!(done, serde_json::json!({"done": true, "ok": true}));
+        assert_eq!(seen.lock().unwrap()[0]["fingerprint"], "ab12-cd34");
+        assert_eq!(std::fs::read_to_string(t.dir.path().join("stdin")).unwrap().trim(), code);
+        assert_eq!(t.argv(), ["worker", "add", "--pair=-", "--jobs=2", "--json", "--", "desk"], "the code goes on stdin");
+        std::fs::remove_file(t.dir.path().join("stdin")).unwrap();
+        t.host.worker_update_endpoints("desk".into(), code.into()).await.unwrap();
+        assert_eq!(t.argv(), ["worker", "add", "--update-endpoints=-", "--", "desk"], "the code goes on stdin");
+        assert_eq!(std::fs::read_to_string(t.dir.path().join("stdin")).unwrap().trim(), code);
+        for bad in ["dat-pair:v1:abc", "dat-worker-pair:v1:a b", "", &format!("dat-worker-pair:v1:{}", "A".repeat(5000))] {
+            assert!(t.host.worker_pair("desk".into(), "x2".into(), bad.into(), 1, |_| {}).await.is_err(), "{bad:?}");
+        }
+        assert!(t.host.worker_pair("a b".into(), "x3".into(), code.into(), 1, |_| {}).await.is_err(), "worker names are checked first");
+        for jobs in [0, 65] {
+            let e = t.host.worker_pair("desk".into(), "x4".into(), code.into(), jobs, |_| {}).await.unwrap_err();
+            assert_eq!(e, "jobs must be 1 to 64", "never clamped silently");
+        }
+    }
+
+    const CODE: &str = "dat-worker-pair:v1:eyJ4IjoxfQ==";
+
+    #[tokio::test]
+    async fn a_pairing_can_be_cancelled() {
+        let t = TestHost::new();
+        t.fake_dat("cat >/dev/null; exec sleep 5");
+        let host = Host::with_bin(t.dir.path().to_path_buf(), t.dir.path().join("fake-dat"));
+        let run = tokio::spawn(async move { host.worker_pair("desk1".into(), "a1".into(), CODE.into(), 1, |_| {}).await });
+        for _ in 0..100 {
+            if PAIRING.lock().unwrap().iter().any(|a| a.name == "desk1" && a.child.is_some()) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        t.host.worker_pair_cancel("desk1".into(), "a1".into()).unwrap();
+        let done = run.await.unwrap().unwrap();
+        assert_eq!((done["ok"].as_bool(), done["cancelled"].as_bool(), done["code_used"].as_bool()), (Some(false), Some(true), Some(true)), "{done}");
+        assert!(!PAIRING.lock().unwrap().iter().any(|a| a.name == "desk1" && a.started), "the attempt is gone");
+    }
+
+    /// A cancel that overtakes its pairing's start: dat never runs, the code isn't used, and a
+    /// retry (a new attempt) is unaffected by it.
+    #[tokio::test]
+    async fn a_cancel_before_the_pairing_starts_wins() {
+        let t = TestHost::new();
+        t.fake_dat_recording(r#"cat > "$root/stdin"; echo '{"done":true,"ok":true}'"#);
+        t.host.worker_pair_cancel("desk2".into(), "b1".into()).unwrap();
+        let done = t.host.worker_pair("desk2".into(), "b1".into(), CODE.into(), 1, |_| {}).await.unwrap();
+        assert_eq!((done["ok"].as_bool(), done["cancelled"].as_bool(), done["code_used"].as_bool()), (Some(false), Some(true), Some(false)), "{done}");
+        assert!(!t.dir.path().join("argv").exists(), "dat never ran");
+        assert!(!t.dir.path().join("stdin").exists(), "the code wasn't used");
+        let done = t.host.worker_pair("desk2".into(), "b2".into(), CODE.into(), 1, |_| {}).await.unwrap();
+        assert_eq!(done, serde_json::json!({"done": true, "ok": true}), "a retry runs");
+        // The old attempt's cancel, late: the next one runs all the same.
+        t.host.worker_pair_cancel("desk2".into(), "b2".into()).unwrap();
+        t.host.worker_pair_cancel("desk2".into(), "b1".into()).unwrap();
+        let done = t.host.worker_pair("desk2".into(), "b3".into(), CODE.into(), 1, |_| {}).await.unwrap();
+        assert_eq!(done["ok"].as_bool(), Some(true), "{done}");
+        assert!(t.host.worker_pair_cancel("desk2".into(), "a b".into()).is_err(), "attempt ids are checked");
+    }
+
+    /// Only a cancel makes a failure read as cancelled.
+    #[tokio::test]
+    async fn a_failed_pairing_isnt_reported_as_cancelled() {
+        let t = TestHost::new();
+        t.fake_dat(r#"cat >/dev/null; echo '{"done":true,"ok":false,"error":"the code expired"}'"#);
+        let done = t.host.worker_pair("desk3".into(), "c1".into(), CODE.into(), 1, |_| {}).await.unwrap();
+        assert_eq!(done, serde_json::json!({"done": true, "ok": false, "error": "the code expired"}));
     }
 
     #[tokio::test]

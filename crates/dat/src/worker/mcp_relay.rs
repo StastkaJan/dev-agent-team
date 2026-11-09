@@ -143,7 +143,7 @@ impl Relay {
                 Err(_) => return self.refused(&call, "a malformed MCP request"),
             },
             // Dropped at the deadline: its tunnel closes and its op is cancelled.
-            Some(r) => match tokio::time::timeout_at(until, conn.download_blob(serde_json::json!({"blob": r}), r)).await {
+            Some(r) => match tokio::time::timeout_at(until, conn.download_blob(&self.worker, serde_json::json!({"blob": r}), r)).await {
                 Ok(Ok(Some(b))) => b,
                 _ => return McpReply::rpc(&call.req, b"", m::NOT_MADE, m::NOT_MADE_TEXT),
             },
@@ -175,7 +175,7 @@ impl Relay {
             return McpReply { req: call.req, status, headers, body: B64.encode(&answer), blob: None };
         }
         // Dropped at the deadline: its upload stops and its op is cancelled.
-        match tokio::time::timeout_at(until, conn.upload_blob(Arc::new(answer))).await {
+        match tokio::time::timeout_at(until, conn.upload_blob(&self.worker, Arc::new(answer))).await {
             Ok(Ok(Some(r))) => McpReply { req: call.req, status, headers, body: String::new(), blob: Some(r) },
             _ => McpReply::rpc(&call.req, &body, m::OUTCOME_UNKNOWN, m::OUTCOME_UNKNOWN_TEXT),
         }

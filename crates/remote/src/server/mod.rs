@@ -7,7 +7,8 @@ pub mod term;
 use crate::frames::{FrameIo, Plain};
 use crate::local::UnixLink;
 use crate::msg::{Msg, PairedReply};
-use crate::noise::{self, fingerprint, Accepted, Keypair, Secure, Stamp};
+use crate::noise::{self, fingerprint, Accepted, Keypair, Purpose, Secure, Stamp};
+use crate::room::{Event, Owner, HOST_PATHS};
 use crate::wire::Frame;
 use crate::ws::{self, WsLink};
 use anyhow::{anyhow, bail, Context, Result};
@@ -38,8 +39,6 @@ const MAX_HANDSHAKES_PER_IP: usize = 8;
 /// Unauthenticated handshakes in progress through the relay (every relayed phone shares the
 /// host's one room, so this stands in for the per-IP cap).
 const MAX_HANDSHAKES_PER_ROOM: usize = 8;
-/// Dialing the relay (control or data socket) must finish within this.
-const RELAY_DIAL_TIMEOUT: Duration = Duration::from_secs(10);
 /// Reconnect pauses for the relay control socket.
 const RELAY_BACKOFF_FIRST: Duration = Duration::from_secs(1);
 const RELAY_BACKOFF_MAX: Duration = Duration::from_secs(30);
@@ -106,18 +105,21 @@ struct Relay {
 }
 
 impl Relay {
-    async fn dial(
-        &self,
-        path: &str,
-    ) -> Result<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<TcpStream>>>
-    {
-        let url = format!("{}{path}", self.url);
-        tokio::time::timeout(
-            RELAY_DIAL_TIMEOUT,
-            ws::dial_url(&url, &[(crate::RELAY_SECRET_HEADER, &self.secret)]),
-        )
-        .await
-        .map_err(|_| anyhow!("timed out"))?
+    /// The room owner on the phone host's (old) relay paths, with the server's final tuning.
+    fn owner(self, tuning: &Tuning) -> Owner {
+        Owner {
+            url: self.url,
+            headers: vec![(crate::RELAY_SECRET_HEADER.into(), self.secret)],
+            paths: HOST_PATHS,
+            ping_every: tuning.ping_every,
+            idle_after: tuning.idle_after,
+            write_timeout: tuning.write_timeout,
+            backoff_first: RELAY_BACKOFF_FIRST,
+            backoff_max: RELAY_BACKOFF_MAX,
+            slow_codes: vec![RELAY_BAD_ROOM, RELAY_FORBIDDEN, RELAY_REPLACED],
+            code_pauses: vec![],
+            early_pauses: vec![],
+        }
     }
 }
 
@@ -281,7 +283,8 @@ impl Server {
         for l in self.listeners {
             tasks.spawn(accept_loop(ctx.clone(), l, conn_tx.clone()));
         }
-        let relay = self.relay.map(Arc::new);
+        let tuning = self.tuning;
+        let relay = self.relay.map(|r| Arc::new(r.owner(&tuning)));
         if let Some(r) = &relay {
             tasks.spawn(relay_loop(ctx.clone(), r.clone(), conn_tx.clone()));
         }
@@ -603,6 +606,47 @@ async fn devices_loop(ctx: Arc<Ctx>) {
 struct RelayState(String);
 
 impl RelayState {
+    /// Log the line for an owner-loop event, if it differs from the last one.
+    fn on(&mut self, dir: &Path, e: &Event) {
+        let line = match e {
+            Event::Connected => "relay connected".into(),
+            Event::Closed {
+                code: RELAY_REPLACED,
+                ..
+            } => "relay: another host took this room over".into(),
+            Event::Closed {
+                code: RELAY_BAD_ROOM,
+                ..
+            } => "relay refused the host secret: run dat remote relay init again?".into(),
+            Event::Closed {
+                code: RELAY_FORBIDDEN,
+                ..
+            } => "the relay doesn't allow this room: add --allow-room <room> on the relay \
+                  (dat remote relay show prints the room)"
+                .into(),
+            Event::Closed {
+                code,
+                reason,
+                registered: true,
+            } => format!("relay lost: {code} {reason}"),
+            Event::Closed {
+                code,
+                reason,
+                registered: false,
+            } => format!("relay refused: {code} {reason}"),
+            Event::Ended {
+                registered: true,
+                why,
+            } => format!("relay lost: {why}"),
+            Event::Ended {
+                registered: false,
+                why,
+            } => format!("relay refused: {why}"),
+            Event::Unreachable(e) => format!("relay unreachable: {e}"),
+        };
+        self.say(dir, line);
+    }
+
     fn say(&mut self, dir: &Path, line: String) {
         if self.0 != line {
             log(dir, &line);
@@ -611,158 +655,14 @@ impl RelayState {
     }
 }
 
-/// How a control session ended.
-enum ControlEnd {
-    /// Another host with this secret took the room over (4409).
-    Replaced,
-    /// The relay refused the secret (4400): a configuration error.
-    BadSecret,
-    /// The relay doesn't allow this room (4403): a configuration error on the relay.
-    Forbidden,
-    /// `registered`: the relay pinged, so it took the room. `stable`: and the session lasted
-    /// at least one keepalive period.
-    Ended {
-        registered: bool,
-        stable: bool,
-        why: String,
-    },
-}
-
-/// Keep the relay control socket up, reconnecting with backoff (1 s → 30 s), and hand every
-/// phone the relay announces to `run`. The backoff resets only after a stable session (the
-/// relay registered the room and it lasted a keepalive period); a relay that refuses the
-/// socket, or drops it at once, is retried ever more slowly, and a refused secret, a room
-/// the relay doesn't allow or a takeover by another host at the slowest pace. Never logs the secret: it travels only in
+/// Keep the relay control socket up (see `Owner::run`), hand every phone the relay announces
+/// to `run` and log the socket's state changes. Never logs the secret: it travels only in
 /// the request header.
-async fn relay_loop(ctx: Arc<Ctx>, relay: Arc<Relay>, tx: mpsc::Sender<Arrival>) {
+async fn relay_loop(ctx: Arc<Ctx>, owner: Arc<Owner>, tx: mpsc::Sender<Arrival>) {
     let mut state = RelayState::default();
-    let mut pause = RELAY_BACKOFF_FIRST;
-    loop {
-        match relay.dial("/v1/host").await {
-            Ok(ws) => match relay_control(&ctx, ws, &tx, &mut state).await {
-                ControlEnd::Replaced => {
-                    state.say(&ctx.dir, "relay: another host took this room over".into());
-                    pause = RELAY_BACKOFF_MAX;
-                }
-                ControlEnd::BadSecret => {
-                    state.say(
-                        &ctx.dir,
-                        "relay refused the host secret: run dat remote relay init again?".into(),
-                    );
-                    pause = RELAY_BACKOFF_MAX;
-                }
-                ControlEnd::Forbidden => {
-                    state.say(
-                        &ctx.dir,
-                        "the relay doesn't allow this room: add --allow-room <room> on the relay \
-                         (dat remote relay show prints the room)"
-                            .into(),
-                    );
-                    pause = RELAY_BACKOFF_MAX;
-                }
-                ControlEnd::Ended {
-                    registered,
-                    stable,
-                    why,
-                } => {
-                    if stable {
-                        pause = RELAY_BACKOFF_FIRST;
-                    }
-                    if registered {
-                        state.say(&ctx.dir, format!("relay lost: {why}"));
-                    } else {
-                        state.say(&ctx.dir, format!("relay refused: {why}"));
-                    }
-                }
-            },
-            Err(e) => state.say(&ctx.dir, format!("relay unreachable: {e:#}")),
-        }
-        tokio::time::sleep(pause).await;
-        pause = (pause * 2).min(RELAY_BACKOFF_MAX);
-    }
-}
-
-/// The relay's connection id: 16 bytes, base64url (it goes into the data socket's path).
-fn relay_id(text: &str) -> Option<String> {
-    let v: Value = serde_json::from_str(text).ok()?;
-    let id = v.get("incoming")?.as_str()?;
-    (id.len() == 22
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-    .then(|| id.to_string())
-}
-
-/// One control session. It reads all the time, so the relay's pings are answered at once;
-/// it pings the relay too and leaves a relay silent for the idle time.
-async fn relay_control<S>(
-    ctx: &Ctx,
-    mut ws: tokio_tungstenite::WebSocketStream<S>,
-    tx: &mpsc::Sender<Arrival>,
-    state: &mut RelayState,
-) -> ControlEnd
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    use futures_util::{SinkExt, StreamExt};
-    use tokio_tungstenite::tungstenite::Message;
-    let started = Instant::now();
-    let mut registered = false;
-    let mut heard = Instant::now();
-    let mut tick = ticker(ctx.tuning.ping_every);
-    tick.tick().await;
-    let ended = |registered: bool, why: String| ControlEnd::Ended {
-        registered,
-        stable: registered && started.elapsed() >= ctx.tuning.ping_every,
-        why,
-    };
-    loop {
-        tokio::select! {
-            m = ws.next() => {
-                let m = match m {
-                    Some(Ok(m)) => m,
-                    Some(Err(e)) => return ended(registered, format!("{:#}", anyhow::Error::from(e))),
-                    None => return ended(registered, "connection closed".into()),
-                };
-                heard = Instant::now();
-                match m {
-                    Message::Ping(_) => {
-                        if !registered {
-                            // The relay pings right after registering the room.
-                            registered = true;
-                            state.say(&ctx.dir, "relay connected".into());
-                        }
-                    }
-                    Message::Pong(_) => {}
-                    Message::Text(t) => match relay_id(t.as_str()) {
-                        Some(id) => offer(ctx, tx, id),
-                        None => return ended(registered, "unexpected control message".into()),
-                    },
-                    Message::Close(f) => {
-                        return match f {
-                            Some(f) if u16::from(f.code) == RELAY_REPLACED => ControlEnd::Replaced,
-                            Some(f) if u16::from(f.code) == RELAY_BAD_ROOM => ControlEnd::BadSecret,
-                            Some(f) if u16::from(f.code) == RELAY_FORBIDDEN => ControlEnd::Forbidden,
-                            Some(f) => ended(registered, format!("{} {}", u16::from(f.code), f.reason)),
-                            None => ended(registered, "closed".into()),
-                        }
-                    }
-                    Message::Binary(_) | Message::Frame(_) => {
-                        return ended(registered, "unexpected control message".into())
-                    }
-                }
-            }
-            _ = tick.tick() => {
-                if heard.elapsed() >= ctx.tuning.idle_after {
-                    return ended(registered, "relay silent".into());
-                }
-                let ping = tokio::time::timeout(ctx.tuning.write_timeout, ws.send(Message::Ping(Default::default())));
-                if !matches!(ping.await, Ok(Ok(()))) {
-                    return ended(registered, "relay stopped reading".into());
-                }
-            }
-        }
-    }
+    owner
+        .run(|id| offer(&ctx, &tx, id), |e| state.on(&ctx.dir, &e))
+        .await
 }
 
 /// Take an announced phone if the room's pre-auth cap allows (else the relay times it out).
@@ -904,12 +804,12 @@ async fn connection(ctx: Arc<Ctx>, stream: TcpStream, peer: SocketAddr, gate: Ga
 /// the phone was offered) covers both, as HANDSHAKE_TIMEOUT covers upgrade and handshake.
 async fn relayed(
     ctx: Arc<Ctx>,
-    relay: Arc<Relay>,
+    relay: Arc<Owner>,
     id: String,
     gate: Gate,
     deadline: tokio::time::Instant,
 ) {
-    let dialed = tokio::time::timeout_at(deadline, relay.dial(&format!("/v1/host/{id}")))
+    let dialed = tokio::time::timeout_at(deadline, relay.dial_data(&id))
         .await
         .unwrap_or_else(|_| Err(anyhow!("timed out")));
     match dialed {
@@ -939,6 +839,7 @@ async fn serve_ws<S>(
         noise::accept(
             link,
             &ctx.key,
+            Purpose::Phone,
             |k, stamp| ctx.check(k, stamp),
             // Only reads the pending secret: the pairing is consumed after it succeeds.
             || {
@@ -1302,6 +1203,7 @@ async fn device<F: FrameIo>(ctx: &Ctx, mut s: F, who: Option<(Vec<u8>, Stamp)>) 
                         send(&mut s, &detached(session, why), wt).await?;
                     }
                 }
+                Some(Frame::Stream(_)) => bail!("unexpected stream frame"),
                 None => return Ok(()),
             },
             Some(first) = terms.next_out() => terms.output(&mut s, first, wt).await?,
@@ -1444,6 +1346,33 @@ mod tests {
         assert_eq!(c.check(&key, &older), Err("replayed handshake"));
         assert_eq!(c.check(b"other", &[3u8; 12]), Err("unknown device"));
         assert_eq!(*c.generation(&key).unwrap().borrow(), newer);
+    }
+
+    #[test]
+    fn the_relay_state_logs_a_line_only_when_it_changes() {
+        use crate::room::Event;
+        let dir = tempfile::tempdir().unwrap();
+        let lines = || {
+            std::fs::read_to_string(dir.path().join("remote.log"))
+                .unwrap_or_default()
+                .lines()
+                .count()
+        };
+        let taken = || Event::Closed {
+            code: RELAY_REPLACED,
+            reason: String::new(),
+            registered: true,
+        };
+        let mut state = RelayState::default();
+        state.on(dir.path(), &taken());
+        state.on(dir.path(), &taken());
+        assert_eq!(lines(), 1, "the same takeover twice is one line");
+        state.on(dir.path(), &Event::Connected);
+        state.on(dir.path(), &taken());
+        assert_eq!(lines(), 3, "connected, then taken over again");
+        let log = std::fs::read_to_string(dir.path().join("remote.log")).unwrap();
+        assert!(log.contains("relay: another host took this room over"));
+        assert!(log.contains("relay connected"));
     }
 
     #[test]

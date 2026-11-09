@@ -19,11 +19,13 @@ await build({
         export const useEffect = () => {};
         export const lazy = () => null;
         export const Suspense = () => null;
+        export const Fragment = () => null;
       ` : path.includes("/core") ? 'export const invoke = (...args) => globalThis.request(...args);'
         : path.includes("/event") ? 'export const listen = async () => () => {};'
         : `export default () => null;
            export const HostSelect = () => null, Link = () => null, ModelUsage = () => null, QuotaUsed = () => null;
-           export const POLL_MS = 1000, ago = () => "now";`,
+           export const POLL_MS = 1000, ago = () => "now";
+           export const codeSpans = (text) => [{ text, code: false }], viaText = () => "";`,
     }));
   } }],
 });

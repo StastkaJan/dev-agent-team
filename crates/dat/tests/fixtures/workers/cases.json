@@ -36,5 +36,19 @@
   {"name": "x", "worker": {"ssh": "mrc@desk", "root": "~/."}, "error": "`root`"},
   {"name": "x", "worker": {"ssh": "mrc@desk", "root": "~/w", "jobs": 0}, "error": "`jobs`"},
   {"name": "x", "worker": {"root": "/w", "command": []}, "error": "`command`"},
-  {"name": "x", "worker": {"root": "/w", "command": [""]}, "error": "`command`"}
+  {"name": "x", "worker": {"root": "/w", "command": [""]}, "error": "`command`"},
+  {"name": "desk", "worker": {"root": "/home/o/dat-worker", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "relay": "wss://relay.example", "room": "AAAAAAAAAAAAAAAAAAAAAA"}}, "error": null},
+  {"name": "lan", "worker": {"root": "/home/o/dat-worker", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "direct": "192.168.1.20:7790"}}, "error": null},
+  {"name": "spaced", "worker": {"root": "/home/o/my worker", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "direct": "192.168.1.20:7790"}}, "error": null},
+  {"name": "x", "worker": {"ssh": "mrc@desk", "root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "direct": "h:1"}}, "error": "take no `ssh` or `command`"},
+  {"name": "x", "worker": {"command": ["dat"], "root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "direct": "h:1"}}, "error": "take no `ssh` or `command`"},
+  {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEB", "direct": "h:1"}}, "error": "32-byte"},
+  {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "relay": "wss://r.example"}}, "error": "room"},
+  {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "relay": "https://r.example", "room": "AAAAAAAAAAAAAAAAAAAAAA"}}, "error": "ws://"},
+  {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "relay": "wss://r.example", "room": "short"}}, "error": "room"},
+  {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="}}, "error": "a relay or a direct address"},
+  {"name": "x", "worker": {"root": "relative", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "direct": "h:1"}}, "error": "absolute"},
+  {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE", "direct": "h:1"}}, "error": "32-byte"},
+  {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQ EBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", "direct": "h:1"}}, "error": "32-byte"},
+  {"name": "x", "worker": {"root": "/w", "paired": {"key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQF=", "direct": "h:1"}}, "error": "32-byte"}
 ]

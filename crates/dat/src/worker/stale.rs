@@ -129,14 +129,16 @@ pub fn only(stale: &[String], needed: &BTreeSet<String>) -> Vec<String> {
 }
 
 /// Why worker `name` takes no run: the `HostUnavailable` reason, the hosts list's title.
-/// dat/proxy and dat/mcp name their cause: they are built from this laptop's binaries.
-pub fn why(name: &str, stale: &[String]) -> String {
+/// dat/proxy and dat/mcp name their cause: they are built from this laptop's binaries. A
+/// `paired` worker's fix is its owner's, there.
+pub fn why_for(name: &str, stale: &[String], paired: bool) -> String {
     let list: Vec<String> = stale.iter().map(|i| match i.as_str() {
         "dat/proxy" => "dat/proxy: this laptop's dat-proxy changed".to_string(),
         "dat/mcp" => "dat/mcp: this laptop's dat-mcp changed".to_string(),
         _ => i.clone(),
     }).collect();
-    format!("images out of date on {name} ({}) — run `dat worker setup {name}`", list.join(", "))
+    let fix = if paired { "its owner runs `dat worker setup --local` there".to_string() } else { format!("run `dat worker setup {name}`") };
+    format!("images out of date on {name} ({}) — {fix}", list.join(", "))
 }
 
 /// Why worker `name` takes no run when its images couldn't be judged.
@@ -145,24 +147,25 @@ pub fn unknown_why(name: &str, cause: &str) -> String {
 }
 
 /// The worker's `Image …` rows for `stale` images it has say `stale` instead of `present`.
-pub fn mark(cap: &mut Capacity, name: &str, stale: &[String]) {
+/// A `paired` worker's owner rebuilds them there (`dat worker setup --local`).
+pub fn mark(cap: &mut Capacity, name: &str, stale: &[String], paired: bool) {
+    let fix = if paired { "its owner's `dat worker setup --local` there rebuilds it".to_string() } else { format!("`dat worker setup {name}` rebuilds it") };
     for c in cap.checks.iter_mut() {
         let Some(image) = c.name.strip_prefix("Image ") else { continue };
         if c.ok && stale.iter().any(|s| s == image) {
-            *c = Check::fail(&c.name, format!("stale: not built from this laptop's images/ (its dat.setup label differs); \
-                `dat worker setup {name}` rebuilds it"));
+            *c = Check::fail(&c.name, format!("stale: not built from this laptop's images/ (its dat.setup label differs); {fix}"));
         }
     }
 }
 
 /// The verdict on `cap` from this laptop (`root`), over setup's whole list: stale rows marked,
 /// and a known verdict kept for `dat hosts`.
-pub fn judge(root: &Path, name: &str, cap: &mut Capacity) -> Verdict {
+pub fn judge(root: &Path, name: &str, cap: &mut Capacity, paired: bool) -> Verdict {
     let v = verdict(&expected(root, name), cap);
     match &v {
         Verdict::Fresh => save(root, name, &[]),
         Verdict::Stale(st) => {
-            mark(cap, name, st);
+            mark(cap, name, st, paired);
             save(root, name, st);
         }
         Verdict::Unknown(_) => {}
@@ -196,11 +199,11 @@ pub fn save(root: &Path, name: &str, stale: &[String]) {
 }
 
 /// The reason worker `name` takes no run that needs `needed`, from the latest verdict kept;
-/// `None` when those images were up to date or never checked.
-pub fn load(root: &Path, name: &str, needed: &BTreeSet<String>) -> Option<String> {
+/// `None` when those images were up to date or never checked. A `paired` worker's fix is its owner's.
+pub fn load(root: &Path, name: &str, needed: &BTreeSet<String>, paired: bool) -> Option<String> {
     let rec: Record = serde_json::from_slice(&std::fs::read(record_path(root, name)).ok()?).ok()?;
     let st = only(&rec.stale, needed);
-    (!st.is_empty()).then(|| why(name, &st))
+    (!st.is_empty()).then(|| why_for(name, &st, paired))
 }
 
 #[cfg(test)]
@@ -310,10 +313,11 @@ mod tests {
 
     #[test]
     fn the_reason_names_the_images_and_the_fix() {
-        assert_eq!(why("tower", &["dat/agent-base".into()]), "images out of date on tower (dat/agent-base) — run `dat worker setup tower`");
-        assert_eq!(why("t", &["dat/box".into(), "dat/proxy".into()]),
+        assert!(why_for("desk", &["dat/agent-base".into()], true).contains("its owner runs `dat worker setup --local` there"));
+        assert_eq!(why_for("tower", &["dat/agent-base".into()], false), "images out of date on tower (dat/agent-base) — run `dat worker setup tower`");
+        assert_eq!(why_for("t", &["dat/box".into(), "dat/proxy".into()], false),
             "images out of date on t (dat/box, dat/proxy: this laptop's dat-proxy changed) — run `dat worker setup t`");
-        assert_eq!(why("t", &["dat/mcp".into()]), "images out of date on t (dat/mcp: this laptop's dat-mcp changed) — run `dat worker setup t`");
+        assert_eq!(why_for("t", &["dat/mcp".into()], false), "images out of date on t (dat/mcp: this laptop's dat-mcp changed) — run `dat worker setup t`");
     }
 
     #[test]
@@ -345,7 +349,7 @@ mod tests {
         let mut cap = Capacity { checks: vec![Check::ok("Image dat/agent-base", "present"), Check::ok("Image dat/box", "present"),
             Check::fail("Image dat/egress", "missing: run `dat worker setup <name>` on the laptop"), Check::ok("Docker", "29")],
             ..Default::default() };
-        mark(&mut cap, "tower", &["dat/agent-base".into(), "dat/egress".into()]);
+        mark(&mut cap, "tower", &["dat/agent-base".into(), "dat/egress".into()], false);
         assert!(!cap.checks[0].ok && cap.checks[0].detail.starts_with("stale: ") && cap.checks[0].detail.contains("`dat worker setup tower`"));
         assert_eq!(cap.checks[1], Check::ok("Image dat/box", "present"));
         assert!(cap.checks[2].detail.starts_with("missing"), "a missing image stays missing");
@@ -356,13 +360,14 @@ mod tests {
     fn the_latest_verdict_is_kept_per_worker() {
         let tmp = tempfile::tempdir().unwrap();
         let base: BTreeSet<String> = ["dat/agent-base".to_string(), "dat/proxy".to_string()].into();
-        assert_eq!(load(tmp.path(), "tower", &all()), None, "never checked");
+        assert_eq!(load(tmp.path(), "tower", &all(), false), None, "never checked");
         save(tmp.path(), "tower", &["dat/agent-base".into(), "dat/egress".into()]);
-        assert_eq!(load(tmp.path(), "tower", &base).as_deref(), Some("images out of date on tower (dat/agent-base) — run `dat worker setup tower`"));
-        assert_eq!(load(tmp.path(), "tower", &["dat/proxy".to_string()].into()), None, "only what the run needs");
-        assert_eq!(load(tmp.path(), "desk", &all()), None);
+        assert_eq!(load(tmp.path(), "tower", &base, false).as_deref(), Some("images out of date on tower (dat/agent-base) — run `dat worker setup tower`"));
+        assert!(load(tmp.path(), "tower", &base, true).is_some_and(|w| w.contains("setup --local") && !w.contains("setup tower")));
+        assert_eq!(load(tmp.path(), "tower", &["dat/proxy".to_string()].into(), false), None, "only what the run needs");
+        assert_eq!(load(tmp.path(), "desk", &all(), false), None);
         save(tmp.path(), "tower", &[]);
-        assert_eq!(load(tmp.path(), "tower", &all()), None, "rebuilt");
+        assert_eq!(load(tmp.path(), "tower", &all(), false), None, "rebuilt");
         assert_eq!(std::fs::read_dir(tmp.path().join("data/workers/tower")).unwrap().count(), 1, "no temp file is left");
     }
 }

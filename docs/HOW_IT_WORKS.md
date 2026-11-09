@@ -213,7 +213,7 @@ A run can be pinned to a worker (`ctx.worker`). Its executor is then a `RemoteEx
 which speaks JSON lines over `ssh <worker> dat worker rpc` to the worker's daemon (spec
 `docs/superpowers/specs/2026-10-27-lan-workers-design.md`).
 
-The handshake carries the protocol version (`proto::VERSION`, now 3); laptop and worker must
+The handshake carries the protocol version (`proto::VERSION`, now 4); laptop and worker must
 match, so update both sides together (`dat worker setup` copies this laptop's `dat`). Large
 payloads travel as blobs over the same op and chunk framing: an op's arguments over 1 MiB
 (a reviewer's input with a big diff) are uploaded first with `blob_put` (size and SHA-256

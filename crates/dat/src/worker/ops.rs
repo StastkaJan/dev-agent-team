@@ -58,6 +58,10 @@ pub struct Meta {
     /// Agent jobs: the proxy key, whose allowlist file a restarted daemon removes.
     #[serde(default)]
     pub proxy_key: Option<String>,
+    /// Who may follow, cancel or reuse the op (relay spec §5.3): `key:<id>` for a paired
+    /// session; absent for an SSH session, and so for every op a v2 daemon wrote.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
 }
 
 pub struct OpStore {
@@ -335,8 +339,18 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn op_owners_are_additive_on_disk() {
+        let v2: Meta = serde_json::from_str(r#"{"op":"agent_job","created":5,"job":"j","proxy_key":"k"}"#).unwrap();
+        assert_eq!(v2.owner, None, "an op a v2 daemon wrote is an SSH op");
+        let text = serde_json::to_string(&v2).unwrap();
+        assert!(!text.contains("owner"), "SSH ops keep writing what v2 wrote: {text}");
+        let paired = Meta { owner: Some(format!("key:{}", "a".repeat(64))), ..v2 };
+        assert!(serde_json::to_string(&paired).unwrap().contains(r#""owner":"key:aaaa"#));
+    }
+
     fn meta(created: i64) -> Meta {
-        Meta { op: "agent_job".into(), created, job: Some("K-1-lead-ab".into()), proxy_key: None }
+        Meta { op: "agent_job".into(), created, job: Some("K-1-lead-ab".into()), proxy_key: None, owner: None }
     }
 
     #[test]

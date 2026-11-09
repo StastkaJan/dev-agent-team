@@ -288,8 +288,22 @@ pub fn stop_daemon_script(root: &str) -> String {
         echo 'the old daemon did not stop within 10 s' >&2; exit 1")
 }
 
-pub fn systemd_unit(dat: &str, root: &str) -> String {
-    format!("[Unit]\nDescription=dat worker daemon for {root}\n\n[Service]\nExecStart={dat} --root {root} worker daemon\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n")
+/// `Environment=DAT_WORKER_HOME=<home>` under `[Service]`, for a layout install (decision 1).
+fn home_env(home: Option<&str>) -> String {
+    home.map(|h| format!("Environment=DAT_WORKER_HOME={h}\n")).unwrap_or_default()
+}
+
+pub fn systemd_unit(dat: &str, root: &str, home: Option<&str>) -> String {
+    let env = home_env(home);
+    format!("[Unit]\nDescription=dat worker daemon for {root}\n\n[Service]\n{env}ExecStart={dat} --root {root} worker daemon\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n")
+}
+
+/// dat-worker-connector.service: wants and follows dat-worker.service, never starts the daemon itself.
+pub fn connector_unit(dat: &str, root: &str, home: Option<&str>) -> String {
+    let env = home_env(home);
+    format!("[Unit]\nDescription=dat worker connector for {root}\nWants=dat-worker.service network-online.target\nAfter=dat-worker.service network-online.target\nStartLimitIntervalSec=0\n\n\
+         [Service]\n{env}ExecStart={dat} --root {root} worker connector serve\nRestart=on-failure\nRestartSec=5\n\n\
+         [Install]\nWantedBy=default.target\n")
 }
 
 /// Installs `unit` as ~/.config/systemd/user/dat-worker.service unless a different one is there.
@@ -454,6 +468,10 @@ async fn images(s: &mut Steps<'_>, root: &Path, w: &Worker, name: &str, dat: &st
 pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut dyn FnMut(Value)) -> Result<bool> {
     let w = p.workers.get(name).with_context(|| format!("unknown worker {name}: `dat worker list`"))?;
     let mut s = Steps { emit, ok: true };
+    if w.paired.is_some() {
+        s.fail("shell", &format!("{name} is a paired worker: set it up on that machine with `dat worker setup --local`"));
+        return Ok(false);
+    }
     if let Err(e) = w.check(name) {
         s.fail("shell", &format!("{e:#}"));
         return Ok(false);
@@ -526,7 +544,7 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
     if probe.socket {
         let asked = if opts.restart { None } else {
             let a = tokio::time::timeout(Duration::from_secs(30), async {
-                let mut c = ToolConn::connect(name, w, &client).await?;
+                let mut c = ToolConn::connect(root, name, w, &client).await?;
                 c.status(&Default::default()).await
             }).await;
             Some(match a {
@@ -547,7 +565,7 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
         }
     }
     s.run("daemon", "connecting (this starts the daemon if it isn't running)");
-    let mut conn = match tokio::time::timeout(CONNECT_TIMEOUT, ToolConn::connect(name, w, &client)).await {
+    let mut conn = match tokio::time::timeout(CONNECT_TIMEOUT, ToolConn::connect(root, name, w, &client)).await {
         Err(_) => {
             s.fail("daemon", &format!("no handshake within {} s; see data/worker/daemon.log in the worker root", CONNECT_TIMEOUT.as_secs()));
             return Ok(false);
@@ -580,7 +598,7 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
         match probe_now().await {
             Err(e) => s.fail("systemd", &format!("the worker's shell stopped answering: {e:#}")),
             Ok(now) => match (now.dat_path, now.root) {
-                (Some(d), Some(r)) if unit_word(&d) && unit_word(&r) => match sh(w, &systemd_script(&systemd_unit(&d, &r)), None, SHELL_TIMEOUT).await {
+                (Some(d), Some(r)) if unit_word(&d) && unit_word(&r) => match sh(w, &systemd_script(&systemd_unit(&d, &r, None)), None, SHELL_TIMEOUT).await {
                     Ok(_) => s.ok("systemd", "dat-worker.service enabled; `loginctl enable-linger` on the worker keeps it running after you log out"),
                     Err(e) => s.fail("systemd", &format!("{e:#}")),
                 },
@@ -598,7 +616,7 @@ pub async fn run(root: &Path, p: &Profile, name: &str, opts: &Opts, emit: &mut d
     };
     cap.repos.extend(own);
     let mut st = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, reachable: true,
-        rtt_ms: Some(conn.rtt.as_millis() as u64), error: None, capacity: Some(cap), stale_images: vec![] };
+        rtt_ms: Some(conn.rtt.as_millis() as u64), capacity: Some(cap), ..Default::default() };
     st.judge_images(root);
     let state = if s.ok { "ok" } else { "warn" };
     s.put("status", state, &super::status::summary(&st));
@@ -610,23 +628,26 @@ fn dat_of(w: &Worker) -> String {
     w.worker_dat().unwrap_or_else(|| "dat".into())
 }
 
+/// Prints one `{"step","state","detail"}` or `{"log"}` line: as is with `json`, else as text.
+pub fn print_step(json: bool, v: &Value) {
+    use std::io::Write;
+    let mut out = std::io::stdout().lock();
+    if json {
+        let _ = writeln!(out, "{v}");
+    } else if let Some(l) = v["log"].as_str() {
+        let _ = writeln!(out, "      {}", super::cli::clean(l));
+    } else {
+        let tag = match v["state"].as_str() { Some("ok") => "ok  ", Some("fail") => "FIX ", Some("warn") => "warn", Some("run") => "... ", _ => "    " };
+        let _ = writeln!(out, "{tag} {:<22} {}", super::cli::clean(v["step"].as_str().unwrap_or_default()),
+            super::cli::clean(v["detail"].as_str().unwrap_or_default()));
+    }
+    let _ = out.flush();
+}
+
 /// `dat worker setup` on the terminal, or as JSON lines ending with `{"done": true, "ok": …}`
 /// (with `"error"` when setup couldn't start). With `json` the exit code is 0 either way.
 pub async fn run_cli(root: &Path, name: &str, json: bool, opts: Opts) -> Result<bool> {
-    let mut print = |v: Value| {
-        use std::io::Write;
-        let mut out = std::io::stdout().lock();
-        if json {
-            let _ = writeln!(out, "{v}");
-        } else if let Some(l) = v["log"].as_str() {
-            let _ = writeln!(out, "      {}", super::cli::clean(l));
-        } else {
-            let tag = match v["state"].as_str() { Some("ok") => "ok  ", Some("fail") => "FIX ", Some("warn") => "warn", Some("run") => "... ", _ => "    " };
-            let _ = writeln!(out, "{tag} {:<22} {}", super::cli::clean(v["step"].as_str().unwrap_or_default()),
-                super::cli::clean(v["detail"].as_str().unwrap_or_default()));
-        }
-        let _ = out.flush();
-    };
+    let mut print = |v: Value| print_step(json, &v);
     let ran = match profile::load(root, &profile::active_name(root)) {
         Ok(p) => run(root, &p, name, &opts, &mut print).await,
         Err(e) => Err(e),
@@ -724,6 +745,14 @@ pub async fn build_with(mut cmd: tokio::process::Command, ctx: &Context, secrets
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_connector_unit_is_ordered_after_the_daemon_and_never_starts_it() {
+        let u = connector_unit("/usr/bin/dat", "/home/o/dat-worker", None);
+        assert!(u.contains("Wants=dat-worker.service") && u.contains("After=dat-worker.service"), "{u}");
+        assert!(u.contains("ExecStart=/usr/bin/dat --root /home/o/dat-worker worker connector serve\n"), "{u}");
+        assert!(u.contains("Restart=on-failure") && u.contains("WantedBy=default.target"));
+    }
 
     #[test]
     fn setup_contexts_are_plain_reproducible_tars() {
@@ -837,6 +866,17 @@ mod tests {
             ["sh", "-c", "'/x/dat' --root /tmp/w worker setup-image 'dat/egress' '0123456789abcdef'"]);
         let bad: crate::profile::Worker = serde_yaml::from_str("{root: '/tmp/w;rm -rf x', command: [/x/dat, worker, rpc]}").unwrap();
         assert!(build_argv(&bad, "dat/box", "0123456789abcdef").is_none(), "an unchecked root never reaches a shell");
+    }
+
+    #[tokio::test]
+    async fn setup_refuses_a_paired_worker_and_names_the_local_command() {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::profile::test_bundle(tmp.path(), "workers:\n  desk: {root: /w, paired: {key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=, direct: 'h:1'}}\n", "{}\n");
+        let p = crate::profile::load(tmp.path(), "t").unwrap();
+        let mut lines = vec![];
+        assert!(!run(tmp.path(), &p, "desk", &Opts::default(), &mut |v| lines.push(v)).await.unwrap());
+        let detail = lines.last().unwrap()["detail"].as_str().unwrap().to_string();
+        assert!(detail.contains("paired worker") && detail.contains("dat worker setup --local"), "{detail}");
     }
 
     #[tokio::test]
@@ -956,7 +996,7 @@ mod tests {
 
     #[test]
     fn setup_scripts_never_run_sudo() {
-        let unit = systemd_unit("/home/u/.local/bin/dat", "/home/u/dat-worker");
+        let unit = systemd_unit("/home/u/.local/bin/dat", "/home/u/dat-worker", None);
         assert!(unit.contains("ExecStart=/home/u/.local/bin/dat --root /home/u/dat-worker worker daemon"), "{unit}");
         for s in [probe_script("dat", "~/w"), copy_script("/home/u/.local/bin/dat"), stop_daemon_script("~/w"), systemd_script(&unit)] {
             assert!(!s.contains("sudo"), "{s}");

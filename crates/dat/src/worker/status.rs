@@ -479,13 +479,27 @@ pub struct WorkerStatus {
     /// worker takes no run until `dat worker setup` rebuilds them.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub stale_images: Vec<String>,
+    /// A paired worker: its owner fixes images there (`dat worker setup --local`).
+    pub paired: bool,
+    /// A paired worker's path for the probe's connection: `direct` or `relay`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub via: Option<String>,
+    /// A paired worker's release from its welcome; none for a checkout, ssh and `command:`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub release: Option<String>,
+    /// A paired worker's open update attempt: `{state, to, mode, waiting_for?, retrying?}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub update: Option<Value>,
+    /// A paired worker's relay token about to expire, from its welcome: `{id, expires_at}`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relay_token: Option<Value>,
 }
 
 impl WorkerStatus {
     /// This laptop's verdict on the worker's images (`worker::stale`), kept for `dat hosts`.
     pub fn judge_images(&mut self, root: &Path) {
         if let Some(cap) = self.capacity.as_mut() {
-            if let super::stale::Verdict::Stale(st) = super::stale::judge(root, &self.name, cap) {
+            if let super::stale::Verdict::Stale(st) = super::stale::judge(root, &self.name, cap, self.paired) {
                 self.stale_images = st;
             }
         }
@@ -562,11 +576,11 @@ fn unaskable(gate: Option<&str>, stack: Option<&StackNeeds>) -> Option<String> {
 /// its `ConnectTimeout=10`, a LAN takes milliseconds), auth, hello and ping, then the worker's
 /// gather, cut at its 8 s `GATHER_LIMIT`. A connect slower than about 7 s turns the worker's
 /// answer into "no answer within 15 s".
-pub async fn probe(name: &str, w: &Worker, args: &StatusArgs, own: &BTreeMap<String, Runnable>, client: &str, limit: Duration) -> WorkerStatus {
-    let mut s = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, ..Default::default() };
+pub async fn probe(root: &Path, name: &str, w: &Worker, args: &StatusArgs, own: &BTreeMap<String, Runnable>, client: &str, limit: Duration) -> WorkerStatus {
+    let mut s = WorkerStatus { name: name.into(), drain: w.drain, jobs: w.jobs, paired: w.paired.is_some(), ..Default::default() };
     let deadline = Instant::now() + limit;
     let late = || format!("no answer within {} s (a daemon that is just starting can take up to 90 s)", limit.as_secs());
-    let mut c = match tokio::time::timeout_at(deadline, ToolConn::connect(name, w, client)).await {
+    let mut c = match tokio::time::timeout_at(deadline, ToolConn::connect(root, name, w, client)).await {
         Err(_) => {
             s.error = Some(late());
             return s;
@@ -584,6 +598,10 @@ pub async fn probe(name: &str, w: &Worker, args: &StatusArgs, own: &BTreeMap<Str
     };
     s.reachable = true;
     s.rtt_ms = Some(c.rtt.as_millis() as u64);
+    s.via = c.via.map(|v| v.as_str().to_string());
+    s.release = c.release.clone();
+    s.update = c.update.clone();
+    s.relay_token = relay_token_of(c.relay_token.as_ref());
     match tokio::time::timeout_at(deadline, c.status(args)).await {
         Err(_) => s.error = Some(late()),
         Ok(Err(e)) => s.error = Some(format!("{e:#}")),
@@ -606,7 +624,7 @@ pub async fn status_all(root: &Path, p: &Profile, only: &[String], limit: Durati
         let (args, own, client) = (args.clone(), own.clone(), client.clone());
         let root = root.to_path_buf();
         set.spawn(async move {
-            let mut s = probe(&name, &w, &args, &own, &client, limit).await;
+            let mut s = probe(&root, &name, &w, &args, &own, &client, limit).await;
             s.judge_images(&root);
             (i, s)
         });
@@ -618,7 +636,7 @@ pub async fn status_all(root: &Path, p: &Profile, only: &[String], limit: Durati
         }
     }
     out.into_iter().zip(picked).map(|(s, (name, w))| s.unwrap_or(WorkerStatus {
-        name, drain: w.drain, jobs: w.jobs, error: Some("the status probe failed".into()), ..Default::default()
+        name, drain: w.drain, jobs: w.jobs, paired: w.paired.is_some(), error: Some("the status probe failed".into()), ..Default::default()
     })).collect()
 }
 
@@ -632,8 +650,11 @@ pub fn doctor_rows(s: &WorkerStatus) -> Vec<Value> {
     };
     let failing: Vec<&Check> = c.checks.iter().filter(|x| !x.ok).collect();
     let mut rows = vec![match failing.first() {
-        Some(f) => json!({"name": name, "ok": false, "detail": format!("{}: {} ({} check(s) fail; `dat worker setup {}` fixes what it can)",
-            clean(&f.name), clean(&f.detail), failing.len(), s.name)}),
+        Some(f) => {
+            let fix = if s.paired { "its owner's `dat worker setup --local` there fixes what it can".to_string() }
+                else { format!("`dat worker setup {}` fixes what it can", s.name) };
+            json!({"name": name, "ok": false, "detail": format!("{}: {} ({} check(s) fail; {fix})", clean(&f.name), clean(&f.detail), failing.len())})
+        }
         None => json!({"name": name, "ok": true, "detail": clean(&summary(s))}),
     }];
     let no: Vec<String> = c.repos.iter().filter(|(_, r)| !r.ok).map(|(n, r)| format!("{}: {}", clean(n), clean(&r.why))).collect();
@@ -660,18 +681,74 @@ pub fn ls_lines(s: &WorkerStatus) -> Vec<String> {
     out
 }
 
+/// A worker's open update attempt in words (spec §11): "updating to X (…)". A state this dat
+/// doesn't know (a newer worker's) gets no parenthesis.
+pub fn update_text(u: &Value) -> String {
+    let to = u.get("to").and_then(Value::as_str).map(super::cli::field);
+    let waiting = u.get("waiting_for").and_then(Value::as_u64);
+    let retrying = u.get("retrying").and_then(Value::as_bool).unwrap_or(false);
+    let optional = u.get("mode").and_then(Value::as_str) == Some("optional");
+    let jobs = |n: u64| format!("{n} {}", if n == 1 { "job" } else { "jobs" });
+    let what = match u.get("state").and_then(Value::as_str) {
+        Some("fetching") => Some(if retrying { "retrying download".to_string() } else { "downloading".into() }),
+        Some("building") => Some(if retrying { "retrying image build".to_string() } else { "building images".into() }),
+        Some("draining") => Some(match (optional, waiting) {
+            (true, Some(n)) => format!("waiting for an idle moment, {} running", jobs(n)),
+            (true, None) => "waiting for an idle moment".into(),
+            (false, Some(n)) => format!("waiting for {}", jobs(n)),
+            (false, None) => "waiting for running jobs".into(),
+        }),
+        Some("applying") => Some("applying".into()),
+        _ => None,
+    };
+    let head = to.map_or("updating".to_string(), |t| format!("updating to {t}"));
+    match what {
+        Some(w) => format!("{head} ({w})"),
+        None => head,
+    }
+}
+
+/// The newest time a JS Date holds, in unix seconds (Settings formats `expires_at` as one).
+const JS_DATE_MAX_S: i64 = 8_640_000_000_000;
+
+/// A welcome's `relay_token` as the status keeps it: `{"id": string|null, "expires_at": i64}` with the
+/// expiry within a JS Date's range; anything else from the worker is dropped.
+fn relay_token_of(v: Option<&Value>) -> Option<Value> {
+    let v = v?;
+    let at = v.get("expires_at")?.as_i64().filter(|at| (-JS_DATE_MAX_S..=JS_DATE_MAX_S).contains(at))?;
+    let id = match v.get("id") {
+        None | Some(Value::Null) => Value::Null,
+        Some(Value::String(s)) => Value::String(s.clone()),
+        Some(_) => return None,
+    };
+    Some(serde_json::json!({"id": id, "expires_at": at}))
+}
+
+/// "relay token valid through 2026-11-20" / "relay token expired after 2026-11-01": the last UTC day it
+/// works, the day `--expires` named; none without an expiry.
+pub fn relay_token_text(v: &Value, now: i64) -> Option<String> {
+    let at = v["expires_at"].as_i64()?;
+    let verb = if at <= now { "expired after" } else { "valid through" };
+    Some(format!("relay token {verb} {}", dat_org::day::last_day(at)))
+}
+
 /// One line about a worker, for `dat worker status`, setup and doctor.
 pub fn summary(s: &WorkerStatus) -> String {
     let drain = if s.drain { "; draining" } else { "" };
+    let token = s.relay_token.as_ref().and_then(|v| relay_token_text(v, crate::db::now())).map_or(String::new(), |t| format!("; {t}"));
     let Some(c) = &s.capacity else {
-        return format!("{}: {}{drain}", if s.reachable { "reachable, no status" } else { "unreachable" }, s.error.as_deref().unwrap_or("?"));
+        return format!("{}: {}{token}{drain}", if s.reachable { "reachable, no status" } else { "unreachable" }, s.error.as_deref().unwrap_or("?"));
     };
     let gib = crate::stack::gib;
     let docker = c.docker.as_deref().map_or("no Docker".to_string(), |v| format!("Docker {v}"));
-    let mut line = format!("reachable in {} ms, dat {}, {docker}, {}, boxes {}/{} ({} of {}), jobs {}/{} from here ({} on the worker{})",
-        s.rtt_ms.unwrap_or(0), c.version, if c.sysbox { "Sysbox" } else { "no Sysbox" }, c.boxes.running, c.boxes.max,
+    let via = s.via.as_deref().map_or(String::new(), |v| format!(" via {v}"));
+    let mut line = format!("reachable in {} ms{via}, dat {}, {docker}, {}, boxes {}/{} ({} of {}), jobs {}/{} from here ({} on the worker{})",
+        s.rtt_ms.unwrap_or(0), s.release.as_deref().unwrap_or(&c.version), if c.sysbox { "Sysbox" } else { "no Sysbox" }, c.boxes.running, c.boxes.max,
         gib(c.boxes.used), gib(c.boxes.budget), c.jobs.mine, s.jobs, c.jobs.running,
         c.jobs.max.map_or(String::new(), |m| format!(", max {m}")));
+    if let Some(u) = &s.update {
+        line += &format!("; {}", update_text(u));
+    }
     let names = |ok: bool| c.repos.iter().filter(|(_, r)| r.ok == ok).map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", ");
     if !names(true).is_empty() {
         line += &format!("; runnable: {}", names(true));
@@ -680,13 +757,14 @@ pub fn summary(s: &WorkerStatus) -> String {
         line += &format!("; not runnable: {}", names(false));
     }
     if !s.stale_images.is_empty() {
-        line += &format!("; stale images: {} (`dat worker setup {}`)", s.stale_images.join(", "), s.name);
+        let fix = if s.paired { format!("its owner runs `dat worker setup --local` on {}", s.name) } else { format!("`dat worker setup {}`", s.name) };
+        line += &format!("; stale images: {} ({fix})", s.stale_images.join(", "));
     }
     let failing = c.checks.iter().filter(|x| !x.ok).count();
     if failing > 0 {
         line += &format!("; {failing} check(s) fail (`dat worker check {}`)", s.name);
     }
-    line + drain
+    line + &token + drain
 }
 #[cfg(test)]
 mod tests {
@@ -695,7 +773,73 @@ mod tests {
     const GB: u64 = 1 << 30;
 
     fn seen(cap: Option<Capacity>, error: Option<&str>) -> WorkerStatus {
-        WorkerStatus { name: "desk".into(), jobs: 3, reachable: cap.is_some(), rtt_ms: Some(4), error: error.map(String::from), capacity: cap, drain: false, stale_images: vec![] }
+        WorkerStatus { name: "desk".into(), jobs: 3, reachable: cap.is_some(), rtt_ms: Some(4), error: error.map(String::from), capacity: cap, drain: false, stale_images: vec![], ..Default::default() }
+    }
+
+    #[test]
+    fn a_paired_row_warns_about_the_relay_token() {
+        let now = crate::db::now();
+        let day = |at: i64| dat_org::day::utc_day(at - 1);
+        let cap = Capacity { version: "checkout-1".into(), ..Default::default() };
+        let row = |cap: Option<Capacity>, at: i64| WorkerStatus { paired: true, reachable: true, relay_token: Some(json!({"expires_at": at})), ..seen(cap, Some("x")) };
+        let soon = now + 3 * 86_400;
+        let s = summary(&row(Some(cap.clone()), soon));
+        assert!(s.ends_with(&format!("; relay token valid through {}", day(soon))), "{s}");
+        let s = summary(&row(Some(cap.clone()), now - 86_400));
+        assert!(s.ends_with(&format!("; relay token expired after {}", day(now - 86_400))), "{s}");
+        let s = summary(&row(None, soon));
+        assert!(s.starts_with("reachable, no status") && s.contains(&format!("relay token valid through {}", day(soon))), "{s}");
+        assert_eq!(relay_token_text(&json!({"id": "t"}), now), None, "no expiry, no text");
+        assert!(!summary(&seen(Some(cap), None)).contains("relay token"));
+    }
+
+    /// A welcome's `relay_token` comes from the worker: only `{id: string|null, expires_at: i64}` within
+    /// a JS Date's range reaches the status (Settings formats it as a date).
+    #[test]
+    fn a_malformed_relay_token_note_is_dropped() {
+        let ok = json!({"id": "tabcdefghijkl", "expires_at": 1_900_000_000});
+        assert_eq!(relay_token_of(Some(&ok)), Some(ok.clone()));
+        assert_eq!(relay_token_of(Some(&json!({"expires_at": 5}))), Some(json!({"id": null, "expires_at": 5})));
+        for bad in [json!({"expires_at": "nope"}), json!({"expires_at": -10_000_000_000_000_i64}), json!({"expires_at": 8_640_000_000_001_i64}), json!({"expires_at": i64::MIN}), json!({"expires_at": i64::MAX}),
+                    json!({"expires_at": 1.5}), json!({"id": 7, "expires_at": 5}), json!("x"), json!(null), json!({})] {
+            assert_eq!(relay_token_of(Some(&bad)), None, "{bad}");
+        }
+        assert_eq!(relay_token_of(None), None);
+    }
+
+    /// `--expires 2026-11-20` stores the next midnight; the text names the 20th, the day the admin chose.
+    #[test]
+    fn the_relay_token_text_names_the_last_valid_day() {
+        let at = dat_org::day::day_start("2026-11-21").unwrap();
+        let v = json!({"expires_at": at});
+        assert_eq!(relay_token_text(&v, at - 86_400).as_deref(), Some("relay token valid through 2026-11-20"));
+        assert_eq!(relay_token_text(&v, at - 1).as_deref(), Some("relay token valid through 2026-11-20"));
+        assert_eq!(relay_token_text(&v, at).as_deref(), Some("relay token expired after 2026-11-20"));
+    }
+
+    #[test]
+    fn a_paired_row_names_the_workers_release_and_update() {
+        let cap = Capacity { version: "checkout-1".into(), ..Default::default() };
+        let row = |release: Option<&str>, update: Option<Value>| WorkerStatus { paired: true, release: release.map(String::from), update, ..seen(Some(cap.clone()), None) };
+        let s = summary(&row(Some("0.2.0"), Some(json!({"state":"draining","to":"0.3.0","mode":"needed","waiting_for":1}))));
+        assert!(s.contains("dat 0.2.0, ") && !s.contains("checkout-1"), "{s}");
+        assert!(s.contains("updating to 0.3.0 (waiting for 1 job)"), "{s}");
+        let n = |u: Value| summary(&row(Some("0.2.0"), Some(u)));
+        assert!(n(json!({"state":"draining","to":"0.3.0","mode":"needed","waiting_for":2})).contains("updating to 0.3.0 (waiting for 2 jobs)"));
+        assert!(n(json!({"state":"draining","to":"0.3.0","mode":"optional"})).contains("updating to 0.3.0 (waiting for an idle moment)"));
+        assert!(n(json!({"state":"draining","to":"0.3.0","mode":"optional","waiting_for":2})).contains("updating to 0.3.0 (waiting for an idle moment, 2 jobs running)"));
+        assert!(n(json!({"state":"fetching","to":"0.3.0","mode":"needed"})).contains("updating to 0.3.0 (downloading)"));
+        assert!(n(json!({"state":"fetching","to":"0.3.0","mode":"needed","retrying":true})).contains("updating to 0.3.0 (retrying download)"));
+        assert!(n(json!({"state":"building","to":"0.3.0","mode":"needed"})).contains("updating to 0.3.0 (building images)"));
+        assert!(n(json!({"state":"building","to":"0.3.0","mode":"needed","retrying":true})).contains("updating to 0.3.0 (retrying image build)"));
+        assert!(n(json!({"state":"applying","to":"0.3.0","mode":"needed"})).contains("updating to 0.3.0 (applying)"));
+        let unknown = n(json!({"state":"quantum","to":"0.3.0","mode":"needed"}));
+        assert!(unknown.contains("updating to 0.3.0") && !unknown.contains("0.3.0 ("), "{unknown}");
+        // A later release's step, as this build serializes it in `welcome.update`.
+        let later = n(json!({"state": crate::update::state::Step::Unknown, "to": "0.3.0", "mode": "needed"}));
+        assert!(later.contains("updating to 0.3.0") && !later.contains("0.3.0 ("), "{later}");
+        // No release (a checkout) keeps the capacity's version.
+        assert!(summary(&row(None, None)).contains("dat checkout-1"));
     }
 
     #[test]
@@ -712,6 +856,23 @@ mod tests {
         assert!(r[0]["detail"].as_str().unwrap().starts_with("Sysbox: install Sysbox"), "{r:?}");
         assert_eq!((r[1]["name"].clone(), r[1]["warn"].clone()), (json!("Worker desk repos"), json!(true)));
         assert_eq!(r[1]["detail"], "aym: needs image ssp-app:latest; runnable: calc");
+    }
+
+    #[test]
+    fn a_paired_workers_fixes_name_setup_local_and_its_path() {
+        let mut cap = Capacity { version: "0.1.0".into(), ..Default::default() };
+        cap.checks = vec![Check::fail("Image dat/agent-base", "stale")];
+        let st = WorkerStatus { paired: true, via: Some("relay".into()), stale_images: vec!["dat/agent-base".into()], ..seen(Some(cap), None) };
+        let line = summary(&st);
+        assert!(line.starts_with("reachable in 4 ms via relay,"), "{line}");
+        assert!(line.contains("`dat worker setup --local` on desk") && !line.contains("setup desk"), "{line}");
+        let r = doctor_rows(&st);
+        let d = r[0]["detail"].as_str().unwrap();
+        assert!(d.contains("`dat worker setup --local` there") && !d.contains("setup desk"), "{d}");
+        let json = serde_json::to_value(&st).unwrap();
+        assert_eq!((json["via"].clone(), json["paired"].clone()), (json!("relay"), json!(true)));
+        let ssh = serde_json::to_value(seen(None, Some("x"))).unwrap();
+        assert!(ssh.get("via").is_none(), "{ssh}");
     }
 
     #[test]

@@ -600,6 +600,98 @@ there. Each row has these actions:
 
 The run detail shows each run's machine: this laptop, or a worker.
 
+### Paired workers (no SSH)
+
+A PC with no SSH access and no open ports can be paired instead: its connector keeps a room on a
+`dat-relay` ([relay](relay.md)) and, optionally, listens on a LAN address. The flow and the
+supported envelope (link floor, sizes, limits) are in [features/workers.md](features/workers.md).
+Install dat on the PC itself, with no SSH from the laptop, from the release tarball of the
+laptop's release (`dev-agent-team-v<version>-linux-x86_64.tar.gz`; here worker root
+`/home/owner/dat-worker`): unpack it anywhere, then run
+
+```sh
+<unpacked>/dev-agent-team/target/release/dat --root /home/owner/dat-worker worker setup --local --systemd
+```
+
+It checks Docker, Sysbox, git and the mount, installs the release into its home
+(`~/.local/share/dat-worker` by default; `$DAT_WORKER_HOME`, else `$XDG_DATA_HOME/dat-worker`,
+overrides it), builds the images, writes and starts both units (`dat-worker` and
+`dat-worker-connector`) and says whether linger is on. Re-running it from a newer tarball is
+safe and waits for no job: it refuses while jobs run, so run it again when they end. A worker set
+up before with an older dat (a v2 install, or an old checkout) runs a daemon without
+self-update: `setup --local` refuses while that daemon runs and prints the conversion procedure
+(drain the worker on each laptop, stop its daemon once no job runs there, run `setup --local`
+again). Re-run it with the same environment (the same `DAT_WORKER_HOME` or `XDG_DATA_HOME`, if
+you set one), or it installs into another home. A tarball install puts no `dat` on `PATH`: the
+`dat` of the commands below is the installed one, `<home>/current/dev-agent-team/target/release/dat`
+(or put that directory on `PATH`). A hosted relay needs a machine token from an org admin; see "Org tokens (`dat org`)" below.
+
+On the worker (the owning user, after `loginctl enable-linger $USER`). These commands act on the
+worker's own root, so each names it: `dat --root /home/owner/dat-worker worker …` (below,
+`dat --root <worker root> worker …`).
+
+| Command | What it does |
+|---|---|
+| `dat --root <worker root> worker connector relay init <url> [--force] [--token-file <f>]` | makes the room secret; prints the room and the `--allow-room` line for a self-hosted relay. On the hosted relay pass the machine token's file (`-`: stdin) instead: it is kept in `relay.json`, the line printed is the token's, and the file can be deleted. `--force` makes a new room, so every laptop then needs `--update-endpoints`; a stored token stays |
+| `dat --root <worker root> worker connector relay token --token-file <f>` | replaces the machine token; the room and its secret stay, so the pairing is untouched |
+| `dat --root <worker root> worker connector relay show` | the relay URL, the room, the token's id and expiry, and the last relay event with a `fix:` line for 4411 (token revoked or expired: mint a new one, then `relay token`), 4412 (the relay can't reach its org: none needed) and 4402 (over a room quota); never the secret or the token |
+| `dat --root <worker root> worker setup --local [--systemd] [--images build\|check] [--allow-downgrade] [--yes] [--json]` | run from an unpacked release tarball: installs that release, builds its images, writes and starts both units; reports linger. `--images check` only reports the images; `--allow-downgrade` installs an older release than the installed one; `--yes` answers its prompts (without a terminal they are refused) |
+| `dat --root <worker root> worker connector --systemd` | installs and starts `dat-worker-connector.service` (and `dat-worker.service` if missing); reports linger. On a worker running a release that `setup --local` installed it changes nothing: that command manages the units |
+| `dat --root <worker root> worker connector serve` | runs the connector (what the unit runs) |
+| `dat --root <worker root> worker connector rekey [--keep-ops] [--yes]` | a new worker key; removes every controller and cancels their ops (`--keep-ops` leaves them to end) |
+| `dat --root <worker root> worker pair [--replace] [--endpoints] [--direct <ip:port>] [--json]` | a 5-minute code, then waits for the owner's `y`. `--replace` pairs another laptop and revokes the current one; `--endpoints` prints a code with no secret, for `--update-endpoints`; `--direct` sets the direct address in the code (default: the first non-wildcard `connector.listen` entry) |
+| `dat --root <worker root> worker controllers [rm <name> [--keep-ops]]` | lists the paired laptops, or revokes one and cancels its ops |
+| `dat --root <worker root> worker update [--to <version>] [--allow-downgrade] [--yes] [--now]` | self-update: to the release a laptop last asked for, or `--to`. Images are built first and jobs keep running; it then waits for an idle moment (`--now`: refuses new jobs at once and waits for the running ones to end). No running job is ever killed. An older release needs `--allow-downgrade`, and `--yes` when the installed release forbids going back. Refused while the update settings are invalid (the cancel, `--to` the installed version, still works) and on a worker that needs a manual repair: run `setup --local` from a release tarball there |
+| `dat --root <worker root> worker update status [--json]` | the current and previous release, the update in progress, failed releases, the `dat-worker-update` unit and linger; reads `update/state.json` only (`--json` prints it). An apply's log: `journalctl --user -u dat-worker-update` |
+
+The worker's own `config/local/worker/profile.yaml` takes the optional direct path and the update settings:
+
+```yaml
+connector:
+  listen: ["192.168.1.20:7790"]   # empty: relay only; 0.0.0.0 needs an explicit entry
+update:
+  auto: true                      # false: only `dat worker update` updates the worker
+  source: https://github.com/StastkaJan/dev-agent-team/releases/download   # https://, or http:// to 127.0.0.1 or [::1]
+```
+
+A `source` that is neither `https://` nor `http://` to `127.0.0.1` or `[::1]`, or an `update:`
+block that doesn't parse, turns automatic updates off; `update status` says why, and
+`dat worker update` is refused until it is fixed, except the cancel (`--to` the installed version).
+
+A laptop on a newer release asks its paired worker for that release; the worker downloads it,
+builds its images, and swaps once idle. A download or build that fails for a passing reason (the
+network, the release source) is retried for up to 6 hours; a bad signature, version or hash, or a
+build that fails the same way twice, fails at once. A release that doesn't come up healthy is
+rolled back and marked failed (`--to` it to try again), or, when it forbids going back, leaves the
+worker for a manual repair. `dat worker update --to <installed version>` cancels the update in
+progress (until it is being applied). Details: [features/workers.md](features/workers.md#self-update).
+
+On the laptop:
+
+| Command | What it does |
+|---|---|
+| `dat worker add <name> --pair <code> [--jobs N] [--json]` | pairs and saves the entry; `-` reads the code from stdin; `--replace-key` replaces the key of an existing entry whose worker was re-keyed |
+| `dat worker add <name> --update-endpoints <code>` | a new relay room or address for the same pinned worker |
+| `dat worker rm <name>` | removes the entry and unpairs best effort |
+
+A paired entry looks like this in `config/local/<profile>/profile.yaml`. Pairing writes it;
+don't edit it by hand (the app shows it read-only):
+
+```yaml
+workers:
+  desk-pc:
+    paired:
+      key: "base64 worker key"       # the pin
+      relay: wss://relay.example
+      room: "AAAAAAAAAAAAAAAAAAAAAA"
+      direct: 192.168.1.20:7790      # optional
+    root: /home/owner/dat-worker
+    jobs: 3
+```
+
+`paired` cannot be combined with `ssh` or `command`. `dat worker status` and `check` show `via`
+(relay or direct) and the round trip.
+
 ### Choosing the machine
 
 Every Flow run records the machine it runs on: `local` (this laptop) or a worker. Without
@@ -673,7 +765,7 @@ hasn't been removed yet. Keep `dat serve` running until the worker answers, then
 a worker that is gone for good, `dat worker rm <name> --drop-cleanup` forgets those cleanups;
 their checkouts stay on that machine.
 
-The laptop and its workers need the same dat version: the worker protocol is version 3, and a
+The laptop and its workers need the same dat version: the worker protocol is version 4, and a
 worker on another version is refused at the handshake (the run escalates instead of waiting).
 After updating dat here, run `dat worker setup <name>` for each worker; it copies this `dat`
 and restarts the daemon once no ops run there (see Set it up). Large reviews' inputs and results travel as blobs, which a worker
@@ -687,6 +779,32 @@ through the part of `command:` before `dat … worker rpc`. That command must ne
 the terminal: dat runs it in its own process group, so a password or passphrase prompt stops
 it until the timeout. Use non-interactive auth, for example ssh with `-o BatchMode=yes` and a
 key in your agent.
+
+### Org tokens (`dat org`)
+
+The hosted relay admits a worker by an org token; `dat org` mints and manages tokens, and
+[org](org.md) covers running the service and the data it keeps. A person's token (member kind,
+scope `store`, plus `admin` for an org admin) and a worker's token (machine kind, scope `relay`
+only) are separate. Tokens come from files or stdin (`-`), never from arguments; a command that
+prints a token prints it once.
+
+| Command | What it does |
+|---|---|
+| `dat org login --url <url> --token-file <f>` | links this install to the org of the token (`dat org login --url https://org.example --token-file alice.token`) |
+| `dat org logout [--forget]` | deletes the token; `--forget` also unlinks the org (`dat org logout`) |
+| `dat org whoami [--json]` | the org, handle, scopes, expiry and quotas of this install's token (`dat org whoami`) |
+| `dat org token create --handle <h> [--admin \| --machine] [--expires YYYY-MM-DD] [--out <f>]` | admin: the first token of a new handle, or a machine token for a worker (`dat org token create --handle desk-pc --machine --out desk.token`) |
+| `dat org token self [--expires <d>] [--out <f>]` | another token for your own handle, at most 20 live per handle (`dat org token self --out new.token`) |
+| `dat org token recover --handle <h> [--admin] [--expires <d>] [--out <f>]` | admin: a token for a member handle with no live token (`dat org token recover --handle alice --out alice.token`) |
+| `dat org token list [--all] [--json]` | the org's live tokens (admin), or your handle's; `--all` adds revoked and expired ones (`dat org token list`) |
+| `dat org token revoke <id> [--compromised] [--yes]` | revokes a token; `--compromised` (admin) revokes every live token of its handle after a `y/N` (`dat org token revoke tq4m2x7kd3bne --compromised`, the id from `dat org token list`) |
+| `dat org usage [--from <d>] [--to <d>] [--json]` | admin: relay bytes and splices per token per day (`dat org usage`) |
+| `dat org audit [--since <d>] [--json]` | admin: token and recovery events (`dat org audit --since 2026-11-01`) |
+
+Rotating your own token: `dat org token self --out new.token`, `dat org login ... --token-file
+new.token`, then `dat org token revoke <old id>` (see `token list` for it). A worker's token is
+replaced on the worker with `relay token --token-file`. A token with an expiry warns 14 days
+ahead in `dat worker status` and Settings, Workers.
 
 ## 9. Remote (phone) access
 
@@ -750,13 +868,50 @@ installs on every device `adb devices` lists (USB, Wi-Fi debugging, the emulator
 updates in place, so phones stay paired; when the installed app has another signing key it stops
 and says so rather than uninstalling (which would delete the pairing).
 
-Releases are signed in CI from the repo secrets `ANDROID_KEYSTORE_B64` (the keystore,
+#### Signing
+
+Android: releases are signed in CI from the repo secrets `ANDROID_KEYSTORE_B64` (the keystore,
 `base64 -w0 release.jks`) and `ANDROID_KEYSTORE_PASSWORD` (store and key password), plus
 `ANDROID_KEY_ALIAS` if the key's alias isn't `dat`. The build itself never sees them: CI builds
 unsigned (`scripts/android-build.sh unsigned`) and signs with apksigner afterwards. To make CI
 refuse a wrong key, set the repo variable `ANDROID_CERT_SHA256` to the certificate's SHA-256
 (`keytool -list -v -keystore release.jks`). Keep the keystore safe: an APK signed with another
 key can't update the installed app. Without the secrets, a release goes out without the APK.
+
+Worker releases: the `sign` job signs `dat-release.json` (version, protocol, `auto`,
+`rollback_to_previous`, the tarball's size and SHA-256) with a password-protected minisign key,
+and the `verify` job checks it with the built `dat` before `publish`: the signature, then the
+real tarball's size and SHA-256 and an unpack under the updater's rules. Without the secrets the
+release fails, since workers can't update to an unsigned release.
+
+- Generate the key once: `minisign -G -p minisign.pub -s minisign.key` (choose a password).
+  Store `minisign.key`'s text in the repo secret `DAT_RELEASE_SIGNING_KEY` and the password in
+  `DAT_RELEASE_SIGNING_KEY_PASSWORD`. Keep an offline copy of the key and the password.
+- Paste `minisign.pub`'s second line (the base64 key) into `crates/dat/src/update/keys.rs`
+  `CURRENT` before the first release that ships self-update. The tree ships a placeholder that
+  trusts nothing, so a release cut before that fails in CI.
+- Rotation. A worker checks a new release with the keys compiled into the release it runs, not
+  the new one, so a release must be signed by a key the release before it already ships:
+  1. Generate the new key pair as above, with an offline copy.
+  2. Release N: set `NEXT` to the new public key, keep `CURRENT`. N is still signed with the
+     old key (the secrets don't change yet).
+  3. After N is published, replace both secrets, `DAT_RELEASE_SIGNING_KEY` and
+     `DAT_RELEASE_SIGNING_KEY_PASSWORD`, with the new key's.
+  4. Release N+1: signed with the new key, which workers on N trust. It still ships both keys.
+  5. Release N+2 or later: `CURRENT` = the new key, `NEXT = None`.
+  6. Keep the offline copies of both keys until no worker runs a release older than N.
+
+  Never paste a new key straight into `CURRENT`, and never sign with a key in the same
+  release that first ships it: every deployed worker would refuse the release. CI's `verify`
+  job checks this (`scripts/release-key-check.sh`): the signing key must be `CURRENT` or
+  `NEXT` in the `keys.rs` of the last published release, or the release fails. Only a
+  deliberate break (the old key lost or compromised) sets the repo variable
+  `DAT_ALLOW_KEY_BREAK=1` for that release (and removes it after), and every worker then
+  installs it by hand. A worker that skipped N also reports N+1 as "install by hand".
+- `release/policy.json` maps a version to a reason in `not_auto` (workers don't take it
+  unprompted) and `no_rollback` (no rolling back past it). Use them for a release that changes
+  an on-disk format (spec §9.4, "Data compatibility"). The keys must be bare versions
+  (`0.3.0`, not `v0.3.0`); CI reads the file with the updater's own parser and fails on a typo.
 
 Terminals survive `systemctl --user restart dat-remote`: the unit stops only the server, not
 the tmux sessions it started.

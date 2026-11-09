@@ -53,9 +53,13 @@ fn op_worker(ctx: &Ctx) -> Option<&str> {
 
 /// A failed probe of `host`: the run waits for it, except for a worker that speaks another
 /// protocol, which escalates at once with its own reason (spec §3.5).
-fn probe_failed(host: &str, e: anyhow::Error) -> anyhow::Error {
-    if e.is::<crate::worker::VersionMismatch>() {
+pub(crate) fn probe_failed(host: &str, e: anyhow::Error) -> anyhow::Error {
+    if crate::worker::escalates(&e) {
         return e;
+    }
+    // `why` reads after "worker <host> is": the name isn't repeated.
+    if let Some((_, why)) = crate::host::worker_wait(&e) {
+        return crate::host::HostUnavailable { host: host.into(), why }.into();
     }
     crate::host::HostUnavailable { host: host.into(), why: format!("unreachable: {e:#}") }.into()
 }
@@ -152,6 +156,10 @@ pub struct Ctx {
     pub worktree_intent: Option<crate::host::Host>,
     /// The agent job running on the worker, so a restarted `dat serve` follows it again.
     pub remote_op: Option<RemoteOp>,
+    /// The op a stop cancelled and its worker: kept after `remote_op` is cleared, so the app
+    /// can show a cancel still waiting for that worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_op: Option<StoppedOp>,
     /// The last checkpoint fetched back from the worker into `refs/dat/run/<key>`.
     pub synced_sha: Option<String>,
     /// Head of what the last push put on the PR branch; later pushes add commits on top of it.
@@ -160,6 +168,12 @@ pub struct Ctx {
     /// transaction: a step retried before the save never logs them twice.
     #[serde(skip)]
     pub(crate) save_events: Vec<(&'static str, Value)>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct StoppedOp {
+    pub op: String,
+    pub worker: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -461,7 +475,7 @@ pub fn hosts_json(root: &Path, profile: &profile::Profile, repo: Option<&str>) -
     let needed = crate::worker::stale::needed(root, profile, repo);
     hosts.extend(profile.workers.iter().map(|(name, w)| {
         let mut h = json!({"name": name, "drain": w.drain, "reviews": true});
-        if let Some(why) = crate::worker::stale::load(root, name, &needed) {
+        if let Some(why) = crate::worker::stale::load(root, name, &needed, w.paired.is_some()) {
             h["unavailable"] = json!(why);
         }
         h
@@ -892,8 +906,6 @@ impl App {
             self.images_ready(w, ctx, &Self::job_images(&agent)).await?;
         }
         let mcp_prepared = self.mcp_prepare(&agent, &job_id, &mut input).await?;
-        // This machine's copy of input.json and the transcript (the app reads them here).
-        runner::job_dir(&self.root, &job_id, &input)?;
         let (mut prompt, schema) = runner::load_prompt(&agent)?;
         if !stack_note.is_empty() { prompt = format!("{prompt}\n\n{stack_note}"); }
 
@@ -911,9 +923,12 @@ impl App {
                 _ => None,
             };
             // `recorded`: a crash came after this op's `job_finished` but before the run forgot
-            // the op; its events (and quota) are not written twice.
-            let (cred_id, state, op, recorded, out) = match settled.take() {
+            // the op; its events (and quota) are not written twice. `started`: this attempt's
+            // `job_started` row.
+            let (cred_id, state, op, recorded, started, out) = match settled.take() {
                 Some((r, out)) => {
+                    // This machine's copy of input.json and the transcript (the app reads them here).
+                    runner::job_dir(&self.root, &job_id, &input)?;
                     let state = self.db(|c| db::cred_state(c, &r.credential))?;
                     let recorded = self.db(|c| Ok(c.query_row(
                         "SELECT EXISTS(SELECT 1 FROM events WHERE job_id = ?1 AND kind = 'job_finished' AND json_extract(json, '$.op') = ?2)",
@@ -922,7 +937,7 @@ impl App {
                         self.db(|c| db::event(c, Some(key), Some(&job_id), "job_started",
                             &json!({"role": role, "credential": r.credential, "resumed": true})))?;
                     }
-                    (r.credential, state, Some(r.op), recorded, Ok(out))
+                    (r.credential, state, Some(r.op), recorded, None, Ok(out))
                 }
                 None => {
                     // Never a job in an old image: checked before the op is recorded (a
@@ -957,7 +972,12 @@ impl App {
                     let cred = self.creds.iter().find(|c| c.id == cred_id).unwrap();
                     let mut state = self.db(|c| db::cred_state(c, &cred_id))?;
                     state.last_used_at = Some(db::now());
-                    self.db(|c| db::event(c, Some(key), Some(&job_id), "job_started", &json!({"role": role, "credential": cred_id})))?;
+                    // Only now: an earlier step's error (a drain refusing the checkpoint) leaves no directory.
+                    runner::job_dir(&self.root, &job_id, &input)?;
+                    let started = self.db(|c| {
+                        db::event(c, Some(key), Some(&job_id), "job_started", &json!({"role": role, "credential": cred_id}))?;
+                        Ok(c.last_insert_rowid())
+                    })?;
 
                     let spec = JobSpec {
                         id: job_id.clone(), agent: agent.clone(), prompt: prompt.clone(), schema: schema.clone(),
@@ -982,7 +1002,7 @@ impl App {
                     }
                     let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now()), self.box_sink(key)).await;
                     drop(reservation);
-                    (cred_id, state, remote.then_some(op), false, out)
+                    (cred_id, state, remote.then_some(op), false, Some(started), out)
                 }
             };
             let out = match out {
@@ -991,18 +1011,36 @@ impl App {
                     let restarted = e.downcast_ref::<crate::worker::WorkerRestarted>().is_some();
                     // A verdict names its op; a lost worker's error doesn't (the op runs on).
                     let verdict = op.as_ref().filter(|_| crate::worker::settled_err(&e));
-                    // Close the job_started above, or the app shows a job that never ends.
-                    self.db(|c| {
-                        if restarted {
-                            db::save_cred_state(c, &state)?;
+                    // A start the worker refused (its drain, spec §6.5): no op was created, so no
+                    // job ran. Its `job_started` goes, and so does a job directory no other
+                    // attempt wrote to: a run that waits out a drain starts its stage again each
+                    // minute, and none of those is a failed job (the run's note says why it waits).
+                    let refused = op.is_some() && crate::worker::refused_op(&e) == op.as_deref();
+                    if let (true, Some(row)) = (refused, started) {
+                        let ran_before = self.db(|c| {
+                            c.execute("DELETE FROM events WHERE seq = ?1", [row])?;
+                            Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM events WHERE job_id = ?1)", [&job_id], |r| r.get::<_, bool>(0))?)
+                        })?;
+                        if !ran_before {
+                            let _ = std::fs::remove_dir_all(self.root.join("data/jobs").join(&job_id));
                         }
-                        let error = if restarted { "worker restarted".to_string() } else { format!("{e:#}") };
-                        db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
-                            "role": role, "credential": cred_id, "error": error, "cost_usd": 0.0, "op": verdict}))
-                    })?;
+                    } else {
+                        // Close the job_started above, or the app shows a job that never ends.
+                        self.db(|c| {
+                            if restarted {
+                                db::save_cred_state(c, &state)?;
+                            }
+                            let error = if restarted { "worker restarted".to_string() } else { format!("{e:#}") };
+                            db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
+                                "role": role, "credential": cred_id, "error": error, "cost_usd": 0.0, "op": verdict}))
+                        })?;
+                    }
                     // Forget the op only on a verdict about it: a lost worker may still run it,
-                    // and the next attempt follows it then.
-                    if crate::worker::settled_err(&e) {
+                    // and the next attempt follows it then. A start refused while the worker
+                    // updates is forgotten too (spec §6.5): no op was created, so the fresh start
+                    // after the update runs the stage from the top. A refusal of another op (a
+                    // blob_get on the way) keeps it: the agent op exists and is followed again.
+                    if crate::worker::forgets(op.as_deref(), &e) {
                         self.forget_op(key, ctx, &*exec, op.as_deref())?;
                     }
                     // The worker's daemon restarted under the job: redo it from the checkpoint (spec §4.3).
@@ -1190,8 +1228,8 @@ impl App {
         }
         let (state, _, mut ctx) = self.load(key)?;
         ctx.note = Some("Stopped by user".into());
-        // A worker run's op: the dropped call cancelled it, but its result may have been
-        // stored before (a cancel racing the follow). The run is over: acked either way. It
+        // A worker run's op: the dropped call (if any) cancelled it, but its result may have
+        // been stored before (a cancel racing the follow). The run is over: acked either way. It
         // stays in the ctx saved with DONE, so a review's cleanup row records it (with its
         // worker) and cancels it should this process die before the ack; cleared after.
         let op = ctx.remote_op.clone();
@@ -1206,13 +1244,45 @@ impl App {
             )?;
             Ok(())
         })?;
+        // On the op's own worker: a run stopped before placement has no other record of it.
+        // Cancelled there unless it ended: a call that lost its worker (a run parked in
+        // WAITING_HOST) left it running. Never waits: its pending marker is written now and the
+        // cancel goes out in the background, or once the worker answers. Before DONE: a crash
+        // here leaves the run and its stop request to do this again, and a workers-save sees
+        // either the unfinished run or the marker (it reads them in that order). A cancel that
+        // can't be made durable keeps the run, its op and the stop request: the next step tries
+        // again (no worker needed). A machine that can't be resolved (a hand-removed worker)
+        // has nowhere to queue it: the stop goes on, as before.
+        let exec = match &op {
+            Some(r) => {
+                let exec = self.op_executor(&ctx, r);
+                if let (Ok(x), None) = (&exec, &r.outcome) {
+                    if let Err(e) = x.cancel(&r.op).await {
+                        let on = r.worker.clone().unwrap_or_else(|| self.run_host(&ctx).name().to_string());
+                        let e = e.context(format!("couldn't queue the cancel of {} on {on}", r.op));
+                        let (_, _, mut saved) = self.load(key)?;
+                        saved.note = Some(format!("Stopping: {e:#}; retried until it can be queued"));
+                        self.save_ctx(key, &saved)?;
+                        return Err(e);
+                    }
+                }
+                Some(exec)
+            }
+            None => None,
+        };
+        #[cfg(test)]
+        if let Some(hook) = STOP_HANDOFF.lock().unwrap().take_if(|(root, _)| *root == self.root).map(|(_, h)| h) {
+            hook()?;
+        }
         self.save(key, state, IssueState::Done, Some(state), &ctx)?;
-        if let Some(r) = op {
-            // On the op's own worker: a run stopped before placement has no other record of it.
-            if let Err(e) = self.op_executor(&ctx, &r).and_then(|exec| exec.ack(&r.op)) {
+        if let (Some(r), Some(exec)) = (op, exec) {
+            if let Err(e) = exec.and_then(|exec| exec.ack(&r.op)) {
                 eprintln!("{key}: ack {}: {e:#}", r.op);
             }
+            // Ops saved before `RemoteOp.worker` existed, or started before placement, name no worker.
+            let worker = r.worker.clone().or_else(|| ctx.worker.clone()).or_else(|| self.run_host(&ctx).worker().map(String::from));
             ctx.remote_op = None;
+            ctx.stopped_op = worker.map(|w| StoppedOp { op: r.op.clone(), worker: w });
             // Only while still DONE: a run re-enqueued under the key meanwhile keeps its own ctx.
             self.db(|c| {
                 c.execute("UPDATE issues SET ctx=?2 WHERE key=?1 AND state=?3",
@@ -1580,7 +1650,8 @@ impl App {
                 Ok(wt) => wt,
                 Err(e) => {
                     // A definite answer: no worktree was made. A lost worker keeps the intent.
-                    if crate::worker::settled_err(&e) {
+                    // A refused op here is the prepare itself (its one op; a path is no blob).
+                    if crate::worker::settled_err(&e) || crate::worker::refused_op(&e).is_some() {
                         ctx.worktree_intent = None;
                         self.save_ctx(key, ctx)?;
                     }
@@ -1828,7 +1899,7 @@ impl App {
         }
         if now - wait.wait_started_at >= self.profile.host_wait_secs() && ctx.inbox.is_none() {
             let work_on = has_work(ctx);
-            ctx.inbox = Some(self.inbox_add(key, "host_wait", &format!("{key}: {host} isn't answering"), json!({
+            ctx.inbox = Some(self.inbox_add(key, "host_wait", &host_wait_title(key, &host, &wait.why), json!({
                 "host": host, "reason": wait.why, "resume_state": wait.resume_state,
                 "waited_secs": now - wait.wait_started_at,
                 "can_move": work_on.is_none(), "move_blocked": work_on.map(|h| format!("already has work on {h}")),
@@ -1979,7 +2050,7 @@ impl App {
         if let Some(r) = remotes.get(name) {
             return Ok(r.clone());
         }
-        let r = Arc::new(RemoteExecutor::new(name, &self.root, Transport::Command(w.transport_argv()), w.jobs)?);
+        let r = Arc::new(RemoteExecutor::new(name, &self.root, Transport::of(w), w.jobs)?);
         remotes.insert(name.into(), r.clone());
         Ok(r)
     }
@@ -2132,6 +2203,14 @@ impl App {
                 ctx.remote_op = Some(RemoteOp { outcome: Some(o), ..r.clone() });
                 self.save_ctx(key, ctx)?;
             }
+            // The drain refused this op's (re)start: the daemon creates nothing then, and it
+            // dedupes a start of an op it has before it checks the drain, so the op never
+            // existed (its start was lost with the connection). Forgotten quietly: no job ran,
+            // so none was lost and no work goes; the run waits, and starts the stage afresh.
+            Err(e) if crate::worker::refused_op(&e) == Some(r.op.as_str()) => {
+                self.forget_op(key, ctx, exec, Some(&r.op))?;
+                return Err(e);
+            }
             Err(e) if !crate::worker::settled_err(&e) => return Err(e),
             Err(e) => {
                 let error = format!("{e:#}");
@@ -2164,7 +2243,8 @@ impl App {
             Ok(wt) => wt,
             Err(e) => {
                 // A definite answer: no checkout was made. A lost worker keeps the intent.
-                if crate::worker::settled_err(&e) {
+                // A refused op here is the prepare itself (its one op; a path is no blob).
+                if crate::worker::settled_err(&e) || crate::worker::refused_op(&e).is_some() {
                     ctx.worktree_intent = None;
                     self.save_ctx(key, ctx)?;
                 }
@@ -3043,6 +3123,25 @@ fn jobs_to_recover(root: &std::path::Path, ps: &str) -> Vec<String> {
         .collect()
 }
 
+/// Tests: runs once in the next `step_cancellable` on the root it names, after the run's op
+/// cancel is durable and before DONE is saved; an error there stands for a crash at that point.
+#[cfg(test)]
+pub(crate) static STOP_HANDOFF: std::sync::Mutex<Option<(PathBuf, StopHook)>> = std::sync::Mutex::new(None);
+#[cfg(test)]
+pub(crate) type StopHook = Box<dyn FnOnce() -> Result<()> + Send>;
+
+/// A `host_wait` card's title, by the wait's reason (`HostWait.why`, read after "worker <host>
+/// is"): a worker updating dat answers, just not with work, so it isn't "not answering".
+fn host_wait_title(key: &str, host: &str, why: &str) -> String {
+    if why.starts_with("updating") || why.starts_with("being updated") {
+        format!("{key}: {host} is updating")
+    } else if why.starts_with("unreachable") || why.starts_with("offline") {
+        format!("{key}: {host} isn't answering")
+    } else {
+        format!("{key}: waiting for {host}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -3179,7 +3278,7 @@ mod tests {
             assert!(!worker_free(s), "{s:?}");
         }
         let lost = anyhow::Error::new(crate::worker::WorkerLost { worker: "w".into(), secs: 900, last: "refused".into() });
-        assert_eq!(crate::host::wait_cause(&lost).map(|c| c.0), Some("w".into()));
+        assert_eq!(crate::host::wait_cause(&lost), Some(("w".into(), "unreachable for 900 s: refused".into())), "the name once, in the note's prefix");
         let mismatch = anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: 0 });
         assert!(crate::host::wait_cause(&mismatch).is_none(), "a protocol mismatch escalates at once");
         assert!(crate::host::wait_cause(&anyhow::anyhow!("run key")).is_none());
@@ -3188,6 +3287,12 @@ mod tests {
         assert_eq!(crate::host::wait_cause(&failed).map(|c| c.0), Some("w".into()));
         let mismatch = probe_failed("w", anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: 0 }));
         assert!(crate::host::wait_cause(&mismatch).is_none() && mismatch.is::<crate::worker::VersionMismatch>());
+        // Each text names the worker once: the note is "waiting for w: <why>".
+        let offline = || anyhow::Error::new(crate::worker::WorkerOffline { worker: "w".into(), why: "relay: host offline".into() });
+        assert_eq!(probe_failed("w", offline()).to_string(), "worker w is offline (relay: host offline)");
+        assert_eq!(crate::host::wait_cause(&offline()), Some(("w".into(), "offline (relay: host offline)".into())));
+        let updating = anyhow::Error::new(crate::worker::WorkerUpdating { worker: "w".into(), why: "updating dat to X".into(), op: None });
+        assert_eq!(crate::host::wait_cause(&updating.context("worker w: agent job")), Some(("w".into(), "updating dat to X".into())));
     }
 
     #[test]
@@ -4446,6 +4551,8 @@ mod tests {
         let id = app.load("D-2").unwrap().2.inbox.expect("a host_wait card");
         let (kind, body) = card(&app, &id);
         assert_eq!((kind.as_str(), body["can_move"].as_bool(), body["host"].as_str()), ("host_wait", Some(true), Some("desk")));
+        let title: String = app.db(|c| Ok(c.query_row("SELECT title FROM inbox WHERE id = ?1", [&id], |r| r.get(0))?)).unwrap();
+        assert_eq!(title, "D-2: waiting for desk", "a draining worker answers");
         app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='stop' WHERE id=?1", [&id])?; Ok(()) }).unwrap();
         app.step("D-2").await.unwrap();
         let (state, _, ctx) = app.load("D-2").unwrap();
@@ -4808,7 +4915,7 @@ mod tests {
             self.mcp_yaml();
             let mut app = self.app();
             let remote = RemoteExecutor::new("w", self.laptop.path(), Transport::Unix(self.socket()), 1).unwrap()
-                .with_relay_exe(self.dat.clone()).with_timing(Timing { base: ms(50), max: ms(200), give_up: ms(10_000) }).with_mcp_endpoint(gw);
+                .with_pipe_exe(self.dat.clone()).with_timing(Timing { base: ms(50), max: ms(200), give_up: ms(10_000) }).with_mcp_endpoint(gw);
             app.remotes.lock().unwrap().insert("w".into(), Arc::new(remote));
             app.gateway = Arc::new(crate::worker::testing::FakeGateway::new(json!({})));
             app.agents.get_mut("lead").unwrap().mcp = vec![("loki".into(), "q".into())];
@@ -4824,7 +4931,7 @@ mod tests {
             use crate::worker::remote::{RemoteExecutor, Timing, Transport};
             let ms = std::time::Duration::from_millis;
             let remote = RemoteExecutor::new("w", self.laptop.path(), Transport::Unix(self.socket()), 1).unwrap()
-                .with_relay_exe(self.dat.clone()).with_timing(Timing { base: ms(50), max: ms(200), give_up: ms(give_up_ms) });
+                .with_pipe_exe(self.dat.clone()).with_timing(Timing { base: ms(50), max: ms(200), give_up: ms(give_up_ms) });
             let conn = db::open(&self.laptop.path().join("data/state.db")).unwrap();
             let mut app = test_app(self.laptop.path(), profile::load(self.laptop.path(), "t").unwrap(), conn);
             let mut lead = crate::worker::testing::agent();
@@ -5494,6 +5601,133 @@ mod tests {
         assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new());
     }
 
+    /// A run parked in WAITING_HOST with its op still running there: Stop ends the run at once
+    /// and queues the op's cancel, which goes out once the worker answers again.
+    #[tokio::test]
+    async fn stopping_a_parked_run_cancels_its_op_when_the_worker_returns() {
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = w.started(&app).await;
+        let hidden = w.worker.path().join("hidden.sock");
+        let cut = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if let Some(r) = app.load("W-1").unwrap().2.remote_op {
+                    if transcript(w.laptop.path(), &r.job).lines().count() >= 2 {
+                        break;
+                    }
+                }
+            }
+            std::fs::rename(w.socket(), &hidden).unwrap();
+            app.remote("w").unwrap().drop_connection();
+        };
+        let (out, ()) = tokio::join!(app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 400, "gap_ms": 150})), cut);
+        assert!(out.unwrap_err().downcast_ref::<crate::worker::WorkerLost>().is_some());
+        let op = ctx.remote_op.clone().expect("kept").op;
+        app.save("W-1", IssueState::Planning, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
+        app.db(|c| db::request_stop(c, "W-1")).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.step_cancellable("W-1")).await
+            .expect("the stop doesn't wait for the worker").unwrap();
+        let (state, _, saved) = app.load("W-1").unwrap();
+        assert_eq!(state, IssueState::Done);
+        assert_eq!(saved.stopped_op, Some(StoppedOp { op: op.clone(), worker: "w".into() }));
+        let pending = w.laptop.path().join("data/workers/w/pending-cancels").join(&op);
+        assert!(pending.exists(), "the cancel waits for the worker");
+        let ops = &w.daemon.as_ref().unwrap().daemon.ops;
+        let status = |ops: &crate::worker::ops::OpStore| ops.status(&op).unwrap().map(|s| s.as_str().to_string());
+        assert_eq!(status(ops).as_deref(), Some("running"));
+        std::fs::rename(&hidden, w.socket()).unwrap();
+        app.remote("w").unwrap().conn().await.unwrap();
+        let mut seen = None;
+        for _ in 0..250 {
+            seen = status(ops);
+            if seen.as_deref() == Some("cancelled") && !pending.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(seen.as_deref(), Some("cancelled"), "delivered on reconnect");
+        assert!(!pending.exists(), "settled by the worker's result");
+    }
+
+    /// The stop's handoff (its op's cancel durable, the run not yet DONE): a rename of the paired
+    /// worker there sees the unfinished run, a crash there leaves the stop to be done again,
+    /// and after it the rename sees the pending cancel. The cancel is never lost or stranded.
+    #[tokio::test]
+    async fn a_stop_interrupted_at_its_handoff_never_loses_or_strands_its_cancel() {
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = w.started(&app).await;
+        let hidden = w.worker.path().join("hidden.sock");
+        let cut = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                if let Some(r) = app.load("W-1").unwrap().2.remote_op {
+                    if transcript(w.laptop.path(), &r.job).lines().count() >= 2 {
+                        break;
+                    }
+                }
+            }
+            std::fs::rename(w.socket(), &hidden).unwrap();
+            app.remote("w").unwrap().drop_connection();
+        };
+        let (out, ()) = tokio::join!(app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 400, "gap_ms": 150})), cut);
+        assert!(out.unwrap_err().downcast_ref::<crate::worker::WorkerLost>().is_some());
+        let op = ctx.remote_op.clone().expect("kept").op;
+        app.save("W-1", IssueState::Planning, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
+        // `w` as a paired entry in the settings the app saves (its executor is the test's own).
+        let laptop = w.laptop.path().to_path_buf();
+        std::fs::write(laptop.join("config/active_profile"), "t").unwrap();
+        std::fs::write(laptop.join("config/local/t/profile.yaml"), "workers:\n  w:\n    root: /unused\n    paired: \
+            {key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=, direct: '127.0.0.1:9'}\n").unwrap();
+        let rename = |laptop: &Path| -> Result<Value> {
+            let conn = db::open(&laptop.join("data/state.db"))?;
+            let v = crate::settings::workers_read(laptop)?;
+            let mut rows = v["workers"].as_array().unwrap().clone();
+            rows[0]["name"] = json!("w2");
+            crate::settings::workers_save(laptop, &conn, json!({"profile": v["profile"], "revision": v["revision"], "workers": rows}))
+        };
+        let pending = laptop.join("data/workers/w/pending-cancels").join(&op);
+        app.db(|c| db::request_stop(c, "W-1")).unwrap();
+        // Paused at the handoff: a rename is refused, then the process "dies" there.
+        let seen = Arc::new(std::sync::Mutex::new(String::new()));
+        let (l, s, p) = (laptop.clone(), seen.clone(), pending.clone());
+        *STOP_HANDOFF.lock().unwrap() = Some((laptop.clone(), Box::new(move || {
+            assert!(p.exists(), "the cancel is durable before DONE");
+            *s.lock().unwrap() = format!("{:#}", rename(&l).unwrap_err());
+            bail!("crashed at the handoff")
+        })));
+        assert!(app.step_cancellable("W-1").await.is_err());
+        assert!(seen.lock().unwrap().contains("unfinished run"), "{}", seen.lock().unwrap());
+        let (state, _, _) = app.load("W-1").unwrap();
+        assert_eq!(state, IssueState::WaitingHost, "not DONE yet");
+        assert!(pending.exists());
+        // Restarted: the stop request is still there, and the stop completes.
+        drop(app);
+        let app = w.app_giving_up_after(300);
+        tokio::time::timeout(std::time::Duration::from_secs(5), app.step_cancellable("W-1")).await.unwrap().unwrap();
+        let (state, _, saved) = app.load("W-1").unwrap();
+        assert_eq!((state, saved.stopped_op), (IssueState::Done, Some(StoppedOp { op: op.clone(), worker: "w".into() })));
+        assert!(pending.exists(), "still waiting for w");
+        let e = format!("{:#}", rename(&laptop).unwrap_err());
+        assert!(e.contains("w has 1 cancel waiting to be delivered"), "{e}");
+        // w answers again: the cancel reaches its job, and only then can it be renamed.
+        let ops = &w.daemon.as_ref().unwrap().daemon.ops;
+        std::fs::rename(&hidden, w.socket()).unwrap();
+        app.remote("w").unwrap().conn().await.unwrap();
+        let mut status = None;
+        for _ in 0..250 {
+            status = ops.status(&op).unwrap().map(|s| s.as_str().to_string());
+            if status.as_deref() == Some("cancelled") && !pending.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert_eq!(status.as_deref(), Some("cancelled"));
+        assert!(!pending.exists());
+        assert_eq!(rename(&laptop).unwrap()["workers"][0]["name"], json!("w2"));
+    }
+
     /// Spec §3.6: a worktree creation whose result is unknown counts as work on the worker.
     #[tokio::test]
     async fn a_lost_prepare_counts_as_work() {
@@ -5600,6 +5834,125 @@ mod tests {
         app.step("W-1").await.unwrap();
         let (state, _, ctx) = app.load("W-1").unwrap();
         assert_eq!((state, ctx.host_wait, ctx.inbox), (IssueState::Chunks, None, None));
+    }
+
+    /// A drained worker refuses a new job's start (spec §6.5): the run waits with the worker's
+    /// text, forgets the op that was never created (no `job_lost`, no discarded work), and
+    /// after the update the stage's fresh start runs exactly once.
+    #[tokio::test]
+    async fn a_drain_refuses_a_new_job_which_waits_and_then_runs_once() {
+        use crate::worker::proto::Msg;
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = w.started(&app).await;
+        let conn = crate::worker::daemon::connector_socket_path(w.worker.path());
+        let hold = || async {
+            let mut admin = crate::worker::testing::Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7"}})).await;
+            assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "held"}))));
+            assert_eq!(admin.recv().await, Some(Msg::Drained(true)));
+            admin
+        };
+        let agent_ops = || std::fs::read_dir(w.worker.path().join("data/worker/ops")).map(|d| d.flatten()
+            .filter(|e| std::fs::read_to_string(e.path().join("meta.json")).is_ok_and(|m| m.contains(r#""op":"agent_job""#))).count()).unwrap_or(0);
+        let ops_before = agent_ops();
+        let admin = hold().await;
+        let e = app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await.unwrap_err();
+        assert_eq!(crate::host::wait_cause(&e).map(|c| c.1), Some("updating dat to 0.1.0-alpha.7, waiting for 0 jobs".into()), "{e:#}");
+        let saved = app.load("W-1").unwrap().2;
+        assert!(saved.remote_op.is_none() && ctx.remote_op.is_none(), "no op was created: nothing to resume");
+        let lost: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = 'job_lost'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(lost, 0);
+        assert_eq!(agent_ops(), ops_before);
+        // A step with the drain held parks the run in WAITING_HOST with the worker's text (its
+        // first chunk's first op is refused).
+        ctx.plan = Some(json!({"chunks": [{"title": "c1"}]}));
+        app.save("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
+        app.step("W-1").await.unwrap();
+        let (state, _, saved) = app.load("W-1").unwrap();
+        assert_eq!(state, IssueState::WaitingHost, "{:?}", saved.note);
+        assert!(saved.note.as_deref().is_some_and(|n| n.contains("updating dat to 0.1.0-alpha.7")), "{:?}", saved.note);
+        assert_eq!(saved.host_wait.map(|h| h.resume_state), Some(IssueState::Chunks));
+        assert!(saved.remote_op.is_none());
+        drop(admin);
+        let mut ok = None;
+        for _ in 0..50 {
+            match app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await {
+                Err(e) if crate::worker::refused_op(&e).is_some() => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                r => {
+                    ok = Some(r);
+                    break;
+                }
+            }
+        }
+        ok.expect("the drain lifted").unwrap();
+        assert_eq!(agent_ops(), ops_before + 1, "the stage's fresh start ran exactly once");
+    }
+
+    /// Claude I1: each minute of a drain, a waiting run starts its stage again and is refused.
+    /// Nothing ran, so no cycle leaves a job behind: no `job_started` (so no failed
+    /// `job_finished` closing it), no job directory, no credential marked used.
+    #[tokio::test]
+    async fn refused_starts_during_a_drain_leave_no_jobs() {
+        use crate::worker::proto::Msg;
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = w.started(&app).await;
+        let conn = crate::worker::daemon::connector_socket_path(w.worker.path());
+        let mut admin = crate::worker::testing::Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7"}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "held"}))));
+        assert_eq!(admin.recv().await, Some(Msg::Drained(true)));
+        let jobs_dir = w.laptop.path().join("data/jobs");
+        let dirs = || std::fs::read_dir(&jobs_dir).map(|d| d.count()).unwrap_or(0);
+        let before = dirs();
+        // `lead` writes: its checkpoint (a git op) is refused before the job; `code_reviewer`
+        // doesn't: the agent op's own start is refused.
+        for role in ["lead", "code_reviewer", "code_reviewer", "code_reviewer"] {
+            let e = app.agent("W-1", &mut ctx, role, json!({"script_lines": 1})).await.unwrap_err();
+            assert!(crate::worker::refused_op(&e).is_some(), "{e:#}");
+        }
+        let count = |kind: &str| app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = ?1", [kind], |r| r.get::<_, i64>(0))?)).unwrap();
+        assert_eq!((count("job_started"), count("job_finished")), (0, 0), "no job ran, so none is shown, failed or not");
+        assert_eq!(dirs(), before, "no job directory per refusal");
+        let used: Option<i64> = app.db(|c| Ok(db::cred_state(c, "c1")?.last_used_at)).unwrap();
+        assert_eq!(used, None, "the credential wasn't used");
+        drop(admin);
+    }
+
+    /// Claude F2: an op saved before its start reached the worker (the connection was lost
+    /// meanwhile) is followed by `settle_op`, whose `start` a drain refuses: the worker never
+    /// created the op, so the run forgets it quietly (no `job_lost`, no discarded work) and
+    /// waits; after the update the stage starts afresh.
+    #[tokio::test]
+    async fn a_drain_refusing_a_pending_ops_resume_forgets_the_op() {
+        use crate::worker::proto::Msg;
+        let w = WorkerRun::new().await;
+        let app = w.app_giving_up_after(300);
+        let mut ctx = w.started(&app).await;
+        ctx.remote_op = Some(RemoteOp { op: "op-never-started".into(), job: "W-1-lead-gone".into(), role: "lead".into(), credential: "c1".into(),
+            outcome: None, input: None, readonly_base: None, worker: Some("w".into()), mcp_grant: None });
+        app.save_ctx("W-1", &ctx).unwrap();
+        let conn = crate::worker::daemon::connector_socket_path(w.worker.path());
+        let mut admin = crate::worker::testing::Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7"}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "held"}))));
+        assert_eq!(admin.recv().await, Some(Msg::Drained(true)));
+        let e = app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await.unwrap_err();
+        assert!(crate::host::wait_cause(&e).is_some(), "a wait: {e:#}");
+        assert!(ctx.remote_op.is_none() && app.load("W-1").unwrap().2.remote_op.is_none(), "the op was never created: forgotten");
+        let count = |kind: &str| app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind = ?1", [kind], |r| r.get::<_, i64>(0))?)).unwrap();
+        assert_eq!(count("job_lost"), 0);
+        drop(admin);
+        let mut ok = None;
+        for _ in 0..50 {
+            match app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await {
+                Err(e) if crate::worker::refused_op(&e).is_some() => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                r => {
+                    ok = Some(r);
+                    break;
+                }
+            }
+        }
+        ok.expect("the drain lifted").unwrap();
+        assert_eq!(count("job_lost"), 0, "no job was lost: none had started");
     }
 
     #[tokio::test]
@@ -5779,7 +6132,79 @@ mod tests {
         let (state, _, ctx) = app.load("S-1").unwrap();
         assert_eq!(state, IssueState::Done);
         assert!(ctx.remote_op.is_none());
+        assert_eq!(ctx.stopped_op, Some(StoppedOp { op: "op-s".into(), worker: "w".into() }));
         assert!(!seq.exists(), "acked");
+        // An op that names its own worker, on a run that doesn't.
+        let issue: Issue = serde_json::from_str(r#"{"key":"S-2","summary":"test"}"#).unwrap();
+        app.db(|c| enqueue(c, &issue, "test")).unwrap();
+        let (_, _, mut ctx) = app.load("S-2").unwrap();
+        ctx.remote_op = Some(RemoteOp { op: "op-t".into(), worker: Some("w".into()), ..Default::default() });
+        app.save_ctx("S-2", &ctx).unwrap();
+        app.db(|c| db::request_stop(c, "S-2")).unwrap();
+        app.step_cancellable("S-2").await.unwrap();
+        let (_, _, ctx) = app.load("S-2").unwrap();
+        assert_eq!(ctx.stopped_op, Some(StoppedOp { op: "op-t".into(), worker: "w".into() }));
+    }
+
+    /// The card's title follows the wait's reason (spec §11), as its body does.
+    #[test]
+    fn a_host_wait_title_says_why() {
+        assert_eq!(host_wait_title("K-1", "desk", "updating dat to 0.1.0-alpha.7, waiting for 1 job"), "K-1: desk is updating");
+        assert_eq!(host_wait_title("K-1", "desk", "being updated by its owner (installing dat there)"), "K-1: desk is updating");
+        assert_eq!(host_wait_title("K-1", "desk", "unreachable for 900 s: refused"), "K-1: desk isn't answering");
+        assert_eq!(host_wait_title("K-1", "desk", "unreachable: timed out"), "K-1: desk isn't answering");
+        assert_eq!(host_wait_title("K-1", "desk", "offline (relay unreachable)"), "K-1: desk isn't answering");
+        assert_eq!(host_wait_title("K-1", "desk", "draining: it takes no new runs"), "K-1: waiting for desk");
+    }
+
+    /// A cancel that can't be made durable (its pending-cancel path is unwritable) keeps the
+    /// run from being DONE: the op and the stop request stay, a rename of the worker is
+    /// refused, and once the path is writable the stop completes with the marker written.
+    #[tokio::test]
+    async fn a_stop_whose_cancel_cant_be_queued_waits_and_retries() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  w: {root: /unused, command: ['true']}\n", "{}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"S-3","summary":"test"}"#).unwrap();
+        enqueue(&conn, &issue, "test").unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let (_, _, mut ctx) = app.load("S-3").unwrap();
+        ctx.worker = Some("w".into());
+        ctx.remote_op = Some(RemoteOp { op: "op-f".into(), job: "S-3-lead-x".into(), role: "lead".into(), worker: Some("w".into()), ..Default::default() });
+        app.save("S-3", IssueState::Detected, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
+        // `w` paired in the saved settings, for the rename (the app keeps its loaded entry).
+        std::fs::write(tmp.path().join("config/active_profile"), "t").unwrap();
+        std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "workers:\n  w:\n    root: /unused\n    paired: \
+            {key: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=, direct: '127.0.0.1:9'}\n").unwrap();
+        let rename = |root: &Path| -> Result<Value> {
+            let conn = db::open(&root.join("data/state.db"))?;
+            let v = crate::settings::workers_read(root)?;
+            let mut rows = v["workers"].as_array().unwrap().clone();
+            rows[0]["name"] = json!("w2");
+            crate::settings::workers_save(root, &conn, json!({"profile": v["profile"], "revision": v["revision"], "workers": rows}))
+        };
+        // The marker can't be written: its directory is a file.
+        let dir = tmp.path().join("data/workers/w/pending-cancels");
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        std::fs::write(&dir, "").unwrap();
+        app.db(|c| db::request_stop(c, "S-3")).unwrap();
+        let e = tokio::time::timeout(std::time::Duration::from_secs(5), app.step_cancellable("S-3")).await
+            .expect("no wait for the worker").unwrap_err();
+        assert!(format!("{e:#}").contains("op-f"), "{e:#}");
+        let (state, _, saved) = app.load("S-3").unwrap();
+        assert_eq!(state, IssueState::WaitingHost, "not DONE without a durable cancel");
+        assert_eq!(saved.remote_op.map(|r| r.op).as_deref(), Some("op-f"));
+        assert!(saved.note.unwrap_or_default().contains("couldn't queue the cancel of op-f on w"));
+        let stops: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM stop_requests WHERE key='S-3'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(stops, 1, "the stop is retried");
+        assert!(format!("{:#}", rename(tmp.path()).unwrap_err()).contains("unfinished run"));
+        // Writable again: the stop completes, the cancel queued.
+        std::fs::remove_file(&dir).unwrap();
+        app.step_cancellable("S-3").await.unwrap();
+        let (state, _, saved) = app.load("S-3").unwrap();
+        assert_eq!((state, saved.remote_op.is_none()), (IssueState::Done, true));
+        assert!(dir.join("op-f").exists());
+        assert!(format!("{:#}", rename(tmp.path()).unwrap_err()).contains("w has 1 cancel waiting to be delivered"));
     }
 
     #[test]

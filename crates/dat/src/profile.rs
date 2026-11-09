@@ -370,6 +370,34 @@ pub struct Worker {
     /// `[dat, worker, rpc, --root, /tmp/w]`. Replaces the transport entirely (tests, unusual setups).
     #[serde(default)]
     pub command: Option<Vec<String>>,
+    /// Reached through its connector instead of ssh (relay spec §10.1); written by pairing.
+    #[serde(default)]
+    pub paired: Option<Paired>,
+}
+
+/// A worker reached through its connector (relay spec §10.1): pinned at pairing, never edited by hand.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Paired {
+    /// The worker's static key, base64 of 32 bytes: the pin.
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct: Option<String>,
+}
+
+impl Paired {
+    pub fn key_bytes(&self) -> Option<[u8; 32]> {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.decode(&self.key).ok()?.try_into().ok()
+    }
+
+    pub fn endpoints(&self) -> dat_remote::endpoint::Endpoints {
+        dat_remote::endpoint::Endpoints::new(self.direct.as_deref().unwrap_or(""), self.relay.as_deref(), self.room.as_deref())
+    }
 }
 
 fn three() -> usize {
@@ -425,28 +453,47 @@ impl Worker {
         // Names become data/workers/<name> on this machine.
         anyhow::ensure!(crate::worker::ops::valid_id(name), "worker name {name:?}: use letters, digits, `-` and `_`");
         anyhow::ensure!(name != crate::host::LOCAL, "worker name \"local\" is reserved for this machine: rename the worker (and any run_on that names it)");
-        if let Some(s) = &self.ssh {
-            parse_ssh(s)?;
+        if let Some(p) = &self.paired {
+            anyhow::ensure!(self.ssh.is_none() && self.command.is_none(), "`paired` workers take no `ssh` or `command`: pairing replaced them");
+            anyhow::ensure!(p.key_bytes().is_some(), "`paired.key` must be a 32-byte key (base64)");
+            match (&p.relay, &p.room) {
+                (Some(u), Some(r)) => {
+                    dat_remote::endpoint::check_relay_url(u).map_err(|e| anyhow::anyhow!("`paired.relay`: {e}"))?;
+                    anyhow::ensure!(dat_remote::endpoint::valid_room(r), "`paired.room` is not a relay room");
+                }
+                (None, None) => {}
+                _ => anyhow::bail!("`paired.relay` and `paired.room` come together"),
+            }
+            anyhow::ensure!(p.relay.is_some() || p.direct.is_some(), "`paired` needs a relay or a direct address");
+            if let Some(d) = &p.direct {
+                anyhow::ensure!(!d.is_empty() && !d.chars().any(|c| c.is_whitespace() || c.is_control()), "`paired.direct` must be host:port");
+            }
+            // The root comes from the worker's pairing reply and never reaches a shell.
+            anyhow::ensure!(self.root.starts_with('/') && !self.root.chars().any(char::is_control), "`root` must be absolute: {:?}", self.root);
+        } else {
+            if let Some(s) = &self.ssh {
+                parse_ssh(s)?;
+            }
+            match &self.command {
+                Some(c) => anyhow::ensure!(c.first().is_some_and(|p| !p.is_empty()), "`command` must not be empty"),
+                None => anyhow::ensure!(self.ssh.is_some(), "set `ssh: user@host[:port]`"),
+            }
+            // The root goes through the worker's login shell (ssh), so it stays shell-safe.
+            let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~');
+            anyhow::ensure!(
+                (self.root.starts_with('/') || self.root.starts_with("~/")) && self.root.chars().all(safe) && !self.root.split('/').any(|c| c == "..")
+                    // At least one real directory: never the worker's home or `/` itself.
+                    && self.root.split('/').skip(1).any(|c| !c.is_empty() && c != "."),
+                "`root` must be a directory below `/` or `~/`, without spaces or shell characters: {:?}", self.root
+            );
         }
-        match &self.command {
-            Some(c) => anyhow::ensure!(c.first().is_some_and(|p| !p.is_empty()), "`command` must not be empty"),
-            None => anyhow::ensure!(self.ssh.is_some(), "set `ssh: user@host[:port]`"),
-        }
-        // The root goes through the worker's login shell (ssh), so it stays shell-safe.
-        let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '~');
-        anyhow::ensure!(
-            (self.root.starts_with('/') || self.root.starts_with("~/")) && self.root.chars().all(safe) && !self.root.split('/').any(|c| c == "..")
-                // At least one real directory: never the worker's home or `/` itself.
-                && self.root.split('/').skip(1).any(|c| !c.is_empty() && c != "."),
-            "`root` must be a directory below `/` or `~/`, without spaces or shell characters: {:?}", self.root
-        );
         anyhow::ensure!(self.jobs >= 1, "`jobs` must be at least 1");
         Ok(())
     }
 
     /// `[-p <port>] user@host` for the fixes dat prints (`ssh-copy-id …`); `None` for `command:`.
     pub fn ssh_args(&self) -> Option<String> {
-        if self.command.is_some() {
+        if self.command.is_some() || self.paired.is_some() {
             return None;
         }
         let (target, port) = parse_ssh(self.ssh.as_deref()?).ok()?;
@@ -458,6 +505,7 @@ impl Worker {
 
     /// The `dat` the transport runs on the worker: `dat` over ssh, a `command:`'s own otherwise.
     pub fn worker_dat(&self) -> Option<String> {
+        self.paired.is_none().then_some(())?;
         match &self.command {
             None => Some("dat".into()),
             Some(c) => command_dat(c).map(|i| c[i].clone()),
@@ -471,6 +519,7 @@ impl Worker {
     /// prefix runs `sh -c` on this machine (loopback); any other prefix runs `sh -c` through
     /// it, as argv. `None` when a `command:` has no such `dat`.
     pub fn shell_argv(&self, script: &str) -> Option<Vec<String>> {
+        self.paired.is_none().then_some(())?;
         let remote = || format!("sh -c {}", login_quote(script));
         let Some(c) = &self.command else {
             let (target, port) = parse_ssh(self.ssh.as_deref()?).ok()?;
@@ -518,6 +567,9 @@ impl Worker {
         }
         if let Some(c) = &self.command {
             m.insert("command".into(), Value::Sequence(c.iter().map(|a| a.as_str().into()).collect()));
+        }
+        if let Some(p) = &self.paired {
+            m.insert("paired".into(), serde_yaml::to_value(p).unwrap_or(Value::Null));
         }
         Value::Mapping(m)
     }
@@ -1138,6 +1190,20 @@ mod tests {
                 Some(want) => assert!(got.as_ref().is_err_and(|e| e.to_string().contains(want)), "{c}: {got:?}"),
             }
         }
+    }
+
+    #[test]
+    fn a_paired_worker_has_no_shell_and_serializes_its_pin() {
+        let w: Worker = serde_yaml::from_str(
+            "{root: /home/o/dat-worker, paired: {key: AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=, relay: 'wss://relay.example', room: AAAAAAAAAAAAAAAAAAAAAA}}").unwrap();
+        w.check("desk").unwrap();
+        assert_eq!((w.shell_argv("true"), w.worker_dat(), w.ssh_args()), (None, None, None));
+        assert_eq!(w.paired.as_ref().unwrap().key_bytes(), Some([1u8; 32]));
+        let eps = w.paired.as_ref().unwrap().endpoints();
+        assert_eq!((eps.direct, eps.relay), (None, Some(("wss://relay.example".into(), "AAAAAAAAAAAAAAAAAAAAAA".into()))));
+        let back: Worker = serde_yaml::from_value(w.to_yaml()).unwrap();
+        assert_eq!(back, w);
+        assert!(serde_yaml::from_str::<Worker>("{root: /w, paired: {key: x, extra: 1}}").is_err(), "deny_unknown_fields");
     }
 
     #[test]

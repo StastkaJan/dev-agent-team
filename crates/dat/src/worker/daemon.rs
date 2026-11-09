@@ -2,8 +2,13 @@
 //! `data/worker/daemon.sock` (0600, in a 0700 dir); each connection is a laptop session with a
 //! reader task and a writer task. Ops run in their own tasks, so a dropped connection costs
 //! nothing: the laptop follows them again after reconnecting. One daemon serves every laptop;
-//! op ids are random, so laptops don't see each other's ops, and each reaps only its own boxes.
-//! Everything an op gets from a laptop is checked here before the executor sees it.
+//! op ids are random, and a session's principal (`key:<id>` from the connector's preamble on
+//! `connector.sock`, or an SSH laptop's `hello.client`) owns its ops, boxes, jobs and blobs
+//! (relay spec §5.3, `op_access`). The `daemon.sock` refusals of a `key:` principal stop
+//! `dat worker rpc` from naming one; they don't stop a process of the worker's own Unix user,
+//! which can open the 0600 `connector.sock` and write any preamble, so they are no security
+//! boundary against that user (plan decision 12). Everything an op gets from a laptop is
+//! checked here before the executor sees it.
 
 use super::ops::{Meta, OpResult, OpStore, Status};
 use super::proto::{self, Line, Msg, SeqGate, LINE_MAX};
@@ -31,6 +36,8 @@ use tokio::task::JoinHandle;
 pub const OUT_CAP: usize = 256;
 /// A connection that sends no `hello` within this long is dropped.
 pub const HELLO_TIMEOUT: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 30 });
+/// How long `cancel_principal` refuses a new `via` for the principal it revoked (the tombstone).
+pub(crate) const REVOKED_FOR: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(HELLO_TIMEOUT.as_secs() + 30) };
 /// Follows one connection may run at once.
 pub const MAX_FOLLOWS: usize = 64;
 
@@ -38,12 +45,36 @@ pub fn socket_path(root: &Path) -> PathBuf {
     root.join("data/worker/daemon.sock")
 }
 
+/// The connector's door to this daemon (0600): `via` preambles and `admin` only (relay spec §4.1).
+pub fn connector_socket_path(root: &Path) -> PathBuf {
+    root.join("data/worker/connector.sock")
+}
+
+/// Spec §5.3: between SSH sessions (and ops with no owner) anyone may, as before v4; a
+/// paired principal on either side needs an exact match.
+pub(crate) fn op_access(owner: Option<&str>, client: &str, paired: bool) -> bool {
+    match owner {
+        None => !paired,
+        Some(o) => paired && o == client,
+    }
+}
+
+/// Which socket a session came in on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Door {
+    Daemon,
+    Connector,
+}
+
 /// One laptop connection: who it is and where its messages go.
 #[derive(Clone)]
 pub(crate) struct Session {
     pub id: u64,
-    /// The laptop's id from `hello`: boxes it starts are its own.
+    /// The principal: `key:<id>` for a paired session, `hello.client` for an SSH one. Boxes
+    /// it starts are its own.
     pub client: String,
+    /// True for a `key:` principal (a connector.sock session with a preamble).
+    pub paired: bool,
     pub tx: mpsc::Sender<Msg>,
     /// At most `MAX_FOLLOWS` follows at once on this connection.
     follows: Arc<Semaphore>,
@@ -61,7 +92,7 @@ impl Session {
 #[cfg(test)]
 impl Session {
     pub(crate) fn for_test(id: u64, client: &str, tx: mpsc::Sender<Msg>) -> Session {
-        Session { id, client: client.into(), tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) }
+        Session { id, client: client.into(), paired: proto::is_key_principal(client), tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) }
     }
 }
 
@@ -72,7 +103,7 @@ struct Live {
     task: AbortHandle,
 }
 
-/// One git tunnel end on this worker: a relay socket (the worker's fetch) or upload-pack
+/// One git tunnel end on this worker: a pipe socket (the worker's fetch) or upload-pack
 /// (the laptop's fetch-back).
 pub(crate) struct Tunnel {
     /// Bytes for the local end; `None` closes its input.
@@ -99,15 +130,83 @@ const TUNNEL_STALL: Duration = Duration::from_millis(if cfg!(test) { 1_000 } els
 /// How long `box_files` waits for each chunk, and for a free shipment slot, before it fails.
 const FILES_WAIT: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 60 });
 /// A shipment's whole transfer, from its first chunk, and its wait for the key's turn: 8 MiB
-/// takes seconds on a LAN, so a laptop that trickles can't hold its buffer for long.
+/// takes seconds on a LAN, so a laptop that trickles can't hold its buffer for long. On a
+/// `key:` session the transfer deadline scales with size (`deadline_for`); the turn wait doesn't.
 const FILES_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 120 });
 /// `box_files` shipments buffered at once on this worker, all laptops together: each holds at
 /// most `files::MAX_TOTAL_BYTES` (8 MiB), so 32 MiB in all.
 const FILES_AT_ONCE: usize = 4;
-/// A `blob_put` upload's whole transfer: up to 256 MiB, streamed to disk.
+/// A `blob_put` upload's whole transfer: up to 256 MiB, streamed to disk. Scaled with size on
+/// a `key:` session (`deadline_for`).
 const BLOB_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 600 });
 /// `blob_put` uploads at once on this worker, all laptops together.
 const BLOBS_AT_ONCE: usize = 4;
+/// Half the supported 1 Mbit/s floor (spec §6.2); 256 KiB/s in tests.
+const SCALE_RATE: u64 = if cfg!(test) { 256 << 10 } else { RELEASE_SCALE_RATE };
+/// `SCALE_RATE` in a release build: the laptop's `PAIRED_RATE` is pinned to it.
+pub(crate) const RELEASE_SCALE_RATE: u64 = 64 << 10;
+/// Local finishing or staging after a receive, at most (spec §6.2's margin).
+const FINISH_MARGIN: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 60 });
+
+/// `max(base, base64 bytes of raw / rate)`.
+fn scaled_by(base: Duration, raw_bytes: u64, rate: u64) -> Duration {
+    base.max(Duration::from_secs((raw_bytes.div_ceil(3) * 4).div_ceil(rate)))
+}
+
+/// `scaled_by(base, raw, SCALE_RATE)` on a `key:` session; `base` on an SSH one.
+fn deadline_for(me: &Session, base: Duration, raw_bytes: u64) -> Duration {
+    if me.paired { scaled_by(base, raw_bytes, super::scale_rate(SCALE_RATE)) } else { base }
+}
+
+/// How long a slot can be held: the first-chunk wait, the receive, a `box_files` turn wait, the finish.
+fn slot_lifetime(receive: Duration, turn: bool) -> Duration {
+    FILES_WAIT + receive + if turn { FILES_DEADLINE } else { Duration::ZERO } + FINISH_MARGIN
+}
+
+/// A counted set of transfer slots that remembers when each holder is done at the latest, so a
+/// `key:` session can wait for a slow holder instead of giving up after `FILES_WAIT`.
+pub(crate) struct Slots {
+    sem: Arc<Semaphore>,
+    /// Holder id -> when its slot is free at the latest.
+    holders: Mutex<HashMap<u64, tokio::time::Instant>>,
+    next: AtomicU64,
+}
+
+/// A held slot: frees the permit and its holder entry when dropped.
+pub(crate) struct SlotGuard {
+    _permit: tokio::sync::OwnedSemaphorePermit,
+    slots: Arc<Slots>,
+    id: u64,
+}
+
+impl Drop for SlotGuard {
+    fn drop(&mut self) {
+        self.slots.holders.lock().unwrap().remove(&self.id);
+    }
+}
+
+impl Slots {
+    pub(crate) fn new(n: usize) -> Arc<Slots> {
+        Arc::new(Slots { sem: Arc::new(Semaphore::new(n)), holders: Mutex::new(HashMap::new()), next: AtomicU64::new(0) })
+    }
+
+    /// SSH (`scaled` false): waits `FILES_WAIT`. Paired: waits until the latest holder's end,
+    /// at least `FILES_WAIT`, computed once when the wait starts. `lifetime` is how long the
+    /// new holder may keep the slot. `Err` is how long it waited in vain.
+    pub(crate) async fn acquire(self: &Arc<Self>, scaled: bool, lifetime: Duration) -> Result<SlotGuard, Duration> {
+        let now = tokio::time::Instant::now();
+        let wait = if scaled {
+            let latest = self.holders.lock().unwrap().values().max().copied();
+            latest.map_or(FILES_WAIT, |t| t.saturating_duration_since(now).max(FILES_WAIT))
+        } else {
+            FILES_WAIT
+        };
+        let Ok(Ok(permit)) = tokio::time::timeout(wait, self.sem.clone().acquire_owned()).await else { return Err(wait) };
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.holders.lock().unwrap().insert(id, tokio::time::Instant::now() + lifetime);
+        Ok(SlotGuard { _permit: permit, slots: self.clone(), id })
+    }
+}
 /// `status` answers prepared at once on this worker, all laptops together.
 const STATUS_AT_ONCE: usize = 2;
 /// Staged files of a key with no box, untouched this long, go at the next reap.
@@ -124,7 +223,7 @@ struct UploadArgs {
     branch: String,
 }
 
-/// Removes a tunnel (and its pending relay) when its op ends, however it ends.
+/// Removes a tunnel (and its pending pipe) when its op ends, however it ends.
 struct TunnelCleanup<'a> {
     daemon: &'a Daemon,
     id: String,
@@ -132,9 +231,43 @@ struct TunnelCleanup<'a> {
 
 impl Drop for TunnelCleanup<'_> {
     fn drop(&mut self) {
-        self.daemon.relays.lock().unwrap().remove(&self.id);
+        self.daemon.pipes.lock().unwrap().remove(&self.id);
         self.daemon.tunnels.lock().unwrap().remove(&self.id);
     }
+}
+
+/// `end_session` however a session task ends: returned, panicked, or aborted (even before its
+/// first poll, since the task owns it from the start). No drain, principal or tunnel outlives it.
+struct EndOnDrop(Arc<Daemon>, u64);
+
+impl Drop for EndOnDrop {
+    fn drop(&mut self) {
+        self.0.end_session(self.1);
+    }
+}
+
+/// `m`'s guard, poisoned or not: `end_session` runs while a panic unwinds, maybe one that
+/// poisoned `m`, and a second panic there would abort the daemon.
+fn unpoisoned<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// An admin session's drain (spec §9.4 step 3): while one is held, every `start` that would
+/// create an op is refused `updating:`. It lives only as long as its admin session.
+#[derive(Default)]
+struct DrainState {
+    /// The admin session whose drain is set, and the version its refusals name.
+    held: Option<(u64, String)>,
+    /// An `if_idle` drain waiting for no op to run.
+    waiting: Option<(u64, String)>,
+}
+
+/// `{"drain": …}` of an admin request; without `if_idle`, the needed mode.
+#[derive(Deserialize)]
+struct DrainReq {
+    to: String,
+    #[serde(default)]
+    if_idle: bool,
 }
 
 pub struct Daemon {
@@ -142,15 +275,27 @@ pub struct Daemon {
     name: String,
     exec: Arc<dyn Executor>,
     pub(crate) ops: OpStore,
-    /// `dat` binary git runs as the tunnel relay (code sync).
-    relay_exe: PathBuf,
+    /// `dat` binary git runs as the tunnel pipe (code sync).
+    pipe_exe: PathBuf,
     live: Mutex<HashMap<String, Live>>,
     pub(crate) tunnels: Mutex<HashMap<String, Tunnel>>,
-    /// Tunnel id → (the `sync_code` op whose git fetch will run the relay, its session).
-    pub(crate) relays: Mutex<HashMap<String, (String, u64)>>,
+    /// Tunnel id → (the `sync_code` op whose git fetch will run the pipe, its session).
+    pub(crate) pipes: Mutex<HashMap<String, (String, u64)>>,
     /// Session id → its reader and writer tasks.
     sessions: Mutex<HashMap<u64, Vec<AbortHandle>>>,
+    /// Paired session id → its `key:` principal, so `cancel_principal` can end its sessions.
+    principals: Mutex<HashMap<u64, String>>,
+    /// Principals `cancel_principal` revoked lately → until when a `via` naming them is refused.
+    /// Taken only under `principals` (lock order: principals → revoked).
+    revoked: Mutex<HashMap<String, tokio::time::Instant>>,
     next_session: AtomicU64,
+    /// Paired sessions opened on connector.sock (a `via` then a `hello`); probes and admin sessions never count.
+    paired_sessions: AtomicU64,
+    /// The drain flag. Held by `start` from its drain check until its op is in `live`.
+    /// Lock order: drain → sessions → live, never the reverse.
+    drain: Mutex<DrainState>,
+    /// `live.len()`, sent under the `live` guard on every change.
+    running: watch::Sender<usize>,
     /// `data/worktrees` as given and resolved: a worktree's parent is exactly one of them.
     worktrees: Vec<PathBuf>,
     /// Held across owner-file writes and a reap's snapshot of them, so a reap can't take a box
@@ -163,10 +308,10 @@ pub struct Daemon {
     jobs_lock: Mutex<()>,
     /// `FILES_AT_ONCE` permits: one per `box_files` shipment, from asking for its bytes until
     /// they are staged (or dropped).
-    files_slots: Arc<Semaphore>,
+    files_slots: Arc<Slots>,
     /// `BLOBS_AT_ONCE` permits: one per `blob_put` upload. Blobs stream to disk, so they don't
     /// take the in-RAM `files_slots`.
-    blob_slots: Arc<Semaphore>,
+    blob_slots: Arc<Slots>,
     /// Status answers being prepared at once: each runs a few bounded docker calls.
     status_slots: Arc<Semaphore>,
     /// Status answers spawned and not yet queued, every session's.
@@ -174,6 +319,21 @@ pub struct Daemon {
     /// The `docker` this daemon cleans up and thaws this root's boxes with. `None` in
     /// in-process tests: they must not touch the host's real containers.
     host_docker: Option<String>,
+    /// `update/state.json` of this worker's asset home (decision 3), read by every `start` (the gate). `None` only
+    /// when no home can be found (no absolute `HOME` nor home variable), when `DAT_WORKER_HOME` is relative (refused
+    /// by `Layout::from_env`), and in in-process tests. A daemon that isn't
+    /// a layout release (a checkout's, an SSH-spawned one) reads the environment's home, by default
+    /// `~/.local/share/dat-worker`: a state there that names another root gates nothing, but a broken one closes it.
+    update_state: Option<PathBuf>,
+    /// This daemon's release, as its hello says and the gate compares: `link::release()`, or a test's.
+    dat_release: Option<String>,
+    /// Tests hold this to keep sessions from reading their first line: what a busy accept
+    /// loop or an unscheduled reader looks like.
+    #[cfg(test)]
+    pub(crate) first_lines: tokio::sync::RwLock<()>,
+    /// Tests: this many drain requests are refused (each one counts it down).
+    #[cfg(test)]
+    pub(crate) refuse_drains: std::sync::atomic::AtomicU32,
     /// Live MCP calls' routes (`mcp_fwd`): bearer key → its job's laptop connection.
     pub(crate) mcp: Arc<super::mcp_fwd::Routes>,
     /// The forwarder socket's accept task.
@@ -183,7 +343,7 @@ pub struct Daemon {
 pub struct Handle {
     pub daemon: Arc<Daemon>,
     #[cfg(test)]
-    accept: JoinHandle<()>,
+    accept: Vec<JoinHandle<()>>,
     /// Ops the previous daemon left running, now failed with `WorkerRestarted`.
     pub restarted: Vec<(String, Meta)>,
 }
@@ -193,7 +353,12 @@ impl Handle {
     /// Stops like SIGKILL would: no more connections, sessions dropped, op tasks aborted,
     /// nothing written. A daemon spawned on the same root afterwards fails those ops.
     pub fn kill(self) {
-        self.accept.abort();
+        self.halt();
+    }
+
+    /// `kill`, keeping the handle (a test's daemon that is down while the handle lives on).
+    pub fn halt(&self) {
+        self.accept.iter().for_each(JoinHandle::abort);
         if let Some(l) = self.daemon.mcp_listener.lock().unwrap().take() {
             l.abort();
         }
@@ -209,25 +374,40 @@ impl Handle {
 /// Starts serving `root` in this process. Ops the previous daemon left running are failed.
 /// In-process daemons are for tests; `run` is the real one.
 #[cfg(test)]
-pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: PathBuf) -> Result<Handle> {
-    serve(root, name, exec, relay_exe, None).await
+pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf) -> Result<Handle> {
+    serve(root, name, exec, pipe_exe, None, None, crate::worker::link::release()).await
+}
+
+/// `spawn` whose `start`s pass `gate` over `state_json` (decision 3: tests pass a temp file, never the real home).
+#[cfg(test)]
+pub async fn spawn_gated(root: &Path, state_json: PathBuf) -> Result<Handle> {
+    let exec = Arc::new(crate::worker::testing::FakeExecutor);
+    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), None, Some(state_json), crate::worker::link::release()).await
+}
+
+/// `spawn_gated` whose hello and gate use `release` instead of `link::release()` (tests never depend on `DAT_RELEASE`).
+#[cfg(test)]
+pub async fn spawn_gated_with_release(root: &Path, state_json: PathBuf, release: &str) -> Result<Handle> {
+    let exec = Arc::new(crate::worker::testing::FakeExecutor);
+    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), None, Some(state_json), Some(release.into())).await
 }
 
 /// `spawn` whose status reports `docker`'s (a `testing::labelled_docker`) images.
 #[cfg(test)]
-pub async fn spawn_reporting(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: PathBuf, docker: &Path) -> Result<Handle> {
-    serve(root, name, exec, relay_exe, Some(docker.display().to_string())).await
+pub async fn spawn_reporting(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf, docker: &Path) -> Result<Handle> {
+    serve(root, name, exec, pipe_exe, Some(docker.display().to_string()), None, crate::worker::link::release()).await
 }
 
 /// `spawn` with a (fake) host docker: stale cleanup, thaws.
 #[cfg(test)]
 async fn spawn_with_docker(root: &Path, exec: Arc<dyn Executor>, docker: &str) -> Result<Handle> {
-    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), Some(docker.into())).await
+    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), Some(docker.into()), None, crate::worker::link::release()).await
 }
 
 /// `spawn`; with `host_docker`, what the previous daemon left behind goes too (`remove_stale`),
 /// before the socket binds, so no new op can race those leftovers.
-async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: PathBuf, host_docker: Option<String>) -> Result<Handle> {
+async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf, host_docker: Option<String>,
+               update_state: Option<PathBuf>, dat_release: Option<String>) -> Result<Handle> {
     use std::os::unix::fs::PermissionsExt;
     let dir = root.join("data/worker");
     std::fs::create_dir_all(&dir)?;
@@ -255,38 +435,106 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, relay_exe: Path
     let sock = socket_path(root);
     let _ = std::fs::remove_file(&sock);
     let listener = UnixListener::bind(&sock).with_context(|| format!("listen on {}", sock.display()))?;
-    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600))?;
+    if let Err(e) = std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)) {
+        drop(listener);
+        let _ = std::fs::remove_file(&sock);
+        return Err(e).with_context(|| format!("chmod {}", sock.display()));
+    }
+    let connector = bind_connector(&connector_socket_path(root));
     let daemon = Arc::new(Daemon {
-        root: root.to_path_buf(), name: name.into(), exec, ops, relay_exe,
-        live: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()), relays: Mutex::new(HashMap::new()),
-        sessions: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1),
+        root: root.to_path_buf(), name: name.into(), exec, ops, pipe_exe,
+        live: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()), pipes: Mutex::new(HashMap::new()),
+        sessions: Mutex::new(HashMap::new()), principals: Mutex::new(HashMap::new()), revoked: Mutex::new(HashMap::new()), next_session: AtomicU64::new(1), paired_sessions: AtomicU64::new(0),
+        drain: Mutex::new(DrainState::default()), running: watch::channel(0).0,
         worktrees, owners_lock: tokio::sync::Mutex::new(()), turns: Mutex::new(HashMap::new()),
-        jobs_lock: Mutex::new(()), host_docker,
-        files_slots: Arc::new(Semaphore::new(FILES_AT_ONCE)),
-        blob_slots: Arc::new(Semaphore::new(BLOBS_AT_ONCE)),
+        jobs_lock: Mutex::new(()), host_docker, update_state, dat_release,
+        files_slots: Slots::new(FILES_AT_ONCE),
+        blob_slots: Slots::new(BLOBS_AT_ONCE),
         status_slots: Arc::new(Semaphore::new(STATUS_AT_ONCE)), status_pending: AtomicUsize::new(0),
+        #[cfg(test)]
+        first_lines: tokio::sync::RwLock::new(()),
+        #[cfg(test)]
+        refuse_drains: std::sync::atomic::AtomicU32::new(0),
         mcp: Default::default(), mcp_listener: Mutex::new(None),
     });
     *daemon.mcp_listener.lock().unwrap() = Some(super::mcp_fwd::listen(daemon.clone())?);
-    let d = daemon.clone();
-    let accept = tokio::spawn(async move {
-        loop {
-            match listener.accept().await {
-                Ok((stream, _)) => d.clone().open_session(stream),
-                Err(e) => {
-                    eprintln!("worker daemon: accept: {e}");
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                }
-            }
-        }
-    });
+    let mut accept = vec![tokio::spawn(accept_loop(daemon.clone(), listener, Door::Daemon))];
+    if let Some(connector) = connector {
+        accept.push(tokio::spawn(accept_loop(daemon.clone(), connector, Door::Connector)));
+    }
     #[cfg(not(test))]
-    drop(accept); // the task runs on, detached
+    drop(accept); // the tasks run on, detached
     Ok(Handle { daemon, #[cfg(test)] accept, restarted })
 }
 
+/// `connector.sock`, 0600. `None`, logged and with no socket file left, when it can't be set up
+/// (say its path is over `sun_path`'s limit while daemon.sock's isn't): SSH sessions don't need
+/// it, so the daemon serves on, and paired use finds no connector.sock.
+fn bind_connector(csock: &Path) -> Option<UnixListener> {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::remove_file(csock);
+    let bound = UnixListener::bind(csock).with_context(|| format!("listen on {}", csock.display())).and_then(|l| {
+        std::fs::set_permissions(csock, std::fs::Permissions::from_mode(0o600)).with_context(|| format!("chmod {}", csock.display()))?;
+        Ok(l)
+    });
+    match bound {
+        Ok(l) => Some(l),
+        Err(e) => {
+            eprintln!("worker daemon: {e:#}; serving daemon.sock only, without paired laptops");
+            let _ = std::fs::remove_file(csock);
+            None
+        }
+    }
+}
+
+/// Takes `l`'s connections for as long as the daemon runs, each a session through `door`.
+async fn accept_loop(d: Arc<Daemon>, l: UnixListener, door: Door) {
+    loop {
+        match l.accept().await {
+            Ok((stream, _)) => d.clone().open_session(stream, door),
+            Err(e) => {
+                eprintln!("worker daemon: accept: {e}");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+}
+
+/// Decision 1's gate for a daemon of `root` at `release`: `None` admits; `Some(text)` is the
+/// refusal (`updating: …` or `repair: …`, decision 2). No file admits.
+pub(crate) fn gate(state_json: &Path, root: &Path, release: Option<&str>, live: usize) -> Option<String> {
+    use crate::update::state::Step;
+    let s = match crate::update::state::read_path(state_json) {
+        Ok(s) => s,
+        Err(e) => return Some(format!("{} update/state.json on {} can't be read: {e:#}; its owner runs `dat worker setup --local` \
+            from a release tarball there, which sets the file aside", proto::REPAIR, crate::worker::hostname())),
+    };
+    if let Some(theirs) = &s.root {
+        let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        if canon(theirs) != canon(root) {
+            return None; // another state root's install (round-1 cd-M8)
+        }
+    }
+    // A dev build (`release` None) is gated by (a) and unknown steps only; (b) and (c) never match it, which is
+    // fine: only release tarballs populate a layout.
+    if let Some(a) = &s.attempt {
+        match a.step {
+            Step::Applying => return Some(proto::updating_text(&a.to, live)),
+            Step::RollingBack if release == Some(a.to.as_str()) => return Some(proto::updating_text(&a.to, live)),
+            // A newer release's step: it may be an apply this build can't tell apart, so fail closed (D23).
+            Step::Unknown => return Some(proto::updating_text(&a.to, live)),
+            _ => {}
+        }
+    }
+    match &s.repair {
+        Some(r) if release == Some(r.version.as_str()) => Some(format!("{} {} needs a manual repair on {}: its owner runs \
+            `dat worker setup --local` from a release tarball there", proto::REPAIR, r.version, crate::worker::hostname())),
+        _ => None,
+    }
+}
+
 /// `data/worker/daemon.lock`, held: `None` when another daemon of `root` holds it.
-fn lock_root(root: &Path) -> Result<Option<std::fs::File>> {
+pub(crate) fn lock_root(root: &Path) -> Result<Option<std::fs::File>> {
     let dir = root.join("data/worker");
     std::fs::create_dir_all(&dir)?;
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("daemon.lock"))?;
@@ -306,10 +554,13 @@ pub async fn run(root: &Path) -> Result<()> {
     };
     // Config first: a daemon that can't start leaves no pid file naming a dead process.
     let exec = Arc::new(LocalExecutor { root: root.to_path_buf(), boxes: worker_boxes(root)?, owned_only: true });
-    let relay_exe = std::env::current_exe()?;
+    let pipe_exe = std::env::current_exe()?;
     let pid_file = root.join("data/worker/daemon.pid");
     std::fs::write(&pid_file, std::process::id().to_string())?;
-    let handle = match serve(root, &crate::worker::hostname(), exec, relay_exe, Some("docker".into())).await {
+    // Decision 3: the asset home of this binary, else the environment's (`Layout::from_env`, by default
+    // `~/.local/share/dat-worker`), so a checkout's daemon is gated too; no findable home, or a relative `DAT_WORKER_HOME`, means no gate.
+    let update_state = crate::update::layout::Layout::for_process().ok().map(|l| l.state_json());
+    let handle = match serve(root, &crate::worker::hostname(), exec, pipe_exe, Some("docker".into()), update_state, crate::worker::link::release()).await {
         Ok(h) => h,
         Err(e) => {
             let _ = std::fs::remove_file(&pid_file);
@@ -489,6 +740,59 @@ fn too_long() -> Msg {
     Msg::Error(format!("rpc: line longer than {LINE_MAX} bytes; closing the session"))
 }
 
+/// A session's opening line (`what` names it in errors), within `HELLO_TIMEOUT`; `None` at EOF.
+/// An over-long one is answered, and ends the session.
+async fn first_line(r: &mut BufReader<OwnedReadHalf>, w: &mut OwnedWriteHalf, what: &str) -> Result<Option<String>> {
+    let line = tokio::time::timeout(HELLO_TIMEOUT, proto::read_line_capped(r, LINE_MAX))
+        .await
+        .map_err(|_| anyhow!("no {what} within {} s", HELLO_TIMEOUT.as_secs()))?;
+    match line? {
+        Line::Eof => Ok(None),
+        Line::Text(l) => Ok(Some(l)),
+        Line::TooLong => {
+            proto::write_msg(w, &too_long()).await?;
+            let _ = w.shutdown().await;
+            drain(r).await;
+            bail!("{what} longer than {LINE_MAX} bytes");
+        }
+    }
+}
+
+/// A session's writer task: writes `rx` to `w` until the queue closes or a write fails. Sending
+/// `true` on the returned `close` makes it write what is queued already, then shut `w`.
+fn spawn_writer(mut w: OwnedWriteHalf, mut rx: mpsc::Receiver<Msg>) -> (tokio::task::JoinHandle<()>, watch::Sender<bool>) {
+    let (close, mut closing) = watch::channel(false);
+    let writer = tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = closing.changed() => {
+                    while let Ok(m) = rx.try_recv() {
+                        if proto::write_msg(&mut w, &m).await.is_err() {
+                            return;
+                        }
+                    }
+                    let _ = w.shutdown().await;
+                    return;
+                }
+                m = rx.recv() => match m {
+                    Some(m) if proto::write_msg(&mut w, &m).await.is_ok() => {}
+                    _ => return,
+                },
+            }
+        }
+    });
+    (writer, close)
+}
+
+/// Writes the refusal `text`, then closes the session; the peer reads it before the close.
+async fn refuse(r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf, text: String) -> Result<()> {
+    proto::write_msg(&mut w, &Msg::Error(text)).await?;
+    let _ = w.shutdown().await;
+    drain(r).await;
+    Ok(())
+}
+
 /// Discards what the peer still sends, briefly: closing a unix socket with unread input
 /// resets the connection, and the peer would lose the error it was just sent.
 async fn drain<R: AsyncRead + Unpin>(r: R) {
@@ -555,88 +859,336 @@ fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String]) -> 
 }
 
 impl Daemon {
-    fn open_session(self: Arc<Self>, stream: UnixStream) {
-        let id = self.next_session.fetch_add(1, Ordering::SeqCst);
-        let this = self.clone();
-        let task = tokio::spawn(async move {
-            if let Err(e) = this.clone().session(id, stream).await {
-                eprintln!("worker daemon: session {id}: {e:#}");
-            }
-            this.end_session(id);
-        });
-        self.sessions.lock().unwrap().entry(id).or_default().push(task.abort_handle());
+    /// The running count (`live.len()`), for tests outside this module.
+    #[cfg(test)]
+    pub(crate) fn running_count(&self) -> usize {
+        self.live.lock().unwrap().len()
     }
 
+    /// `blob_put` slots free now.
+    #[cfg(test)]
+    pub(crate) fn blob_slots_free(&self) -> usize {
+        self.blob_slots.sem.available_permits()
+    }
+
+    /// Paired sessions opened so far: a `via` whose second line was a `hello`.
+    #[cfg(test)]
+    pub(crate) fn sessions_opened(&self) -> u64 {
+        self.paired_sessions.load(Ordering::SeqCst)
+    }
+
+    fn open_session(self: Arc<Self>, stream: UnixStream, door: Door) {
+        let id = self.next_session.fetch_add(1, Ordering::SeqCst);
+        let this = self.clone();
+        // Registered before the task can run: an `end_session` (its own, or `cancel_principal`'s)
+        // always finds it, and nothing re-creates the entry afterwards (`add_task`).
+        let mut sessions = self.sessions.lock().unwrap();
+        let end = EndOnDrop(self.clone(), id);
+        let task = tokio::spawn(async move {
+            let _end = end;
+            if let Err(e) = this.clone().session(id, stream, door).await {
+                eprintln!("worker daemon: session {id}: {e:#}");
+            }
+        });
+        sessions.insert(id, vec![task.abort_handle()]);
+    }
+
+    /// Adds a task to live session `sid`; false (and the task aborted) once it ended.
+    fn add_task(&self, sid: u64, task: AbortHandle) -> bool {
+        match self.sessions.lock().unwrap().get_mut(&sid) {
+            Some(tasks) => {
+                tasks.push(task);
+                true
+            }
+            None => {
+                task.abort();
+                false
+            }
+        }
+    }
+
+    /// Idempotent, and safe while a panic unwinds (`EndOnDrop`).
     fn end_session(&self, id: u64) {
-        if let Some(tasks) = self.sessions.lock().unwrap().remove(&id) {
+        let tasks = unpoisoned(&self.sessions).remove(&id);
+        if let Some(tasks) = tasks {
             tasks.iter().for_each(AbortHandle::abort); // the writer goes with the reader
         }
+        unpoisoned(&self.principals).remove(&id);
+        let lifted = {
+            let mut d = unpoisoned(&self.drain);
+            if d.waiting.as_ref().is_some_and(|(s, _)| *s == id) {
+                d.waiting = None;
+            }
+            let held = d.held.as_ref().is_some_and(|(s, _)| *s == id);
+            if held {
+                d.held = None;
+            }
+            held
+        };
+        if lifted {
+            eprintln!("worker daemon: drain lifted (its admin session ended)");
+        }
         // Tunnels never outlive their connection: both gits fail, the laptop starts a new op.
-        self.relays.lock().unwrap().retain(|_, (_, s)| *s != id);
-        self.tunnels.lock().unwrap().retain(|_, t| t.owner != Some(id) && t.op_session != id);
+        unpoisoned(&self.pipes).retain(|_, (_, s)| *s != id);
+        unpoisoned(&self.tunnels).retain(|_, t| t.owner != Some(id) && t.op_session != id);
         // Its MCP calls in flight hear "outcome unknown"; its routes wait for their laptop.
         self.mcp.session_ended(id);
     }
 
-    async fn session(self: Arc<Self>, sid: u64, stream: UnixStream) -> Result<()> {
+    async fn session(self: Arc<Self>, sid: u64, stream: UnixStream, door: Door) -> Result<()> {
         let (r, mut w) = stream.into_split();
         let mut r = BufReader::new(r);
-        let first = tokio::time::timeout(HELLO_TIMEOUT, proto::read_line_capped(&mut r, LINE_MAX))
-            .await
-            .map_err(|_| anyhow!("no hello within {} s", HELLO_TIMEOUT.as_secs()))?;
-        let first = match first? {
-            Line::Eof => return Ok(()),
-            Line::Text(l) => l,
-            Line::TooLong => {
-                proto::write_msg(&mut w, &too_long()).await?;
-                let _ = w.shutdown().await;
-                drain(r).await;
-                bail!("hello longer than {LINE_MAX} bytes");
+        #[cfg(test)]
+        drop(self.first_lines.read().await);
+        let what = if door == Door::Connector { "via or admin" } else { "hello" };
+        let Some(first) = first_line(&mut r, &mut w, what).await? else { return Ok(()) };
+        match (door, proto::decode(&first)?) {
+            (Door::Daemon, Msg::Hello { client, .. }) if proto::is_key_principal(&client) => {
+                refuse(r, w, format!("{} the client `key:…` names a paired laptop; an SSH session can't", proto::FORBIDDEN)).await
             }
-        };
-        match proto::decode(&first)? {
-            Msg::Hello { version, client } => {
-                proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": self.name}))).await?;
-                if version != proto::VERSION {
-                    return Ok(()); // the laptop reports "update dat on <worker>"
+            (Door::Daemon, Msg::Hello { version, client }) => self.hello(sid, version, client, false, r, w).await,
+            (Door::Daemon, Msg::Pipe { id, git_protocol }) => self.pipe_session(id, git_protocol, r, w),
+            (Door::Daemon, m @ (Msg::Via { .. } | Msg::Admin(_))) => {
+                let what = if matches!(m, Msg::Via { .. }) { "via" } else { "admin" };
+                refuse(r, w, format!("{} {what} is taken only on connector.sock", proto::FORBIDDEN)).await
+            }
+            (Door::Connector, Msg::Via { principal, .. }) if !proto::is_key_principal(&principal) => {
+                refuse(r, w, format!("{} a preamble's principal is `key:` and 64 hex digits", proto::FORBIDDEN)).await
+            }
+            (Door::Connector, Msg::Via { principal, controller }) => {
+                // Before any await, under the lock `cancel_principal` takes: a `cancel_principal`
+                // from now on ends this session, and one that ran lately left a tombstone.
+                let revoked = {
+                    let mut principals = self.principals.lock().unwrap();
+                    let mut revoked = self.revoked.lock().unwrap();
+                    let now = tokio::time::Instant::now();
+                    revoked.retain(|_, until| *until > now);
+                    let hit = revoked.contains_key(&principal);
+                    if !hit {
+                        principals.insert(sid, principal.clone());
+                    }
+                    hit
+                };
+                if revoked {
+                    // The laptop shows this: a re-paired laptop's first minute is refused too.
+                    let why = "this laptop was removed from the worker a moment ago; if it was paired again since, try again in a minute";
+                    return refuse(r, w, format!("{} {principal} was just revoked: {why}", proto::FORBIDDEN)).await;
                 }
-                self.rpc_loop(sid, client, r, w).await
+                let Some(second) = first_line(&mut r, &mut w, "hello after the preamble").await? else { return Ok(()) };
+                match proto::decode(&second) {
+                    Ok(Msg::Hello { version, client }) => {
+                        self.paired_sessions.fetch_add(1, Ordering::SeqCst);
+                        // The laptop chose `client`, and maybe `controller` (each up to LINE_MAX): log
+                        // at most 200 chars of each, escaped, so neither forges a log line.
+                        let shown: String = client.chars().take(200).collect();
+                        let controller: String = controller.chars().take(200).collect();
+                        eprintln!("worker daemon: session {sid}: {controller:?} ({principal}); its hello names {shown:?}");
+                        self.hello(sid, version, principal, true, r, w).await
+                    }
+                    _ => refuse(r, w, "rpc: expected hello after the connector's preamble".into()).await,
+                }
             }
-            Msg::Relay { id, git_protocol } => self.relay_session(id, git_protocol, r, w),
-            other => bail!("expected hello, got {other:?}"),
+            (Door::Connector, Msg::Admin(req)) => self.admin_session(sid, req, r, w).await,
+            (Door::Connector, _) => refuse(r, w, "rpc: connector.sock takes via or admin first: a preamble or an admin request".into()).await,
+            (Door::Daemon, other) => bail!("expected hello, got {other:?}"),
         }
+    }
+
+    /// Answers `hello`; on this protocol version, serves the session as `principal`.
+    async fn hello(self: Arc<Self>, sid: u64, version: u32, principal: String, paired: bool, r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) -> Result<()> {
+        proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": self.name, "release": self.dat_release}))).await?;
+        if version != proto::VERSION {
+            return Ok(()); // the laptop reports "update dat on <worker>"
+        }
+        self.rpc_loop(sid, principal, paired, r, w).await
+    }
+
+    /// An admin session (plan decision 2): `first`, then any further `admin` lines.
+    ///
+    /// Replies, for R2's parser: every request line gets exactly one reply, `{"ok":…}` or
+    /// `{"error":…}`, in the order the requests came, so a client pairs them by count:
+    /// - `cancel_principal`: `{"ok":{"cancelled":N}}`;
+    /// - an accepted drain: `{"ok":{"drain":"held"}}` (needed mode), followed at once by
+    ///   `{"drained":true}`, or `{"ok":{"drain":"waiting"}}` (`if_idle`);
+    /// - a refused drain, a bad or unknown request: `{"error":"admin: …"}` (or the decode error).
+    ///
+    /// `{"running":N}` and `{"drained":true}` are pushes, never replies: the drain's watcher
+    /// sends `running` once after the drain's reply and at each change, and `drained` when an
+    /// `if_idle` drain is granted (always after a `running: 0`). Pushes may fall between later
+    /// replies; they are told apart by kind.
+    async fn admin_session(self: Arc<Self>, sid: u64, first: Value, mut r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
+        let (tx, rx) = mpsc::channel::<Msg>(OUT_CAP);
+        let (writer, close) = spawn_writer(w, rx);
+        if !self.add_task(sid, writer.abort_handle()) {
+            return Ok(());
+        }
+        self.handle_admin(sid, first, &tx).await;
+        loop {
+            match proto::read_line_capped(&mut r, LINE_MAX).await? {
+                Line::Eof => return Ok(()),
+                Line::Text(line) => match proto::decode(&line) {
+                    Ok(Msg::Admin(req)) => self.handle_admin(sid, req, &tx).await,
+                    Ok(_) => { let _ = tx.send(Msg::Error("admin: unknown request".into())).await; }
+                    Err(e) => { let _ = tx.send(Msg::Error(format!("{e:#}"))).await; }
+                },
+                Line::TooLong => {
+                    // Written before `end_session` aborts the writer.
+                    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                        let _ = tx.send(too_long()).await;
+                        let _ = close.send(true);
+                        let _ = writer.await;
+                    })
+                    .await;
+                    drain(r).await;
+                    bail!("a line longer than {LINE_MAX} bytes");
+                }
+            }
+        }
+    }
+
+    async fn handle_admin(self: &Arc<Self>, sid: u64, req: Value, tx: &mpsc::Sender<Msg>) {
+        // A panic a test can inject: what a bug's `unwrap` would do to the session task.
+        #[cfg(test)]
+        if req.get("panic_for_test").is_some() {
+            panic!("an admin request panicked (injected by a test)");
+        }
+        if let Some(p) = req.get("cancel_principal") {
+            let reply = match p.as_str().filter(|p| proto::is_key_principal(p)) {
+                Some(p) => Msg::Ok(json!({"cancelled": self.cancel_principal(p)})),
+                None => Msg::Error("admin: cancel_principal takes a key: principal".into()),
+            };
+            let _ = tx.send(reply).await;
+        } else if req.get("running").is_some() {
+            // Decision 20: the apply unit waits for this to reach 0 before any restart.
+            let n = self.live.lock().unwrap().len();
+            let _ = tx.send(Msg::Ok(json!({"running": n}))).await;
+        } else if let Some(d) = req.get("drain") {
+            if let Err(e) = self.start_drain(sid, d.clone(), tx).await {
+                let _ = tx.send(Msg::Error(format!("admin: {e:#}"))).await;
+            }
+        } else {
+            let _ = tx.send(Msg::Error("admin: unknown request".into())).await;
+        }
+    }
+
+    /// Ends `p`'s sessions, then cancels its running ops (plan decision 10); how many.
+    /// Decision 10 keeps no deny list. What it adds is a tombstone, bounded to `REVOKED_FOR`:
+    /// a connector may have written `via` + `hello` + `start` for `p` before the key was removed,
+    /// and those lines can still wait unread in a connector.sock connection, with no entry in
+    /// `principals` yet. A `via` naming `p` within the window is refused `forbidden:`; after it,
+    /// the same key is taken again as normal (a re-pairing of the same laptop).
+    fn cancel_principal(&self, p: &str) -> usize {
+        let ids: Vec<u64> = {
+            let principals = self.principals.lock().unwrap();
+            let mut revoked = self.revoked.lock().unwrap();
+            let now = tokio::time::Instant::now();
+            revoked.retain(|_, until| *until > now);
+            revoked.insert(p.to_string(), now + REVOKED_FOR);
+            principals.iter().filter(|(_, c)| *c == p).map(|(id, _)| *id).collect()
+        };
+        for id in ids {
+            self.end_session(id);
+        }
+        // No `start` is between its drain check and its `live` insert while this is held, the
+        // sessions it could come from are gone, and the tombstone refuses a `via` not read yet:
+        // the snapshot is every op `p` will have.
+        let _gate = self.drain.lock().unwrap();
+        let live: Vec<String> = self.live.lock().unwrap().keys().cloned().collect();
+        let mut n = 0;
+        for id in live {
+            match self.ops.meta(&id) {
+                Ok(m) if m.owner.as_deref() == Some(p) => match self.cancel(&id) {
+                    Ok(true) => n += 1,
+                    Ok(false) => {} // it ended on its own since the snapshot
+                    Err(e) => eprintln!("worker daemon: cancel_principal: op {id}: {e:#}"),
+                },
+                Ok(_) => {}
+                Err(e) => eprintln!("worker daemon: cancel_principal: op {id}: {e:#}"),
+            }
+        }
+        eprintln!("worker daemon: cancel_principal {p}: {n} running ops cancelled");
+        n
+    }
+
+    /// Sets (needed mode) or waits for (`if_idle`) this session's drain, then pushes the
+    /// running count at once and on each change, granting a waiting drain once it is 0.
+    ///
+    /// The count is `live`, and "no op runs" isn't strictly "no op work runs": `stop` removes a
+    /// cancelled op from `live` and aborts its task at once, but abort doesn't stop a
+    /// `spawn_blocking` closure, so a `box_files` staging copy (or a blob's `finish`, a result's
+    /// `spill`) may still run when `Running(0)` goes out. A restart then cuts it short, and the
+    /// next daemon's start-up sweeps (`files::sweep_incoming`, `blobs::drop_parts`) take what it
+    /// left half-done. R2 may count in-flight blocking work in `running` if it needs the strict
+    /// form.
+    async fn start_drain(self: &Arc<Self>, sid: u64, d: Value, tx: &mpsc::Sender<Msg>) -> Result<()> {
+        let req: DrainReq = serde_json::from_value(d).context("drain")?;
+        #[cfg(test)]
+        if self.refuse_drains.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1)).is_ok() {
+            bail!("drain refused by the test hook");
+        }
+        let n = req.to.chars().count();
+        ensure!(n > 0 && n <= 64 && !req.to.chars().any(char::is_control), "drain: `to` is 1 to 64 printable characters");
+        {
+            let mut g = self.drain.lock().unwrap();
+            if let Some((s, _)) = g.held.as_ref().or(g.waiting.as_ref()) {
+                bail!("{}", if *s == sid { "this session already holds a drain" } else { "a drain is already held by another admin session" });
+            }
+            if req.if_idle {
+                g.waiting = Some((sid, req.to));
+            } else {
+                g.held = Some((sid, req.to));
+            }
+        }
+        // The request's reply, before the watcher can push anything (M2).
+        let _ = tx.send(Msg::Ok(json!({"drain": if req.if_idle { "waiting" } else { "held" }}))).await;
+        if !req.if_idle {
+            let _ = tx.send(Msg::Drained(true)).await;
+        }
+        let (this, tx) = (self.clone(), tx.clone());
+        let mut rx = self.running.subscribe();
+        let watcher = tokio::spawn(async move {
+            loop {
+                rx.borrow_and_update();
+                // The count the grant was decided on: `Running(0)` always comes before `Drained`.
+                let (n, granted) = this.try_grant(sid);
+                if tx.send(Msg::Running(n as u64)).await.is_err() {
+                    return;
+                }
+                if granted && tx.send(Msg::Drained(true)).await.is_err() {
+                    return;
+                }
+                if rx.changed().await.is_err() {
+                    return;
+                }
+            }
+        });
+        self.add_task(sid, watcher.abort_handle()); // aborted if the session ended: its drain is cleared
+        Ok(())
+    }
+
+    /// The running count, and whether `sid`'s waiting `if_idle` drain was granted on it (only
+    /// at 0), both under `start`'s locks.
+    fn try_grant(&self, sid: u64) -> (usize, bool) {
+        let mut g = self.drain.lock().unwrap();
+        let n = self.live.lock().unwrap().len();
+        if n > 0 || g.waiting.as_ref().is_none_or(|(s, _)| *s != sid) {
+            return (n, false);
+        }
+        g.held = g.waiting.take();
+        (n, true)
     }
 
     /// Reads and dispatches; a separate writer task drains the session's queue, so a slow
     /// socket never blocks the reader and the reader never blocks the writer.
     /// Every line is capped at `LINE_MAX`: an over-long one ends this session (after an error
     /// the writer delivers), never the daemon.
-    async fn rpc_loop(self: Arc<Self>, sid: u64, client: String, mut r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) -> Result<()> {
-        let (tx, mut rx) = mpsc::channel::<Msg>(OUT_CAP);
-        // `close`: write what is queued already, then shut the socket's write side.
-        let (close, mut closing) = watch::channel(false);
-        let writer = tokio::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = closing.changed() => {
-                        while let Ok(m) = rx.try_recv() {
-                            if proto::write_msg(&mut w, &m).await.is_err() {
-                                return;
-                            }
-                        }
-                        let _ = w.shutdown().await;
-                        return;
-                    }
-                    m = rx.recv() => match m {
-                        Some(m) if proto::write_msg(&mut w, &m).await.is_ok() => {}
-                        _ => return,
-                    },
-                }
-            }
-        });
-        self.sessions.lock().unwrap().entry(sid).or_default().push(writer.abort_handle());
-        let me = Session { id: sid, client, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) };
+    async fn rpc_loop(self: Arc<Self>, sid: u64, client: String, paired: bool, mut r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
+        let (tx, rx) = mpsc::channel::<Msg>(OUT_CAP);
+        let (writer, close) = spawn_writer(w, rx);
+        if !self.add_task(sid, writer.abort_handle()) {
+            return Ok(()); // ended meanwhile (`cancel_principal`)
+        }
+        let me = Session { id: sid, client, paired, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) };
         loop {
             match proto::read_line_capped(&mut r, LINE_MAX).await? {
                 Line::Eof => return Ok(()),
@@ -664,14 +1216,18 @@ impl Daemon {
                 let reply = self.start(me, id, op, args);
                 me.send(reply).await;
             }
+            // Its owner is checked in `follow_inner`, once the op exists (M4).
             Msg::Follow { id, from_seq } => {
                 // A laptop that reconnected follows its op again: its MCP calls go here now.
-                self.mcp.rebind(&id, me);
+                // Only its owner's session (spec §5.3): `rebind` also matches the principal.
+                if !matches!(self.may_touch(&id, me), Ok(Some(false))) {
+                    self.mcp.rebind(&id, me);
+                }
                 match me.follows.clone().try_acquire_owned() {
                     Ok(permit) => {
-                        let (this, tx) = (self.clone(), me.tx.clone());
+                        let (this, tx, client, paired) = (self.clone(), me.tx.clone(), me.client.clone(), me.paired);
                         tokio::spawn(async move {
-                            this.follow(id, from_seq, tx).await;
+                            this.follow(id, from_seq, tx, &client, paired).await;
                             drop(permit);
                         });
                     }
@@ -691,6 +1247,9 @@ impl Daemon {
                     });
                 }
             }
+            Msg::Cancel { id } if matches!(self.may_touch(&id, me), Ok(Some(false))) => {
+                me.send(Msg::Error(format!("cancel {id}: {} op {id} belongs to another laptop", proto::FORBIDDEN))).await
+            }
             Msg::Cancel { id } => {
                 if let Err(e) = self.cancel(&id) {
                     me.send(Msg::Error(format!("cancel {id}: {e:#}"))).await;
@@ -705,6 +1264,28 @@ impl Daemon {
 
     /// Starts `op` unless `id` is known; either way answers with the op's state.
     fn start(self: &Arc<Self>, me: &Session, id: String, op: String, args: Value) -> Msg {
+        if let Some(known) = self.dedupe(&id, me) {
+            return known;
+        }
+        // Held until the op is in `live`, so neither an `if_idle` grant nor `cancel_principal`'s
+        // snapshot falls between this check and the insert.
+        let gate = self.drain.lock().unwrap();
+        // `cancel_principal` ends a revoked principal's sessions before it takes the gate: a
+        // start already read off one of them creates nothing.
+        if !self.sessions.lock().unwrap().contains_key(&me.id) {
+            return Msg::Started { id, status: "error: the session ended".into(), seq: 0 };
+        }
+        if let Some((_, to)) = &gate.held {
+            return Msg::Started { id, status: format!("error: {}", proto::updating_text(to, self.live.lock().unwrap().len())), seq: 0 };
+        }
+        // The on-disk gate (decision 1), under the same drain guard: an apply in progress, a rollback away from
+        // this release, or a repair of it refuses every new op. The small blocking read under the drain mutex is
+        // deliberate: it keeps the check and the op's creation atomic against a drain or `cancel_principal`.
+        if let Some(p) = &self.update_state {
+            if let Some(text) = crate::worker::daemon::gate(p, &self.root, self.dat_release.as_deref(), self.live.lock().unwrap().len()) {
+                return Msg::Started { id, status: format!("error: {text}"), seq: 0 };
+            }
+        }
         // Recorded for a restarted daemon's cleanup, so only names it may use; `run_op` refuses
         // the job when they aren't valid.
         let mut args = args;
@@ -726,10 +1307,11 @@ impl Daemon {
             }
             _ => (None, None),
         };
-        let meta = Meta { op: op.clone(), created: crate::db::now(), job, proxy_key };
+        let meta = Meta { op: op.clone(), created: crate::db::now(), job, proxy_key, owner: me.paired.then(|| me.client.clone()) };
         match self.ops.create(&id, &meta) {
             Err(e) => return Msg::Started { id, status: format!("error: {e:#}"), seq: 0 },
-            Ok(false) => return self.started(&id),
+            // A racing create of the same id: whose it is decides the answer, as above.
+            Ok(false) => return self.dedupe(&id, me).unwrap_or_else(|| self.started(&id)),
             Ok(true) => {}
         }
         let (notify, _) = watch::channel(0u64);
@@ -754,12 +1336,16 @@ impl Daemon {
             if let Err(e) = this.ops.finish(&task_id, &result, status) {
                 eprintln!("worker daemon: op {task_id}: {e:#}");
             }
-            if let Some(l) = this.live.lock().unwrap().remove(&task_id) {
+            let mut live = this.live.lock().unwrap();
+            if let Some(l) = live.remove(&task_id) {
                 l.notify.send_replace(u64::MAX);
             }
+            this.running.send_replace(live.len());
         });
         live.insert(id.clone(), Live { notify, task: task.abort_handle() });
+        self.running.send_replace(live.len());
         drop(live);
+        drop(gate);
         self.started(&id)
     }
 
@@ -780,6 +1366,25 @@ impl Daemon {
             super::ops::write_atomic(&path, &text).map_err(|e| format!("storing the result: {e:#}"))?;
             Ok(proto::blob_result(&proto::BlobRef::of(&id, text.as_bytes())))
         }).await.unwrap_or_else(|e| Err(format!("storing the result: {e}")))
+    }
+
+    /// `start` of an id that exists: its state for a session that may touch it, `forbidden:`
+    /// otherwise. `None` when there is no such op yet.
+    fn dedupe(&self, id: &str, me: &Session) -> Option<Msg> {
+        match self.may_touch(id, me) {
+            Ok(Some(true)) => Some(self.started(id)),
+            Ok(Some(false)) => Some(Msg::Started { id: id.into(), status: format!("error: {} op {id} belongs to another laptop", proto::FORBIDDEN), seq: 0 }),
+            Ok(None) => None,
+            Err(e) => Some(Msg::Started { id: id.into(), status: format!("error: {e:#}"), seq: 0 }),
+        }
+    }
+
+    /// `Ok(None)` when the op doesn't exist; `Ok(Some(false))` when `me` may not touch it.
+    fn may_touch(&self, id: &str, me: &Session) -> Result<Option<bool>> {
+        if self.ops.status(id)?.is_none() {
+            return Ok(None);
+        }
+        Ok(Some(op_access(self.ops.meta(id)?.owner.as_deref(), &me.client, me.paired)))
     }
 
     fn started(&self, id: &str) -> Msg {
@@ -1155,15 +1760,15 @@ impl Daemon {
                 let r: proto::BlobRef = args(&op, a)?;
                 r.check()?;
                 ensure!(super::ops::valid_id(&id), "invalid tunnel id {id:?}");
-                let _slot = tokio::time::timeout(FILES_WAIT, self.blob_slots.clone().acquire_owned()).await
-                    .map_err(|_| anyhow!("blob: {BLOBS_AT_ONCE} uploads at once already on this worker; try again later"))??;
+                let deadline = deadline_for(&owner, BLOB_DEADLINE, r.size);
+                let _slot = self.blob_slots.acquire(owner.paired, slot_lifetime(deadline, false)).await
+                    .map_err(|_| anyhow!("blob: {BLOBS_AT_ONCE} uploads at once already on this worker; try again later"))?;
                 let mut inc = super::blobs::Incoming::create(&self.root, &r, &owner.client)?;
-                self.receive_chunks(&id, &owner, r.size, json!({"blob": "send"}), "blob", BLOB_DEADLINE, &mut |b| inc.write(b)).await?;
+                self.receive_chunks(&id, &owner, r.size, json!({"blob": "send"}), "blob", deadline, &mut |b| inc.write(b)).await?;
                 tokio::task::spawn_blocking(move || inc.finish()).await??;
                 json!({"blob": r.id})
             }
-            // Like `follow`, any session of this worker's user may read an op's result by its
-            // (random) id: `client` is self-declared, an ownership hint, not authentication.
+            // Only the op's owner, by spec §5.3's table (`op_access`).
             "blob_get" => {
                 #[derive(Deserialize)]
                 struct GetArgs {
@@ -1175,6 +1780,7 @@ impl Daemon {
                 let g: GetArgs = args(&op, a)?;
                 let (reader, size): (Box<dyn tokio::io::AsyncRead + Send + Unpin>, u64) = match (g.op, g.blob) {
                     (Some(o), None) => {
+                        ensure!(self.may_touch(&o, &owner)? != Some(false), "{} op {o} belongs to another laptop", proto::FORBIDDEN);
                         let path = self.ops.blob_path(&o)?;
                         let file = tokio::fs::File::open(&path).await.map_err(|_| anyhow!("op {o} has no stored result blob"))?;
                         let size = file.metadata().await?.len();
@@ -1191,6 +1797,14 @@ impl Daemon {
                 };
                 tunnel::pump_out(id.clone(), reader, owner.tx.clone()).await;
                 json!({"size": size})
+            }
+            // The self-update harness's running op (R2d decision 12): no Docker, only time. A build without
+            // DAT_E2E_HOOKS=1 refuses it as any unknown op.
+            "e2e_sleep" if super::e2e::hooks() => {
+                let s: super::e2e::SleepArgs = args(&op, a)?;
+                self.emit(&id, json!({"e2e_sleep": s.duration().as_secs()}))?;
+                tokio::time::sleep(s.duration()).await;
+                json!({"slept": s.duration().as_secs()})
             }
             other => bail!("unknown op {other}"),
         })
@@ -1336,10 +1950,10 @@ impl Daemon {
         Ok(out)
     }
 
-    /// A relay process git started for a `sync_code` fetch: register its tunnel and tell the
-    /// laptop, which starts upload-pack and sends the first chunk. Each relay id is good once.
-    fn relay_session(&self, id: String, git_protocol: String, r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
-        let (op, op_session) = self.relays.lock().unwrap().remove(&id).with_context(|| format!("relay for unknown tunnel {id:?}"))?;
+    /// A git-pipe process git started for a `sync_code` fetch: register its tunnel and tell the
+    /// laptop, which starts upload-pack and sends the first chunk. Each pipe id is good once.
+    fn pipe_session(&self, id: String, git_protocol: String, r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
+        let (op, op_session) = self.pipes.lock().unwrap().remove(&id).with_context(|| format!("git-pipe for unknown tunnel {id:?}"))?;
         let (tx, rx) = mpsc::channel(super::remote::TUNNEL_CAP);
         {
             // Under the tunnels lock: `end_session` either sees this tunnel or ran before the check.
@@ -1461,8 +2075,8 @@ impl Daemon {
             let tid = format!("{op}-t");
             ensure!(super::ops::valid_id(&tid), "sync: op id {op:?} is too long for a tunnel id");
             let _cleanup = TunnelCleanup { daemon: self, id: tid.clone() };
-            self.relays.lock().unwrap().insert(tid.clone(), (op.to_string(), session));
-            let url = tunnel::ext_url(&tunnel::relay_argv(&self.relay_exe, &socket_path(&self.root), &tid));
+            self.pipes.lock().unwrap().insert(tid.clone(), (op.to_string(), session));
+            let url = tunnel::ext_url(&tunnel::pipe_argv(&self.pipe_exe, &socket_path(&self.root), &tid));
             let refspecs: Vec<String> = missing.iter().map(|w| format!("+refs/dat-export/{}/{w}:refs/dat-sync/{w}", spec.export)).collect();
             tunnel::fetch(&bare, &url, &refspecs, Some(spec.depth)).await?;
             for w in &missing {
@@ -1513,10 +2127,11 @@ impl Daemon {
         self.claim(&a.key, &owner.client).await?;
         let total: u64 = a.files.iter().map(|f| f.size).sum();
         // A worker buffers at most `FILES_AT_ONCE` shipments; the slot is held until they are staged.
-        let slot = tokio::time::timeout(FILES_WAIT, self.files_slots.clone().acquire_owned()).await
-            .map_err(|_| anyhow!("box files: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", FILES_WAIT.as_secs()))??;
+        let deadline = deadline_for(&owner, FILES_DEADLINE, total);
+        let slot = self.files_slots.acquire(owner.paired, slot_lifetime(deadline, true)).await
+            .map_err(|wait| anyhow!("box files: {FILES_AT_ONCE} shipments at once already on this worker for {} s; try again later", wait.as_secs()))?;
         let mut data = Vec::new();
-        self.receive_chunks(id, &owner, total, json!({"files": "send"}), "box files", FILES_DEADLINE, &mut |b| {
+        self.receive_chunks(id, &owner, total, json!({"files": "send"}), "box files", deadline, &mut |b| {
             data.extend_from_slice(b);
             Ok(())
         }).await?;
@@ -1577,16 +2192,21 @@ impl Daemon {
         Ok(())
     }
 
-    /// Stored events from `from`, then live ones, then the result.
-    async fn follow(self: Arc<Self>, id: String, from: u64, out: mpsc::Sender<Msg>) {
-        if let Err(e) = self.follow_inner(&id, from, &out).await {
+    /// Stored events from `from`, then live ones, then the result, for principal `client`.
+    async fn follow(self: Arc<Self>, id: String, from: u64, out: mpsc::Sender<Msg>, client: &str, paired: bool) {
+        if let Err(e) = self.follow_inner(&id, from, &out, client, paired).await {
             let _ = out.send(Msg::Result { id, ok: None, err: Some(format!("{e:#}")) }).await;
         }
     }
 
-    async fn follow_inner(&self, id: &str, from: u64, out: &mpsc::Sender<Msg>) -> Result<()> {
+    async fn follow_inner(&self, id: &str, from: u64, out: &mpsc::Sender<Msg>, client: &str, paired: bool) -> Result<()> {
         let mut rx = self.live.lock().unwrap().get(id).map(|l| l.notify.subscribe());
         ensure!(self.ops.status(id)?.is_some(), "unknown op {id}");
+        // Here, not before the follow is spawned: the op exists, so its owner is the one it streams.
+        // An unreadable meta goes on, as the pre-check let it (the ledger's ruling).
+        if let Ok(meta) = self.ops.meta(id) {
+            ensure!(op_access(meta.owner.as_deref(), client, paired), "{} op {id} belongs to another laptop", proto::FORBIDDEN);
+        }
         let _ = self.ops.touch(id, crate::db::now());
         let mut reader = self.ops.reader(id)?;
         loop {
@@ -1623,26 +2243,34 @@ impl Daemon {
         }
     }
 
-    fn cancel(&self, id: &str) -> Result<()> {
+    /// True when the op was running here and this stopped it.
+    fn cancel(&self, id: &str) -> Result<bool> {
         self.stop(id, Status::Cancelled, "cancelled")
     }
 
     /// Hourly cleanup: a running op no client followed for 24 h (spec §4.3).
     pub fn abandon(&self, id: &str) -> Result<()> {
-        self.stop(id, Status::Abandoned, "abandoned: no client followed it for 24 h")
+        self.stop(id, Status::Abandoned, "abandoned: no client followed it for 24 h").map(drop)
     }
 
     /// `finish` keeps the first verdict under its lock, so this can't mix with the op's own.
-    fn stop(&self, id: &str, status: Status, why: &str) -> Result<()> {
-        let live = self.live.lock().unwrap().remove(id);
+    /// True when `id` was in `live` and this removed it.
+    fn stop(&self, id: &str, status: Status, why: &str) -> Result<bool> {
+        let live = {
+            let mut live = self.live.lock().unwrap();
+            let l = live.remove(id);
+            self.running.send_replace(live.len());
+            l
+        };
         if let Some(l) = &live {
             l.task.abort(); // drops the executor's future: containers and processes go with it
         }
         self.ops.finish(id, &Err(why.into()), status)?;
+        let was_live = live.is_some();
         if let Some(l) = live {
             l.notify.send_replace(u64::MAX);
         }
-        Ok(())
+        Ok(was_live)
     }
 }
 
@@ -1667,6 +2295,216 @@ mod tests {
 
     fn start(id: &str, op: &str, args: Value) -> Msg {
         Msg::Start { id: id.into(), op: op.into(), args }
+    }
+
+    fn key(n: u8) -> String {
+        proto::key_principal(&[n; 32])
+    }
+
+    /// The first `Error` line, then the end of the session.
+    async fn refused(c: &mut Client) -> String {
+        let Some(Msg::Error(e)) = c.recv().await else { panic!("expected a refusal") };
+        assert_eq!(c.recv().await, None, "the session is closed after {e}");
+        e
+    }
+
+    #[tokio::test]
+    async fn a_preamble_is_taken_only_first_and_only_on_connector_sock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let (ssh, conn) = (socket_path(tmp.path()), connector_socket_path(tmp.path()));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(&conn).unwrap().permissions().mode() & 0o777, 0o600);
+        let mut c = Client::via(&conn, &key(1)).await;
+        c.send(&Msg::Ping(1)).await;
+        assert_eq!(c.recv().await, Some(Msg::Pong(1)), "via, then hello: a paired session");
+        for first in [Msg::Via { principal: key(1), controller: "x".into() }, Msg::Admin(json!({"cancel_principal": key(1)}))] {
+            let mut s = Client::connect(&ssh).await;
+            s.send(&first).await;
+            assert!(refused(&mut s).await.starts_with("forbidden:"), "{first:?} on daemon.sock");
+        }
+        for second in [Msg::Via { principal: key(2), controller: "y".into() }, Msg::Admin(json!({})),
+                       Msg::Pipe { id: "t".into(), git_protocol: String::new() }] {
+            let mut c = Client::connect(&conn).await;
+            c.send(&Msg::Via { principal: key(1), controller: "x".into() }).await;
+            c.send(&second).await;
+            assert!(refused(&mut c).await.contains("expected hello"), "{second:?} after a preamble");
+        }
+        let mut c = Client::connect(&conn).await;
+        c.send(&Msg::Hello { version: proto::VERSION, client: "t".into() }).await;
+        assert!(refused(&mut c).await.contains("via or admin"), "no bare hello on connector.sock");
+        let mut c = Client::connect(&conn).await;
+        c.send(&Msg::Via { principal: "key:short".into(), controller: "x".into() }).await;
+        assert!(refused(&mut c).await.starts_with("forbidden:"), "a malformed principal");
+    }
+
+    #[tokio::test]
+    async fn an_ssh_hello_cannot_name_a_paired_principal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut s = Client::connect(&socket_path(tmp.path())).await;
+        s.send(&Msg::Hello { version: proto::VERSION, client: key(1) }).await;
+        assert!(refused(&mut s).await.starts_with("forbidden:"));
+        // A laptop whose hostname is `key` is an ordinary SSH client.
+        let mut ok = Client::hello_as(&socket_path(tmp.path()), "key:/home/alice/dat").await;
+        ok.send(&Msg::Ping(2)).await;
+        assert_eq!(ok.recv().await, Some(Msg::Pong(2)));
+    }
+
+    #[tokio::test]
+    async fn a_paired_session_is_its_principal_whatever_its_hello_says() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::via_as(&connector_socket_path(tmp.path()), &key(1), "laptop-a:/home/a/dat").await;
+        c.run("g1", "gate", gate_args(tmp.path(), "K-A", "K-A", "vcs: local")).await.unwrap();
+        assert_eq!(std::fs::read_to_string(tmp.path().join("data/worker/owners/K-A")).unwrap(), key(1));
+    }
+
+    #[tokio::test]
+    async fn a_preamble_without_hello_is_dropped_like_any_silent_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::connect(&connector_socket_path(tmp.path())).await;
+        c.send(&Msg::Via { principal: key(1), controller: "x".into() }).await;
+        assert_eq!(c.recv().await, None, "closed after HELLO_TIMEOUT (1 s in tests)");
+    }
+
+    #[tokio::test]
+    async fn a_preamble_after_hello_changes_no_principal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let ssh = Client::hello_as(&socket_path(tmp.path()), "laptop-a:/a").await;
+        let paired = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        for (mut c, wt, principal) in [(ssh, "K-S", "laptop-a:/a".to_string()), (paired, "K-P", key(1))] {
+            for late in [Msg::Via { principal: key(2), controller: "y".into() }, Msg::Admin(json!({"cancel_principal": key(1)}))] {
+                c.send(&late).await;
+                assert!(matches!(c.recv().await, Some(Msg::Error(e)) if e.contains("unexpected message")), "{late:?} after hello");
+            }
+            c.run(&format!("g-{wt}"), "gate", gate_args(tmp.path(), wt, wt, "vcs: local")).await.unwrap();
+            let owner = std::fs::read_to_string(tmp.path().join("data/worker/owners").join(wt)).unwrap();
+            assert_eq!(owner, principal, "the session is still who its first lines said");
+        }
+    }
+
+    #[test]
+    fn op_access_follows_the_table() {
+        let (a, b) = (key(1), key(2));
+        assert!(op_access(None, "laptop-a:/a", false), "ssh vs ssh: anyone, as before v4");
+        assert!(op_access(Some(&a), &a, true), "key vs key: the same key");
+        assert!(!op_access(Some(&a), &b, true), "key vs key: another key");
+        assert!(!op_access(Some(&a), "laptop-a:/a", false), "a key's op vs an ssh session");
+        assert!(!op_access(None, &a, true), "an ssh op vs a key session");
+    }
+
+    #[tokio::test]
+    async fn a_paired_principal_owns_its_ops_and_nobody_else_steers_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let (mut a, mut b) = (Client::via(&conn, &key(1)).await, Client::via(&conn, &key(2)).await);
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        let job = serde_json::to_value(fake_job(&["x"; 40], 100)).unwrap();
+        a.send(&start("k1", "agent_job", job.clone())).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
+        assert_eq!(d.daemon.ops.meta("k1").unwrap().owner.as_deref(), Some(key(1).as_str()));
+        for (who, c) in [("another key", &mut b), ("an ssh session", &mut ssh)] {
+            c.send(&start("k1", "agent_job", job.clone())).await;
+            assert!(matches!(c.recv().await, Some(Msg::Started { status, .. }) if status.starts_with("error: forbidden:")), "{who}: start");
+            c.send(&Msg::Follow { id: "k1".into(), from_seq: 0 }).await;
+            assert!(matches!(c.recv().await, Some(Msg::Result { id, err: Some(e), .. }) if id == "k1" && e.starts_with("forbidden:")), "{who}: follow");
+            c.send(&Msg::Cancel { id: "k1".into() }).await;
+            assert!(matches!(c.recv().await, Some(Msg::Error(e)) if e.contains("forbidden:")), "{who}: cancel");
+            let e = c.run(&format!("bg-{}", who.len()), "blob_get", json!({"op": "k1"})).await.unwrap_err();
+            assert!(e.starts_with("forbidden:"), "{who}: blob_get: {e}");
+        }
+        assert_eq!(d.daemon.ops.status("k1").unwrap(), Some(Status::Running), "nobody else cancelled it");
+        a.send(&Msg::Cancel { id: "k1".into() }).await;
+        a.send(&Msg::Follow { id: "k1".into(), from_seq: 0 }).await;
+        assert_eq!(a.follow_to_end("k1").await.1, Err("cancelled".into()), "its owner still can");
+    }
+
+    /// The owner check runs on the op `follow` streams, once it exists: an op created after
+    /// the follow was asked for can't slip past it (review M4).
+    #[tokio::test]
+    async fn follow_checks_the_owner_of_the_op_it_streams() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let mut a = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        a.send(&start("k1", "agent_job", serde_json::to_value(fake_job(&["x"; 5], 50)).unwrap())).await;
+        a.recv().await;
+        for (who, client, paired) in [("another key", key(2), true), ("an ssh session", "laptop-a:/a".to_string(), false)] {
+            let (tx, mut rx) = mpsc::channel(OUT_CAP);
+            d.daemon.clone().follow("k1".into(), 0, tx, &client, paired).await;
+            let got = rx.recv().await;
+            assert!(matches!(&got, Some(Msg::Result { id, ok: None, err: Some(e) }) if id == "k1" && e.starts_with("forbidden:")), "{who}: {got:?}");
+            assert_eq!(rx.recv().await, None, "{who}: nothing streamed");
+        }
+        let (tx, mut rx) = mpsc::channel(OUT_CAP);
+        d.daemon.clone().follow("k1".into(), 0, tx, &key(1), true).await;
+        assert!(matches!(rx.recv().await, Some(Msg::Event { .. })), "its owner follows it");
+    }
+
+    /// Spec §5.3's rows the other way round: an SSH session's op, and a `key:` session.
+    #[tokio::test]
+    async fn a_paired_principal_cannot_steer_an_ssh_op() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let mut ssh = Client::hello_as(&socket_path(tmp.path()), "laptop-a:/a").await;
+        let mut k = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        let job = serde_json::to_value(fake_job(&["x"; 40], 100)).unwrap();
+        ssh.send(&start("s1", "agent_job", job.clone())).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
+        assert_eq!(d.daemon.ops.meta("s1").unwrap().owner, None, "an SSH op has no owner, as in v2");
+        k.send(&start("s1", "agent_job", job)).await;
+        assert!(matches!(k.recv().await, Some(Msg::Started { status, .. }) if status.starts_with("error: forbidden:")), "start");
+        k.send(&Msg::Cancel { id: "s1".into() }).await;
+        assert!(matches!(k.recv().await, Some(Msg::Error(e)) if e.contains("forbidden:")), "cancel");
+        let e = k.run("bg1", "blob_get", json!({"op": "s1"})).await.unwrap_err();
+        assert!(e.starts_with("forbidden:"), "blob_get: {e}");
+        assert_eq!(d.daemon.ops.status("s1").unwrap(), Some(Status::Running), "the key cancelled nothing");
+        ssh.send(&Msg::Cancel { id: "s1".into() }).await;
+        ssh.send(&Msg::Follow { id: "s1".into(), from_seq: 0 }).await;
+        assert_eq!(ssh.follow_to_end("s1").await.1, Err("cancelled".into()), "its SSH laptop still can");
+    }
+
+    #[tokio::test]
+    async fn a_paired_blob_belongs_to_its_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut a = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        let r = crate::worker::proto::BlobRef::of("blobk", b"abc");
+        a.send(&start("p1", "blob_put", serde_json::to_value(&r).unwrap())).await;
+        files_asked_for(&mut a, "p1", "blob").await;
+        a.send(&Msg::chunk("p1", 0, b"abc")).await;
+        a.send(&Msg::chunk_eof("p1", 1)).await;
+        assert!(a.follow_to_end("p1").await.1.is_ok());
+        let meta: Value = serde_json::from_str(&std::fs::read_to_string(super::super::blobs::dir(tmp.path()).join("blobk.meta")).unwrap()).unwrap();
+        assert_eq!(meta["owner"], json!(key(1)), "the key, not the hello's client");
+    }
+
+    #[tokio::test]
+    async fn status_counts_a_paired_principals_own_jobs() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::via(&conn, &key(1)).await;
+        let job = serde_json::to_value(JobSpec { id: "job-a".into(), ..fake_job(&["x"; 40], 100) }).unwrap();
+        a.send(&start("k1", "agent_job", job)).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
+        let b = Client::via(&conn, &key(2)).await;
+        // Same hello.client as key 1's session: only the principal counts.
+        let ssh = Client::hello_as(&socket_path(tmp.path()), "test").await;
+        for (who, mut c, mine) in [("its own key", a, 1), ("another key", b, 0), ("an ssh session", ssh, 0)] {
+            c.send(&Msg::Status(json!({"id": 1}))).await;
+            let v = loop {
+                match c.recv().await {
+                    Some(Msg::Capacity(v)) => break v,
+                    Some(_) => continue,
+                    None => panic!("closed"),
+                }
+            };
+            assert_eq!((v["jobs"]["running"].as_u64(), v["jobs"]["mine"].as_u64()), (Some(1), Some(mine)), "{who}: {v}");
+        }
     }
 
     fn mcp_job(sock: &Path, calls: Value) -> Value {
@@ -1846,6 +2684,70 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn ssh_sessions_keep_todays_rules_between_each_other() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let sock = socket_path(tmp.path());
+        let (mut a, mut b) = (Client::hello_as(&sock, "laptop-a:/a").await, Client::hello_as(&sock, "laptop-b:/b").await);
+        let job = serde_json::to_value(fake_job(&["x"; 5], 0)).unwrap();
+        a.send(&start("s1", "agent_job", job.clone())).await;
+        a.recv().await;
+        b.send(&start("s1", "agent_job", job)).await;
+        assert!(matches!(b.recv().await, Some(Msg::Started { status, .. }) if !status.starts_with("error")), "deduplicated across ssh sessions");
+        b.send(&Msg::Follow { id: "s1".into(), from_seq: 0 }).await;
+        assert!(b.follow_to_end("s1").await.1.is_ok(), "followed from another ssh session");
+    }
+
+    #[tokio::test]
+    async fn records_written_before_v3_still_match_their_ssh_laptop() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        // What a v2 daemon left: a finished op without `owner`, a box and a job owned by a raw hello.client.
+        let laptop = "laptop-a:/home/a/dat";
+        let op = root.join("data/worker/ops/old1");
+        std::fs::create_dir_all(&op).unwrap();
+        std::fs::write(op.join("meta.json"), r#"{"op":"git","created":1,"job":null,"proxy_key":null}"#).unwrap();
+        std::fs::write(op.join("events.jsonl"), "").unwrap();
+        std::fs::write(op.join("result"), r#"{"ok":"f00d"}"#).unwrap();
+        std::fs::write(op.join("status"), "done").unwrap();
+        std::fs::create_dir_all(root.join("data/worker/owners")).unwrap();
+        std::fs::write(root.join("data/worker/owners/K-1"), laptop).unwrap();
+        std::fs::create_dir_all(root.join("data/worktrees/K-1")).unwrap();
+        std::fs::create_dir_all(root.join("data/jobs/job-1")).unwrap();
+        std::fs::write(root.join("data/jobs/job-1/.owner"), laptop).unwrap();
+        let _d = up(root).await;
+        let mut ssh = Client::hello_as(&socket_path(root), laptop).await;
+        ssh.send(&Msg::Follow { id: "old1".into(), from_seq: 0 }).await;
+        assert_eq!(ssh.follow_to_end("old1").await.1, Ok(json!("f00d")));
+        ssh.run("g1", "gate", gate_args(root, "K-1", "K-1", "vcs: local")).await.unwrap();
+        ssh.run("j1", "agent_job", serde_json::to_value(fake_job(&["x"], 0)).unwrap()).await.unwrap();
+        // A paired principal can't follow, reuse or take over any of it.
+        let mut k = Client::via(&connector_socket_path(root), &key(1)).await;
+        k.send(&Msg::Follow { id: "old1".into(), from_seq: 0 }).await;
+        assert!(matches!(k.recv().await, Some(Msg::Result { err: Some(e), .. }) if e.starts_with("forbidden:")));
+        assert!(k.run("g2", "gate", gate_args(root, "K-1", "K-1", "vcs: local")).await.unwrap_err().contains("belongs to another laptop"));
+        assert!(k.run("j2", "agent_job", serde_json::to_value(fake_job(&["x"], 0)).unwrap()).await.unwrap_err().contains("belongs to another laptop"));
+    }
+
+    /// Spec §5.3's `chunk` row: a tunnel takes chunks only from its op's session, and so only
+    /// from that op's principal (decision 6).
+    #[tokio::test]
+    async fn another_principal_cannot_feed_a_paired_tunnel() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let (mut a, mut b) = (Client::via(&conn, &key(1)).await, Client::via(&conn, &key(2)).await);
+        let r = crate::worker::proto::BlobRef::of("blobk", b"abc");
+        a.send(&start("p1", "blob_put", serde_json::to_value(&r).unwrap())).await;
+        files_asked_for(&mut a, "p1", "blob").await;
+        b.send(&Msg::chunk("p1", 0, b"xyz")).await;
+        assert!(matches!(b.recv().await, Some(Msg::Chunk { eof: true, .. })), "not b's tunnel: told to stop");
+        a.send(&Msg::chunk("p1", 0, b"abc")).await;
+        a.send(&Msg::chunk_eof("p1", 1)).await;
+        assert!(a.follow_to_end("p1").await.1.is_ok(), "a's own bytes went through, b's never did");
+    }
+
+    #[tokio::test]
     async fn bad_worker_mcp_is_refused_before_the_job() {
         let tmp = tempfile::tempdir().unwrap();
         let _d = up(tmp.path()).await;
@@ -1879,11 +2781,31 @@ mod tests {
         let _d = up(tmp.path()).await;
         let mut c = Client::connect(&socket_path(tmp.path())).await;
         c.send(&Msg::Hello { version: proto::VERSION, client: "t".into() }).await;
-        assert_eq!(c.recv().await, Some(Msg::Ok(json!({"version": proto::VERSION, "worker": "test-worker"}))));
+        assert_eq!(c.recv().await, Some(Msg::Ok(json!({"version": proto::VERSION, "worker": "test-worker", "release": crate::worker::link::release()}))));
         c.send(&Msg::Ping(3)).await;
         assert_eq!(c.recv().await, Some(Msg::Pong(3)));
         use std::os::unix::fs::PermissionsExt;
         assert_eq!(std::fs::metadata(socket_path(tmp.path())).unwrap().permissions().mode() & 0o777, 0o600);
+    }
+
+    /// SSH-only workers are unchanged by v4: a connector.sock that can't bind costs paired use only.
+    #[tokio::test]
+    async fn a_connector_sock_that_cannot_bind_leaves_daemon_sock_serving() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The MCP forwarder's fwd.sock (which the daemon needs) just fits the 107 bytes of
+        // `sun_path`, daemon.sock is 1 byte shorter; connector.sock is 2 bytes longer.
+        let root_len = 107 - "/data/worker/mcp/fwd.sock".len();
+        let base = tmp.path().as_os_str().len();
+        assert!(base + 2 <= root_len, "the temp dir's path is too long for this test");
+        let root = tmp.path().join("r".repeat(root_len - base - 1));
+        assert_eq!(crate::worker::mcp_fwd::socket_path(&root).as_os_str().len(), 107);
+        assert_eq!(socket_path(&root).as_os_str().len(), 106);
+        assert!(connector_socket_path(&root).as_os_str().len() > 107);
+        let _d = up(&root).await;
+        let mut c = Client::hello(&socket_path(&root)).await;
+        c.send(&Msg::Ping(1)).await;
+        assert_eq!(c.recv().await, Some(Msg::Pong(1)));
+        assert!(!connector_socket_path(&root).exists(), "nothing half set up");
     }
 
     #[tokio::test]
@@ -1892,7 +2814,7 @@ mod tests {
         let _d = up(tmp.path()).await;
         let mut c = Client::connect(&socket_path(tmp.path())).await;
         c.send(&Msg::Hello { version: 99, client: "t".into() }).await;
-        assert_eq!(c.recv().await, Some(Msg::Ok(json!({"version": proto::VERSION, "worker": "test-worker"}))));
+        assert_eq!(c.recv().await, Some(Msg::Ok(json!({"version": proto::VERSION, "worker": "test-worker", "release": crate::worker::link::release()}))));
         assert_eq!(c.recv().await, None);
     }
 
@@ -1989,6 +2911,9 @@ mod tests {
         let mut c = Client::hello(&socket_path(tmp.path())).await;
         let err = |r: Result<Value, String>| r.unwrap_err();
         assert_eq!(err(c.run("b1", "bogus", json!({})).await), "unknown op bogus");
+        if !crate::worker::e2e::hooks() {
+            assert_eq!(err(c.run("b1e", "e2e_sleep", json!({"secs": 1})).await), "unknown op e2e_sleep", "only a harness build has it");
+        }
         assert!(err(c.run("b2", "git", json!({"wt": "/etc", "op": "head"})).await).contains("is not a worktree of this worker"));
         assert!(err(c.run("b3", "git", json!({"wt": wt, "op": {"diff": {"base": "--output=/tmp/x", "stat": false}}})).await).contains("not a commit id"));
         assert!(err(c.run("b3c", "git", json!({"wt": wt, "op": {"changed_files": {"base": "--output=/tmp/x"}}})).await).contains("not a commit id"));
@@ -2427,22 +3352,22 @@ exit 0
         a.send(&Msg::Ping(1)).await;
         assert_eq!(a.recv().await, Some(Msg::Pong(1)));
         assert!(!d.daemon.tunnels.lock().unwrap().contains_key("t1"));
-        // Relay ids are good once, and only while their session lives.
+        // Pipe ids are good once, and only while their session lives.
         let (tx, _rx) = mpsc::channel(4);
         d.daemon.tunnels.lock().unwrap().insert("t2".into(), Tunnel { to_local: tx, from_local: None, owner: None, op_session: sa, seq_in: SeqGate::new(0), op: "op".into(), budget: None });
-        d.daemon.relays.lock().unwrap().insert("t3".into(), ("op".into(), sa));
+        d.daemon.pipes.lock().unwrap().insert("t3".into(), ("op".into(), sa));
         drop(a);
         for _ in 0..100 {
-            if d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.relays.lock().unwrap().is_empty() {
+            if d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.pipes.lock().unwrap().is_empty() {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         assert!(d.daemon.tunnels.lock().unwrap().is_empty(), "the tunnel died with its session");
-        assert!(d.daemon.relays.lock().unwrap().is_empty(), "and so did its pending relay");
-        let mut relay = Client::connect(&sock).await;
-        relay.send(&Msg::Relay { id: "t3".into(), git_protocol: String::new() }).await;
-        assert_eq!(relay.recv().await, None, "an unknown relay is hung up on");
+        assert!(d.daemon.pipes.lock().unwrap().is_empty(), "and so did its pending pipe");
+        let mut pipe = Client::connect(&sock).await;
+        pipe.send(&Msg::Pipe { id: "t3".into(), git_protocol: String::new() }).await;
+        assert_eq!(pipe.recv().await, None, "an unknown pipe is hung up on");
     }
 
     #[tokio::test]
@@ -2638,7 +3563,7 @@ exit 0
     async fn a_second_daemon_leaves_the_op_store_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let ops = OpStore::new(tmp.path()).unwrap();
-        ops.create("r1", &Meta { op: "gate".into(), created: crate::db::now(), job: None, proxy_key: None }).unwrap();
+        ops.create("r1", &Meta { op: "gate".into(), created: crate::db::now(), job: None, proxy_key: None, owner: None }).unwrap();
         let held = lock_root(tmp.path()).unwrap().expect("the first lock");
         assert!(lock_root(tmp.path()).unwrap().is_none(), "one daemon per root");
         // The lock is checked before any store opens: the running op stays the first daemon's.
@@ -2682,7 +3607,7 @@ exit 0
         std::fs::write(bin.join("ps_out"), ps.join("\n") + "\n").unwrap();
         std::fs::write(root.join("data/proxy/allow/pk1"), "x").unwrap();
         std::fs::write(root.join("data/proxy/allow/pk2"), "x").unwrap();
-        let lost = Meta { op: "agent_job".into(), created: 0, job: Some("job-1".into()), proxy_key: Some("pk1".into()) };
+        let lost = Meta { op: "agent_job".into(), created: 0, job: Some("job-1".into()), proxy_key: Some("pk1".into()), owner: None };
         remove_stale_with(&bin.join("docker").display().to_string(), &root, &[("a1".into(), lost)]);
         let log = std::fs::read_to_string(bin.join("docker.log")).unwrap();
         let removed: Vec<&str> = log.lines().filter_map(|l| l.strip_prefix("rm -f ")).collect();
@@ -2868,7 +3793,7 @@ exit 0
         assert!(e.contains("stayed busy"), "{e}");
         drop(turn);
         assert_eq!(std::fs::read(tmp.path().join("data/worker/files/K-1/0")).unwrap(), b"A=1");
-        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE, "every slot is back");
+        assert_eq!(d.daemon.files_slots.sem.available_permits(), FILES_AT_ONCE, "every slot is back");
     }
 
     #[tokio::test]
@@ -2895,7 +3820,7 @@ exit 0
         let d = up(tmp.path()).await;
         let mut c = Client::hello(&socket_path(tmp.path())).await;
         // Four shipments in flight (any laptops'): a fifth waits for a slot, without asking for bytes.
-        let busy = d.daemon.files_slots.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
+        let busy = d.daemon.files_slots.sem.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
         c.send(&start("s1", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]}))).await;
         c.send(&Msg::Follow { id: "s1".into(), from_seq: 0 }).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -2912,7 +3837,7 @@ exit 0
         c.send(&Msg::chunk_eof("s1", 1)).await;
         assert!(c.follow_to_end("s1").await.1.is_ok());
         // And one that never gets a slot fails after `FILES_WAIT`, saying why.
-        let busy = d.daemon.files_slots.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
+        let busy = d.daemon.files_slots.sem.clone().acquire_many_owned(FILES_AT_ONCE as u32).await.unwrap();
         let t = std::time::Instant::now();
         let e = c.run("s2", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]})).await.unwrap_err();
         assert!(e.contains("4 shipments at once"), "{e}");
@@ -2926,7 +3851,7 @@ exit 0
             files_asked_for(&mut c, &id, "files").await;
             ids.push(id);
         }
-        assert_eq!(d.daemon.files_slots.available_permits(), 0);
+        assert_eq!(d.daemon.files_slots.sem.available_permits(), 0);
         c.send(&start("p9", "box_files", json!({"key": "K-1", "files": [{"rel": ".env", "size": 3, "mode": 420}]}))).await;
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(d.daemon.ops.next_seq("p9").unwrap(), 0, "the fifth waits");
@@ -2940,7 +3865,79 @@ exit 0
         c.send(&Msg::chunk("p9", 0, b"A=1")).await;
         c.send(&Msg::chunk_eof("p9", 1)).await;
         assert!(c.follow_to_end("p9").await.1.is_ok());
-        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE);
+        assert_eq!(d.daemon.files_slots.sem.available_permits(), FILES_AT_ONCE);
+    }
+
+    #[test]
+    fn transfer_deadlines_scale_with_size_on_paired_sessions() {
+        let rate = 64 << 10;
+        let (blob, files) = (Duration::from_secs(600), Duration::from_secs(120));
+        assert_eq!(scaled_by(blob, 1 << 20, rate), blob, "a 1 MiB blob keeps the LAN deadline");
+        assert_eq!(scaled_by(blob, 256 << 20, rate).as_secs(), 5462, "a 256 MiB blob gets about 91 minutes");
+        assert_eq!(scaled_by(files, 8 << 20, rate).as_secs(), 171, "an 8 MiB files: shipment");
+        assert_eq!(slot_lifetime(blob, false), FILES_WAIT + blob + FINISH_MARGIN);
+        assert_eq!(slot_lifetime(files, true), FILES_WAIT + files + FILES_DEADLINE + FINISH_MARGIN);
+    }
+
+    #[tokio::test]
+    async fn a_paired_upload_waits_for_the_latest_holder_and_an_ssh_one_does_not() {
+        let slots = Slots::new(1);
+        let held = slots.acquire(false, Duration::from_secs(10)).await.ok().unwrap();
+        let t = tokio::time::Instant::now();
+        assert_eq!(slots.acquire(false, Duration::from_secs(1)).await.err(), Some(FILES_WAIT), "ssh: FILES_WAIT, then try again later");
+        assert!(t.elapsed() >= FILES_WAIT && t.elapsed() < FILES_WAIT + Duration::from_secs(1));
+        let s = slots.clone();
+        let waiter = tokio::spawn(async move { s.acquire(true, Duration::from_secs(1)).await.is_ok() });
+        tokio::time::sleep(FILES_WAIT + Duration::from_millis(500)).await; // past the ssh bound
+        drop(held);
+        assert!(waiter.await.unwrap(), "the paired upload got the slot after FILES_WAIT");
+    }
+
+    #[tokio::test]
+    async fn a_paired_wait_that_runs_out_says_how_long_it_was() {
+        let slots = Slots::new(1);
+        let _held = slots.acquire(false, FILES_WAIT + Duration::from_secs(2)).await.ok().unwrap();
+        let wait = slots.acquire(true, Duration::from_secs(1)).await.err().unwrap();
+        assert!(wait > FILES_WAIT && wait <= FILES_WAIT + Duration::from_secs(2), "until the holder's end: {wait:?}");
+    }
+
+    #[tokio::test]
+    async fn a_dropped_slot_guard_removes_its_holder() {
+        let slots = Slots::new(2);
+        let a = slots.acquire(false, Duration::from_secs(10)).await.ok().unwrap();
+        let b = slots.acquire(true, Duration::from_secs(20)).await.ok().unwrap();
+        assert_eq!(slots.holders.lock().unwrap().len(), 2);
+        drop(a);
+        assert_eq!(slots.holders.lock().unwrap().len(), 1);
+        drop(b);
+        assert!(slots.holders.lock().unwrap().is_empty(), "no entry inflates a later paired wait");
+        assert_eq!(slots.sem.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_slow_paired_upload_outlives_the_lan_deadline() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let data: Vec<u8> = (0..(2u32 << 20)).map(|i| (i % 251) as u8).collect(); // 2 MiB: 10.7 s at 256 KiB/s
+        let send_slowly = |mut c: Client, id: &'static str, blob: &'static str| {
+            let data = data.clone();
+            async move {
+                let r = crate::worker::proto::BlobRef::of(blob, &data);
+                c.send(&start(id, "blob_put", serde_json::to_value(&r).unwrap())).await;
+                files_asked_for(&mut c, id, "blob").await;
+                for (seq, piece) in data.chunks(256 << 10).enumerate() {
+                    c.send(&Msg::chunk(id, seq as u64, piece)).await;
+                    tokio::time::sleep(Duration::from_millis(800)).await; // 6.4 s in all, past BLOB_DEADLINE (5 s)
+                }
+                c.send(&Msg::chunk_eof(id, 8)).await;
+                c.follow_to_end(id).await.1
+            }
+        };
+        let paired = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        let ssh = Client::hello(&socket_path(tmp.path())).await;
+        let (p, s) = tokio::join!(send_slowly(paired, "up1", "blob-p"), send_slowly(ssh, "up2", "blob-s"));
+        assert!(p.is_ok(), "{p:?}");
+        assert!(s.unwrap_err().contains("within 5 s"), "an SSH session keeps today's deadline");
     }
 
     #[tokio::test]
@@ -2967,7 +3964,7 @@ exit 0
         let e = c.follow_to_end("t1").await.1.unwrap_err();
         assert!(e.contains("arrived within 2 s"), "{e}");
         assert!(!tmp.path().join("data/worker/files/K-1").exists());
-        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE, "its slot is back");
+        assert_eq!(d.daemon.files_slots.sem.available_permits(), FILES_AT_ONCE, "its slot is back");
     }
 
     #[tokio::test]
@@ -3005,7 +4002,7 @@ exit 0
         c.send(&Msg::chunk_eof("d2", 2)).await;
         assert_eq!(c.follow_to_end("d2").await.1.unwrap(), json!({"files": 1, "bytes": 6}));
         assert_eq!(std::fs::read(tmp.path().join("data/worker/files/K-1/0")).unwrap(), b"A=1B=2");
-        assert_eq!(d.daemon.files_slots.available_permits(), FILES_AT_ONCE);
+        assert_eq!(d.daemon.files_slots.sem.available_permits(), FILES_AT_ONCE);
     }
 
     #[tokio::test]
@@ -3255,5 +4252,405 @@ exit 0
         assert!(seen[5] <= OUT_CAP + 2, "{seen:?}");
         assert_eq!(d.daemon.status_slots.available_permits(), STATUS_AT_ONCE, "a waiting reply holds no worker-wide slot");
         flood.abort();
+    }
+
+    #[tokio::test]
+    async fn cancel_principal_cancels_only_that_principals_running_ops() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        // One job id per principal: `fake_job` always says "job-1", and a job id belongs to the
+        // laptop that used it first (`claim_job`), so a shared id would fail the others at once.
+        let long = |job: &str| serde_json::to_value(JobSpec { id: job.into(), ..fake_job(&["x"; 50], 100) }).unwrap();
+        let (mut a, mut b) = (Client::via(&conn, &key(1)).await, Client::via(&conn, &key(2)).await);
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        for (c, id, job) in [(&mut a, "k1", "job-a"), (&mut b, "k2", "job-b"), (&mut ssh, "s1", "job-s")] {
+            c.send(&start(id, "agent_job", long(job))).await;
+            c.recv().await;
+        }
+        let mut admin = Client::admin(&conn, json!({"cancel_principal": key(1)})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"cancelled": 1}))));
+        assert_eq!(d.daemon.ops.status("k1").unwrap(), Some(Status::Cancelled));
+        assert_eq!(d.daemon.ops.status("k2").unwrap(), Some(Status::Running));
+        assert_eq!(d.daemon.ops.status("s1").unwrap(), Some(Status::Running));
+        // The revoked principal's session was ended too: a start it still sends creates nothing.
+        // `send` unwraps its write, and the daemon closed this socket: write without unwrapping.
+        a.send_raw(format!("{}\n", proto::encode(&start("k1-late", "agent_job", long("job-a2")))).as_bytes()).await;
+        assert_eq!(a.recv().await, None, "its session is closed");
+        assert!(!tmp.path().join("data/worker/ops/k1-late").exists());
+        admin.send(&Msg::Admin(json!({"cancel_principal": "laptop-a"}))).await;
+        assert!(matches!(admin.recv().await, Some(Msg::Error(e)) if e.contains("key:")), "only key principals are cancelled this way");
+    }
+
+    #[tokio::test]
+    async fn cancel_principal_ends_a_session_between_its_via_and_its_hello() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::connect(&conn).await;
+        a.send(&Msg::Via { principal: key(1), controller: "test-laptop".into() }).await;
+        // The daemon registers the principal right before it waits for the hello.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !d.daemon.principals.lock().unwrap().values().any(|p| *p == key(1)) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the daemon read the preamble within 5 s");
+        let mut admin = Client::admin(&conn, json!({"cancel_principal": key(1)})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"cancelled": 0}))));
+        let hello = Msg::Hello { version: proto::VERSION, client: "test".into() };
+        let job = serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap();
+        a.send_raw(format!("{}\n{}\n", proto::encode(&hello), proto::encode(&start("late", "agent_job", job))).as_bytes()).await;
+        assert_eq!(a.recv().await, None, "the session was ended before its hello");
+        assert!(!tmp.path().join("data/worker/ops/late").exists(), "no op for the revoked key");
+    }
+
+    /// Lines a connector wrote before the key was removed may wait unread in the socket while
+    /// `cancel_principal` runs: the tombstone refuses their `via` once the daemon reads it.
+    #[tokio::test]
+    async fn cancel_principal_refuses_a_preamble_it_had_not_read_yet() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let hold = d.daemon.first_lines.write().await;
+        let mut a = Client::connect(&conn).await;
+        let via = Msg::Via { principal: key(1), controller: "test-laptop".into() };
+        let hello = Msg::Hello { version: proto::VERSION, client: "test".into() };
+        let job = serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap();
+        let lines = [via, hello, start("late", "agent_job", job)].iter().map(|m| format!("{}\n", proto::encode(m))).collect::<String>();
+        a.send_raw(lines.as_bytes()).await;
+        assert_eq!(d.daemon.cancel_principal(&key(1)), 0, "nothing of key 1 runs or is known yet");
+        drop(hold);
+        let e = refused(&mut a).await;
+        assert!(e.starts_with("forbidden:") && e.contains("was just revoked"), "{e}");
+        assert!(!tmp.path().join("data/worker/ops/late").exists(), "no op for the revoked key");
+    }
+
+    #[tokio::test]
+    async fn a_revoked_key_is_taken_again_after_the_tombstone_window() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        d.daemon.cancel_principal(&key(1));
+        let mut c = Client::connect(&conn).await;
+        c.send(&Msg::Via { principal: key(1), controller: "test-laptop".into() }).await;
+        assert!(refused(&mut c).await.contains("was just revoked"));
+        let mut other = Client::via(&conn, &key(2)).await;
+        other.send(&Msg::Ping(1)).await;
+        assert_eq!(other.recv().await, Some(Msg::Pong(1)), "only the revoked key is refused");
+        tokio::time::sleep(REVOKED_FOR + Duration::from_millis(200)).await;
+        let mut again = Client::via(&conn, &key(1)).await;
+        again.send(&Msg::Ping(2)).await;
+        assert_eq!(again.recv().await, Some(Msg::Pong(2)), "no deny list: the same key pairs again");
+        assert!(d.daemon.revoked.lock().unwrap().is_empty(), "the expired entry was pruned when read");
+    }
+
+    #[tokio::test]
+    async fn a_drain_refuses_new_starts_with_updating_and_lifts_with_its_session() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::via(&conn, &key(1)).await;
+        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap())).await;
+        a.recv().await;
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7"}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "held"}))), "the request's own reply comes first");
+        assert_eq!(admin.recv().await, Some(Msg::Drained(true)), "the needed mode sets its flag at once");
+        assert_eq!(admin.recv().await, Some(Msg::Running(1)));
+        let want = Msg::Started { id: "new1".into(), status: "error: updating: 0.1.0-alpha.7, waiting for 1 job".into(), seq: 0 };
+        a.send(&start("new1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert_eq!(a.recv().await, Some(want.clone()));
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("new1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert_eq!(ssh.recv().await, Some(want), "every session kind");
+        assert!(!tmp.path().join("data/worker/ops/new1").exists(), "refused before the op exists: a retry with this id is safe");
+        // The running op: a start of its own id is a dedupe, and it is followed to its end.
+        a.send(&start("run1", "agent_job", Value::Null)).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
+        a.send(&Msg::Follow { id: "run1".into(), from_seq: 0 }).await;
+        assert!(a.follow_to_end("run1").await.1.is_ok());
+        assert_eq!(admin.recv().await, Some(Msg::Running(0)));
+        // The drain lasts as long as the session that set it.
+        drop(admin);
+        let mut n = 0;
+        loop {
+            n += 1;
+            ssh.send(&start(&format!("after{n}"), "git", json!({"wt": "/x", "op": "head"}))).await;
+            match ssh.recv().await {
+                Some(Msg::Started { status, .. }) if status.contains("updating:") && n < 100 => tokio::time::sleep(Duration::from_millis(20)).await,
+                Some(Msg::Started { status, .. }) => { assert!(!status.contains("updating:"), "{status}"); break }
+                other => panic!("{other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_if_idle_drain_is_granted_the_moment_the_last_op_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::via(&conn, &key(1)).await;
+        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 10], 100)).unwrap())).await;
+        a.recv().await;
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "0.1.0-alpha.7", "if_idle": true}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "waiting"}))), "accepted, not granted");
+        assert_eq!(admin.recv().await, Some(Msg::Running(1)), "busy: no grant yet");
+        a.send(&start("run2", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "optional mode: normal until granted");
+        // run2's start and end push counts too, and a watch may coalesce them: read to the grant.
+        let mut seen = vec![];
+        while seen.last() != Some(&Msg::Drained(true)) {
+            seen.push(admin.recv().await.expect("the admin session stays open"));
+        }
+        assert_eq!(&seen[seen.len() - 2..], &[Msg::Running(0), Msg::Drained(true)], "{seen:?}");
+        assert_eq!(d.daemon.ops.status("run1").unwrap(), Some(Status::Done), "granted only once run1 ended");
+        a.send(&start("run3", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if status.contains("updating: 0.1.0-alpha.7, waiting for 0 jobs")));
+    }
+
+    #[tokio::test]
+    async fn a_panicking_admin_session_leaves_no_drain_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "x"}})).await;
+        while admin.recv().await != Some(Msg::Drained(true)) {}
+        admin.send(&Msg::Admin(json!({"panic_for_test": true}))).await;
+        let mut cleared = false;
+        for _ in 0..100 {
+            let gone = d.daemon.drain.lock().unwrap().held.is_none() && d.daemon.sessions.lock().unwrap().is_empty();
+            if gone {
+                cleared = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(cleared, "the drain and the session entry went with the panicked task");
+        while let Some(m) = admin.recv().await {
+            assert_eq!(m, Msg::Running(0), "only pushes, then the close");
+        }
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("after", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")));
+    }
+
+    /// An admin session's replies to its requests, in order, without the drain's pushes.
+    async fn admin_replies(c: &mut Client, n: usize) -> Vec<Msg> {
+        let mut got = vec![];
+        while got.len() < n {
+            match c.recv().await.expect("the admin session stays open") {
+                Msg::Running(_) | Msg::Drained(_) => {}
+                m => got.push(m),
+            }
+        }
+        got
+    }
+
+    #[tokio::test]
+    async fn every_admin_request_gets_one_reply_in_order() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::via(&conn, &key(1)).await;
+        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap())).await;
+        a.recv().await;
+        // Pipelined on one session: an accepted if_idle drain is answered before the next reply.
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "v9", "if_idle": true}})).await;
+        admin.send(&Msg::Admin(json!({"cancel_principal": key(9)}))).await;
+        admin.send(&Msg::Admin(json!({"drain": {"to": "v9"}}))).await;
+        admin.send(&Msg::Admin(json!({"bogus": 1}))).await;
+        let got = admin_replies(&mut admin, 4).await;
+        assert_eq!(got[0], Msg::Ok(json!({"drain": "waiting"})));
+        assert_eq!(got[1], Msg::Ok(json!({"cancelled": 0})));
+        assert!(matches!(&got[2], Msg::Error(e) if e.contains("this session already holds a drain")), "the double drain: {:?}", got[2]);
+        assert!(matches!(&got[3], Msg::Error(e) if e.contains("unknown request")), "{:?}", got[3]);
+    }
+
+    #[tokio::test]
+    async fn a_drain_names_a_version_of_1_to_64_printable_characters() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": ""}})).await;
+        for bad in ["x".repeat(65), "0.1\n0".into(), "a\u{7}b".into()] {
+            admin.send(&Msg::Admin(json!({"drain": {"to": bad}}))).await;
+        }
+        for (i, m) in admin_replies(&mut admin, 4).await.into_iter().enumerate() {
+            assert!(matches!(&m, Msg::Error(e) if e.contains("1 to 64 printable")), "#{i}: {m:?}");
+        }
+        assert!(d.daemon.drain.lock().unwrap().held.is_none() && d.daemon.drain.lock().unwrap().waiting.is_none());
+        admin.send(&Msg::Admin(json!({"drain": {"to": "y".repeat(64)}}))).await;
+        assert_eq!(admin_replies(&mut admin, 1).await, [Msg::Ok(json!({"drain": "held"}))], "64 is still fine");
+    }
+
+    #[tokio::test]
+    async fn an_if_idle_drain_whose_session_ends_before_the_grant_holds_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut a = Client::via(&conn, &key(1)).await;
+        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 5], 100)).unwrap())).await;
+        a.recv().await;
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "v9", "if_idle": true}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"drain": "waiting"}))));
+        drop(admin);
+        a.send(&Msg::Follow { id: "run1".into(), from_seq: 0 }).await;
+        assert!(a.follow_to_end("run1").await.1.is_ok());
+        // The ended session's watcher is gone: run1's end grants nothing.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        {
+            let g = d.daemon.drain.lock().unwrap();
+            assert!(g.held.is_none() && g.waiting.is_none());
+        }
+        a.send(&start("run2", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "later starts are admitted");
+    }
+
+    #[tokio::test]
+    async fn an_over_long_admin_line_is_answered_and_lifts_the_drain() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut admin = Client::admin(&conn, json!({"drain": {"to": "v9"}})).await;
+        while admin.recv().await != Some(Msg::Drained(true)) {}
+        let mut huge = vec![b'x'; proto::LINE_MAX + 1];
+        huge.push(b'\n');
+        admin.send_raw(&huge).await;
+        let mut too_long = false;
+        while let Some(m) = admin.recv().await {
+            match m {
+                Msg::Running(_) => {}
+                Msg::Error(e) if e.contains("longer than") => too_long = true,
+                other => panic!("{other:?}"),
+            }
+        }
+        assert!(too_long, "the error was written before the session closed");
+        // The write side closes first; the session ends after a brief drain of the input.
+        for _ in 0..150 {
+            if d.daemon.drain.lock().unwrap().held.is_none() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(d.daemon.drain.lock().unwrap().held.is_none(), "the drain went with its session");
+    }
+
+    #[tokio::test]
+    async fn one_drain_at_a_time() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let conn = connector_socket_path(tmp.path());
+        let mut first = Client::admin(&conn, json!({"drain": {"to": "x"}})).await;
+        assert_eq!(first.recv().await, Some(Msg::Ok(json!({"drain": "held"}))));
+        assert_eq!(first.recv().await, Some(Msg::Drained(true)));
+        let mut second = Client::admin(&conn, json!({"drain": {"to": "y"}})).await;
+        assert!(matches!(second.recv().await, Some(Msg::Error(e)) if e.contains("another admin session")));
+    }
+
+    fn applying_state(dir: &Path, to: &str) -> PathBuf {
+        let p = dir.join("state.json");
+        std::fs::write(&p, format!(r#"{{"current":"0.1.0","attempt":{{"id":"1-0a0b0c0d","to":"{to}","from":"0.1.0","step":"applying","mode":"needed","by":"owner","started_at":1}}}}"#)).unwrap();
+        p
+    }
+
+    #[tokio::test]
+    async fn while_an_update_applies_every_new_start_is_refused_and_creates_nothing() {
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = applying_state(home.path(), "0.2.0");
+        let _d = spawn_gated(tmp.path(), state.clone()).await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        let mut k = Client::via(&connector_socket_path(tmp.path()), &key(1)).await;
+        for c in [&mut ssh, &mut k] {
+            c.send(&start("n1", "git", json!({"wt": "/x", "op": "head"}))).await;
+            assert!(matches!(c.recv().await, Some(Msg::Started { status, .. }) if status == "error: updating: 0.2.0, waiting for 0 jobs"));
+        }
+        assert!(!tmp.path().join("data/worker/ops/n1").exists(), "refused before the op exists");
+        // The rollback or commit clears the attempt; the same start is then admitted, once.
+        std::fs::write(&state, r#"{"current":"0.1.0"}"#).unwrap();
+        ssh.send(&start("n1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")));
+    }
+
+    #[tokio::test]
+    async fn other_attempt_steps_do_not_gate_and_a_broken_file_closes_the_gate() {
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        std::fs::write(&state, r#"{"attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"draining","mode":"optional","by":"owner","started_at":1}}"#).unwrap();
+        let _d = spawn_gated(tmp.path(), state.clone()).await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("d1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")), "draining is the in-memory drain's job");
+        std::fs::write(&state, "{broken").unwrap();
+        ssh.send(&start("d2", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status.starts_with("error: repair:") && status.contains("state.json")));
+    }
+
+    #[tokio::test]
+    async fn a_step_this_build_does_not_know_closes_the_gate() {
+        // Fail closed (D23): a newer release's step may be an apply this daemon can't tell apart.
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        std::fs::write(&state, r#"{"current":"0.1.0","attempt":{"id":"1-0a0b0c0d","to":"0.3.0","from":"0.1.0","step":"verifying","mode":"needed","by":"owner","started_at":1}}"#).unwrap();
+        let _d = spawn_gated_with_release(tmp.path(), state, "0.1.0").await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("u1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status == "error: updating: 0.3.0, waiting for 0 jobs"));
+        assert!(!tmp.path().join("data/worker/ops/u1").exists());
+    }
+
+    #[tokio::test]
+    async fn a_rollback_keeps_the_failed_release_out_and_lets_the_old_one_in() {
+        // Decision 1 (b): rolling_back gates only the daemon of `to`.
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        std::fs::write(&state, r#"{"current":"0.1.0","attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"rolling_back","mode":"needed","by":"owner","started_at":1}}"#).unwrap();
+        let d = spawn_gated_with_release(tmp.path(), state.clone(), "0.2.0").await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("r1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status.contains("updating:")));
+        d.kill();
+        let _old = spawn_gated_with_release(tmp.path(), state, "0.1.0").await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("r2", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if !status.contains("updating:")));
+    }
+
+    #[tokio::test]
+    async fn a_repaired_release_runs_no_job_and_says_so() {
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        std::fs::write(&state, r#"{"current":"0.2.0","repair":{"version":"0.2.0","why":"no health marker"}}"#).unwrap();
+        let _d = spawn_gated_with_release(tmp.path(), state, "0.2.0").await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("p1", "git", json!({"wt": "/x", "op": "head"}))).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status.starts_with("error: repair:")));
+    }
+
+    #[tokio::test]
+    async fn another_roots_state_gates_nothing_and_running_is_counted() {
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        std::fs::write(&state, r#"{"root":"/some/other/root","attempt":{"id":"1-0a0b0c0d","to":"0.2.0","from":"0.1.0","step":"applying","mode":"needed","by":"owner","started_at":1}}"#).unwrap();
+        let _d = spawn_gated(tmp.path(), state).await.unwrap();
+        let mut ssh = Client::hello(&socket_path(tmp.path())).await;
+        ssh.send(&start("o1", "agent_job", serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap())).await;
+        assert!(matches!(ssh.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
+        let mut admin = Client::admin(&connector_socket_path(tmp.path()), json!({"running": {}})).await;
+        assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"running": 1}))));
+    }
+
+    #[tokio::test]
+    async fn an_existing_op_is_still_followed_while_applying() {
+        // Dedupe comes before the gate, as before the drain check (R1a decision 3).
+        let (tmp, home) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let state = home.path().join("state.json");
+        let _d = spawn_gated(tmp.path(), state.clone()).await.unwrap();
+        let mut a = Client::hello(&socket_path(tmp.path())).await;
+        a.send(&start("run1", "agent_job", serde_json::to_value(fake_job(&["x"; 10], 50)).unwrap())).await;
+        a.recv().await;
+        applying_state(home.path(), "0.2.0");
+        a.send(&start("run1", "agent_job", Value::Null)).await;
+        assert!(matches!(a.recv().await, Some(Msg::Started { status, .. }) if status == "running"));
     }
 }

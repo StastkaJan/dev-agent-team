@@ -68,6 +68,8 @@ pub struct WorkerRow {
     pub drain: bool,
     #[serde(default)]
     pub command: Option<Vec<String>>,
+    #[serde(default)]
+    pub paired: Option<crate::profile::Paired>,
 }
 
 #[derive(Debug)]
@@ -97,7 +99,7 @@ fn parse_workers_save(input: Value) -> Result<WorkersSave> {
     for (i, item) in items.iter().enumerate() {
         let p = format!("$.workers[{i}]");
         let row = item.as_object().ok_or_else(|| anyhow::anyhow!("invalid workers JSON at {p}"))?;
-        keys(row, &["name", "ssh", "root", "jobs", "drain", "command"], &p)?;
+        keys(row, &["name", "ssh", "root", "jobs", "drain", "command", "paired"], &p)?;
         workers.push(WorkerRow {
             name: at(row.get("name"), &format!("{p}.name"))?,
             ssh: at(row.get("ssh"), &format!("{p}.ssh"))?,
@@ -105,6 +107,7 @@ fn parse_workers_save(input: Value) -> Result<WorkersSave> {
             jobs: at(row.get("jobs"), &format!("{p}.jobs"))?,
             drain: at::<Option<bool>>(row.get("drain"), &format!("{p}.drain"))?.unwrap_or(false),
             command: at(row.get("command"), &format!("{p}.command"))?,
+            paired: at(row.get("paired"), &format!("{p}.paired"))?,
         });
     }
     Ok(WorkersSave {
@@ -213,7 +216,7 @@ pub fn workers_read(root: &Path) -> Result<Value> {
     let bytes = read_bytes(&path)?;
     let rows: Vec<WorkerRow> = parse_workers(&path, utf8(&path, bytes.as_deref())?)?
         .into_iter()
-        .map(|(n, w)| WorkerRow { name: n, ssh: w.ssh, root: w.root, jobs: w.jobs, drain: w.drain, command: w.command })
+        .map(|(n, w)| WorkerRow { name: n, ssh: w.ssh, root: w.root, jobs: w.jobs, drain: w.drain, command: w.command, paired: w.paired })
         .collect();
     Ok(json!({"profile": name, "file": path.display().to_string(), "exists": bytes.is_some(),
         "revision": workers_revision(&name, bytes.as_deref()), "workers": rows}))
@@ -306,12 +309,24 @@ pub fn run_on_refs(root: &Path, profile: &str, local_profile: &str) -> Result<BT
     Ok(refs)
 }
 
+/// How many cancels wait to go out to worker `name` (`RemoteExecutor`'s pending-cancel files).
+fn pending_cancels(root: &Path, name: &str) -> usize {
+    std::fs::read_dir(root.join("data/workers").join(name).join("pending-cancels")).map_or(0, |d| d.count())
+}
+
 pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Value> {
+    workers_save_dropping(root, conn, input).map(|(v, _)| v)
+}
+
+/// `workers_save`, and the paired workers the save removed (name, entry): the caller tells each
+/// to forget this laptop (`worker::cli::tell_removed`, decision 7). An entry whose key a saved
+/// row still has (a rename) isn't removed.
+pub fn workers_save_dropping(root: &Path, conn: &Connection, input: Value) -> Result<(Value, Vec<(String, profile::Paired)>)> {
     let save = parse_workers_save(input)?;
     let (name, path) = workers_file(root)?;
     let mut want = BTreeMap::new();
     for r in save.workers {
-        let w = profile::Worker { ssh: r.ssh.filter(|s| !s.is_empty()), root: r.root, jobs: r.jobs, drain: r.drain, command: r.command };
+        let w = profile::Worker { ssh: r.ssh.filter(|s| !s.is_empty()), root: r.root, jobs: r.jobs, drain: r.drain, command: r.command, paired: r.paired };
         w.check(&r.name).with_context(|| format!("worker {}", r.name))?;
         ensure!(want.insert(r.name.clone(), w).is_none(), "two workers are named {}", r.name);
     }
@@ -325,10 +340,16 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
     let text = utf8(&path, bytes.as_deref())?;
     let refs = run_on_refs(root, &save.profile, text)?;
     let mut drops = vec![];
+    let mut unpaired = vec![];
     for (n, old) in parse_workers(&path, text)? {
         if !want.contains_key(&n) {
             if let Some(refs) = refs.get(&n) {
                 bail!("worker {n} is the run_on default in {}: change that first", refs.join(", "));
+            }
+            // A row saved under another name with the same key (a rename) keeps the pairing.
+            let renamed = old.paired.as_ref().is_some_and(|p| want.values().any(|w| w.paired.as_ref().is_some_and(|q| q.key == p.key)));
+            if let Some(p) = old.paired.as_ref().filter(|_| !renamed) {
+                unpaired.push((n.clone(), p.clone()));
             }
         }
         if want.get(&n).is_some_and(|w| w.root == old.root) {
@@ -338,6 +359,15 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
             "SELECT COUNT(*) FROM issues WHERE state != 'DONE'
                AND (json_extract(ctx, '$.worker') = ?1 OR json_extract(ctx, '$.remote_op.worker') = ?1)", [&n], |r| r.get(0))?;
         ensure!(unfinished == 0, "worker {n} has {unfinished} unfinished run(s): let them finish before removing it or changing its root");
+        // Cancels queued for it are kept under its name: renamed, they would never go out.
+        // Read after the unfinished runs: a stop writes its marker before its run is DONE, so
+        // this sees one or the other.
+        let renamed = !want.contains_key(&n)
+            && old.paired.as_ref().is_some_and(|p| want.values().any(|w| w.paired.as_ref().is_some_and(|q| q.key == p.key)));
+        let cancels = if renamed { pending_cancels(root, &n) } else { 0 };
+        ensure!(cancels == 0, "{n} has {cancels} cancel{} waiting to be delivered: rename it after they go out \
+            (keep `dat serve` running until it answers), or remove it with `dat worker rm {n}` and pair it again under the new name",
+            if cancels == 1 { "" } else { "s" });
         let pending: u64 = conn.query_row("SELECT COUNT(*) FROM cleanup WHERE host = ?1 OR op_worker = ?1", [&n], |r| r.get(0))?;
         if pending > 0 && !want.contains_key(&n) && save.drop_cleanup.contains(&n) {
             drops.push(n);
@@ -369,7 +399,7 @@ pub fn workers_save(root: &Path, conn: &Connection, input: Value) -> Result<Valu
         tx.commit()?;
         eprintln!("dropped {count} pending cleanup(s) of finished reviews on worker {n}: their checkouts stay on it");
     }
-    workers_read(root)
+    Ok((workers_read(root)?, unpaired))
 }
 
 pub fn read(root: &Path) -> Result<Value> {
@@ -766,7 +796,19 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
             Ok(json!({"path": format!("skills/{name}/SKILL.md")}))
         }
         "workers" => workers_read(root),
-        "workers-save" => workers_save(root, conn, input),
+        // A paired worker the save removed hears `unpair` (decision 7), as with `dat worker rm`;
+        // `unpaired` says how each went (`worker::cli::Unpair`).
+        "workers-save" => {
+            let (mut v, dropped) = workers_save_dropping(root, conn, input)?;
+            let mut told = vec![];
+            for (name, p) in &dropped {
+                told.push(crate::worker::cli::tell_removed(root, name, p).await);
+            }
+            if !told.is_empty() {
+                v["unpaired"] = serde_json::to_value(&told)?;
+            }
+            Ok(v)
+        }
         _ => bail!("unknown settings action"),
     }
 }
@@ -1336,7 +1378,7 @@ mod tests {
         assert!(text.ends_with("# trailing note\nreview:\n  auto: true\n"), "{text}");
         assert!(!text.contains("old"), "{text}");
         let p = profile::load(tmp.path(), "t").unwrap();
-        assert_eq!(p.workers["desk"], profile::Worker { ssh: Some("mrc@desk.lan:2222".into()), root: "~/dat-worker".into(), jobs: 2, drain: true, command: None });
+        assert_eq!(p.workers["desk"], profile::Worker { ssh: Some("mrc@desk.lan:2222".into()), root: "~/dat-worker".into(), jobs: 2, drain: true, command: None, paired: None });
         assert_eq!(p.boxes.max, 1);
         assert!(p.review.auto);
         assert_eq!(saved["revision"], file_revision("t", &path).unwrap());
@@ -1344,6 +1386,25 @@ mod tests {
         assert_eq!(std::fs::read(tmp.path().join("profiles/t/repos.yaml")).unwrap(), repos);
         assert_eq!(std::fs::read(tmp.path().join("profiles/default/profile.yaml")).unwrap(), default);
         assert!(!tmp.path().join("profiles/t/profile.yaml").exists());
+    }
+
+    #[test]
+    fn a_paired_row_round_trips_and_takes_no_ssh() {
+        let (tmp, conn) = workers_bundle("workers:\n  old: {ssh: mrc@old.lan, root: ~/dat}\n");
+        let read = workers_read(tmp.path()).unwrap();
+        let k = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let row = |extra: Value| {
+            let mut r = json!({"name": "desk", "root": "/home/o/dat-worker", "jobs": 2, "drain": false, "paired": {"key": k, "direct": "192.168.1.20:7790"}});
+            r.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            r
+        };
+        let e = format!("{:#}", workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": read["revision"], "workers": [row(json!({"ssh": "mrc@desk"}))]})).unwrap_err());
+        assert!(e.contains("take no `ssh` or `command`"), "{e}");
+        workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": read["revision"], "workers": [row(json!({}))]})).unwrap();
+        let back = workers_read(tmp.path()).unwrap();
+        assert_eq!(back["workers"][0]["paired"], json!({"key": k, "direct": "192.168.1.20:7790"}));
+        let p = profile::load(tmp.path(), "t").unwrap();
+        assert_eq!(p.workers["desk"].paired.as_ref().unwrap().direct.as_deref(), Some("192.168.1.20:7790"));
     }
 
     #[test]
@@ -1380,8 +1441,8 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "workers:\n  desk:\n    ssh: mrc@desk.lan\n    root: ~/w\n    jobs: 3\n");
     }
 
-    #[test]
-    fn workers_save_validates_and_keeps_workers_with_runs() {
+    #[tokio::test]
+    async fn workers_save_validates_and_keeps_workers_with_runs() {
         let (tmp, conn) = workers_bundle("workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n");
         let rev = || workers_read(tmp.path()).unwrap()["revision"].clone();
         let e = format!("{:#}", workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [worker_row("x", "nohost", "~/w")]})).unwrap_err());
@@ -1410,9 +1471,9 @@ mod tests {
         conn.execute("INSERT INTO cleanup (key, gen, host, root, created_at) VALUES ('R-2', 1, 'lab', '~/w', 0)", []).unwrap();
         // A checkout on lab whose op ran on desk: only the op is gone with desk.
         conn.execute("INSERT INTO cleanup (key, gen, host, root, op, op_worker, created_at) VALUES ('R-3', 1, 'lab', '~/w', 'op9', 'desk', 0)", []).unwrap();
-        let e = crate::worker::cli::rm(tmp.path(), &conn, "desk", false).unwrap_err().to_string();
+        let e = crate::worker::cli::rm(tmp.path(), &conn, "desk", false).await.unwrap_err().to_string();
         assert!(e.contains("--drop-cleanup"), "{e}");
-        crate::worker::cli::rm(tmp.path(), &conn, "desk", true).unwrap();
+        crate::worker::cli::rm(tmp.path(), &conn, "desk", true).await.unwrap();
         assert!(!profile::load(tmp.path(), "t").unwrap().workers.contains_key("desk"));
         let left: Vec<(String, String, Option<String>, Option<String>)> = conn.prepare("SELECT key, host, op, op_worker FROM cleanup ORDER BY key").unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).unwrap().map(|r| r.unwrap()).collect();

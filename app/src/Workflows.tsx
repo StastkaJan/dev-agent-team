@@ -111,7 +111,7 @@ export default function Workflows({ issues, onOpenIssue }: { issues: Issue[]; on
       </table>
       <p className="muted small">
         Any step can go to <b>ESCALATED</b> (stuck, needs your direction), <b>WAITING_QUOTA</b> (no credential left)
-        or <b>WAITING_HOST</b> (its worker isn't answering)
+        or <b>WAITING_HOST</b> (its worker isn't answering or is updating)
         and resumes where it left off. Legend: <span className="actor a-code">code</span>{" "}
         <span className="actor a-agents">agents</span> <span className="actor a-you">you</span>
       </p>

@@ -12,6 +12,7 @@ One page per feature: list first, flow charts after. Deeper design: [ARCHITECTUR
 - [Isolation and agent calls](isolation.md): One Docker container per agent call, non-root, resource limits, no Docker socket.
 - [Gates and stack boxes](stack-boxes.md): Host runs the repo's test, lint, build as gates; failures go back to the implementer (bounded).
 - [LAN workers](workers.md): Pin a run to another PC over ssh; add, set up, check, drain, remove from the app or `dat worker`.
+- [Org service](../org.md): Run `dat-org` with the hosted relay; org tokens, worker tokens, the data kept.
 - [Packages, configuration and CLI](packages-and-config.md): `team` (full role pipeline) and `opus-light` (one lead plus read-only helpers); data only, no code.
 
 ## System overview

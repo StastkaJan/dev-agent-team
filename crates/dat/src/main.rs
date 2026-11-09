@@ -12,12 +12,14 @@ mod host;
 mod gates;
 mod git;
 mod mcp;
+mod org;
 mod pool;
 mod profile;
 mod remote_cli;
 mod review;
 mod review_snapshot;
 mod tracker;
+mod update;
 mod vcs;
 mod redact;
 mod boxshell;
@@ -56,6 +58,11 @@ enum Cmd {
     Remote {
         #[command(subcommand)]
         action: RemoteCmd,
+    },
+    /// The org service: link this install and manage tokens (relay spec §7.5).
+    Org {
+        #[command(subcommand)]
+        action: OrgCmd,
     },
     /// LAN workers: this laptop's list, checks, setup and status; the daemon and its pipe on a worker.
     Worker {
@@ -268,9 +275,11 @@ enum WorkerCmd {
     Daemon,
     /// Pipe stdio to the daemon socket, starting the daemon if needed (on the worker).
     Rpc,
-    /// git ext:: transport helper: pipes git's protocol into a dat tunnel socket.
-    #[command(hide = true)]
-    Relay {
+    /// git ext:: transport helper: pipes git's protocol into a dat tunnel socket. `relay` is
+    /// its old name: ext:: URLs built by a running daemon name it. Remove it after the release
+    /// that ships worker relay R1/R2 (spec §10.4).
+    #[command(name = "git-pipe", alias = "relay", hide = true)]
+    GitPipe {
         #[arg(long)]
         socket: PathBuf,
         #[arg(long)]
@@ -284,24 +293,60 @@ enum WorkerCmd {
     /// worker, through its owner's shell: `dat worker setup` asks before it builds).
     #[command(hide = true)]
     SetupLabels,
+    /// This build's release, worker protocol, arch and trusted keys, as JSON (CI and tests).
+    #[command(hide = true)]
+    ReleaseInfo,
+    /// Verify a release manifest as the updater does (CI's verify job, with the built dat);
+    /// `--tarball` also checks that tarball's name, size and SHA-256 and unpacks it as the
+    /// updater would, into a temporary directory.
+    #[command(hide = true)]
+    ReleaseVerify {
+        manifest: PathBuf,
+        signature: PathBuf,
+        version: String,
+        #[arg(long)]
+        tarball: Option<PathBuf>,
+    },
+    /// Validate `<root>/release/policy.json` as the updater reads it; print what it says of a release (CI).
+    #[command(hide = true)]
+    ReleasePolicy { root: PathBuf, version: String },
+    /// The self-update harness's op (scripts/worker-selfupdate-e2e.sh, on the laptop): start `e2e_sleep` under
+    /// `id` on a paired worker and follow it. Refused unless this dat was built with DAT_E2E_HOOKS=1.
+    #[command(name = "e2e-op", hide = true)]
+    E2eOp { name: String, id: String, secs: u64 },
     /// This laptop's workers (config/local/<profile>/profile.yaml). `--json` includes each
     /// `command:` argv as saved (your own config; the app's form edits it).
     List {
         #[arg(long)]
         json: bool,
     },
-    /// Add a worker reached over ssh.
+    /// Add a worker: over ssh (`--ssh`, `--worker-root`), or paired through its connector
+    /// (`--pair <code>` from `dat worker pair` there; `-` reads the code from stdin). A paired
+    /// worker's new endpoints: `--update-endpoints <code>` from `dat worker pair --endpoints`.
+    #[command(group(clap::ArgGroup::new("how").required(true).args(["ssh", "pair", "update_endpoints"])))]
     Add {
         name: String,
         /// user@host[:port]
+        #[arg(long, requires = "worker_root")]
+        ssh: Option<String>,
+        /// dat's folder on the worker: absolute or ~/… (with --ssh)
+        #[arg(long, conflicts_with_all = ["pair", "update_endpoints"])]
+        worker_root: Option<String>,
+        /// The worker's pairing code, or `-` to read it from stdin.
         #[arg(long)]
-        ssh: String,
-        /// dat's folder on the worker: absolute or ~/…
-        #[arg(long)]
-        worker_root: String,
+        pair: Option<String>,
+        /// An endpoints code for this paired worker: same key, new relay room or address.
+        #[arg(long, conflicts_with = "jobs")]
+        update_endpoints: Option<String>,
         /// Agent jobs at once on that worker.
         #[arg(long, default_value_t = 3)]
         jobs: usize,
+        /// With --pair: JSON lines, {"fingerprint", "worker"} first, then {"done", "ok", "error"?}.
+        #[arg(long, conflicts_with_all = ["ssh", "update_endpoints"])]
+        json: bool,
+        /// With --pair: replace a paired entry's key (the worker was re-keyed).
+        #[arg(long, conflicts_with_all = ["ssh", "update_endpoints"])]
+        replace_key: bool,
     },
     /// Remove a worker (refused while unfinished runs use it, or finished reviews still have
     /// a checkout there to remove).
@@ -319,16 +364,28 @@ enum WorkerCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Prepare a worker over ssh: dat, images, daemon. Idempotent; never runs sudo.
+    /// Prepare a worker over ssh: dat, images, daemon. Idempotent; never runs sudo. With
+    /// --local, on the worker itself: install the release this binary was unpacked from.
     Setup {
-        name: String,
+        /// The worker to set up over ssh (on the laptop). Not with --local.
+        #[arg(required_unless_present = "local", conflicts_with = "local")]
+        name: Option<String>,
+        /// On the worker itself: install this unpacked release (or checkout) for --root, build its images, write and start both units.
+        #[arg(long)]
+        local: bool,
+        /// With --local: allow installing an older release than the installed one.
+        #[arg(long, requires = "local")]
+        allow_downgrade: bool,
+        /// With --local: answer yes to replacing differing units and to a downgrade warning.
+        #[arg(long, requires = "local")]
+        yes: bool,
         /// JSON lines: steps, build output, then {"done": true, "ok": …}.
         #[arg(long)]
         json: bool,
         /// Restart the worker's daemon, even with ops running there and dat already current.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "local")]
         restart: bool,
-        /// Also install a systemd user unit for the daemon.
+        /// Also install a systemd user unit for the daemon (always so with --local).
         #[arg(long)]
         systemd: bool,
         /// `build` builds dat's images that are missing or out of date on the worker; `check`
@@ -342,12 +399,223 @@ enum WorkerCmd {
         #[arg(long)]
         undo: bool,
     },
+    /// The worker's connector: relay room, direct listeners, pairing (on the worker).
+    Connector {
+        /// Install and start dat-worker-connector.service (and dat-worker.service if missing).
+        #[arg(long)]
+        systemd: bool,
+        #[command(subcommand)]
+        action: Option<ConnectorCmd>,
+    },
+    /// Print a pairing code for a laptop and confirm its attempt here (on the worker; the
+    /// connector must run).
+    Pair {
+        /// Pair another laptop, revoking the current controller and cancelling its ops.
+        #[arg(long)]
+        replace: bool,
+        /// Only the worker's endpoints, for a paired laptop (`dat worker add --update-endpoints`).
+        #[arg(long)]
+        endpoints: bool,
+        /// The direct ip:port in the code (default: the first `connector.listen` entry that isn't a wildcard).
+        #[arg(long)]
+        direct: Option<String>,
+        /// JSON lines: the code, each attempt; answers are `y`/`n` lines on stdin.
+        #[arg(long)]
+        json: bool,
+    },
+    /// The laptops paired with this worker, or `rm` one (on the worker).
+    Controllers {
+        #[arg(long)]
+        json: bool,
+        #[command(subcommand)]
+        action: Option<ControllersCmd>,
+    },
+    /// Self-update of this worker (on the worker): to the release a laptop asked for, or `--to`.
+    #[command(args_conflicts_with_subcommands = true)]
+    Update {
+        #[command(subcommand)]
+        action: Option<UpdateCmd>,
+        /// The release to install (default: the one a laptop last asked for).
+        #[arg(long)]
+        to: Option<String>,
+        /// Allow an older release than the installed one.
+        #[arg(long)]
+        allow_downgrade: bool,
+        /// Drain now: refuse new jobs until the running ones end (they are never killed).
+        #[arg(long)]
+        now: bool,
+        /// Answer yes to the downgrade warning.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Live status of the workers (all, or those named), each within 15 s, in parallel.
     /// Starts a worker's daemon if it isn't running.
     Status {
         names: Vec<String>,
         #[arg(long)]
         json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum UpdateCmd {
+    /// What the updater is doing (reads update/state.json only).
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run by the dat-worker-update unit.
+    #[command(hide = true)]
+    Apply { attempt: String },
+}
+
+#[derive(Subcommand)]
+enum ConnectorCmd {
+    /// Run the connector (the systemd unit's command).
+    Serve,
+    /// The connector's relay room.
+    Relay {
+        #[command(subcommand)]
+        action: ConnectorRelayCmd,
+    },
+    /// Forget every controller and make a new connector key.
+    Rekey {
+        /// Leave the controllers' running ops to end (or be abandoned after 24 h).
+        #[arg(long)]
+        keep_ops: bool,
+        /// Confirm: this removes every controller and cancels their ops.
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ControllersCmd {
+    /// Revoke a laptop: close its connections and cancel its running ops.
+    Rm {
+        name: String,
+        /// Leave its running ops to end (or be abandoned after 24 h).
+        #[arg(long)]
+        keep_ops: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConnectorRelayCmd {
+    /// Make a room on `url` (the hosted relay with --token-file, or a self-hosted dat-relay).
+    Init {
+        url: String,
+        /// Replace the room (every laptop then needs the new endpoints); a stored token stays.
+        #[arg(long)]
+        force: bool,
+        /// The machine token from your org admin (`dat org token create --machine --out <f>`); `-` reads stdin.
+        #[arg(long, value_name = "FILE")]
+        token_file: Option<PathBuf>,
+    },
+    /// Replace the machine token; the room and its secret stay.
+    Token {
+        /// The new machine token's file (`dat org token create --machine --out <f>`); `-` reads stdin.
+        #[arg(long, value_name = "FILE")]
+        token_file: PathBuf,
+    },
+    /// The relay URL, the room, the token's id and expiry, and the last relay event.
+    Show,
+}
+
+#[derive(Subcommand)]
+enum OrgCmd {
+    /// Link this install to an org with a member token file (`-`: stdin).
+    Login {
+        #[arg(long)]
+        url: String,
+        #[arg(long, value_name = "FILE")]
+        token_file: PathBuf,
+    },
+    /// Delete the token; `--forget` also unlinks the org.
+    Logout {
+        #[arg(long)]
+        forget: bool,
+    },
+    /// The org, handle, scopes, expiry and quotas of this install's token.
+    Whoami {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mint, list and revoke tokens.
+    Token {
+        #[command(subcommand)]
+        action: OrgTokenCmd,
+    },
+    /// Relay bytes and splices per token per day (admin).
+    Usage {
+        #[arg(long)]
+        from: Option<String>,
+        #[arg(long)]
+        to: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Token and recovery events (admin).
+    Audit {
+        #[arg(long)]
+        since: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum OrgTokenCmd {
+    /// Mint the first token of a new handle, or a token for a machine handle (admin).
+    Create {
+        #[arg(long)]
+        handle: String,
+        #[arg(long, conflicts_with = "machine")]
+        admin: bool,
+        /// A worker's relay token: handle `machine-<handle>`.
+        #[arg(long)]
+        machine: bool,
+        /// The last UTC day the token works (YYYY-MM-DD).
+        #[arg(long)]
+        expires: Option<String>,
+        /// Write a token file (0600) instead of printing the token.
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Another token for your own handle (another laptop, or a successor before an expiry).
+    #[command(name = "self")]
+    SelfToken {
+        #[arg(long)]
+        expires: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Mint a token for a member handle with no live token (admin).
+    Recover {
+        #[arg(long)]
+        handle: String,
+        #[arg(long)]
+        admin: bool,
+        #[arg(long)]
+        expires: Option<String>,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Live tokens of the org (admin) or of your handle; --all adds revoked and expired ones.
+    List {
+        #[arg(long)]
+        json: bool,
+        /// Every token ever minted, revoked and expired included.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Revoke a token; --compromised (admin) revokes every live token of its handle.
+    Revoke {
+        id: String,
+        #[arg(long)]
+        compromised: bool,
+        #[arg(long)]
+        yes: bool,
     },
 }
 
@@ -439,7 +707,8 @@ enum McpCmd {
 impl WorkerCmd {
     /// Runs on the worker, with the worker's root: no bundle, no profile, no DB.
     fn on_worker(&self) -> bool {
-        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels)
+        matches!(self, WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. }
+            | WorkerCmd::Setup { local: true, .. } | WorkerCmd::Update { .. })
     }
 }
 
@@ -453,9 +722,34 @@ async fn main() -> Result<()> {
         }
     }
     let cli = Cli::parse();
-    // git runs the relay inside a repository, which is no dat root: nothing to resolve.
-    if let Cmd::Worker { action: WorkerCmd::Relay { socket, id } } = &cli.cmd {
-        return worker::pipe::relay(socket, id);
+    // Clap drops a `requires = "local"` when a present NAME conflicts with --local: say it here.
+    if let Cmd::Worker { action: WorkerCmd::Setup { local: false, allow_downgrade, yes, .. } } = &cli.cmd {
+        if let Some(flag) = [(*allow_downgrade, "--allow-downgrade"), (*yes, "--yes")].into_iter().find_map(|(on, f)| on.then_some(f)) {
+            use clap::CommandFactory;
+            Cli::command().error(clap::error::ErrorKind::MissingRequiredArgument,
+                format!("{flag} requires --local (the worker installs itself with `dat worker setup --local`)")).exit();
+        }
+    }
+    // git runs the git-pipe helper inside a repository, which is no dat root: nothing to resolve.
+    if let Cmd::Worker { action: WorkerCmd::GitPipe { socket, id } } = &cli.cmd {
+        return worker::pipe::git_pipe(socket, id);
+    }
+    // Neither reads a dat root: CI runs them on a freshly built binary.
+    if let Cmd::Worker { action: WorkerCmd::ReleaseInfo } = &cli.cmd {
+        println!("{}", update::cli::release_info());
+        return Ok(());
+    }
+    if let Cmd::Worker { action: WorkerCmd::ReleaseVerify { manifest, signature, version, tarball } } = &cli.cmd {
+        println!("{}", update::cli::release_verify(manifest, signature, version, tarball.as_deref())?);
+        return Ok(());
+    }
+    if let Cmd::Worker { action: WorkerCmd::ReleasePolicy { root, version } } = &cli.cmd {
+        println!("{}", update::cli::release_policy(root, version)?);
+        return Ok(());
+    }
+    // Refused before any root is read: only a harness build has the op.
+    if let Cmd::Worker { action: WorkerCmd::E2eOp { .. } } = &cli.cmd {
+        worker::e2e::refuse_without_hooks()?;
     }
     // A worker root is always named (the laptop passes it): no guessing a bundle on a worker.
     // It may not exist yet the first time the laptop connects.
@@ -504,6 +798,65 @@ async fn main() -> Result<()> {
                     println!("{}", worker::setup::Labels::gather(&root).await.to_json());
                     Ok(())
                 }
+                WorkerCmd::Connector { systemd, action } => {
+                    match (systemd, action) {
+                        (false, Some(ConnectorCmd::Relay { action: ConnectorRelayCmd::Init { url, force, token_file } })) => {
+                            use worker::connector::cli::{read_token_arg, relay_init, token_file_note};
+                            let token = token_file.as_deref().map(read_token_arg).transpose()?;
+                            println!("{}", relay_init(&root, url, *force, token.as_ref())?);
+                            if let Some(note) = token_file.as_deref().and_then(token_file_note) {
+                                println!("{note}");
+                            }
+                        }
+                        (false, Some(ConnectorCmd::Relay { action: ConnectorRelayCmd::Token { token_file } })) => {
+                            use worker::connector::cli::{read_token_arg, relay_token, token_file_note};
+                            println!("{}", relay_token(&root, &read_token_arg(token_file)?)?);
+                            if let Some(note) = token_file_note(token_file) {
+                                println!("{note}");
+                            }
+                        }
+                        (false, Some(ConnectorCmd::Relay { action: ConnectorRelayCmd::Show })) => {
+                            println!("{}", worker::connector::cli::relay_show(&root)?)
+                        }
+                        (false, Some(ConnectorCmd::Serve)) => worker::connector::run(&root).await?,
+                        (false, Some(ConnectorCmd::Rekey { keep_ops, yes })) => {
+                            println!("{}", worker::connector::cli::rekey(&root, *keep_ops, *yes).await?)
+                        }
+                        (true, None) => println!("{}", worker::connector::cli::systemd(&root, &std::env::current_exe()?).await?),
+                        (true, Some(_)) => bail!("--systemd takes no subcommand"),
+                        (false, None) => bail!("give a subcommand (serve, relay, rekey) or --systemd"),
+                    }
+                    Ok(())
+                }
+                WorkerCmd::Pair { replace, endpoints, direct, json } => {
+                    let o = worker::connector::cli::PairOpts { replace: *replace, endpoints_only: *endpoints, direct: direct.clone(), json: *json };
+                    worker::connector::cli::pair(&root, o).await
+                }
+                WorkerCmd::Controllers { json, action: None } => worker::connector::cli::controllers(&root, *json),
+                WorkerCmd::Controllers { action: Some(ControllersCmd::Rm { name, keep_ops }), .. } => {
+                    println!("{}", worker::connector::cli::controllers_rm(&root, name, *keep_ops).await?);
+                    Ok(())
+                }
+                WorkerCmd::Setup { local: true, json, allow_downgrade, yes, images, .. } => {
+                    // Decision 9: --systemd is implied; both units are always written and started.
+                    let o = update::local::LocalOpts { images: *images, allow_downgrade: *allow_downgrade, yes: *yes,
+                        restart_wait: std::time::Duration::from_secs(30) };
+                    if !update::cli::setup_local_cli(&root, *json, o).await? {
+                        std::process::exit(1);
+                    }
+                    Ok(())
+                }
+                WorkerCmd::Update { action: Some(UpdateCmd::Status { json }), .. } => {
+                    let home = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from).unwrap_or_default();
+                    let sys = update::sys::RealSystemd { home };
+                    println!("{}", update::cli::status_text(&root, &update::layout::Layout::for_process()?, &sys, *json)?);
+                    Ok(())
+                }
+                WorkerCmd::Update { action: Some(UpdateCmd::Apply { attempt }), .. } => update::cli::apply_cli(&root, attempt).await,
+                WorkerCmd::Update { action: None, to, allow_downgrade, now, yes } => {
+                    println!("{}", update::cli::update_cli(&root, to.clone(), *allow_downgrade, *now, *yes).await?);
+                    Ok(())
+                }
                 _ => unreachable!("dispatched above"),
             };
         }
@@ -536,6 +889,53 @@ async fn main() -> Result<()> {
             }
         };
     }
+    // The org link lives in data/org/: no profile, no DB.
+    if let Cmd::Org { action } = &cli.cmd {
+        let out = match action {
+            OrgCmd::Login { url, token_file } => org::cli::login(&root, url, token_file).await?,
+            OrgCmd::Logout { forget } => org::cli::logout(&root, *forget)?,
+            OrgCmd::Whoami { json } => org::cli::whoami(&root, *json).await?,
+            OrgCmd::Token { action } => match action {
+                OrgTokenCmd::Create { handle, admin, machine, expires, out } => {
+                    let m = org::cli::Mint::Create { handle, admin: *admin, machine: *machine };
+                    org::cli::token_mint(&root, m, expires.as_deref(), out.as_deref()).await?
+                }
+                OrgTokenCmd::SelfToken { expires, out } => {
+                    org::cli::token_mint(&root, org::cli::Mint::SelfToken, expires.as_deref(), out.as_deref()).await?
+                }
+                OrgTokenCmd::Recover { handle, admin, expires, out } => {
+                    let m = org::cli::Mint::Recover { handle, admin: *admin };
+                    org::cli::token_mint(&root, m, expires.as_deref(), out.as_deref()).await?
+                }
+                OrgTokenCmd::List { json, all } => org::cli::token_list(&root, *json, *all).await?,
+                OrgTokenCmd::Revoke { id, compromised, yes } => {
+                    use std::io::IsTerminal;
+                    if *compromised && !*yes && !std::io::stdin().is_terminal() {
+                        bail!("--compromised asks y/N: run it in a terminal, or pass --yes");
+                    }
+                    let yes = *yes;
+                    let mut confirm = |q: &str| -> bool {
+                        if yes {
+                            return true;
+                        }
+                        use std::io::Write;
+                        eprint!("{q} ");
+                        let _ = std::io::stderr().flush();
+                        let mut line = String::new();
+                        if std::io::stdin().read_line(&mut line).is_err() {
+                            return false;
+                        }
+                        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                    };
+                    org::cli::token_revoke(&root, id, *compromised, &mut confirm).await?
+                }
+            },
+            OrgCmd::Usage { from, to, json } => org::cli::usage(&root, from.as_deref(), to.as_deref(), *json).await?,
+            OrgCmd::Audit { since, json } => org::cli::audit(&root, since.as_deref(), *json).await?,
+        };
+        println!("{out}");
+        return Ok(());
+    }
     match &cli.cmd {
         Cmd::PackageNew { id, model } => {
             let package = packages::create(&root, id, model)?;
@@ -550,11 +950,19 @@ async fn main() -> Result<()> {
     }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
-        Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
+        Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::Org { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
         Cmd::Worker { action } => match action {
             WorkerCmd::List { json } => worker::cli::list(&root, json)?,
-            WorkerCmd::Add { name, ssh, worker_root, jobs } => worker::cli::add(&root, &conn, &name, &ssh, &worker_root, jobs)?,
-            WorkerCmd::Rm { name, drop_cleanup } => worker::cli::rm(&root, &conn, &name, drop_cleanup)?,
+            WorkerCmd::Add { name, ssh, worker_root, pair, update_endpoints, jobs, json, replace_key } => match (ssh, pair, update_endpoints) {
+                (Some(ssh), _, _) => {
+                    let worker_root = worker_root.context("--ssh needs --worker-root")?;
+                    worker::cli::add(&root, &conn, &name, &ssh, &worker_root, jobs)?
+                }
+                (_, Some(code), _) => worker::cli::add_paired_replacing(&root, &conn, &name, &code, jobs, json, replace_key).await?,
+                (_, _, Some(code)) => worker::cli::update_endpoints(&root, &conn, &name, &code).await?,
+                _ => unreachable!("clap requires one of --ssh, --pair, --update-endpoints"),
+            },
+            WorkerCmd::Rm { name, drop_cleanup } => worker::cli::rm(&root, &conn, &name, drop_cleanup).await?,
             WorkerCmd::Drain { name, undo } => worker::cli::drain(&root, &conn, &name, !undo)?,
             WorkerCmd::Check { name, json } => {
                 if !worker::cli::check(&root, &name, json).await? {
@@ -562,12 +970,18 @@ async fn main() -> Result<()> {
                 }
             }
             WorkerCmd::Status { names, json } => worker::cli::status(&root, &names, json).await?,
-            WorkerCmd::Setup { name, json, restart, systemd, images } => {
+            WorkerCmd::E2eOp { name, id, secs } => worker::e2e::e2e_op(&root, &name, &id, secs).await?,
+            WorkerCmd::Setup { name, json, restart, systemd, images, .. } => {
+                // Clap requires a name without --local, and --local runs on the worker (above).
+                let name = name.context("a worker name")?;
                 if !worker::setup::run_cli(&root, &name, json, worker::setup::Opts { restart, systemd, images }).await? {
                     std::process::exit(1);
                 }
             }
-            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::Relay { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels => unreachable!("dispatched above"),
+            WorkerCmd::Daemon | WorkerCmd::Rpc | WorkerCmd::GitPipe { .. } | WorkerCmd::SetupImage { .. } | WorkerCmd::SetupLabels | WorkerCmd::Connector { .. } | WorkerCmd::Pair { .. } | WorkerCmd::Controllers { .. } | WorkerCmd::Update { .. }
+            | WorkerCmd::ReleaseInfo | WorkerCmd::ReleaseVerify { .. } | WorkerCmd::ReleasePolicy { .. } => {
+                unreachable!("dispatched above")
+            }
         },
         // Outlives each `App` the loop rebuilds on a settings change.
         Cmd::Serve { max_jobs, model } => { let shared = flow::ServeShared::default(); loop {
@@ -1089,6 +1503,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn connector_commands_run_on_the_worker() {
+        use clap::Parser;
+        for argv in [&["dat", "--root", "/w", "worker", "connector", "relay", "init", "wss://r"][..], &["dat", "--root", "/w", "worker", "connector", "relay", "show"], &["dat", "--root", "/w", "worker", "pair", "--replace", "--direct", "10.0.0.2:7790"]] {
+            let cli = Cli::try_parse_from(argv).unwrap();
+            let Cmd::Worker { action } = &cli.cmd else { panic!() };
+            assert!(action.on_worker(), "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn e2e_op_is_a_hidden_laptop_command() {
+        use clap::{CommandFactory, Parser};
+        let cli = Cli::try_parse_from(["dat", "worker", "e2e-op", "w", "e1", "60"]).unwrap();
+        let Cmd::Worker { action } = &cli.cmd else { panic!() };
+        assert!(matches!(action, WorkerCmd::E2eOp { secs: 60, .. }) && !action.on_worker());
+        let cmd = Cli::command();
+        let worker = cmd.find_subcommand("worker").unwrap();
+        assert!(worker.find_subcommand("e2e-op").unwrap().is_hide_set());
+        if !worker::e2e::hooks() {
+            assert!(worker::e2e::refuse_without_hooks().unwrap_err().to_string().contains("built without DAT_E2E_HOOKS"));
+        }
+    }
+
+    #[test]
+    fn the_git_pipe_answers_to_its_old_name() {
+        use clap::Parser;
+        for name in ["git-pipe", "relay"] {
+            let cli = Cli::try_parse_from(["dat", "worker", name, "--socket", "/s", "--id", "t"]).unwrap();
+            assert!(matches!(cli.cmd, Cmd::Worker { action: WorkerCmd::GitPipe { .. } }), "{name}");
+        }
+    }
+
+    #[test]
     fn every_start_takes_on() {
         for argv in [
             &["dat", "start", "T-1", "--on", "desk"][..],
@@ -1099,6 +1546,27 @@ mod tests {
         }
         let cli = Cli::try_parse_from(["dat", "hosts", "--json", "--repo", "calc", "--review"]).unwrap();
         assert!(matches!(cli.cmd, Cmd::Hosts { json: true, repo: Some(ref r), review: true } if r == "calc"));
+    }
+
+    #[test]
+    fn worker_add_takes_one_of_ssh_pair_and_update_endpoints() {
+        use clap::Parser;
+        let add = |argv: &[&str]| Cli::try_parse_from([&["dat", "worker", "add", "desk"][..], argv].concat());
+        let cli = add(&["--pair", "X", "--json", "--replace-key"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Worker { action: WorkerCmd::Add { pair: Some(ref p), json: true, replace_key: true, ssh: None, .. } } if p == "X"));
+        let cli = add(&["--pair", "-"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Worker { action: WorkerCmd::Add { pair: Some(ref p), .. } } if p == "-"));
+        let cli = add(&["--update-endpoints", "X"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Worker { action: WorkerCmd::Add { update_endpoints: Some(ref c), pair: None, .. } } if c == "X"));
+        let cli = add(&["--ssh", "u@h", "--worker-root", "~/w", "--jobs", "2"]).unwrap();
+        assert!(matches!(cli.cmd, Cmd::Worker { action: WorkerCmd::Add { ssh: Some(_), worker_root: Some(_), jobs: 2, .. } }));
+        assert!(add(&["--pair", "X", "--ssh", "u@h"]).is_err(), "--pair with --ssh");
+        assert!(add(&["--pair", "X", "--update-endpoints", "Y"]).is_err());
+        assert!(add(&["--ssh", "u@h"]).is_err(), "--ssh still needs --worker-root");
+        assert!(add(&["--pair", "X", "--worker-root", "/w"]).is_err(), "the root comes from pairing");
+        assert!(add(&[]).is_err(), "one of the three");
+        assert!(add(&["--ssh", "u@h", "--worker-root", "~/w", "--json"]).is_err(), "--json goes with --pair");
+        assert!(add(&["--update-endpoints", "X", "--jobs", "2"]).is_err());
     }
 
     #[test]
