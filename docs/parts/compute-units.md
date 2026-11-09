@@ -28,7 +28,11 @@ reliably. The orchestrator decides what goes where; a compute unit only executes
 | `drain` | Finish or hand back sessions before update | — |
 
 Transport: Unix socket locally; Noise over LAN or via the relay for remote machines. Same
-messages everywhere.
+messages everywhere. `hello` negotiates the protocol version range; no overlap = refused with
+"update needed" ([ADR 0017](../adr/0017-compute-protocol-versioning.md)).
+
+Platform: Linux, macOS or WSL2 for every compute daemon, including the member's own machine
+(decided, ADR 0007).
 
 ## Placement
 Order: run's explicit choice → repo/profile default → this machine. A shared machine admits by
@@ -51,5 +55,4 @@ member's scope; runtimes never get the Docker socket.
 inside tmux sessions; then one daemon and one pairing.
 
 ## Open questions
-- tmux on non-Linux workers (macOS works; Windows via WSL only) — assumed Linux/macOS.
 - Fair-share policy on shared machines (per-member slots assumed).

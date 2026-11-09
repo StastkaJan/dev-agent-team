@@ -23,3 +23,4 @@ team accepts or rejects each.
 | [0014](0014-code-index-access.md) | Code index: who reads the repos, who filters results | proposed (option a; confirm at M7) |
 | [0015](0015-asset-manifest-git-catalogue.md) | Asset manifest format and a git-repo catalogue | proposed |
 | [0016](0016-signing-and-revocation.md) | Signing keys and revocation for executable assets | proposed |
+| [0017](0017-compute-protocol-versioning.md) | Compute protocol and version negotiation | proposed |
