@@ -20,3 +20,4 @@ team accepts or rejects each.
 | [0011](0011-sqlite-event-log-per-member.md) | SQLite with an event log per member as source of truth | proposed |
 | [0012](0012-accepted-risk-model-channel.md) | Accepted risk: the model API channel in repo runtimes | proposed |
 | [0013](0013-effects-outbox.md) | Effects outbox in the state transaction | proposed |
+| [0014](0014-code-index-access.md) | Code index: who reads the repos, who filters results | proposed (option to confirm) |

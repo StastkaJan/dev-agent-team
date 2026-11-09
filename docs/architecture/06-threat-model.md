@@ -58,6 +58,7 @@ using a hosted model and is an accepted risk ([ADR 0012](../adr/0012-accepted-ri
 | 12 | Gates execute agent-edited repo files (package.json scripts, test/CI config, lockfiles) | Mitigate | Edits to files gates execute are a local-review finding the member must see; box secrets dev-only (#1) | Test: a diff touching `scripts` in package.json produces the finding |
 | 13 | Poisoned learned fact (all confirmations from runs on one injected ticket) | Mitigate | A fact counts only confirmations from distinct runs with different sources (tickets/PRs); team-wide only after a member approves it | Test: 3 confirmations from one source don't publish the fact |
 | 14 | Package lowers checks (e.g. chat-drafted `local_review: false`) | Mitigate | Team profile sets a check floor; `package check` refuses packages below it | `package check` test with a package under the floor |
+| 15 | Central read-only indexing credential stolen or over-shared (exception to ADR 0002) | Mitigate | Held only by the team server; short-lived per-job tokens if indexing runs on a compute unit; read-only scope; access lists refreshed from the VC host; queries filtered server-side (ADR 0014) | Test: indexing credential absent from compute unit config and runtime env; scope check at start |
 
 ## 4. Did we do a good job?
 - [x] Every trust boundary has rows.

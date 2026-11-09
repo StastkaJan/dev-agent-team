@@ -62,7 +62,7 @@ with it. Durations are not estimated until M0 shows the pace.
 - Asset manifest, gateway tools (`search_assets`, `get_asset`, `get_facts`, `propose_fact`,
   `search_code`), assets mounted at job start with pinned versions, signed hooks/MCP configs.
 - Learned facts with 3-confirmation rule.
-- Code index: storage chosen after repo count/size are known (ADR to write then).
+- Code index: access per ADR 0014 (confirm at M7); storage chosen after repo count/size are known.
 - **Exit:** an agent finds a function in another company repo via `search_code`; a hook returned
   by `get_asset` is never executed (test); jobs record assets used.
 
@@ -84,5 +84,6 @@ with it. Durations are not estimated until M0 shows the pace.
 | Gates come from profile, not worktree (4) | M1 |
 | Pairing and attach scope (6, 7) | M4, M6 |
 | Hooks never fetched by agents (5) | M7 |
-| Knowledge filtered by repo access (9) | M7 |
+| Knowledge filtered by repo access, checked server-side (9) | M7 |
+| Indexing credential only on the team server (15) | M7 |
 | Every check answer evented (10) | M1 |

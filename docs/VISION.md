@@ -103,7 +103,8 @@ A remote team server holding everything knowledge-related; agents ask it while t
 - Trust split: skills, prompts and facts may be fetched on demand by the agent; hooks and MCP
   configs execute code, so dat applies them at job start from approved/signed versions — never
   agent-fetched mid-job.
-- Indexing runs as background jobs on compute units.
+- Indexing runs on the team server with a read-only indexing account (or on a compute unit with a
+  short-lived token from it); results filtered by each member's VC access (ADR 0014).
 - Today: `skills/` (chat loads it and repos' `.claude/skills`), `kb/` mounted at `/kb`, `prompts/`.
   Vector search was a non-goal before; it is a goal now.
 - Missing: the server itself, the asset manifest, MCP tools (`search_assets`, `get_asset`,

@@ -56,8 +56,13 @@ Names are placeholders until the server API is designed.
   rediscovery. Measure cost per run before and after.
 
 ## Code index
-- Indexer jobs run on compute units, per repo, on new commits to default branches.
-- Queries are filtered by the member's repo access on the VC host (threat model #9).
+Who reads the repos and who filters results: [ADR 0014](../adr/0014-code-index-access.md)
+(option a, confirmed at M7: a read-only indexing account held only by the team server, which also
+checks each member's VC access itself through the VC API, using the member's handle from org).
+- The indexer runs on the team server, or on a compute unit with a short-lived read-only token
+  the server issues for that one job, per repo, on new commits to default branches.
+- Queries are filtered by the member's repo access as the **server** knows it, never by a list the
+  orchestrator sends (threat model #9).
 - Storage and embedding choice deferred until repo count and size are known (see
   [01-context](../architecture/01-context.md) open questions).
 

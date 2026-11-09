@@ -51,7 +51,7 @@ flowchart TB
 | Egress proxy | Allowlist per job key; injects the model credential and refuses foreign keys; read-only caching registry mirror | Model subscriptions (in memory, per job) | Runtimes, model API, registries |
 | Runtime | Where one job works | None (the proxy injects the model credential; ADR 0012); boxes get dev-only box secrets | Gateway, proxy |
 | Compute daemon | Own tmux sessions on one machine; start runtimes; report results | Machine token | Orchestrator (LAN/relay) |
-| Team server | Org, relay, knowledge, catalogue | Its own keys | Members' orchestrators, machines |
+| Team server | Org, relay, knowledge, catalogue, indexer | Its own keys; read-only indexing credential (ADR 0014) | Members' orchestrators, machines, VC host (read-only: indexing, access checks) |
 
 Only `dat serve` executes side effects on outside systems. Everything else either reads, or asks
 `dat serve` through an intent or a command.
