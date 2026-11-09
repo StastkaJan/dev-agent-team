@@ -81,6 +81,14 @@ impl Drop for Incoming {
     }
 }
 
+/// A blob this worker makes for `owner` to fetch with `blob_get {"blob": …}` (an MCP request
+/// body over 1 MiB). Taken once; unclaimed ones go with the hourly sweep.
+pub fn store(root: &Path, r: &BlobRef, owner: &str, bytes: &[u8]) -> Result<()> {
+    let mut inc = Incoming::create(root, r, owner)?;
+    inc.write(bytes)?;
+    inc.finish()
+}
+
 /// Blob `r`'s bytes for `owner`, checked again, then deleted: a job input is read once. Disk
 /// work: call it off the async runtime.
 pub fn take(root: &Path, r: &BlobRef, owner: &str) -> Result<Vec<u8>> {

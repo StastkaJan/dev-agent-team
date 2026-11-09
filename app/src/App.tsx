@@ -1,4 +1,4 @@
-import { Fragment, lazy, Suspense, useCallback, useEffect, useState } from "react";
+import { Fragment, lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { Cred, InboxItem, Issue } from "./types";
@@ -55,17 +55,24 @@ function DesktopApp() {
 export function useWorkspace(features: AppFeatures, withCreds: boolean) {
   const automation = features.coding || features.reviews;
   const [inbox, setInbox] = useState<InboxItem[]>([]);
+  const [pending, setPending] = useState(new Set<string>());
+  // Ignore refreshes started before an action; keep cards mounted so failed actions retain drafts.
+  const inboxRevision = useRef(0);
+  const pendingInbox = useRef(new Set<string>());
   const [issues, setIssues] = useState<Issue[]>([]);
   const [creds, setCreds] = useState<Cred[]>([]);
   const [error, setError] = useState<string | null>(null);
 
   const refresh = useCallback(async () => {
+    if (pendingInbox.current.size) return;
+    const revision = inboxRevision.current;
     try {
       const [i, s, c] = await Promise.all([
         automation ? invoke<InboxItem[]>("inbox") : Promise.resolve<InboxItem[]>([]),
         automation ? invoke<Issue[]>("issues") : Promise.resolve<Issue[]>([]),
         withCreds ? invoke<Cred[]>("creds") : Promise.resolve<Cred[]>([]),
       ]);
+      if (revision !== inboxRevision.current) return;
       const visible = s.filter((issue) => issue.kind === "review" ? features.reviews : features.coding);
       const keys = new Set(visible.map((issue) => issue.key));
       setInbox(i.filter((item) => keys.has(item.issue)));
@@ -73,9 +80,26 @@ export function useWorkspace(features: AppFeatures, withCreds: boolean) {
       setCreds(c);
       setError(null);
     } catch (e) {
-      setError(String(e));
+      if (revision === inboxRevision.current) setError(String(e));
     }
   }, [automation, withCreds, features.coding, features.reviews]);
+
+  const resolveInbox = async (id: string, action: () => Promise<unknown>) => {
+    if (pendingInbox.current.has(id)) return;
+    pendingInbox.current.add(id);
+    inboxRevision.current++;
+    setPending(new Set(pendingInbox.current));
+    try {
+      await action();
+      setInbox((items) => items.filter((item) => item.id !== id));
+    } finally {
+      pendingInbox.current.delete(id);
+      inboxRevision.current++;
+      setPending(new Set(pendingInbox.current));
+      void refresh();
+    }
+  };
+  const inboxCount = inbox.filter((item) => !pending.has(item.id)).length;
 
   useEffect(() => {
     refresh();
@@ -88,14 +112,14 @@ export function useWorkspace(features: AppFeatures, withCreds: boolean) {
   }, [refresh, automation]);
 
   useEffect(() => {
-    document.title = inbox.length ? `(${inbox.length}) dev-agent-team` : "dev-agent-team";
-  }, [inbox.length]);
+    document.title = inboxCount ? `(${inboxCount}) dev-agent-team` : "dev-agent-team";
+  }, [inboxCount]);
 
-  return { automation, inbox, issues, creds, error, refresh };
+  return { automation, inbox, inboxCount, pending, issues, creds, error, refresh, resolveInbox };
 }
 
 function Workspace({ features }: { features: AppFeatures }) {
-  const { automation, inbox, issues, creds, error, refresh } = useWorkspace(features, true);
+  const { automation, inbox, inboxCount, pending, issues, creds, error, resolveInbox } = useWorkspace(features, true);
   const [tab, setTab] = useState<Tab>(automation ? "inbox" : "tickets");
   const [openIssue, setOpenIssue] = useState<string | null>(null);
 
@@ -116,7 +140,7 @@ function Workspace({ features }: { features: AppFeatures }) {
           Chat
         </button>}
         {automation && <button className={tab === "inbox" ? "on" : ""} onClick={() => go("inbox")}>
-          Inbox {inbox.length > 0 && <span className="badge">{inbox.length}</span>}
+          Inbox {inboxCount > 0 && <span className="badge">{inboxCount}</span>}
         </button>}
         {automation && <button className={tab === "workflows" ? "on" : ""} onClick={() => go("workflows")}>
           Workflows
@@ -142,11 +166,10 @@ function Workspace({ features }: { features: AppFeatures }) {
         {shown === "terminals" && <Terminals />}
         {shown === "workflows" && <Workflows issues={issues} onOpenIssue={openIn} />}
         {shown === "inbox" &&
-          (inbox.length === 0 ? (
-            <p className="empty">Nothing needs you right now.</p>
-          ) : (
-            inbox.map((item) => <InboxCard key={item.id} item={item} onDone={refresh} onOpen={openIn} />)
-          ))}
+          <>
+            {inboxCount === 0 && <p className="empty">Nothing needs you right now.</p>}
+            {inbox.map((item) => <InboxCard key={item.id} item={item} resolving={pending.has(item.id)} onResolve={resolveInbox} onOpen={openIn} />)}
+          </>}
         {openIssue && <IssueDetail issueKey={openIssue} onBack={() => setOpenIssue(null)} />}
         {shown === "creds" && <Credentials creds={creds} />}
       </main>
@@ -154,7 +177,7 @@ function Workspace({ features }: { features: AppFeatures }) {
   );
 }
 
-export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: () => void; onOpen: (key: string) => void }) {
+export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxItem; resolving: boolean; onResolve: (id: string, action: () => Promise<unknown>) => Promise<void>; onOpen: (key: string) => void }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -162,9 +185,9 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
   const send = async (answer: string) => {
     if (!answer.trim()) return;
     setBusy(true);
+    setError(null);
     try {
-      await invoke("answer", { id: item.id, text: answer });
-      onDone();
+      await onResolve(item.id, () => invoke("answer", { id: item.id, text: answer }));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -175,9 +198,9 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
   const [moveTo, setMoveTo] = useState("");
   const move = async () => {
     setBusy(true);
+    setError(null);
     try {
-      await invoke("move_run", { key: item.issue, host: moveTo });
-      onDone();
+      await onResolve(item.id, () => invoke("move_run", { key: item.issue, host: moveTo }));
     } catch (e) {
       setError(String(e));
     } finally {
@@ -187,7 +210,7 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
 
   const b = item.body ?? {};
   return (
-    <section className={`card k-${item.kind}`}>
+    <section className={`card k-${item.kind}`} hidden={busy || resolving}>
       <header>
         <strong>{item.title}</strong>
         <span className="muted">{item.kind.replace("_", " ")} · {ago(item.created_at)}</span>
@@ -219,6 +242,7 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
             item.kind === "plan_review" ? "Corrections for the manager…"
               : item.kind === "local_review" ? "Changes you want before the PR…"
               : item.kind === "escalation" ? "Direction for the manager…"
+              : item.kind === "ci_failure" ? "Paste the failed CI step's output…"
               : "Your answer…"
           }
           rows={3}
@@ -234,7 +258,7 @@ export function InboxCard({ item, onDone, onOpen }: { item: InboxItem; onDone: (
             </button>
           </>
         )}
-        {item.kind === "escalation" && (
+        {(item.kind === "escalation" || item.kind === "ci_failure") && (
           <>
             <button disabled={busy} onClick={() => send("retry")}>Retry</button>
             <button disabled={busy} onClick={() => send("stop")}>Stop</button>

@@ -56,10 +56,29 @@ pub struct JobSpec {
     /// it on a per-job socket for the job's lifetime.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<crate::boxshell::ShellSpec>,
-    /// This machine only: the MCP gateway and its grants never leave it, so a job with MCP
-    /// refuses a worker run and a worker never sees the key.
+    /// Worker runs with live MCP calls: what the worker needs of `mcp` (`RemoteExecutor::agent_job` fills it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worker_mcp: Option<WorkerMcp>,
+    /// This machine's view of the job's MCP access: key, servers and, for a worker job, the laptop's grant record. Never serialized: a worker gets `worker_mcp`.
     #[serde(skip)]
     pub mcp: Option<runner::McpJob>,
+}
+
+/// A worker job's MCP access (run host spec §6.2): its key and the servers it may name. No grant
+/// policy, tool list or upstream config: those stay on the laptop. `endpoint` is the worker's
+/// forwarder. The worker's daemon sets it; whatever the laptop sends there is replaced.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkerMcp {
+    pub key: String,
+    pub servers: Vec<String>,
+    #[serde(default)]
+    pub endpoint: String,
+}
+
+impl std::fmt::Debug for WorkerMcp {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkerMcp").field("servers", &self.servers).field("endpoint", &self.endpoint).finish_non_exhaustive()
+    }
 }
 
 /// A gate run's inputs; the executor adds its own root, box limits and event sink.
@@ -217,6 +236,11 @@ pub trait Executor: Send + Sync {
     /// The caller has stored agent op `op`'s outcome: the executor may forget it. Until then a
     /// `resume_job` returns the same outcome again. No-op here.
     fn ack(&self, _op: &str) -> Result<()> {
+        Ok(())
+    }
+    /// Before following op `op` after a restart: its MCP grant (`RemoteOp.mcp_grant`) answers its
+    /// calls again, with the same key, expiry and budget (run host spec §6.2). Only workers have any.
+    fn mcp_restore(&self, _op: &str, _grant: &str) -> Result<()> {
         Ok(())
     }
     /// Stops an op started by an earlier `agent_job` call. No-op here.
@@ -601,6 +625,20 @@ mod tests {
     use super::*;
     use std::process::Command;
     use std::sync::Arc;
+
+    #[test]
+    fn worker_mcp_travels_and_hides_its_key() {
+        let m = WorkerMcp { key: "k-secret".into(), servers: vec!["loki".into()], endpoint: String::new() };
+        assert!(!format!("{m:?}").contains("k-secret"));
+        let mut spec = crate::worker::testing::fake_job(&["l"], 0);
+        spec.worker_mcp = Some(m.clone());
+        spec.mcp = Some(crate::runner::McpJob::local("never-sent".into(), vec!["loki".into()]));
+        let v = serde_json::to_value(&spec).unwrap();
+        assert_eq!(v["worker_mcp"]["key"], "k-secret");
+        assert!(!v.to_string().contains("never-sent"), "JobSpec.mcp stays on this machine");
+        let back: JobSpec = serde_json::from_value(v).unwrap();
+        assert_eq!(back.worker_mcp, Some(m));
+    }
 
     fn git(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();

@@ -1,4 +1,5 @@
 import { Fragment, useCallback, useEffect, useRef, useState } from "react";
+import { Code } from "./Code";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { checkWorker, endpointsText, relayTokenDay, removalFeedback, transport, type Unpair, type WorkerRow } from "./workers";
 
@@ -337,7 +338,7 @@ export default function Workers({ active }: { active: boolean }) {
       <p>It copies this laptop’s dat to <code>~/.local/bin/dat</code> (same architecture only), starts the worker’s daemon, checks Docker, Sysbox, git and the mount and prints a fix for anything missing, and builds dat’s images there. It never runs sudo: it prints the commands that need it. Running it again is safe.</p>
       <h4>If dat isn’t found after the copy</h4>
       <p>The PC’s <code>~/.local/bin</code> isn’t on PATH for ssh commands (common on Debian and Ubuntu). Add <code>export PATH="$HOME/.local/bin:$PATH"</code> to the PC’s <code>~/.bashrc</code>, or use <strong>Open config file</strong> and give the worker a <code>command:</code> with dat’s full path:</p>
-      <pre>command: [ssh, you@&lt;pc-ip&gt;, /home/you/.local/bin/dat, --root, /home/you/dat-worker, worker, rpc]</pre>
+      <pre><Code lang="yaml" text="command: [ssh, you@<pc-ip>, /home/you/.local/bin/dat, --root, /home/you/dat-worker, worker, rpc]" /></pre>
       <h4>Pair a PC that you can’t reach over SSH</h4>
       <ol>
         <li>On the PC, run <code>loginctl enable-linger</code>, so the worker keeps running after you log out. Then unpack this laptop’s release tarball and run <code>&lt;unpacked&gt;/dev-agent-team/target/release/dat --root /home/owner/dat-worker worker setup --local --systemd</code>. It installs dat, builds its images and starts the worker and its connector.</li>

@@ -781,6 +781,20 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
             std::fs::remove_dir_all(root.join("packages").join(id))?;
             read(root)
         }
+        // A skill Chat proposed (```dat-skill:<name>), saved to the team's skills/ folder on the user's click.
+        "skill" => {
+            let name = input["name"].as_str().context("skill name")?;
+            let content = input["content"].as_str().context("skill content")?;
+            ensure!(identifier(name), "skill names are letters, digits, - and _");
+            ensure!(content.len() <= 64 * 1024, "SKILL.md is over 64 KiB");
+            let front = content.trim_start().strip_prefix("---").and_then(|r| r.split_once("\n---")).map(|(f, _)| f);
+            ensure!(front.is_some_and(|f| f.lines().any(|l| l.starts_with("description:"))),
+                "SKILL.md needs frontmatter with a description");
+            let dir = root.join("skills").join(name);
+            ensure!(!dir.is_symlink(), "skills/{name} is a symlink");
+            atomic_write(&dir.join("SKILL.md"), content.as_bytes(), false)?;
+            Ok(json!({"path": format!("skills/{name}/SKILL.md")}))
+        }
         "workers" => workers_read(root),
         // A paired worker the save removed hears `unpair` (decision 7), as with `dat worker rm`;
         // `unpaired` says how each went (`worker::cli::Unpair`).
@@ -1921,6 +1935,18 @@ mod tests {
         assert!(apply(tmp.path(), &conn, "overlay", json!({"file": "repos.yaml", "content": bad})).await.is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), ok);
         assert!(apply(tmp.path(), &conn, "overlay", json!({"file": "../../.env", "content": "X=1"})).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn chat_skill_lands_in_the_skills_folder() {
+        let tmp = fixture();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let md = "---\nname: deploy\ndescription: How we deploy\n---\nSteps.\n";
+        apply(tmp.path(), &conn, "skill", json!({"name": "deploy", "content": md})).await.unwrap();
+        assert_eq!(std::fs::read_to_string(tmp.path().join("skills/deploy/SKILL.md")).unwrap(), md);
+        for (name, content) in [("../x", md), ("x", "no frontmatter"), ("x", "---\nname: x\n---\n")] {
+            assert!(apply(tmp.path(), &conn, "skill", json!({"name": name, "content": content})).await.is_err(), "{name} {content}");
+        }
     }
 
     #[test]

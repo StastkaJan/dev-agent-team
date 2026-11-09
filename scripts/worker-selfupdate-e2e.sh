@@ -17,7 +17,7 @@
 # with your cargo toolchain): a throwaway minisign key (made inside the test container), then the
 # test releases 0.0.1-e2e.1 … .8, each built with DAT_RELEASE, DAT_UPDATE_TEST_KEY (that key) and
 # DAT_E2E_HOOKS=1, and packaged as release.yml's Package step does (`git archive` + target/release/
-# dat and dat-proxy; no dat-app). Every tree carries .1's dat-proxy, so only the edits below change
+# dat, dat-proxy and dat-mcp; no dat-app). Every tree carries .1's dat-proxy and dat-mcp, so only the edits below change
 # image contexts:
 #   .1  this checkout                      .5  .4 + `# e2e 5` (policy: not_auto)
 #   .2  .1 + `# e2e 2` in images/box       .6  .5 + `# e2e 6` (rollback allowed; the fault's target)
@@ -271,15 +271,15 @@ PUB=$(ce sed -n 2p /root/e2e/minisign.pub)
 [ -n "$PUB" ] || die "no public key from minisign -G"
 echo "throwaway release key $PUB"
 
-# build <out dir> [<release>]: dat (hooks, test key; DAT_RELEASE only when given) and dat-proxy.
+# build <out dir> [<release>]: dat (hooks, test key; DAT_RELEASE only when given), dat-proxy and dat-mcp.
 build() {
   local out=$1 rel=${2:-} e=(env -u DAT_RELEASE)
   [ -n "$rel" ] && e=(env "DAT_RELEASE=$rel")
   echo "building dat ${rel:-(dev build)}"
   "${e[@]}" DAT_UPDATE_TEST_KEY="$PUB" DAT_E2E_HOOKS=1 CARGO_TARGET_DIR="$T/target" \
-    cargo build --release --locked -q -p dat -p dat-proxy
+    cargo build --release --locked -q -p dat -p dat-proxy -p dat-mcp
   mkdir -p "$out"
-  cp "$T/target/release/dat" "$T/target/release/dat-proxy" "$out/"
+  cp "$T/target/release/dat" "$T/target/release/dat-proxy" "$T/target/release/dat-mcp" "$out/"
 }
 # edit <release> <tree>: the release's changes to this checkout's tree (header).
 edit() {
@@ -306,6 +306,7 @@ package() {
   mkdir -p "$pkg/dev-agent-team/target/release"
   cp "$T/bin/$v/dat" "$pkg/dev-agent-team/target/release/dat"
   cp "$T/bin/$V1/dat-proxy" "$pkg/dev-agent-team/target/release/dat-proxy" # one dat-proxy: only `edit` changes contexts
+  cp "$T/bin/$V1/dat-mcp" "$pkg/dev-agent-team/target/release/dat-mcp" # likewise one dat-mcp
   tar -czf "$T/out/dev-agent-team-v$v-linux-x86_64.tar.gz" -C "$pkg" dev-agent-team
 }
 for v in "${RELS[@]}"; do

@@ -124,7 +124,7 @@ pub async fn running(root: &Path) -> anyhow::Result<Option<u64>> {
 pub enum Seen {
     /// No daemon: its daemon.lock, held.
     None(std::fs::File),
-    /// A daemon with `admin` (protocol 3 or newer).
+    /// A daemon with `admin` (protocol 4 or newer; 3 is MCP, without `admin`).
     Drainable,
     /// A daemon without self-update: the conversion text.
     Old(String),
@@ -149,7 +149,7 @@ pub async fn which_daemon(root: &Path, worker: &str) -> anyhow::Result<Seen> {
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
         match probe_daemon(root).await {
-            DaemonSeen::Speaks(n, _) if n >= 3 => return Ok(Seen::Drainable),
+            DaemonSeen::Speaks(n, _) if n >= 4 => return Ok(Seen::Drainable),
             DaemonSeen::Speaks(..) => return Ok(Seen::Old(conversion_text(worker))),
             DaemonSeen::Unclear | DaemonSeen::Absent => {}
         }
@@ -157,7 +157,7 @@ pub async fn which_daemon(root: &Path, worker: &str) -> anyhow::Result<Seen> {
     Ok(Seen::Silent)
 }
 
-/// Step 4 with a v3 daemon: an `if_idle` drain, granted or not at its first push (decision 13).
+/// Step 4 with a v4 daemon: an `if_idle` drain, granted or not at its first push (decision 13).
 pub enum Quiet {
     Granted(Drain),
     Busy(u64),

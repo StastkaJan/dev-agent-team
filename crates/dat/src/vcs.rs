@@ -218,14 +218,14 @@ impl Vcs {
     }
 
     /// Tail of the failed job's log behind a `Ci::Failed` URL, so the fixing agent sees
-    /// why CI failed. Best effort: "" for other CI systems or when the log is unreachable.
-    pub async fn ci_log(&self, repo: &Repo, name: &str, url: &str) -> String {
+    /// why CI failed. Keep retrieval errors so the runner can wait for evidence.
+    pub async fn ci_log(&self, repo: &Repo, name: &str, url: &str) -> Result<String> {
         let log = match self {
             Vcs::Hosted(v) => v.ci_log(repo, name, url).await,
-            Vcs::Local { .. } => return String::new(),
+            Vcs::Local { .. } => return Ok(String::new()),
             Vcs::Bitbucket { .. } => self.pipeline_log(repo, name, url).await,
         };
-        log.map(|l| crate::gates::tail(&l)).unwrap_or_default()
+        log.map(|l| crate::gates::tail(&l))
     }
 
     /// Bitbucket Pipelines: log of the first failed step of the build in the status URL.

@@ -66,7 +66,7 @@ function Home({ status, tab, setTab, onHost }: { status: RemoteStatus; tab: Tab;
 }
 
 function Tabs({ features, connected, tab, setTab }: { features: AppFeatures; connected: boolean; tab: Tab; setTab: (t: Tab) => void }) {
-  const { automation, inbox, issues, error, refresh } = useWorkspace(features, false);
+  const { automation, inbox, inboxCount, pending, issues, error, resolveInbox } = useWorkspace(features, false);
   const [openIssue, setOpenIssue] = useState<string | null>(null);
   const go = (t: Tab) => { setTab(t); setOpenIssue(null); };
   const tabs = ([
@@ -81,9 +81,10 @@ function Tabs({ features, connected, tab, setTab }: { features: AppFeatures; con
   return <>
     {error && connected && <div className="error">{error}</div>}
     <main className={shown === "terminals" ? "m-terms" : ""}>
-      {shown === "inbox" && (inbox.length === 0
-        ? <p className="empty">Nothing needs you right now.</p>
-        : inbox.map((item) => <InboxCard key={item.id} item={item} onDone={refresh} onOpen={setOpenIssue} />))}
+      {shown === "inbox" && <>
+        {inboxCount === 0 && <p className="empty">Nothing needs you right now.</p>}
+        {inbox.map((item) => <InboxCard key={item.id} item={item} resolving={pending.has(item.id)} onResolve={resolveInbox} onOpen={setOpenIssue} />)}
+      </>}
       {shown === "reviews" && <Reviews issues={issues} onOpenIssue={setOpenIssue} />}
       {shown === "workflows" && <Workflows issues={issues} onOpenIssue={setOpenIssue} />}
       {shown === "terminals" && <Terminals compact />}
@@ -92,7 +93,7 @@ function Tabs({ features, connected, tab, setTab }: { features: AppFeatures; con
     <nav className="m-tabs">
       {tabs.map(([t, name]) =>
         <button key={t} className={current === t ? "on" : ""} aria-current={current === t ? "page" : undefined} onClick={() => go(t)}>
-          {name}{t === "inbox" && inbox.length > 0 && <span className="badge">{inbox.length}</span>}
+          {name}{t === "inbox" && inboxCount > 0 && <span className="badge">{inboxCount}</span>}
         </button>)}
     </nav>
   </>;

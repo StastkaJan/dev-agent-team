@@ -328,7 +328,7 @@ mod tests {
         side("a03", 3)
     }
 
-    /// Everything a `View` borrows or holds: worker on 0.2.0, previous 0.1.0, proto 3, auto on, no attempt.
+    /// Everything a `View` borrows or holds: worker on 0.2.0, previous 0.1.0, proto 4, auto on, no attempt.
     struct Fx {
         own: Option<Release>,
         updater: bool,
@@ -349,8 +349,8 @@ mod tests {
             updater: true,
             side: side_02(),
             previous: Some((v("0.1.0"), side_01())),
-            previous_info: Some(ReleaseInfo { version: "0.1.0".into(), proto: 3, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }),
-            current_info: Some(ReleaseInfo { version: "0.2.0".into(), proto: 3, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }),
+            previous_info: Some(ReleaseInfo { version: "0.1.0".into(), proto: 4, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }),
+            current_info: Some(ReleaseInfo { version: "0.2.0".into(), proto: 4, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }),
             state: State { current: Some("0.2.0".into()), previous: Some("0.1.0".into()), ..Default::default() },
             installing: false,
             recovering: false,

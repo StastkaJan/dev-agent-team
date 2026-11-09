@@ -13,10 +13,10 @@ use crate::worker::setup::{context_for, Context};
 use crate::worker::status::SETUP_IMAGES;
 
 /// Every setup image's context from `install`'s asset root, in `SETUP_IMAGES` order. An image
-/// without a context (no dat-proxy beside dat) is an error: a release tarball carries everything.
+/// without a context (no dat-proxy or dat-mcp beside dat) is an error: a release tarball carries everything.
 pub fn contexts(install: &Install) -> Result<Vec<Context>> {
-    let (root, proxy) = (install.asset_root(), install.proxy_bin());
-    SETUP_IMAGES.iter().map(|image| context_for(&root, image, &proxy)).collect()
+    let root = install.asset_root();
+    SETUP_IMAGES.iter().map(|image| context_for(&root, image, &install.prebuilt_bin(image))).collect()
 }
 
 /// The images whose `tag_of(image)` doesn't carry its context's label.
@@ -133,6 +133,7 @@ mod tests {
         copy_dir(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images"), &assets.join("images"));
         std::fs::create_dir_all(assets.join("target/release")).unwrap();
         std::fs::write(assets.join("target/release/dat-proxy"), b"proxy").unwrap();
+        std::fs::write(assets.join("target/release/dat-mcp"), b"mcp").unwrap();
         Fx { install: Install::Checkout { asset_root: assets }, dir }
     }
 

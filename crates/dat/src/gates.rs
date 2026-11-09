@@ -4,7 +4,7 @@
 use crate::profile::Repo;
 use crate::runner::{random_key, NETWORK};
 use crate::stack::Target;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
 
 pub(crate) const REGISTRIES: &[&str] = &["registry.npmjs.org", "registry.yarnpkg.com", "repo.packagist.org"];
@@ -21,7 +21,7 @@ pub(crate) fn tail(text: &str) -> String {
 pub struct GateResult {
     pub name: String,
     pub ok: bool,
-    /// Tail of combined stdout/stderr, fed back to agents on failure.
+    /// Combined stdout/stderr; ordinary gates keep the tail, interactive checks return it all.
     pub output: String,
 }
 
@@ -35,7 +35,8 @@ pub fn report(results: &[GateResult], out: &mut impl std::io::Write) -> std::io:
     Ok(code)
 }
 
-async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> Result<GateResult> {
+async fn run_cmd(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
+    let (root, repo, wt) = (&t.root, &t.repo, &t.wt);
     let key = random_key()?;
     let allow = root.join("data/proxy/allow").join(&key);
     let hosts: Vec<&str> = REGISTRIES.iter().copied().chain(repo.egress.iter().map(String::as_str)).collect();
@@ -48,6 +49,7 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
     let out = tokio::process::Command::new("docker")
         .args(["run", "--rm", "--init", "--name", &container, "--label", "dat.job"])
         .args(crate::runner::root_labels(root))
+        .args(["--label", &format!("dat.check={}", t.key)])
         .args(["--network", NETWORK, "--user"])
         .arg(format!("{}:{}", uid.trim(), gid.trim()))
         .args(repo.hosts.iter().flat_map(|h| ["--add-host".to_string(), h.replace('=', ":")]))
@@ -63,7 +65,47 @@ async fn run_cmd(root: &Path, repo: &Repo, wt: &Path, name: &str, cmd: &str) -> 
     let out = out?;
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
-    Ok(GateResult { name: name.into(), ok: out.status.success(), output: tail(&text) })
+    Ok(GateResult { name: name.into(), ok: out.status.success(), output: text })
+}
+
+/// Only these configured checks are callable from an agent; never host setup or arbitrary shell.
+pub fn check_commands(repo: &Repo) -> impl Iterator<Item = (&'static str, &str)> {
+    let c = &repo.commands;
+    [("lint", &c.lint), ("typecheck", &c.typecheck), ("test", &c.test), ("build", &c.build)]
+        .into_iter().filter_map(|(name, cmd)| cmd.as_deref().map(|cmd| (name, cmd)))
+}
+
+pub async fn check(t: &Target, name: &str, timeout: std::time::Duration, on_out: &mut (dyn FnMut(&[u8]) + Send)) -> Result<crate::stack::ShellResult> {
+    let (_, cmd) = check_commands(&t.repo).find(|(n, _)| *n == name)
+        .with_context(|| format!("unknown or unconfigured check {name:?}; use lint, typecheck, test, or build"))?;
+    let started = std::time::Instant::now();
+    (t.sink)("gate_started", serde_json::json!({"name": name}));
+    let (exit, timed_out) = match tokio::time::timeout(timeout, run_cmd(t, name, cmd)).await {
+        Ok(result) => {
+            let result = result?;
+            on_out(result.output.as_bytes());
+            (Some(if result.ok { 0 } else { 1 }), false)
+        }
+        Err(_) => (Some(124), true),
+    };
+    Ok(crate::stack::ShellResult { exit, timed_out, secs: started.elapsed().as_secs_f64() })
+}
+
+/// Stop surviving check containers before restoring guarded paths, including after a crash.
+pub async fn stop_checks(root: &Path, key: &str) -> Result<()> {
+    let id = crate::runner::root_id(root)?;
+    let out = tokio::time::timeout(std::time::Duration::from_secs(60), tokio::process::Command::new("docker")
+        .args(["ps", "-aq", "--filter", &format!("label=dat.check={key}"), "--filter", &format!("label=dat.root-id={id}")])
+        .kill_on_drop(true).output()).await.context("listing check containers timed out")??;
+    anyhow::ensure!(out.status.success(), "cannot list the run's check containers");
+    let ids = String::from_utf8(out.stdout)?;
+    if !ids.trim().is_empty() {
+        let out = tokio::time::timeout(std::time::Duration::from_secs(60), tokio::process::Command::new("docker")
+            .args(["rm", "-f"]).args(ids.split_whitespace()).kill_on_drop(true).output())
+            .await.context("stopping check containers timed out")??;
+        anyhow::ensure!(out.status.success(), "cannot stop the run's check containers");
+    }
+    Ok(())
 }
 
 /// Marker next to the worktree (outside the repo tree); holds the dependency stamp.
@@ -72,10 +114,12 @@ pub fn marker(wt: &Path) -> PathBuf {
 }
 
 /// Manifests and lockfiles at the top or one level down (e.g. `frontend_v2/`): setup reruns
-/// when they change (e.g. an agent added a dependency).
-fn deps_stamp(wt: &Path) -> String {
+/// when they or the configured setup commands change.
+fn deps_stamp(wt: &Path, commands: &crate::profile::Commands) -> String {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
+    commands.setup_host.hash(&mut h);
+    commands.setup.hash(&mut h);
     let mut dirs = vec![wt.to_path_buf()];
     let mut subdirs: Vec<PathBuf> = std::fs::read_dir(wt).into_iter().flatten().flatten().map(|e| e.path())
         .filter(|p| p.is_dir() && !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.') || n == "node_modules" || n == "vendor"))
@@ -122,14 +166,16 @@ async fn run(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
     if t.repo.stack.is_some() {
         crate::stack::exec(t, name, cmd).await
     } else {
-        run_cmd(&t.root, &t.repo, &t.wt, name, cmd).await
+        let mut r = run_cmd(t, name, cmd).await?;
+        r.output = tail(&r.output);
+        Ok(r)
     }
 }
 
-/// Install dependencies when the worktree is new or its manifests changed.
+/// Install dependencies when the worktree, manifests, or setup commands change.
 pub async fn setup(t: &Target) -> Result<Option<GateResult>> {
     let (c, wt) = (&t.repo.commands, t.wt.as_path());
-    let stamp = deps_stamp(wt);
+    let stamp = deps_stamp(wt, c);
     if (c.setup_host.is_none() && c.setup.is_none())
         || std::fs::read_to_string(marker(wt)).is_ok_and(|m| m == stamp)
     {
@@ -231,12 +277,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn host_setup_reruns_only_when_manifests_change() {
+    async fn host_setup_reruns_when_manifests_or_setup_commands_change() {
         let tmp = tempfile::tempdir().unwrap();
         let wt = tmp.path().join("KEY-1");
         std::fs::create_dir(&wt).unwrap();
         let repo: Repo = serde_yaml::from_str("vcs: local\ncommands: {setup_host: 'echo run >> ../count'}").unwrap();
-        let t = crate::stack::Target { root: tmp.path().into(), key: "KEY-1".into(), repo_name: "r".into(), repo, wt: wt.clone(),
+        let mut t = crate::stack::Target { root: tmp.path().into(), key: "KEY-1".into(), repo_name: "r".into(), repo, wt: wt.clone(),
             base_sha: None, boxes: Default::default(), managed: false, sink: crate::stack::noop_sink(), shipped: None };
         let runs = || std::fs::read_to_string(tmp.path().join("count")).unwrap_or_default().lines().count();
         assert!(setup(&t).await.unwrap().unwrap().ok);
@@ -249,5 +295,11 @@ mod tests {
         std::fs::write(wt.join("frontend/package.json"), "{}").unwrap();
         assert!(tests(&t).await.unwrap().is_none());
         assert_eq!(runs(), 3);
+        t.repo.commands.setup_host = Some("echo changed >> ../count".into());
+        assert!(setup(&t).await.unwrap().unwrap().ok);
+        assert_eq!(runs(), 4);
+        assert!(setup(&t).await.unwrap().is_none());
+        t.repo.commands.setup = Some("true".into());
+        assert_ne!(deps_stamp(&wt, &t.repo.commands), std::fs::read_to_string(marker(&wt)).unwrap());
     }
 }

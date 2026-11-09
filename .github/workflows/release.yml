@@ -59,7 +59,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/pkg"
           git archive --prefix=dev-agent-team/ HEAD | tar -x -C "$RUNNER_TEMP/pkg"
           mkdir -p "$RUNNER_TEMP/pkg/dev-agent-team/target/release"
-          cp target/release/dat target/release/dat-app target/release/dat-proxy "$RUNNER_TEMP/pkg/dev-agent-team/target/release/"
+          cp target/release/dat target/release/dat-app target/release/dat-proxy target/release/dat-mcp "$RUNNER_TEMP/pkg/dev-agent-team/target/release/"
           tar -czf "$ASSET" -C "$RUNNER_TEMP/pkg" dev-agent-team
           cp target/release/bundle/rpm/*.rpm "$RPM"
           deb=$(ls target/release/bundle/deb/*.deb)
@@ -79,6 +79,7 @@ jobs:
           home=$RUNNER_TEMP/home && mkdir -p "$home/bin"
           tar -xzf "$ASSET" -C "$home"
           test -x "$home/dev-agent-team/target/release/dat-proxy"
+          test -x "$home/dev-agent-team/target/release/dat-mcp"
           dat="$home/dev-agent-team/target/release/dat"
           # This job holds no secret, so running the build is fine. The sign job only reads
           # release-info.json. It must name this tag, trust a release key, and not be a test build
@@ -145,13 +146,17 @@ jobs:
         with:
           persist-credentials: false
       # JDK 21, the version scripts/android-env.sh requires.
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         if: env.SIGNED == 'true'
         with:
           distribution: temurin
           java-version: 21
+      # Only platform-tools: the action's default list still names the removed `tools` package.
       - uses: android-actions/setup-android@v3
         if: env.SIGNED == 'true'
+        # The default list includes the legacy "tools" package, which cmdline-tools 16+ no longer has.
+        with:
+          packages: platform-tools
       # The NDK version scripts/android-env.sh expects, and the build-tools apksigner comes from.
       - name: NDK, build-tools and Rust target
         if: env.SIGNED == 'true'

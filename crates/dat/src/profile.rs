@@ -194,12 +194,19 @@ impl Default for ReviewRules {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Layout {
     #[serde(default = "src")]
     pub src: String,
     #[serde(default = "tests")]
     pub tests: String,
+}
+
+/// A repo without `layout:` gets the same defaults as one with an empty `layout:`, not "".
+impl Default for Layout {
+    fn default() -> Self {
+        Self { src: src(), tests: tests() }
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -989,6 +996,12 @@ fn clone_error(stderr: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_repo_without_layout_gets_the_default_dirs() {
+        let r: super::Repo = serde_yaml::from_str("vcs: local").unwrap();
+        assert_eq!(r.expand("{src}|{tests}"), "src|tests");
+    }
+
     #[test]
     fn run_on_is_personal_and_names_a_machine() {
         use crate::host::Host;

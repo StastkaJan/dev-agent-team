@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import type { IssueDetail as Detail, Event } from "./types";
 import { ago, Link, ModelUsage, MOBILE, num, POLL_MS, QuotaUsed, time } from "./util";
+import { Code } from "./Code";
 import JobView from "./JobView";
 import ReviewView from "./ReviewView";
 import Findings from "./Findings";
@@ -228,7 +229,7 @@ function TimelineRow({ e, onOpen }: { e: Event; onOpen: (id: string) => void }) 
         {x.comments?.length > 0 && <span className="muted"> ({x.comments.length} comments)</span>}</>;
       break;
     case "box_exec":
-      text = <><code>$ {x.command}</code> <span className="muted">in {x.service}:</span>{" "}
+      text = <><Code lang="bash" text={`$ ${x.command}`} /> <span className="muted">in {x.service}:</span>{" "}
         {x.timed_out ? <span className="error">timed out</span> : <>exit {x.exit ?? "?"}</>}
         <span className="muted"> ({(x.secs ?? 0).toFixed(1)}s)</span>
         {x.reverted?.length > 0 && <div className="muted">reverted: {x.reverted.join(", ")}</div>}</>;

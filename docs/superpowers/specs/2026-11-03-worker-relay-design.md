@@ -168,7 +168,7 @@ Laptop connection (each executor connection and each short `ToolConn`):
      doesn't decrypt under the pinned key, and the laptop fails with "worker key mismatch"
      (§8).
 4. **Connector hello** (JSON part inside Noise):
-   - the laptop sends `{"hello":{"proto":3,"release":"0.1.0-alpha.6","images":{"dat/agent-base":"sha256:…",…}}}`.
+   - the laptop sends `{"hello":{"proto":4,"release":"0.1.0-alpha.6","images":{"dat/agent-base":"sha256:…",…}}}`.
      `images` is what the laptop already computes to judge a worker: the `dat.setup` digest of
      each setup image it can build a context for (`stale::expected`, `worker/stale.rs:59-69`);
    - the connector compares `proto`, and each named image's digest against the contexts of its
@@ -182,7 +182,7 @@ Laptop connection (each executor connection and each short `ToolConn`):
      followed by "images out of date". For a paired entry, `stale::why` (`worker/stale.rs:117-120`)
      names that same command on the worker, not `dat worker setup <name>`, which refuses paired
      workers (§10.1);
-   - it answers `{"welcome":{"worker":"desk-pc","release":"…","proto":3,"update":{…}}}` only
+   - it answers `{"welcome":{"worker":"desk-pc","release":"…","proto":4,"update":{…}}}` only
      when both match, or else `{"refuse":{"kind":…,"detail":…}}` and closes (§9.2, §9.6);
    - this layer has its own version (`dat-worker/1`), stable across RPC versions, so an old
      worker and a new laptop can always tell each other what's wrong.
@@ -285,7 +285,7 @@ Two local sockets, two servers:
    `controllers.json`, records the code's secret as used **by that key**, and deletes
    `pairing.json`, all under the store's lock with atomic writes (as
    `crates/remote/src/server/store.rs:58-98`). It replies
-   `{"paired":{"worker":"desk-pc","root":"/home/o/dat-worker","release":"…","proto":3}}`, and
+   `{"paired":{"worker":"desk-pc","root":"/home/o/dat-worker","release":"…","proto":4}}`, and
    the laptop writes the `paired:` entry into its local layer (§10.1).
 - **When the code is consumed:** only at the commit. A handshake that fails (wrong PSK, wrong
   key) consumes nothing; the pre-auth caps (§4.2) and the 5-minute expiry bound guessing.
@@ -305,7 +305,7 @@ the record name. `controllers.json` reuses `Device` under that name.
     claim a `key:` principal.
   - A laptop can't forge it: its bytes start after the preamble. Today the daemon accepts a
     first line of `hello` or the git pipe's `{"relay":…}` and refuses anything else with
-    "expected hello" (`worker/daemon.rs:574-583`). From v3, a session that began with a
+    "expected hello" (`worker/daemon.rs:574-583`). From v4, a session that began with a
     preamble accepts only `hello` as its second line, so a `via`, `admin` or `relay` line
     there is refused (new rule).
   - Sessions on `daemon.sock` (`dat worker rpc` over SSH, loopback tests) get an SSH
@@ -313,7 +313,7 @@ the record name. `controllers.json` reuses `Device` under that name.
 - **On disk, SSH owners stay as they are.** Box owners, job `.owner` files and blob owners
   (`daemon.rs:868-915`, `blobs.rs:86-92`) keep today's raw `hello.client` string for SSH
   principals, so records written by a v2 daemon still match their laptop after the upgrade, and
-  a rollback reads what v3 wrote. Paired principals are written `key:<64 hex>`. A `daemon.sock`
+  a rollback reads what v4 wrote. Paired principals are written `key:<64 hex>`. A `daemon.sock`
   hello whose whole `client` is exactly `key:` followed by 64 lowercase hex digits is refused
   (`forbidden:`), so an SSH session can't name a paired principal's records. Nothing else is
   reserved: an SSH client is `<hostname>:<root>` (`worker/mod.rs:95-97`), so a laptop whose
@@ -324,7 +324,7 @@ the record name. `controllers.json` reuses `Device` under that name.
   `deny_unknown_fields`, so the change is additive): `key:<id>` for paired sessions, absent for
   SSH sessions. An op without `owner` (every op a v2 daemon wrote) is an SSH op.
 
-| Message | Today | Rule from v3 |
+| Message | Today | Rule from v4 |
 |---|---|---|
 | `start` | Deduplicated by id, any session (`daemon.rs:690-696`). | Between two SSH principals, today's rule stays. An id that exists under a different principal where either side is `key:` is refused with `forbidden`. Otherwise deduplicated as today. |
 | `follow`, `cancel`, `blob_get` | Any session, by op id (`daemon.rs:1104-1105`). | Only the op's owner. Between two `ssh:` principals, today's rule stays, so LAN workers are unchanged. A `key:` principal on either side needs an exact match. |
@@ -335,7 +335,7 @@ the record name. `controllers.json` reuses `Device` under that name.
 | MCP routes | None: MCP and prefetch roles never run on workers (`flow.rs:837-840`). | Unchanged. If host spec §6.2 adds them, they are bound to the connection and its principal. |
 | `admin` (new, local only) | — | Accepted only as the first line of a `connector.sock` session **without** a preamble: the connector's own control session (`drain`, §9.4, and `cancel_principal` for `pair --replace` and `unpair`), or the owner's CLI (`cancel_principal` for `controllers rm` and `connector rekey`, §4.3, §5.5; `drain {if_idle}` for `setup --local`, §9.3). A drain lasts only as long as the session that set it (§9.4). A paired laptop can never send it, and neither can an SSH session on `daemon.sock`. |
 | `pipe` (was `relay`, the git `ext::` end) | First line, local. | Unchanged: local only. The connector never forwards a first line. |
-| `start` while the daemon is drained (§9.4) | — (no `start` is refused for capacity today: `jobs_max` is only reported, `worker/status.rs:133`) | Refused with `updating: <version>, waiting for <N> jobs` **before** the op is created, so a retry with the same id is safe. New in v3, for every session kind. |
+| `start` while the daemon is drained (§9.4) | — (no `start` is refused for capacity today: `jobs_max` is only reported, `worker/status.rs:133`) | Refused with `updating: <version>, waiting for <N> jobs` **before** the op is created, so a retry with the same id is safe. New in v4, for every session kind. |
 
 Refusals carry stable error prefixes. `forbidden:` is an escalation, never a retry. `updating:`
 maps to `WorkerUpdating`, a wait (§6.5, §8).
@@ -1061,11 +1061,11 @@ Two directories with different lives:
      `updating {}` (§9.4 states).
   2. **Which daemon.** It tells whether a daemon of this root runs by
      `data/worker/daemon.lock` (`worker/daemon.rs:273-280`) and, when held, by the daemon's
-     hello. A daemon without `admin` (a v2 daemon from before this change, whether installed
+     hello. A daemon without `admin` (a v2 or v3 daemon from before this change, whether installed
      from a checkout or by `dat worker setup` over SSH: its first line must be `hello` or the
      git pipe, `daemon.rs:574-583`, and `worker/proto.rs:13` is 2) can't be drained, so
      `setup --local` is refused, nothing changed, with the one supported conversion
-     procedure (the v2 daemon answers a v3 hello with its version before closing,
+     procedure (the older daemon answers a v4 hello with its version before closing,
      `daemon.rs:576-579`): "a dat worker daemon without self-update runs here. On each laptop that uses desk-pc run `dat worker drain desk-pc`;
      when no run there uses desk-pc and `dat worker status desk-pc` shows no running job, stop
      it here (`systemctl --user stop dat-worker`, or end the `dat worker daemon` process) and
@@ -1077,7 +1077,7 @@ Two directories with different lives:
      current release (the `images_missing` fix) stages only the images whose label is missing
      or wrong. A failed build removes its staging tags and changes nothing else.
   4. **Quiesce.** With no daemon running (a first install; `repair`, whose daemon is stopped;
-     or the conversion above), it takes `daemon.lock`. With a v3 daemon, it sends
+     or the conversion above), it takes `daemon.lock`. With a v4 daemon, it sends
      `admin {"drain": {"if_idle": true}}` on its own admin session (§5.3). If an op is running
      it stops with "desk-pc has N running jobs; run this again when they end", removes its
      staging tags and changes nothing. Granted, it stops `dat-worker-connector.service` and
@@ -1384,23 +1384,24 @@ There is no grace period: an update waits for running jobs however long they tak
   key.
 
 **Worker protocol registry (both specs).** `worker/proto.rs` holds the protocol `VERSION`
-(3 since R1a), and the handshake demands an exact match (`check_hello_reply`). `JobSpec` isn't
+(4 since R1a; 3 went to MCP on LAN workers, PR #29, released first), and the handshake demands an exact match (`check_hello_reply`). `JobSpec` isn't
 `deny_unknown_fields` (`executor.rs:34-63`), so two builds that claim the same number but
 differ in fields would silently drop data. Each version is therefore allocated here, once:
 
 | `VERSION` | State | Plan | Adds |
 |---|---|---|---|
 | 2 | implemented | today | blobs, `ChangedFiles`, detached `prepare_worktree` |
-| 3 | implemented | spec A R1 | the `via` principal, op `owner`, `forbidden:`, `updating:`, `admin` |
-| 4 | reserved | spec B B2b | `content_have`, `content_put`, `JobSpec.skills`, `content_missing:` (spec B §10.5) |
+| 3 | implemented | MCP on LAN workers (PR #29) | `mcp_call`, `mcp_reply`, `blob_get` of a stored blob, `mcp_probe` |
+| 4 | implemented | spec A R1 | the `via` principal, op `owner`, `forbidden:`, `updating:`, `admin` |
+| 5 | reserved | spec B B2b | `content_have`, `content_put`, `JobSpec.skills`, `content_missing:` (spec B §10.5) |
 
 - A plan that changes the wire takes the next free row in this table in the same change, and
   marks its row `implemented` when it sets `VERSION`. A unit test mirrors the table: the rows'
   versions are unique, and `VERSION` (`worker/proto.rs:13`) equals the highest `implemented`
-  row, so two branches can't both ship "3" and a reserved row doesn't fail an earlier plan.
+  row, so two branches can't both ship "4" and a reserved row doesn't fail an earlier plan.
 - **Delivery order:** R1 (the connector) and R2 (self-update) ship in the **same release**, so
   every relay worker installed from a release has an updater (§9.3); a checkout install gets
-  `no_updater`. B2b (v4) is the first bump after
+  `no_updater`. B2b (v5) is the first bump after
   that, and relay workers take it by self-update. SSH workers keep `dat worker setup` as today.
 
 ## 11. App touchpoints
@@ -1451,7 +1452,7 @@ differ in fields would silently drop data. Each version is therefore allocated h
   `ssh:` (unchanged, `start` included);
 - SSH compatibility (§5.3):
   - box owner, job `.owner`, blob owner and op fixtures written by a v2 daemon (raw
-    `hello.client`, ops without `owner`) still match that laptop's SSH session under v3;
+    `hello.client`, ops without `owner`) still match that laptop's SSH session under v4;
   - a `key:` principal can't follow, cancel or reuse those ops;
   - a `daemon.sock` hello whose `client` is exactly `key:<64 hex>` is refused, and an SSH
     fixture from a laptop whose hostname is `key` (`key:/home/alice/dat`) is served;
@@ -1631,7 +1632,7 @@ exercises.
   - against an actual v2 daemon (built from the baseline commit) running jobs: refused with the
     conversion procedure; after the laptop's `dat worker drain` and a stop, the re-run converts
     it, units replaced after `y`, and the next update is automatic;
-  - from a release on a worker installed from a v3 checkout: idle, it drains and converts, units
+  - from a release on a worker installed from a v4 checkout: idle, it drains and converts, units
     replaced after `y`, and the next update is automatic;
   - with a running op: refused after its build, nothing live changed, its staging tags gone,
     no drain left, and the op finishes;
@@ -1689,7 +1690,7 @@ exercises.
 | Codex M3: "like Orca" is not testable | Resolved: concrete journeys and acceptance (§12). |
 | Claude I6-I8, M5, M6; Codex C2, I1, I10-I12, M2 | Deferred to spec B (store, skills, pinning, licensing). |
 | Owner's CLI to connector control | §4.3. |
-| SSH owners and ops from before v3 | §5.3 (on-disk strings unchanged, ownerless ops are SSH ops). |
+| SSH owners and ops from before v4 | §5.3 (on-disk strings unchanged, ownerless ops are SSH ops). |
 | Which errors settle an op | §6.5 error table. |
 | Member token replacement without an admin | §7.5 (self-listing and plain self-revoke). |
 | Update attempt states, hellos during a drain, `setup --local` on a busy worker | §9.3, §9.4. |
@@ -1699,7 +1700,7 @@ exercises.
 | Plan | Contents |
 |---|---|
 | R0 | §10.4 rename (`git-pipe`, `Msg::Pipe`, whose wire spelling stays `relay`; no version bump). `crates/remote`: `Purpose` prologue, `0x03` parts, generic `room.rs` and store. Relay path aliases and active drop on reload. No behaviour change for users. |
-| R1 | Connector, `connector.sock` and `connector-ctl.sock`, pairing with confirmation, controllers, preamble and principal (SSH records unchanged), per-op authorization, the `updating:` refusal and the §6.5 error contract, protocol v3, `Transport::Paired`, size-scaled deadlines and slot waits, direct listener, typed errors and `WAITING_HOST` reasons, Settings → Workers pairing. Usable with a self-hosted relay. |
+| R1 | Connector, `connector.sock` and `connector-ctl.sock`, pairing with confirmation, controllers, preamble and principal (SSH records unchanged), per-op authorization, the `updating:` refusal and the §6.5 error contract, protocol v4, `Transport::Paired`, size-scaled deadlines and slot waits, direct listener, typed errors and `WAITING_HOST` reasons, Settings → Workers pairing. Usable with a self-hosted relay. |
 | R2 | Signed release manifest and `dat-proxy` in the tarball, the state/asset layout and `dat worker setup --local` installing into it (idle-only on an installed worker), the hello's image check, `dat worker update`, staged image builds, drain, automatic update on request, rollback and crash recovery. |
 | R3 | `dat-org` with the §7.5 contract (tokens, kinds, scopes, usage, admission), relay `Admission::Tokens` with the persisted snapshot, quotas and usage reporting, `dat org`, hosted deployment. |
 
@@ -1708,7 +1709,7 @@ exercises.
     installed without the updater would need its owner for every later bump, and would need a
     layout migration (§9.3, §10.4). Until R2 merges, R1 is tested with a self-hosted relay
     only;
-  - spec B's B2b (v4, §10.4) comes after that release, and relay workers take it by
+  - spec B's B2b (v5, §10.4) comes after that release, and relay workers take it by
     self-update;
   - R3 can run in parallel with R2. Spec B's B3 adds the store endpoints to R3's service.
 - **Follow-ups:**

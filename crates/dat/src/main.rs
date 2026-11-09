@@ -201,6 +201,10 @@ enum Cmd {
     },
     /// Open PRs where I'm a reviewer, across the profile's repos (JSON).
     ReviewRequests,
+    /// Preview a PR diff without starting a team review (JSON).
+    ReviewPreview { repo: String, id: u64 },
+    /// Submit a personal PR review from JSON on stdin, without running agents.
+    ReviewSubmit { repo: String, id: u64 },
     /// Hand someone else's PR to the team for review (§3.5).
     Review {
         repo: String, id: u64,
@@ -227,6 +231,9 @@ enum Cmd {
         /// List chat providers and their models instead (JSON).
         #[arg(long)]
         providers: bool,
+        /// List the skills chat offers instead (JSON).
+        #[arg(long)]
+        skills: bool,
     },
     /// MCP gateway: upstream login and status.
     Mcp {
@@ -1013,6 +1020,7 @@ async fn main() -> Result<()> {
                 settled: Default::default(),
                 cleaning: Default::default(),
                 cleanup_turns: Default::default(),
+                gateway: std::sync::Arc::new(mcp::Docker),
                 root: root.clone(),
                 profile,
                 agents,
@@ -1177,6 +1185,23 @@ async fn main() -> Result<()> {
             anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
             println!("{}", review::list_requests(&root, &profile, &conn).await);
         }
+        Cmd::ReviewPreview { repo, id } => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
+            let r = profile.repos.get(&repo).with_context(|| format!("repo {repo} not in profile"))?;
+            let vcs = vcs::Vcs::for_repo(&root, r)?;
+            let info = vcs.pr_info(r, &repo, id).await?;
+            let source = r.ensure_source(&root, &repo).await?;
+            let (diff, head) = review::preview_diff(&source, &vcs.fetch_ref(id, &info.branch), &info.dest)?;
+            println!("{}", json!({"diff": diff, "base": info.dest, "branch": info.branch,
+                "pr_url": info.url, "pr_body": null, "incremental": false, "pr_review": true,
+                "head": head, "provider": r.vcs, "drafts": [], "scope": "pr"}));
+        }
+        Cmd::ReviewSubmit { repo, id } => {
+            let profile = profile::load(&root, &profile::active_name(&root))?;
+            anyhow::ensure!(profile.features().reviews, "reviews app package is disabled for this profile");
+            review::submit_manual(&root, &profile, &repo, id, serde_json::from_reader(std::io::stdin())?).await?;
+        }
         Cmd::Review { repo, id, package, subagents, codex, no_claude, instructions, on } => {
             let selection = packages::select_review(&root, &package, subagents, !no_claude, codex)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
@@ -1219,9 +1244,11 @@ async fn main() -> Result<()> {
                 println!("{key:<12} {state:<14} {:<22} {:<12} {}s ago", repo.unwrap_or_default(), worker.unwrap_or_else(|| "-".into()), db::now() - at);
             }
         }
-        Cmd::Chat { providers } => {
+        Cmd::Chat { providers, skills } => {
             if providers {
                 println!("{}", chat::providers(&root, &conn).await?);
+            } else if skills {
+                println!("{}", serde_json::to_string(&chat::skills(&root))?);
             } else {
                 // JSON lines: streamed deltas, then {"type": "done", ...}.
                 let mut out = chat::reply(&root, &conn, serde_json::from_reader(std::io::stdin())?, |e| {
@@ -1389,23 +1416,8 @@ async fn main() -> Result<()> {
             let worktree = worktree.map(std::fs::canonicalize).transpose()?;
             let creds = config::load_credentials(&root)?;
             let job_id = format!("{role}-{}-{}", db::now(), &runner::random_key()?[..8]);
-            let mcp_tools = if agent.mcp.is_empty() && agent.prefetch.is_none() { None } else {
-                let profile = profile::load(&root, &profile::active_name(&root))?;
-                let cfg = mcp::load(&root, &profile.name)?;
-                let tools = mcp::resolve_tools(&cfg, agent)?;
-                mcp::ensure_gateway(&root, &cfg).await?;
-                let mut need: Vec<&String> = tools.keys().collect();
-                let pre = agent.prefetch.as_ref().map(|p| &cfg.prefetch[p]);
-                need.extend(pre.into_iter().flatten().map(|e| &e.server));
-                need.sort(); need.dedup();
-                let health = mcp::needed_health(&root, &need).await?;
-                let bad = mcp::unhealthy(&need, &health);
-                if !bad.is_empty() { bail!("MCP unavailable: {}", bad.join(", ")); }
-                if let (Some(set), Some(obj)) = (&agent.prefetch, input.as_object_mut()) {
-                    obj.insert("mcp_prefetch".into(), mcp::prefetch(&root, &cfg, set, &job_id, &agent.role).await?);
-                }
-                Some(tools)
-            };
+            let mcp_prepared = mcp::prepare(&mcp::Docker, &root, &profile::active_name(&root), agent, &job_id, &mut input,
+                &mut |_, _| Ok(())).await?;
             let job_dir = runner::job_dir(&root, &job_id, &input)?;
             let team = team.as_deref();
             runner::ensure_network(&root)?;
@@ -1427,8 +1439,8 @@ async fn main() -> Result<()> {
                 state.last_used_at = Some(db::now());
                 db::event(&conn, team, Some(&job_id), "job_started", &json!({"role": role, "credential": cred_id}))?;
 
-                let mcp_job = match &mcp_tools {
-                    Some(tools) => Some(mcp::grant_for(&root, &job_id, agent, tools)?),
+                let mcp_job = match &mcp_prepared {
+                    Some((_, tools)) => Some(mcp::grant_for(&root, &job_id, agent, tools)?),
                     None => None,
                 };
                 let job = runner::Job {

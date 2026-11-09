@@ -14,6 +14,8 @@ pub mod files;
 pub mod images;
 #[allow(dead_code)] // the laptop side (open_client, pair_client, unpair_client, client_pump): R1c uses it
 pub mod link;
+pub mod mcp_fwd;
+pub mod mcp_relay;
 pub mod pipe;
 #[cfg(test)]
 pub(crate) mod testing;

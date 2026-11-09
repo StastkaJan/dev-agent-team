@@ -213,7 +213,7 @@ A run can be pinned to a worker (`ctx.worker`). Its executor is then a `RemoteEx
 which speaks JSON lines over `ssh <worker> dat worker rpc` to the worker's daemon (spec
 `docs/superpowers/specs/2026-10-27-lan-workers-design.md`).
 
-The handshake carries the protocol version (`proto::VERSION`, now 2); laptop and worker must
+The handshake carries the protocol version (`proto::VERSION`, now 4); laptop and worker must
 match, so update both sides together (`dat worker setup` copies this laptop's `dat`). Large
 payloads travel as blobs over the same op and chunk framing: an op's arguments over 1 MiB
 (a reviewer's input with a big diff) are uploaded first with `blob_put` (size and SHA-256
@@ -238,6 +238,13 @@ Workers are configured only in `config/local/<profile>/profile.yaml`. Settings โ
 rewrites just the `workers:` block of that file, and refuses to save over a file that changed
 since the form loaded.
 
+**MCP on workers** (run host spec ยง6): prefetch runs on the laptop and travels in the job input. For live calls the job gets a `WorkerMcp { key, servers, endpoint }` and calls the worker's forwarder (`dat-mcp forward`, container `dat-mcp-fwd-<root id>` on `dat-agents`). The forwarder hands each request to the daemon over `data/worker/mcp/fwd.sock`. The daemon resolves the key to the job's route and sends `mcp_call` on that laptop's connection. The laptop checks it against the op's grant (`data/mcp/worker/<id>.json`; the run records only the id) and posts it to the gateway's agent listener on `127.0.0.1:8782`, and an `mcp_reply` goes back.
+
+- **Not stored:** calls are messages, never op events.
+- **Large bodies:** over 1 MiB they go as blobs.
+- **No retries:** a broken connection gives the agent "outcome unknown", and nothing is retried.
+- **Grants:** live from the worker's `{"mcp": "started"}` event, revoked once the job's verdict is saved (or it settles with an error, or is cancelled), and restored before a resume.
+
 ## MCP gateway and prefetch
 
 Roles can read from MCP servers (for example Loki logs) without ever holding the
@@ -249,7 +256,8 @@ Two mechanisms use it: **prefetch** (dat runs a fixed set of queries before the
 job and puts the capped results in `/job/input.json` under `mcp_prefetch`) and **live calls** (the agent
 calls granted tools itself, up to `mcp_max_calls`). If a server is down or needs
 a login, the job escalates and an inbox item is raised. Design:
-[the MCP gateway spec](superpowers/specs/2026-10-26-mcp-gateway-design.md).
+[the MCP gateway spec](superpowers/specs/2026-10-26-mcp-gateway-design.md). Roles with MCP run
+on LAN workers too: see **MCP on workers** under "LAN workers".
 
 ## Claude subscriptions and quota
 
@@ -332,6 +340,8 @@ first, then both check the folders above the executable. So
 `target/release/dat` works from anywhere inside or outside the checkout.
 
 ## Code map
+
+Per-module detail with diagrams: [code reference](reference/README.md).
 
 | Path | What |
 |---|---|

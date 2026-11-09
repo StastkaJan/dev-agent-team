@@ -22,7 +22,7 @@ use crate::update::{fetch, keys, version};
 use crate::worker::connector::DaemonSeen;
 use crate::worker::status::{self, Check};
 
-/// `{"release": "0.1.0-alpha.7" | null, "release_raw": "<DAT_RELEASE>" | null, "proto": 3, "arch": "x86_64", "keys": ["RW…"], "test_key": false,
+/// `{"release": "0.1.0-alpha.7" | null, "release_raw": "<DAT_RELEASE>" | null, "proto": 4, "arch": "x86_64", "keys": ["RW…"], "test_key": false,
 /// "e2e_hooks": false}`: the release workflow refuses a test key and the self-update harness's hooks (R2d decision 12).
 /// `release` is `version::this()`: null when `DAT_RELEASE` is unset **or doesn't parse**.
 pub fn release_info() -> serde_json::Value {

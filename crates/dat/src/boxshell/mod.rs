@@ -38,12 +38,16 @@ pub struct ShellSpec {
     pub writable: Vec<String>,
 }
 
-/// Whether a job gets a box shell socket (spec §4.2): an `agent_shell` repo, a state with a
+/// Whether a job gets a shell/check socket: an enabled repo, a state with a
 /// box, a role with `Bash`, egress (an `open` box would hand a role without any the internet)
 /// and a workspace.
 pub fn shell_allowed(repo: &crate::profile::Repo, agent: &crate::config::Agent, state: dat_core::model::IssueState) -> bool {
-    repo.stack.as_ref().is_some_and(|s| s.agent_shell) && crate::flow::needs_box(state)
+    enabled(repo) && crate::flow::needs_box(state)
         && agent.tools.iter().any(|t| t == "Bash") && !agent.egress.is_empty() && agent.workspace.mode != "none"
+}
+
+pub fn enabled(repo: &crate::profile::Repo) -> bool {
+    repo.stack.as_ref().map_or_else(|| crate::gates::check_commands(repo).next().is_some(), |s| s.agent_shell)
 }
 
 /// Largest compose file `compose_services` reads.
@@ -59,11 +63,22 @@ pub fn compose_services(wt: &Path, repo: &crate::profile::Repo) -> Option<Vec<St
     Some(v.get("services")?.as_mapping()?.keys().filter_map(|k| k.as_str().map(String::from)).collect())
 }
 
-/// System-prompt note for jobs of a repo with `stack:` (spec §7); empty without one. `shell`:
+/// System-prompt instructions for a stack shell or plain repository check gateway. `shell`:
 /// the job has a box shell socket. `codex`: a Codex agent, whose commands are cut at 600 s
 /// (`DAT_BOX_CAP`), so `dat-box` calls are too, and which has no Bash tool timeout to set.
 pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shell: bool, codex: bool) -> String {
-    let Some(st) = &repo.stack else { return String::new() };
+    let Some(st) = &repo.stack else {
+        if !shell || crate::gates::check_commands(repo).next().is_none() { return String::new(); }
+        let checks: Vec<String> = crate::gates::check_commands(repo)
+            .map(|(name, cmd)| format!("`dat-box -- '{name}'` runs `{cmd}`")).collect();
+        return format!("Run configured checks directly in the repository's `{}` image through dat-box: {}. \
+            Each call starts in /work and returns the real check output and exit status (0 pass, 1 fail, 124 timeout). \
+            Only configured check names are accepted, not shell commands, setup, or --service. \
+            Dependencies are already prepared in this worktree. They may include local overrides: passing here does not \
+            prove CI installs the same packages. Diagnose failures from actual output; inspect manifest/lockfile and \
+            installed APIs before attributing a CI failure to your source changes. Do not hide type errors to make a check pass.",
+            repo.image, checks.join("; "));
+    };
     if !shell {
         return "This repository's checks run in the project's stack after your job; failures come back to you \
             as `gate_failure`. This container has no project runtime: don't install one, and don't return `blocked` for that.".into();
@@ -194,6 +209,7 @@ pub async fn settle_worktree(root: &Path, key: &str, wt: &Path) -> Result<()> {
     anyhow::ensure!(stack::valid_key(key), "worktree {} has a box shell that never closed and no box key to stop it with", wt.display());
     {
         let _lock = stack::lock_key(root, key).await?;
+        crate::gates::stop_checks(root, key).await?;
         let quiet: Sink = Arc::new(|_: &str, _: Value| {});
         stack::stop_box(root, key, &quiet).await
             .context("a box shell on this worktree never closed, and its box can't be stopped: not using the worktree")?;
@@ -212,6 +228,7 @@ pub async fn settle_worktree(root: &Path, key: &str, wt: &Path) -> Result<()> {
 pub async fn stop_after_crash(root: &Path, key: &str, wt: &Path) -> Result<()> {
     if std::fs::symlink_metadata(shell_marker(wt)).is_err() || !stack::valid_key(key) { return Ok(()); }
     let _lock = stack::lock_key(root, key).await?;
+    crate::gates::stop_checks(root, key).await?;
     let quiet: Sink = Arc::new(|_: &str, _: Value| {});
     stack::stop_box(root, key, &quiet).await
 }
@@ -247,9 +264,17 @@ impl Gateway {
     pub async fn start(sock: &Path, job_id: String, target: Target, spec: ShellSpec) -> Result<Gateway> {
         let run: Runner = Arc::new(|c: ShellCall| Box::pin(async move {
             let mut on_out = c.on_out;
-            stack::shell(&c.target, c.service.as_deref(), &c.command, c.timeout, &mut *on_out).await
+            if c.target.repo.stack.is_some() {
+                stack::shell(&c.target, c.service.as_deref(), &c.command, c.timeout, &mut *on_out).await
+            } else {
+                anyhow::ensure!(c.service.is_none(), "plain repository checks do not accept --service");
+                crate::gates::check(&c.target, &c.command, c.timeout, &mut *on_out).await
+            }
         }));
-        let stop: Stopper = Arc::new(|t: Target| Box::pin(async move { stack::stop_box(&t.root, &t.key, &t.sink).await }));
+        let stop: Stopper = Arc::new(|t: Target| Box::pin(async move {
+            if t.repo.stack.is_some() { stack::stop_box(&t.root, &t.key, &t.sink).await }
+            else { crate::gates::stop_checks(&t.root, &t.key).await }
+        }));
         Self::start_with(sock, job_id, target, spec, run, stop).await
     }
 
@@ -456,6 +481,7 @@ async fn restore(ctx: &Arc<Ctx>) -> (Vec<String>, Option<anyhow::Error>) {
 
 /// `stack::box_secrets` for `t`, off the async runtime: it runs git.
 async fn secrets_off_runtime(t: &Target) -> Result<Vec<String>> {
+    if t.repo.stack.is_none() { return Ok(vec![]); }
     let t = t.clone();
     tokio::task::spawn_blocking(move || stack::box_secrets(&t, t.repo.stack.as_ref().context("repository has no stack")?)).await?
 }
@@ -820,6 +846,9 @@ mod tests {
         assert!(!shell_allowed(&aym(false), &implementer, Chunks));
         let plain: crate::profile::Repo = serde_yaml::from_str("vcs: local").unwrap();
         assert!(!shell_allowed(&plain, &implementer, Chunks));
+        let checks: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {typecheck: yarn ts-check}").unwrap();
+        assert!(shell_allowed(&checks, &implementer, Planning));
+        assert!(!shell_allowed(&checks, &agent(&["Read"], "ro", &["api.anthropic.com"]), Planning));
     }
 
     #[test]
@@ -838,6 +867,10 @@ mod tests {
         let plain: crate::profile::Repo = serde_yaml::from_str("vcs: local").unwrap();
         assert_eq!(stack_note(&plain, None, false, false), "");
         assert_eq!(stack_note(&plain, None, true, false), "");
+        let checks: crate::profile::Repo = serde_yaml::from_str("vcs: local\nimage: node:20\ncommands: {typecheck: yarn ts-check}").unwrap();
+        let note = stack_note(&checks, None, true, false);
+        assert!(note.contains("node:20") && note.contains("dat-box -- 'typecheck'") && note.contains("yarn ts-check"), "{note}");
+        assert!(note.contains("local overrides") && note.contains("not shell commands"), "{note}");
         // Grill C-M7: a Codex job's calls end at 480 s, and it has no Bash timeout to set.
         let codex = stack_note(&aym(true), Some(&services), true, true);
         assert!(codex.contains("480 s") && !codex.contains("1680") && !codex.contains("1800000") && !codex.contains("Bash"), "{codex}");
@@ -870,6 +903,46 @@ mod tests {
         let sink = progress_sink(t.sink.clone(), tx, vec!["glpat-abcdefgh12345".into()]);
         sink("box_failed", json!({"error": "prepare failed:\nTOKEN=glpat-abcdefgh12345", "phases": [["prepare", 1.0]]}));
         assert_eq!(events.lock().unwrap()[0].1["error"], "prepare failed:\nTOKEN=[redacted]");
+    }
+
+    /// The agent's real client, gateway, and configured runtime, without calling an LLM.
+    #[tokio::test(flavor = "multi_thread")]
+    #[ignore = "requires Docker, node:20, and the DAT agent network"]
+    async fn plain_checks_use_the_real_runtime_and_restore_protected_files() {
+        let wt = repo();
+        let (mut t, _) = target(wt.path(), "");
+        t.repo.stack = None;
+        t.repo.image = "node:20".into();
+        t.repo.commands.lint = Some("node -p process.version".into());
+        t.repo.commands.typecheck = Some("node -e 'console.error(\"TS2322: actual compiler output\"); process.exit(1)'".into());
+        t.repo.commands.test = Some("printf changed > tests/a.php".into());
+        t.repo.commands.build = Some("node -e 'setTimeout(() => {}, 60000)'".into());
+        std::fs::create_dir_all(t.root.join("data/proxy/allow")).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("box.sock");
+        let s = spec(&t, &["tests"]);
+        let gw = Gateway::start(&sock, "plain-check".into(), t, s).await.unwrap();
+        let client = concat!(env!("CARGO_MANIFEST_DIR"), "/../../images/agent-base/dat-box");
+        let command = async |name: &str| tokio::process::Command::new("node").arg(client).args(["--", name])
+            .env("DAT_BOX_SOCK", &sock).output().await.unwrap();
+        let out = command("lint").await;
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("v20."), "the repo image, not the agent's Node version");
+        let out = command("typecheck").await;
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("TS2322: actual compiler output"));
+        assert!(command("test").await.status.success());
+        assert_eq!(std::fs::read_to_string(wt.path().join("tests/a.php")).unwrap(), "A");
+        for rejected in ["setup", "setup_host", "echo arbitrary", "typecheck; echo injected"] {
+            let out = command(rejected).await;
+            assert!(!out.status.success());
+            assert!(String::from_utf8_lossy(&out.stderr).contains("unknown or unconfigured check"));
+        }
+        let out = tokio::process::Command::new("node").arg(client).args(["--timeout", "1", "--", "build"])
+            .env("DAT_BOX_SOCK", &sock).output().await.unwrap();
+        assert_eq!(out.status.code(), Some(124), "timed-out check is killed and reported");
+        gw.shutdown().await.unwrap();
+        assert!(!shell_marker(wt.path()).exists());
     }
 
     /// The image's `dat-box` client against a real gateway (fake runner); skipped without node.

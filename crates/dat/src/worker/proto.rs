@@ -10,8 +10,9 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
 /// Protocol version; laptop and worker must match. 2: blobs (`blob_put`, `blob_get`, results
 /// over `BLOB_INLINE_MAX` as `{"$blob": …}`), `GitOp::ChangedFiles`, detached `prepare_worktree`.
-/// 3: the connector's `via` principal, op owners, `forbidden:`, `updating:`, `admin` (relay spec §5.3).
-pub const VERSION: u32 = 3;
+/// 3: MCP calls (`mcp_call`, `mcp_reply`), `blob_get` of a stored blob, `mcp_probe`.
+/// 4: the connector's `via` principal, op owners, `forbidden:`, `updating:`, `admin` (relay spec §5.3).
+pub const VERSION: u32 = 4;
 /// A refusal that is an escalation, never a retry (spec §5.3).
 pub const FORBIDDEN: &str = "forbidden:";
 /// A `start` refused while the daemon drains for an update (spec §5.3): a wait.
@@ -59,6 +60,54 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 
 pub fn blob_result(r: &BlobRef) -> Value {
     json!({"$blob": r})
+}
+
+/// Worker → laptop: an agent's MCP request (run host spec §6.2). A message, never an op event:
+/// nothing stores it. `body` is base64. Over `BLOB_INLINE_MAX` it is a stored blob instead, read
+/// with `blob_get {"blob": …}`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpCall {
+    pub req: String,
+    pub op: String,
+    pub server: String,
+    pub headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<BlobRef>,
+}
+
+/// Laptop → worker: the answer to `McpCall` `req`. A body over `BLOB_INLINE_MAX` is uploaded
+/// first (`blob_put` on the same connection) and named by `blob`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct McpReply {
+    pub req: String,
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub body: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob: Option<BlobRef>,
+}
+
+impl McpReply {
+    /// A JSON-RPC error for the agent, over HTTP 200.
+    pub fn rpc(req: &str, request: &[u8], code: i64, text: &str) -> McpReply {
+        McpReply { req: req.into(), status: 200, headers: vec![("content-type".into(), "application/json".into())],
+            body: B64.encode(dat_core::mcp::rpc_error(request, code, text)), blob: None }
+    }
+}
+
+impl std::fmt::Debug for McpCall {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpCall").field("req", &self.req).field("op", &self.op).field("server", &self.server).finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for McpReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpReply").field("req", &self.req).field("status", &self.status).finish_non_exhaustive()
+    }
 }
 
 /// The blob a `{"$blob": …}` result stands for; any other value is a plain result.
@@ -137,6 +186,10 @@ pub enum Msg {
     Running(u64),
     /// The drain flag of this admin session is set.
     Drained(bool),
+    /// An agent's MCP request (`McpCall`); never stored.
+    McpCall(McpCall),
+    /// Its answer (`McpReply`); never stored.
+    McpReply(McpReply),
 }
 
 /// `key:` + SHA-256 hex of the full public key.
@@ -285,6 +338,23 @@ mod tests {
     }
 
     #[test]
+    fn mcp_messages_match_the_wire_format_and_hide_their_secrets() {
+        let call = Msg::McpCall(McpCall { req: "r1".into(), op: "o1".into(), server: "loki".into(),
+            headers: vec![("authorization".into(), "Bearer sekrit".into())], body: "e30=".into(), blob: None });
+        let line = encode(&call);
+        assert_eq!(line, r#"{"mcp_call":{"req":"r1","op":"o1","server":"loki","headers":[["authorization","Bearer sekrit"]],"body":"e30="}}"#);
+        assert_eq!(decode(&line).unwrap(), call);
+        let d = format!("{call:?}");
+        assert!(!d.contains("sekrit") && !d.contains("e30="), "{d}");
+        let reply = McpReply::rpc("r1", br#"{"id":3}"#, dat_core::mcp::REFUSED, "no");
+        assert_eq!(reply.status, 200);
+        let body: Value = serde_json::from_slice(&B64.decode(&reply.body).unwrap()).unwrap();
+        assert_eq!((body["id"].clone(), body["error"]["code"].clone()), (json!(3), json!(-32003)));
+        assert_eq!(decode(&encode(&Msg::McpReply(reply.clone()))).unwrap(), Msg::McpReply(reply));
+        const { assert!(VERSION >= 3, "MCP messages came in 3") };
+    }
+
+    #[test]
     fn messages_match_the_wire_format() {
         wire(&Msg::Hello { version: 1, client: "laptop".into() }, r#"{"op":"hello","version":1,"client":"laptop"}"#);
         wire(&Msg::Ok(json!({"version": 1, "worker": "desk"})), r#"{"ok":{"version":1,"worker":"desk"}}"#);
@@ -318,8 +388,9 @@ mod tests {
     enum Row { Implemented, Reserved }
     const REGISTRY: &[(u32, Row)] = &[
         (2, Row::Implemented), // blobs, ChangedFiles, detached prepare_worktree
-        (3, Row::Implemented), // spec A R1: via principal, op owner, forbidden:, updating:, admin
-        (4, Row::Reserved),    // spec B B2b: content_have/put, JobSpec.skills, content_missing:
+        (3, Row::Implemented), // MCP on LAN workers (PR #29): mcp_call, mcp_reply, stored blob_get, mcp_probe
+        (4, Row::Implemented), // spec A R1: via principal, op owner, forbidden:, updating:, admin
+        (5, Row::Reserved),    // spec B B2b: content_have/put, JobSpec.skills, content_missing:
     ];
 
     #[test]
@@ -390,7 +461,7 @@ mod tests {
     }
 
     #[test]
-    fn v3_adds_the_preamble_admin_and_drain_messages() {
+    fn v4_adds_the_preamble_admin_and_drain_messages() {
         let p = format!("key:{}", "ab".repeat(32));
         wire(&Msg::Via { principal: p.clone(), controller: "laptop".into() },
             &format!(r#"{{"via":{{"principal":"{p}","controller":"laptop"}}}}"#));
@@ -399,7 +470,7 @@ mod tests {
             r#"{"admin":{"drain":{"to":"0.1.0-alpha.7","if_idle":true}}}"#);
         wire(&Msg::Running(2), r#"{"running":2}"#);
         wire(&Msg::Drained(true), r#"{"drained":true}"#);
-        assert_eq!(VERSION, 3);
+        assert_eq!(VERSION, 4);
     }
 
     #[test]

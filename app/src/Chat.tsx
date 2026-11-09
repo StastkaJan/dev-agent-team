@@ -2,6 +2,7 @@ import { Fragment, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { blocks, inline } from "./markdown";
+import { Code } from "./Code";
 import { StartButton } from "./Packages";
 import { LoginUrl, mcpLogin } from "./util";
 
@@ -37,6 +38,8 @@ export default function Chat() {
   const [subs, setSubs] = useState(loadSubs);
   const [showSystem, setShowSystem] = useState(false);
   const [mcpOn, setMcpOn] = useState<string[]>(() => { try { return JSON.parse(saved("mcp", "[]")); } catch { return []; } });
+  // Skills switched off; every other one, new ones included, is on.
+  const [skillsOff, setSkillsOff] = useState<string[]>(() => { try { return JSON.parse(saved("skillsOff", "[]")); } catch { return []; } });
   const [threads, setThreads] = useState(loadThreads);
   const [threadId, setThreadId] = useState<string | null>(() => saved("current", "") || null);
   const [turns, setTurns] = useState<Turn[]>(() => threads.find((t) => t.id === threadId)?.turns ?? []);
@@ -52,8 +55,9 @@ export default function Chat() {
   const loadProviders = () => invoke<Provider[]>("chat_providers").then(setProviders).catch((e) => setError(String(e)));
   useEffect(() => { loadProviders(); }, []);
   useEffect(() => { persist("provider", provider); persist("model", model); persist("thinking", thinking); persist("system", system);
-    persist("credentials", JSON.stringify(subs)); persist("mcp", JSON.stringify(mcpOn)); },
-    [provider, model, thinking, system, subs, mcpOn]);
+    persist("credentials", JSON.stringify(subs)); persist("mcp", JSON.stringify(mcpOn));
+    persist("skillsOff", JSON.stringify(skillsOff)); },
+    [provider, model, thinking, system, subs, mcpOn, skillsOff]);
   // save finished turns; a thread gets its id with the first message
   useEffect(() => {
     // opened, not changed: keep its place and date
@@ -96,7 +100,7 @@ export default function Chat() {
     };
     try {
       const done = await invoke<Done>("chat", {
-        request: { provider, model, system, thinking, mcp: mcpProvider ? mcpOn : [], credential: current?.subscription && credential ? credential : null, messages: history.map(({ role, content }) => ({ role, content })) },
+        request: { provider, model, system, thinking, mcp: mcpProvider ? mcpOn : [], skills_off: skillsOff, credential: current?.subscription && credential ? credential : null, messages: history.map(({ role, content }) => ({ role, content })) },
         onEvent,
       });
       const meta = [model, done.credential && `via ${done.credential}`, done.cost_usd != null && `$${done.cost_usd.toFixed(4)}`]
@@ -203,6 +207,8 @@ export default function Chat() {
           </button>
           <McpPicker on={mcpProvider ? mcpOn : null} onToggle={(n) => setMcpOn((l) => l.includes(n) ? l.filter((x) => x !== n) : [...l, n])}
             onError={setError} onNotice={setNotice} />
+          <SkillsPicker off={provider === "claude" ? skillsOff : null} onError={setError}
+            onToggle={(id) => setSkillsOff((l) => l.includes(id) ? l.filter((x) => x !== id) : [...l, id])} />
           <span className="spacer" />
           {live
             ? <button className="chat-send stop" title="Stop (Esc)" onClick={stop}><Icon d="M4.5 4.5h7v7h-7z" fill /></button>
@@ -356,6 +362,39 @@ function SubscriptionPicker({ subs, chosen, onPick }: { subs: Sub[]; chosen: str
   );
 }
 
+interface Skill { id: string; source: string; description: string }
+
+/// Skills the chat loads (Claude only): dat's own `skills/` and each profile repo's `.claude/skills`.
+function SkillsPicker({ off, onToggle, onError }: { off: string[] | null; onToggle: (id: string) => void; onError: (e: string) => void }) {
+  const [open, setOpen] = useState(false);
+  const [skills, setSkills] = useState<Skill[] | null>(null);
+  useEffect(() => { invoke<Skill[]>("chat_skills").then(setSkills).catch((e) => onError(String(e))); }, [open]);
+  const on = off === null ? 0 : (skills ?? []).filter((s) => !off.includes(s.id)).length;
+  return (
+    <span className="chat-picker">
+      <button className={`ghost${on ? " on" : ""}`} title="Skills" onClick={() => setOpen(!open)}>Skills{on > 0 && ` · ${on}`}</button>
+      {open && <>
+        <div className="chat-backdrop" onClick={() => setOpen(false)} />
+        <div className="chat-popover" role="dialog">
+          <div className="chat-popover-list">
+            {!skills && <div className="chat-popover-hint">Checking…</div>}
+            {skills && !skills.length && <div className="chat-popover-hint">No skills yet: add skills/&lt;name&gt;/SKILL.md, or .claude/skills in a profile repository</div>}
+            {off === null && !!skills?.length && <div className="chat-popover-hint">Skills need a Claude model</div>}
+            {skills?.map((s, i) => <Fragment key={s.id}>
+              {s.source !== skills[i - 1]?.source && <div className="chat-popover-group">{s.source === "dat" ? "dat" : `${s.source} repository`}</div>}
+              <label className="chat-history-row" title={s.description}>
+                {off !== null && <input type="checkbox" checked={!off.includes(s.id)} onChange={() => onToggle(s.id)} />}
+                <span className="chat-history-title">{s.id.split(":").pop()}</span>
+                <span className="muted small">{s.description}</span>
+              </label>
+            </Fragment>)}
+          </div>
+        </div>
+      </>}
+    </span>
+  );
+}
+
 type McpStatus = { servers: Record<string, string>; restart_pending: boolean };
 interface McpTool { name: string; description: string; read_only_hint: boolean | null; listed: boolean; asserted_read_only: boolean }
 
@@ -462,7 +501,7 @@ function McpPicker({ on, onToggle, onError, onNotice }: {
 function Markdown({ text, done = true }: { text: string; done?: boolean }) {
   return <>{blocks(text).map((b, i) => {
     switch (b.kind) {
-      case "code": return <CodeBlock key={i} lang={b.lang} text={b.text} apply={done && b.lang.startsWith("dat-config:") ? b.lang.slice(11) : undefined} />;
+      case "code": return <CodeBlock key={i} lang={b.lang} text={b.text} done={done} />;
       case "h": { const H = `h${Math.min(b.level + 2, 6)}` as "h3"; return <H key={i}><Inl text={b.text} /></H>; }
       case "ul": return <ul key={i}>{b.items.map((x, j) => <li key={j}><Inl text={x} /></li>)}</ul>;
       case "ol": return <ol key={i}>{b.items.map((x, j) => <li key={j}><Inl text={x} /></li>)}</ol>;
@@ -478,7 +517,7 @@ function Markdown({ text, done = true }: { text: string; done?: boolean }) {
 function Inl({ text }: { text: string }) {
   return <>{inline(text).map((x, i) => {
     switch (x.t) {
-      case "code": return <code key={i}>{x.text}</code>;
+      case "code": return <Code key={i} text={x.text} />;
       case "b": return <strong key={i}>{x.text}</strong>;
       case "i": return <em key={i}>{x.text}</em>;
       case "a": return <a key={i} href={x.href} onClick={(e) => { e.preventDefault(); openUrl(x.href); }}>{x.text}</a>;
@@ -487,23 +526,34 @@ function Inl({ text }: { text: string }) {
   })}</>;
 }
 
-/// `apply`: a personal settings file the model proposed (```dat-config:<file>); dat validates it and keeps the old one on error.
-function CodeBlock({ lang, text, apply }: { lang: string; text: string; apply?: string }) {
+/// A file the model proposed, written by dat on the user's click: ```dat-config:<file> (a personal settings
+/// file; dat validates it and keeps the old one on error) or ```dat-skill:<name> (the team's skills/ folder).
+function proposal(lang: string, content: string) {
+  const [kind, name] = [lang.slice(0, lang.indexOf(":")), lang.slice(lang.indexOf(":") + 1)];
+  if (kind === "dat-config") return { head: `Settings: ${name}`, button: "Apply", done: "Applied", title: `Replace your personal ${name} with this`,
+    confirm: `Replace your personal ${name} with this content?`, action: "overlay", input: { file: name, content } };
+  if (kind === "dat-skill") return { head: `Skill: ${name}`, button: "Save skill", done: "Saved", title: `Save as skills/${name}/SKILL.md, shared with the team`,
+    confirm: `Save skill ${name} to skills/${name}/SKILL.md? It replaces one of that name and is shared with the team once committed.`,
+    action: "skill", input: { name, content } };
+}
+
+function CodeBlock({ lang, text, done = true }: { lang: string; text: string; done?: boolean }) {
   const [copied, setCopied] = useState(false);
-  const [applied, setApplied] = useState("");
+  const [result, setResult] = useState("");
+  const p = done ? proposal(lang, text) : undefined;
   return (
     <div className="chat-code">
       <div className="chat-code-head">
-        <span>{apply ? `Settings: ${apply}` : lang || "text"}</span>
-        {apply && <button className="ghost" title={applied || `Replace your personal ${apply} with this`} disabled={applied === "Applied"}
-          onClick={() => confirm(`Replace your personal ${apply} with this content?`) && invoke("settings_action", { action: "overlay", input: { file: apply, content: text } })
-            .then(() => setApplied("Applied")).catch((e) => setApplied(String(e)))}>{applied === "Applied" ? "Applied" : "Apply"}</button>}
+        <span>{p ? p.head : lang || "text"}</span>
+        {p && <button className="ghost" title={result || p.title} disabled={result === p.done}
+          onClick={() => confirm(p.confirm) && invoke("settings_action", { action: p.action, input: p.input })
+            .then(() => setResult(p.done)).catch((e) => setResult(String(e)))}>{result === p.done ? p.done : p.button}</button>}
         <button className="ghost" onClick={() => { navigator.clipboard.writeText(text); setCopied(true); setTimeout(() => setCopied(false), 1200); }}>
           {copied ? "Copied" : "Copy"}
         </button>
       </div>
-      <pre><code>{text}</code></pre>
-      {applied && applied !== "Applied" && <p className="error small">{applied}</p>}
+      <pre><Code text={text} lang={lang} /></pre>
+      {p && result && result !== p.done && <p className="error small">{result}</p>}
     </div>
   );
 }

@@ -56,7 +56,7 @@ use everything a role already has, and for Codex roles that includes running ski
 | Activation | A package declares skills, the user enables them, and the run pins them. Chat enables any installed skill per thread (D15). |
 | Mid-run enable in Chat | Takes effect from the next message, as amended D15 decides: Chat already starts one container per message, so v1 needs no spike. Spike S4 applies only to a future persistent Chat session (§10.7). |
 | Scripts | Run only inside the job or Chat container, with the role's own tools and egress (D14). Codex roles can always run them, since the runner bypasses Codex's sandbox (D19). Only Claude roles without Bash get them as instructions only, subject to spike S2 (§10.8). |
-| Workers | Skills travel as content-addressed blobs over the worker RPC, protocol 4 (spec A §10.4), in plan B2b. Until then a run with skills is refused wherever a worker is chosen for it: at enqueue for an explicit worker, at placement, on a move to a worker, and before each job (§10.5). Prompts already travel as text (§10.5). |
+| Workers | Skills travel as content-addressed blobs over the worker RPC, protocol 5 (spec A §10.4), in plan B2b. Until then a run with skills is refused wherever a worker is chosen for it: at enqueue for an explicit worker, at placement, on a move to a worker, and before each job (§10.5). Prompts already travel as text (§10.5). |
 | Operator visibility | Plaintext content and publish/download metadata are visible to us. Runs, repos and credentials are not (§5.5). |
 
 ## 3. Glossary
@@ -784,10 +784,10 @@ declaring them. It exists because most runs use `team` (D13 names implementer an
   (§12.1). Threads remember their skills in the app's thread state.
 
 ### 10.5 Workers
-- **Protocol:** `VERSION` goes from 3 to **4** (`worker/proto.rs:13`), per the registry in spec A
-  §10.4, in plan **B2b**. Spec A's R1 takes 3.
+- **Protocol:** `VERSION` goes from 4 to **5** (`worker/proto.rs:13`), per the registry in spec A
+  §10.4, in plan **B2b**. Spec A's R1 takes 4 (MCP on LAN workers took 3).
 - **Delivery dependency:** spec A ships R1 and R2 (self-update) in one release, so relay workers
-  take v4 by self-update. SSH workers update through `dat worker setup`, as today. Only B2b
+  take v5 by self-update. SSH workers update through `dat worker setup`, as today. Only B2b
   waits for that; B2a (local and Chat skills, §14) doesn't touch the wire.
 - **Until B2b, a run with skills is refused wherever a worker is chosen for it,** with "skills
   on workers need dat ≥ <B2b>; run it locally or without skills", as an escalation. The four
@@ -810,7 +810,7 @@ declaring them. It exists because most runs use `team` (D13 names implementer an
 - **Job spec:** `JobSpec` gains `skills: Vec<SkillMount {name, digest}>`, with
   `skip_serializing_if` empty. `JobSpec` isn't `deny_unknown_fields` (`executor.rs:34-63`), so a
   worker that didn't know the field would drop it; the exact version match
-  (`proto.rs:224-230`) is what stops a v3 worker from ever seeing it. The daemon refuses a job
+  (`proto.rs:224-230`) is what stops a v4 worker from ever seeing it. The daemon refuses a job
   whose digest isn't present.
 - **Order:** before `agent_job`, the laptop calls `content_have` and uploads what's missing. That
   happens in the same place images are checked (`flow.rs:842-845`). The laptop uploads from its
@@ -1152,9 +1152,9 @@ updated.
    - `python3` in the image.
 
    Depends on nothing in spec A.
-4. **Plan B2b, skills on workers:** worker protocol **4** (spec A §10.4), `content_have` /
+4. **Plan B2b, skills on workers:** worker protocol **5** (spec A §10.4), `content_have` /
    `content_put`, content in op meta, `content_missing:` before admission. **Depends on spec A's
-   R1+R2 release** (worker self-update), so relay workers take v4 by themselves.
+   R1+R2 release** (worker self-update), so relay workers take v5 by themselves.
 5. **Plan B3, the store on the org service:**
    - the store endpoints, publication records, blobs, store quotas and purge in `dat-org`;
    - `dat store`, plus `dat org verify|unverify`;
@@ -1283,7 +1283,7 @@ updated.
   quarantines the tree and is refused `content_missing:`, the laptop re-uploads and J2 runs on a
   fresh tree; J1's mounted files stay readable throughout, and GC deletes the quarantined tree
   only after J1 ends;
-- a protocol 3 worker fails the handshake with "update dat on `<worker>`";
+- a protocol 4 worker fails the handshake with "update dat on `<worker>`";
 - GC on the worker between `content_have` and `agent_job`: the start is refused
   `content_missing:` and no op dir exists; the laptop re-uploads and retries with the same op id,
   and the job runs once. The same with the refusal lost on the way.

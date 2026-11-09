@@ -1,6 +1,6 @@
 # Features
 
-One page per feature: list first, flow charts after. Deeper design: [ARCHITECTURE](../ARCHITECTURE.md), [HOW_IT_WORKS](../HOW_IT_WORKS.md); daily use: [MANUAL](../MANUAL.md).
+One page per feature: list first, flow charts after. Deeper design: [ARCHITECTURE](../ARCHITECTURE.md), [HOW_IT_WORKS](../HOW_IT_WORKS.md); daily use: [MANUAL](../MANUAL.md); code level: [reference](../reference/README.md).
 
 ## Pages
 

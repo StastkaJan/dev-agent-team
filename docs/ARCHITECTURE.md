@@ -258,7 +258,9 @@ roles are refused if writable.
 in the same transaction. A separate loop works through due rows once a minute: it removes the
 checkout on its machine and the key's `refs/dat/<key>/` refs, and backs off 1, 2, 4 … 30
 minutes on errors (a worker that is off). A new review of the same key first finishes the
-key's pending cleanup on its machine. Issue runs keep their worktree at `DONE`. `dat worker
+key's pending cleanup on its machine. Issue and chat runs keep their worktree at `DONE` for 7
+days, then the loop queues the same cleanup; it also queues one for any `DONE` review still
+holding a checkout (one that ended before cleanups existed). `dat worker
 rm` is refused while rows wait for that worker; `--drop-cleanup` forgets them.
 
 Not yet: replies to author responses on our threads, UAT on the PR's testing URL,

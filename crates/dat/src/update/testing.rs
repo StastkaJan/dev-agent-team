@@ -420,6 +420,7 @@ pub fn tree(at: &Path) {
     std::fs::write(at.join("target/release/dat"), "#!dat").unwrap();
     std::fs::set_permissions(at.join("target/release/dat"), std::fs::Permissions::from_mode(0o755)).unwrap();
     std::fs::write(at.join("target/release/dat-proxy"), "proxy").unwrap();
+    std::fs::write(at.join("target/release/dat-mcp"), "mcp").unwrap();
     std::fs::write(at.join("release/policy.json"), r#"{"min_updater": "0.1.0"}"#).unwrap();
 }
 

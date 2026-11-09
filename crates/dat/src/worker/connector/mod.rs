@@ -3183,7 +3183,7 @@ mod tests {
         let w = PairedWorker::start(false).await;
         let laptop = Keypair::generate();
         w.admit(&laptop, "laptop").await;
-        let e = w.open_with(&laptop, &w.endpoints(true, false), &Hello { proto: 4, ..Default::default() }).await.err().unwrap();
+        let e = w.open_with(&laptop, &w.endpoints(true, false), &Hello { proto: 5, ..Default::default() }).await.err().unwrap();
         assert_eq!(refused_kind(&e), "no_updater");
         assert_eq!(w.daemon.daemon.sessions_opened(), 0);
     }

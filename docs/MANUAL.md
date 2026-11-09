@@ -513,10 +513,12 @@ or use Settings → Workers in the app.
 2. It copies this laptop's `dat` to the worker when the versions differ. It copies only for
    the same CPU architecture, and only to `~/.local/bin/dat` or into the worker root. A `dat`
    anywhere else stays as it is, and setup tells you what to install.
-3. It builds `dat/box`, `dat/egress`, `dat/proxy`, `dat/agent-base` and
-   `dat/agent-playwright` on the worker from
-   this laptop's `images/`. Each build context is piped over your own ssh login to the
-   worker, never over the daemon's connection. Images that are already up to date (their
+3. It builds `dat/box`, `dat/egress`, `dat/proxy`, `dat/mcp` (the MCP forwarder for live
+   MCP calls), `dat/agent-base` and `dat/agent-playwright` on the worker from
+   this laptop's `images/`. `dat/proxy` and `dat/mcp` are built from this laptop's
+   `dat-proxy` and `dat-mcp` binaries, so only for the same CPU architecture. Each build
+   context is piped over your own ssh login to the worker, never over the daemon's
+   connection. Images that are already up to date (their
    `dat.setup` label matches this laptop's context) are skipped. `--images check` only
    reports missing and out-of-date images and builds none.
 4. Only then does it (re)start the worker's daemon. A daemon still running another `dat`
@@ -548,9 +550,11 @@ command: [ssh, you@<pc-ip>, /home/you/.local/bin/dat, --root, /home/you/dat-work
 has a line per worker.
 
 A worker whose images aren't the ones this laptop's setup builds (missing, unlabelled, or
-built from another `images/`) takes no runs that need them. A run needs `dat/agent-base` (workflow
-packages' roles run in it), its agents' images (`config/agents.yaml`, and each job's own
-image), `dat/proxy`, and, for a repository with `stack:`, `dat/box` and `dat/egress`. `dat worker check` and `status` show every such image as `stale`; `dat hosts`
+built from another `images/`) takes no runs that need them. A run needs `dat/agent-base`
+(workflow packages' roles run in it), its agents' images (`config/agents.yaml`, and each job's
+own image) and `dat/proxy`. A repository with `stack:` also needs `dat/box` and `dat/egress`,
+and a run that makes live MCP calls (a role or repository with `mcp:`) also needs `dat/mcp`;
+prefetch-only runs don't. `dat worker check` and `status` show every such image as `stale`; `dat hosts`
 and the app's Host list show the worker as unavailable with the reason; and a run placed
 there waits in `WAITING_HOST` with
 ``images out of date on desk-pc (dat/agent-base) — run `dat worker setup desk-pc` ``. Each
@@ -714,7 +718,8 @@ go wherever `run_on` or `--on` says too. Their diffs are always computed on this
 pinned commits, so posting your review and the Code review pane work while the worker is off.
 A finished review's checkout is removed within a minute of `DONE`, on whichever machine it is.
 If that worker is off, the removal waits and retries (backing off up to every 30 minutes) until
-the worker answers, as long as `dat serve` runs. Issue runs keep their worktree.
+the worker answers, as long as `dat serve` runs. Issue and chat runs keep their worktree for 7 days
+after `DONE`, then it is removed the same way; rerunning the key makes a fresh one.
 
 The Code review pane always reads on this machine and says what it shows:
 
@@ -760,7 +765,7 @@ hasn't been removed yet. Keep `dat serve` running until the worker answers, then
 a worker that is gone for good, `dat worker rm <name> --drop-cleanup` forgets those cleanups;
 their checkouts stay on that machine.
 
-The laptop and its workers need the same dat version: the worker protocol is version 3, and a
+The laptop and its workers need the same dat version: the worker protocol is version 4, and a
 worker on another version is refused at the handshake (the run escalates instead of waiting).
 After updating dat here, run `dat worker setup <name>` for each worker; it copies this `dat`
 and restarts the daemon once no ops run there (see Set it up). Large reviews' inputs and results travel as blobs, which a worker
@@ -1031,16 +1036,26 @@ image (`dat/mcp`), the MCP config, and the OAuth login state per server.
 server is unhealthy. In v1 that job escalates instead of waiting. The item closes
 by itself once the server is healthy again.
 
-**Workers**: the gateway runs on this machine only, so a role with `mcp:` or `prefetch:`
-is refused on a run pinned to a LAN worker.
+**Workers**: roles with MCP run on LAN workers too, and the gateway, its grants, tools, credentials, OAuth logins and audit stay on this machine. Prefetch runs here, and its results travel in the job's input. Live calls go from the agent on the worker to a small forwarder there (`dat-mcp-fwd-<id>`, image `dat/mcp`), over the worker's existing ssh connection, to this machine's gateway on `127.0.0.1:8782`. This machine opens no port on your network.
+
+- **Grants:** each job's grant starts counting when the job starts, not while it waits, and ends with it.
+- **Lost connections:** if the connection drops during a call, the agent is told the call's outcome is unknown. dat never repeats an MCP call.
+- **Limits:** at most 4 calls run at once per job.
+- **Setup:** `dat worker setup <name>` builds `dat/mcp` on the worker. `dat worker check <name>` probes MCP from the worker to here.
+- **One machine, two roles:** if this machine is also a worker's Docker (a loopback worker), `dat worker setup` retags `dat/mcp` there, so the local gateway is recreated once no MCP job runs; a source `docker build -t dat/mcp` marks the worker's image stale.
+- **Port 8782:** a gateway started by an older dat lacks this port. It is recreated once no MCP job runs; until then, worker calls fail with "not made".
 
 **Audit and files**: all under `data/mcp/`: `etc/` (generated config), `grants/`,
 `oauth/` (tokens) and `audit/<job>.jsonl` (one line per call).
 
 **One gateway per machine**: there is a single `dat-mcp` container (host port
-127.0.0.1:8781), configured from the `data/mcp/` of whichever checkout started it.
+127.0.0.1:8781 for this machine's control calls; 127.0.0.1:8782 only for calls from
+agents on workers, which this laptop's relay forwards; local agents use `dat-mcp:8080`
+on the Docker network), configured from
+the `data/mcp/` of whichever checkout started it.
 A second checkout on the same machine has its own host token, so its `/reload`
-gets HTTP 401 and its MCP jobs fail; run MCP roles from one checkout only.
+gets HTTP 401 and its MCP jobs fail; its worker calls are refused the same way,
+since their grants go to its own `data/mcp/grants`. Run MCP roles from one checkout only.
 `scripts/mcp-e2e.sh` in full mode rewrites the live gateway's config (`etc/`) the
 same way, so run it only from the checkout that owns the gateway.
 

@@ -8,6 +8,7 @@ app/dist/
 app/data/
 .env
 .setup-token.*
+.codex-login.*
 app/.check/
 config/local/
 config/active_profile

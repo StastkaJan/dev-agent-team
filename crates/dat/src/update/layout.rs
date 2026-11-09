@@ -241,6 +241,15 @@ impl Install {
     pub fn proxy_bin(&self) -> PathBuf {
         self.asset_root().join("target/release/dat-proxy")
     }
+
+    /// The binary prebuilt image `image`'s context carries: `target/release/dat-mcp` for dat/mcp,
+    /// else `proxy_bin` (unused by images that carry none).
+    pub fn prebuilt_bin(&self, image: &str) -> PathBuf {
+        match image {
+            "dat/mcp" => self.asset_root().join("target/release/dat-mcp"),
+            _ => self.proxy_bin(),
+        }
+    }
 }
 
 #[cfg(test)]

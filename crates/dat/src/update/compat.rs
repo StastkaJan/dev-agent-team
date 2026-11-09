@@ -1,15 +1,14 @@
 //! The hello's two compatibility checks (spec §4.2 step 4, §9.2): a laptop fits a release when
 //! their protocols match and every image the laptop names that the release can build has the
-//! same context digest. dat/proxy is judged only when the laptop's arch is the worker's.
+//! same context digest. dat/proxy and dat/mcp are judged only when the laptop's arch is the worker's.
 
 use std::collections::BTreeMap;
 
 use crate::update::layout::Install;
 use crate::worker::link::Hello;
 use crate::worker::setup::context_for;
+use crate::worker::stale::PREBUILT;
 use crate::worker::status::SETUP_IMAGES;
-
-const PROXY: &str = "dat/proxy";
 
 /// One release's side of the checks: its protocol and its setup-image contexts.
 #[derive(Debug, Clone, PartialEq)]
@@ -23,9 +22,9 @@ impl Side {
     /// (plan decision 2: an image the worker can't build isn't judged; `stage::contexts` fails as
     /// a whole, so it isn't used here).
     pub fn of(install: &Install, proto: u32) -> Side {
-        let (root, proxy) = (install.asset_root(), install.proxy_bin());
+        let root = install.asset_root();
         let contexts = SETUP_IMAGES.iter()
-            .filter_map(|image| Some((image.to_string(), context_for(&root, image, &proxy).ok()?.digest)))
+            .filter_map(|image| Some((image.to_string(), context_for(&root, image, &install.prebuilt_bin(image)).ok()?.digest)))
             .collect();
         Side { proto, contexts }
     }
@@ -39,7 +38,7 @@ pub enum Fit {
 }
 
 /// Same proto, and the same digest for every image the hello names that `side` has a context
-/// for; dat/proxy only when `hello.arch == worker_arch` (plan decision 1).
+/// for; the prebuilt dat/proxy and dat/mcp only when `hello.arch == worker_arch` (plan decision 1).
 pub fn fit(hello: &Hello, side: &Side, worker_arch: &str) -> Fit {
     if hello.proto != side.proto {
         return Fit::Incompatible { why: format!("protocol {}, this worker {}", hello.proto, side.proto) };
@@ -48,7 +47,7 @@ pub fn fit(hello: &Hello, side: &Side, worker_arch: &str) -> Fit {
     let (mut judged, mut differ) = (vec![], vec![]);
     for (image, digest) in &hello.images {
         let Some(ours) = side.contexts.get(image) else { continue };
-        if image == PROXY && !same_arch {
+        if PREBUILT.contains(&image.as_str()) && !same_arch {
             continue;
         }
         if ours == digest {
@@ -85,17 +84,17 @@ mod tests {
     use crate::update::testing::FakeDocker;
 
     fn side() -> Side {
-        Side { proto: 3, contexts: [("dat/agent-base", "aaaa"), ("dat/box", "bbbb"), ("dat/proxy", "pppp")].map(|(i, d)| (i.into(), d.into())).into() }
+        Side { proto: 4, contexts: [("dat/agent-base", "aaaa"), ("dat/box", "bbbb"), ("dat/proxy", "pppp")].map(|(i, d)| (i.into(), d.into())).into() }
     }
     fn hello(images: &[(&str, &str)], arch: Option<&str>) -> Hello {
-        Hello { proto: 3, release: Some("0.2.0".into()), images: images.iter().map(|(i, d)| (i.to_string(), d.to_string())).collect(), arch: arch.map(String::from) }
+        Hello { proto: 4, release: Some("0.2.0".into()), images: images.iter().map(|(i, d)| (i.to_string(), d.to_string())).collect(), arch: arch.map(String::from) }
     }
 
     #[test]
     fn one_differing_context_under_the_same_protocol_is_incompatible() {
         assert!(matches!(fit(&hello(&[("dat/agent-base", "aaaa")], Some("x86_64")), &side(), "x86_64"), Fit::Compatible { .. }));
         assert!(matches!(fit(&hello(&[("dat/agent-base", "zzzz")], Some("x86_64")), &side(), "x86_64"), Fit::Incompatible { why } if why.contains("dat/agent-base")));
-        assert!(matches!(fit(&Hello { proto: 4, ..hello(&[], None) }, &side(), "x86_64"), Fit::Incompatible { why } if why.contains("protocol")));
+        assert!(matches!(fit(&Hello { proto: 5, ..hello(&[], None) }, &side(), "x86_64"), Fit::Incompatible { why } if why.contains("protocol")));
     }
 
     #[test]
@@ -149,7 +148,7 @@ mod tests {
             std::fs::create_dir_all(dir.path().join("images").join(sub)).unwrap();
             std::fs::copy(images.join(sub).join(file), dir.path().join("images").join(sub).join(file)).unwrap();
         }
-        // No dat-proxy binary and no agent-playwright Dockerfile: both are dropped, the rest kept.
+        // No dat-proxy or dat-mcp binary and no agent-playwright Dockerfile: they are dropped, the rest kept.
         let s = Side::of(&Install::Checkout { asset_root: dir.path().into() }, 3);
         assert_eq!(s.proto, 3);
         assert_eq!(s.contexts.keys().map(String::as_str).collect::<Vec<_>>(), ["dat/agent-base", "dat/box", "dat/egress"]);

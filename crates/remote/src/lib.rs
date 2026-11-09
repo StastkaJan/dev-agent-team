@@ -39,6 +39,8 @@ pub const REMOTE_COMMANDS: &[&str] = &[
     "submit_review",
     "findings",
     "review_requests",
+    "review_preview",
+    "submit_pr_review",
     "start_review",
     "hosts",
     "move_run",

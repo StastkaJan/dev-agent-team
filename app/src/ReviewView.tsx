@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { parseDiff, type DiffFile, type DiffLine } from "./diff";
+import { parseDiff, searchDiff, type DiffFile, type DiffLine, type DiffMatch } from "./diff";
 import { Link, useNarrow } from "./util";
 
 interface Review {
@@ -36,7 +36,7 @@ const fromDrafts = (drafts: any[]): Comment[] =>
     .map((f) => ({ file: f.file, line: f.anchor === "line" ? f.line : null, text: f.comment, source: f.source === "carried" ? undefined : "team", severity: f.severity }));
 
 /// Code review of the team's branch: diff, PR text, line comments, verdict.
-export default function ReviewView({ issueKey }: { issueKey: string }) {
+export default function ReviewView({ issueKey, preview }: { issueKey: string; preview?: { repo: string; id: number } }) {
   const [review, setReview] = useState<Review | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [comments, setComments] = useState<Comment[]>([]);
@@ -53,14 +53,45 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   const [sheet, setSheet] = useState(false);
 
   const load = () =>
-    invoke<Review>("review", { key: issueKey })
+    invoke<Review>(preview ? "review_preview" : "review", preview ?? { key: issueKey })
       .then((r) => { setReview(r); setError(null); if (r.drafts.length) setComments((c) => (c.length ? c : fromDrafts(r.drafts))); })
       .catch((e) => setError(String(e)));
-  useEffect(() => { load(); }, [issueKey]);
+  useEffect(() => { load(); }, [issueKey, preview?.repo, preview?.id]);
 
-  if (error) return <p className="muted">{error}</p>;
+  const files = useMemo(() => parseDiff(review?.diff ?? ""), [review?.diff]);
+  const [query, setQuery] = useState("");
+  const [matchIndex, setMatchIndex] = useState(0);
+  const searchInput = useRef<HTMLInputElement>(null);
+  const matches = useMemo(() => searchDiff(files, query), [files, query]);
+  const hit = matches[matchIndex % (matches.length || 1)];
+  const moveMatch = (direction: number) => setMatchIndex((i) => (i + direction + matches.length) % (matches.length || 1));
+  useEffect(() => {
+    const find = (event: KeyboardEvent) => {
+      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "f") {
+        event.preventDefault();
+        searchInput.current?.focus();
+        searchInput.current?.select();
+      }
+    };
+    document.addEventListener("keydown", find);
+    return () => document.removeEventListener("keydown", find);
+  }, []);
+  const [highlighted, setHighlighted] = useState<{ files: DiffFile[]; html: string[][][] } | null>(null);
+  useEffect(() => {
+    if (!files.length) return;
+    const worker = new Worker(new URL("./review-highlight.worker.ts", import.meta.url), { type: "module" });
+    let active = true;
+    worker.onmessage = ({ data }: MessageEvent<string[][][]>) => {
+      if (active) setHighlighted({ files, html: data });
+      worker.terminate();
+    };
+    worker.onerror = () => worker.terminate();
+    worker.postMessage(files);
+    return () => { active = false; worker.terminate(); };
+  }, [files]);
+
+  if (error && !review) return <p className="muted">{error}</p>;
   if (!review) return <p className="muted">Loading diff…</p>;
-  const files = parseDiff(review.diff);
   // Diff order: file order, file-level comments first, then by line.
   const ordered = files.flatMap((f) =>
     comments.filter((c) => c.file === f.path).sort((a, b) => (a.line ?? -1) - (b.line ?? -1)));
@@ -80,10 +111,15 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   type Verdict = "approve" | "request_changes" | "comment" | "skip";
   const submit = async (verdict: Verdict) => {
     setBusy(true);
+    setSent(null);
     try {
-      await invoke("submit_review", { key: issueKey, verdict, summary, comments, head: review.head ?? null });
+      setError(null);
+      if (preview) await invoke("submit_pr_review", { ...preview, verdict, comments, head: review.head ?? "" });
+      else await invoke("submit_review", { key: issueKey, verdict, summary, comments, head: review.head ?? null });
       setSent(review.pr_review
-        ? verdict === "skip" ? "Skipped: nothing posted." : `Submitted: ${comments.length} comment(s) get posted, verdict ${verdict}.`
+        ? verdict === "skip" ? "Skipped: nothing posted." : preview
+          ? `Posted ${comments.length} comment(s), verdict ${verdict}.`
+          : `Submitted: ${comments.length} comment(s) get posted, verdict ${verdict}.`
         : verdict === "approve"
         ? "Approved."
         : "Changes requested. The selected workflow addresses your comments and updates the PR.");
@@ -103,10 +139,10 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
     </p>
     <div className="actions">
       {!narrow && nav}
-      <button disabled={busy} onClick={() => submit("skip")}>Skip</button>
-      <button disabled={busy || comments.length === 0} onClick={() => submit("comment")}>Comment only</button>
-      <button disabled={busy} onClick={() => submit("approve")}>Approve</button>
-      <button className="primary" disabled={busy || comments.length === 0} onClick={() => submit("request_changes")}>
+      <button disabled={busy || !!draft} onClick={() => submit("skip")}>Skip</button>
+      <button disabled={busy || !!draft || comments.length === 0} onClick={() => submit("comment")}>Comment only</button>
+      <button disabled={busy || !!draft} onClick={() => submit("approve")}>Approve</button>
+      <button className="primary" disabled={busy || !!draft || comments.length === 0} onClick={() => submit("request_changes")}>
         Request changes
       </button>
     </div>
@@ -115,10 +151,10 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
     <textarea rows={3} placeholder="Overall comment for the team…" value={summary} onChange={(e) => setSummary(e.target.value)} />
     <div className="actions">
       {!narrow && nav}
-      <button disabled={busy} onClick={() => submit("approve")}>Approve</button>
+      <button disabled={busy || !!draft} onClick={() => submit("approve")}>Approve</button>
       <button
         className="primary"
-        disabled={busy || (!summary.trim() && comments.length === 0)}
+        disabled={busy || !!draft || (!summary.trim() && comments.length === 0)}
         onClick={() => submit("request_changes")}
       >
         Request changes
@@ -143,13 +179,14 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
   };
 
   return (
-    <div className="review">
+    <div className="review" inert={busy}>
+      {error && <div className="error" role="alert">{error}</div>}
       {review.pr_review && review.provider === "gitlab" && <p className="muted">GitLab: “Request changes” removes your approval and posts a note; it does not set a blocking review verdict.</p>}
       <section>
         <div className="toolbar">
           <span>
-            <code>{review.branch}</code> vs <code>{review.base.slice(0, 8)}</code>
-            {review.scope === "pr" && <> (the full PR diff at the team's current pass{review.since ? <>; that pass looked only at commits since <code>{review.since.slice(0, 8)}</code></> : null})</>}
+            <code>{review.branch}</code> vs <code>{preview ? review.base : review.base.slice(0, 8)}</code>
+            {!preview && review.scope === "pr" && <> (the full PR diff at the team's current pass{review.since ? <>; that pass looked only at commits since <code>{review.since.slice(0, 8)}</code></> : null})</>}
             {review.scope === "checkpoint" && <> (the last checkpoint fetched from the worker, <code>{review.checkpoint?.slice(0, 8)}</code>)</>}
             {review.scope === "worktree" && review.incremental && <> (only what came after the last push to the PR)</>} ·{" "}
             {files.length} files, +{files.reduce((a, f) => a + f.adds, 0)} −{files.reduce((a, f) => a + f.dels, 0)}
@@ -165,12 +202,26 @@ export default function ReviewView({ issueKey }: { issueKey: string }) {
         )}
       </section>
 
+      <div className="diff-search" role="search" aria-label="Search diff">
+        <input ref={searchInput} type="search" aria-label="Search in diff" placeholder="Search in diff…" value={query}
+          onChange={(e) => { setQuery(e.target.value); setMatchIndex(0); }}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") { e.preventDefault(); moveMatch(e.shiftKey ? -1 : 1); }
+            if (e.key === "Escape") { setQuery(""); setMatchIndex(0); e.currentTarget.blur(); }
+          }} />
+        <span role="status">{query ? `${hit ? matches.indexOf(hit) + 1 : 0}/${matches.length} lines` : ""}</span>
+        <button aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!matches.length} onClick={() => moveMatch(-1)}>↑</button>
+        <button aria-label="Next match" title="Next match (Enter)" disabled={!matches.length} onClick={() => moveMatch(1)}>↓</button>
+      </div>
       {review.pr_review && <OutsideDiff drafts={review.drafts} />}
       {files.length === 0 && <p className="muted">No changes on the branch yet.</p>}
-      {files.map((f) => (
+      {files.map((f, fi) => (
         <FileDiff
           key={f.path}
           file={f}
+          query={query.toLowerCase()}
+          searchHit={hit?.file === fi ? hit : undefined}
+          highlighted={highlighted?.files === files ? highlighted.html[fi] : undefined}
           comments={comments.filter((c) => c.file === f.path)}
           focus={focus?.file === f.path ? focus : null}
           draft={!narrow && draft?.file === f.path ? draft : null}
@@ -268,10 +319,13 @@ function OutsideDiff({ drafts }: { drafts: any[] }) {
 
 function FileDiff(props: {
   file: DiffFile;
+  query?: string;
+  searchHit?: DiffMatch;
+  highlighted?: string[][];
   comments: Comment[];
   focus: Comment | null;
   draft: Comment | null;
-  onLine: (line: number) => void;
+  onLine?: (line: number | null) => void;
   onDraft: (text: string) => void;
   onSave: () => void;
   onCancel: () => void;
@@ -279,13 +333,21 @@ function FileDiff(props: {
   onEdit: (c: Comment) => void;
   narrow?: boolean;
 }) {
-  const { file, comments, draft, focus, narrow } = props;
+  const { file, highlighted, comments, draft, focus, narrow, query, searchHit } = props;
   const [open, setOpen] = useState(true);
+  // Reuse the code elements so typing a comment does not replace every row's syntax spans.
+  const code = useMemo(() => file.hunks.map((h, hi) => h.lines.map((l, li) => highlighted
+    ? <code dangerouslySetInnerHTML={{ __html: highlighted[hi][li] || " " }} />
+    : <code>{l.text || " "}</code>)), [file, highlighted]);
   const ref = useRef<HTMLElement>(null);
   useEffect(() => { if (focus) setOpen(true); }, [focus]);
   useEffect(() => {
     if (focus && open) ref.current?.querySelector(".focused")?.scrollIntoView({ block: "center", behavior: "smooth" });
   }, [focus, open]);
+  useEffect(() => { if (searchHit) setOpen(true); }, [searchHit]);
+  useEffect(() => {
+    if (searchHit && open) ref.current?.querySelector(".dl-search-current")?.scrollIntoView({ block: "center" });
+  }, [searchHit, open]);
   const lineNo = (l: DiffLine) => l.new ?? l.old ?? 0;
   return (
     <section className="file" ref={ref}>
@@ -293,6 +355,7 @@ function FileDiff(props: {
         <span className="caret">{open ? "▾" : "▸"}</span> <b>{file.path}</b>{" "}
         <span className="add-n">+{file.adds}</span> <span className="del-n">−{file.dels}</span>
         {comments.length > 0 && <span className="badge">{comments.length}</span>}
+        {props.onLine && <button className="chip" onClick={(e) => { e.stopPropagation(); setOpen(true); props.onLine?.(null); }}>Comment on file</button>}
       </div>
       {open && narrow && comments.filter((c) => c.line == null).map((c, ci) => (
         <Marker key={`f${ci}`} comments={[c]} focus={focus} label="file" onClick={() => props.onEdit(c)} />
@@ -319,15 +382,15 @@ function FileDiff(props: {
             const here = comments.filter((c) => c.line === n && l.kind !== "del");
             return (
               <div key={li}>
-                <div className={`dl dl-${l.kind}${narrow ? " dl-narrow" : ""}`} onClick={() => props.onLine(n)} title="Comment on this line">
+                <div className={`dl dl-${l.kind}${narrow ? " dl-narrow" : ""}${query && l.text.toLowerCase().includes(query) ? " dl-search-match" : ""}${searchHit?.hunk === hi && searchHit.line === li ? " dl-search-current" : ""}`} onClick={() => l.kind !== "del" && props.onLine?.(n)} title={props.onLine && l.kind !== "del" ? "Comment on this line" : undefined}>
                   {narrow ? <span className="ln">{l.new ?? l.old ?? ""}</span> : <>
                     <span className="ln">{l.old ?? ""}</span>
                     <span className="ln">{l.new ?? ""}</span>
                   </>}
                   <span className="sign">{l.kind === "add" ? "+" : l.kind === "del" ? "−" : " "}</span>
-                  <code>{l.text || " "}</code>
+                  {code[hi][li]}
                 </div>
-                {narrow && here.length > 0 && <Marker comments={here} focus={focus} onClick={() => props.onLine(n)} />}
+                {narrow && here.length > 0 && <Marker comments={here} focus={focus} onClick={() => props.onLine?.(n)} />}
                 {!narrow && here.map((c, ci) => (
                   <div key={ci} className={`line-comment${c === focus ? " focused" : ""}`}>
                     {c.source === "team" && <span className="muted small">team · {c.severity} · </span>}

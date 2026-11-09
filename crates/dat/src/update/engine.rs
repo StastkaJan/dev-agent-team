@@ -1663,7 +1663,7 @@ mod tests {
         let a = fx.until_step(Step::Draining).await;
         assert!(fx.layout.release(&v("0.2.0")).join("release.json").is_file());
         assert_eq!(fx.releases(), ["0.1.0", "0.2.0"], "no partial left");
-        assert_eq!(a.staged.len(), 5, "{:?}", a.staged);
+        assert_eq!(a.staged.len(), SETUP_IMAGES.len(), "{:?}", a.staged);
         let mut built = fx.staging(&a.id);
         built.sort();
         let mut staged = a.staged.clone();
@@ -1729,7 +1729,7 @@ mod tests {
         let got = fx.until_step(Step::Draining).await;
         assert_eq!(got.id, a.id);
         assert!(fx.state().failed.is_empty());
-        assert_eq!(fx.staging(&a.id).len(), 5);
+        assert_eq!(fx.staging(&a.id).len(), SETUP_IMAGES.len());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1809,7 +1809,7 @@ mod tests {
         fx.until_step(Step::Draining).await;
         let mut builds = fx.builds();
         builds.sort();
-        assert_eq!(builds, ["dat/agent-base", "dat/agent-playwright", "dat/egress"].map(|i| format!("{i}:staging-{id}")));
+        assert_eq!(builds, ["dat/agent-base", "dat/agent-playwright", "dat/egress", "dat/mcp"].map(|i| format!("{i}:staging-{id}")));
         assert!(fx.fetch.asked.lock().unwrap().is_empty());
     }
 
@@ -1827,7 +1827,7 @@ mod tests {
         assert!(fx.staging(&old.id).is_empty(), "{:?}", fx.staging(&old.id));
         let got = fx.until_step(Step::Draining).await;
         assert_eq!((got.id.as_str(), got.to.as_str()), (new.id.as_str(), "0.2.1"));
-        assert_eq!(fx.staging(&new.id).len(), 5);
+        assert_eq!(fx.staging(&new.id).len(), SETUP_IMAGES.len());
         assert!(fx.staging(&old.id).is_empty(), "{:?}", fx.staging(&old.id));
         assert!(fx.docker.id("dat/box:staging-other").unwrap().is_some(), "another attempt's tag stays");
         let s = fx.state();
@@ -2016,7 +2016,7 @@ mod tests {
         hold_lock_until_an_error(&fx, open("999-0000000f", Step::Building, T0)).await;
         let a = fx.until_step(Step::Draining).await;
         assert!(fx.state().failed.is_empty());
-        assert_eq!(fx.staging(&a.id).len(), 5);
+        assert_eq!(fx.staging(&a.id).len(), SETUP_IMAGES.len());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

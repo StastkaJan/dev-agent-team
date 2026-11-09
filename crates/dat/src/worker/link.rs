@@ -779,16 +779,16 @@ pub(crate) mod tests {
     fn connector_messages_have_fixed_spellings() {
         let j = |m: &Ctl| serde_json::to_value(m).unwrap();
         assert_eq!(
-            j(&Ctl::Hello(Hello { proto: 3, release: Some("0.1.0-alpha.6".into()), images: [("dat/agent-base".into(), "sha".into())].into(), arch: None })),
-            json!({"hello": {"proto": 3, "release": "0.1.0-alpha.6", "images": {"dat/agent-base": "sha"}}})
+            j(&Ctl::Hello(Hello { proto: 4, release: Some("0.1.0-alpha.6".into()), images: [("dat/agent-base".into(), "sha".into())].into(), arch: None })),
+            json!({"hello": {"proto": 4, "release": "0.1.0-alpha.6", "images": {"dat/agent-base": "sha"}}})
         );
-        let with_arch = json!({"hello": {"proto": 3, "release": "0.2.0", "images": {"dat/box": "b"}, "arch": "x86_64"}});
+        let with_arch = json!({"hello": {"proto": 4, "release": "0.2.0", "images": {"dat/box": "b"}, "arch": "x86_64"}});
         let h: Ctl = serde_json::from_value(with_arch.clone()).unwrap();
         assert!(matches!(&h, Ctl::Hello(h) if h.arch.as_deref() == Some("x86_64")));
         assert_eq!(j(&h), with_arch, "arch round-trips");
-        let r1: Ctl = serde_json::from_value(json!({"hello": {"proto": 3, "release": "0.1.0", "images": {}}})).unwrap();
+        let r1: Ctl = serde_json::from_value(json!({"hello": {"proto": 4, "release": "0.1.0", "images": {}}})).unwrap();
         assert!(matches!(r1, Ctl::Hello(Hello { arch: None, .. })), "an R1 laptop's hello has no arch");
-        assert_eq!(j(&Ctl::Welcome(Welcome { worker: "desk-pc".into(), release: None, proto: 3, update: None, relay_token: None })), json!({"welcome": {"worker": "desk-pc", "release": null, "proto": 3}}));
+        assert_eq!(j(&Ctl::Welcome(Welcome { worker: "desk-pc".into(), release: None, proto: 4, update: None, relay_token: None })), json!({"welcome": {"worker": "desk-pc", "release": null, "proto": 4}}));
         let r: Ctl = serde_json::from_value(json!({"refuse": {"kind": "updating", "detail": "", "to": "0.1.0-alpha.7", "waiting_for": 2}})).unwrap();
         let Ctl::Refuse(r) = r else { panic!() };
         assert_eq!((r.kind.as_str(), r.extra["waiting_for"].as_u64()), ("updating", Some(2)));
@@ -1005,11 +1005,11 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn client_hello_takes_a_welcome_a_refusal_or_times_out() {
         let (mut laptop, mut worker) = secure_pair().await;
-        let hello = Hello { proto: 3, ..Default::default() };
-        let w = Welcome { worker: "desk-pc".into(), release: None, proto: 3, update: None, relay_token: None };
+        let hello = Hello { proto: 4, ..Default::default() };
+        let w = Welcome { worker: "desk-pc".into(), release: None, proto: 4, update: None, relay_token: None };
         let answer = Ctl::Welcome(w.clone());
         let srv = tokio::spawn(async move {
-            assert_eq!(recv_ctl(&mut worker).await.unwrap(), Some(Ctl::Hello(Hello { proto: 3, ..Default::default() })));
+            assert_eq!(recv_ctl(&mut worker).await.unwrap(), Some(Ctl::Hello(Hello { proto: 4, ..Default::default() })));
             send_ctl(&mut worker, &answer).await.unwrap();
             worker
         });
@@ -1089,7 +1089,7 @@ pub(crate) mod tests {
 
     async fn welcome(s: &mut WorkerEnd) {
         assert!(matches!(recv_ctl(s).await.unwrap(), Some(Ctl::Hello(_))));
-        send_ctl(s, &Ctl::Welcome(Welcome { worker: "w".into(), release: None, proto: 3, update: None, relay_token: None })).await.unwrap();
+        send_ctl(s, &Ctl::Welcome(Welcome { worker: "w".into(), release: None, proto: 4, update: None, relay_token: None })).await.unwrap();
     }
 
     /// Reads (pings, EOFs, bytes) until the laptop's side is gone.
@@ -1102,7 +1102,7 @@ pub(crate) mod tests {
     }
 
     fn hello3() -> Hello {
-        Hello { proto: 3, ..Default::default() }
+        Hello { proto: 4, ..Default::default() }
     }
 
     /// Dropping both halves ends the connection even when the worker never sends its EOF.
@@ -1184,7 +1184,7 @@ pub(crate) mod tests {
             until_closed(&mut s).await;
         })
         .await;
-        let big = Hello { proto: 3, images: [("pad".to_string(), "x".repeat(24 << 20))].into(), ..Default::default() };
+        let big = Hello { proto: 4, images: [("pad".to_string(), "x".repeat(24 << 20))].into(), ..Default::default() };
         let t0 = std::time::Instant::now();
         let r = tokio::time::timeout(T, open_within(&eps, &pin(&worker), &laptop, &big, limit)).await.expect("a stalled hello send ends by the deadline");
         assert!(r.is_err() && t0.elapsed() < Duration::from_secs(3), "{:?}", t0.elapsed());

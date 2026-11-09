@@ -19,3 +19,7 @@
 # If you keep the line number information, uncomment this to
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
+# ML Kit (QR scanner) instantiates its component registrars by reflection, from manifest
+# meta-data. R8 full mode keeps the classes but drops their unused no-arg constructors, so
+# discovery skips them and the first camera frame crashes on a null SharedPrefManager.
+-keep class * implements com.google.firebase.components.ComponentRegistrar { void <init>(); }

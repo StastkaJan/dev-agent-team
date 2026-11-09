@@ -11,7 +11,7 @@ use super::version::Release;
 use crate::worker::status::SETUP_IMAGES;
 
 /// What a source tree must hold to be a release (decision 5).
-const SOURCE_PARTS: [&str; 3] = ["release/policy.json", "images", "target/release/dat-proxy"];
+const SOURCE_PARTS: [&str; 4] = ["release/policy.json", "images", "target/release/dat-proxy", "target/release/dat-mcp"];
 
 /// Copies the release tree at `asset_root` (an unpacked tarball's `dev-agent-team/`, anywhere)
 /// into `releases/.partial-<v>-local/dev-agent-team`, writes `release.json` (decision 4), renames
@@ -166,7 +166,7 @@ pub fn own_release_info(asset_root: &Path) -> Result<Option<(Release, ReleaseInf
     Ok(Some((v, info)))
 }
 
-/// Decision 5's check of a source tree: policy, images, dat-proxy.
+/// Decision 5's check of a source tree: policy, images, dat-proxy, dat-mcp.
 pub fn check_source(asset_root: &Path) -> Result<()> {
     let missing: Vec<&str> = SOURCE_PARTS.iter().copied().filter(|p| !asset_root.join(p).exists()).collect();
     if !missing.is_empty() {
@@ -321,7 +321,7 @@ mod tests {
         ReleaseInfo { version: version.into(), proto: crate::worker::proto::VERSION, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }
     }
 
-    /// A source tree as a release tarball unpacks: dat (0755), dat-proxy, images/, release/policy.json.
+    /// A source tree as a release tarball unpacks: dat (0755), dat-proxy, dat-mcp, images/, release/policy.json.
     fn source(dir: &Path) -> PathBuf {
         let root = dir.join("dev-agent-team");
         std::fs::create_dir_all(root.join("target/release")).unwrap();
@@ -330,6 +330,7 @@ mod tests {
         std::fs::write(root.join("target/release/dat"), "#!dat").unwrap();
         std::fs::set_permissions(root.join("target/release/dat"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::write(root.join("target/release/dat-proxy"), "proxy").unwrap();
+        std::fs::write(root.join("target/release/dat-mcp"), "mcp").unwrap();
         std::fs::write(root.join("images/box/Dockerfile"), "FROM scratch\n").unwrap();
         std::fs::write(root.join("release/policy.json"), r#"{"min_updater": "0.1.0"}"#).unwrap();
         root
@@ -474,7 +475,7 @@ mod tests {
         let d = tempfile::tempdir().unwrap();
         let root = source(d.path());
         check_source(&root).unwrap();
-        for missing in ["release/policy.json", "images", "target/release/dat-proxy"] {
+        for missing in ["release/policy.json", "images", "target/release/dat-proxy", "target/release/dat-mcp"] {
             let d = tempfile::tempdir().unwrap();
             let root = source(d.path());
             let p = root.join(missing);

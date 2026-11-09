@@ -957,7 +957,7 @@ mod tests {
             self.docker.calls.lock().unwrap().clear();
         }
 
-        /// An in-process v3 daemon holding daemon.lock; stopping `dat-worker.service` ends it.
+        /// An in-process v4 daemon holding daemon.lock; stopping `dat-worker.service` ends it.
         async fn up(&self) {
             // A fork in another test thread can hold a copy of the previous daemon's lock fd until its exec.
             let mut lock = lock_root(&self.root).unwrap();
