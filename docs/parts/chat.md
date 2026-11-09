@@ -13,7 +13,7 @@ workflows and AI assets, installed only after the member approves.
 | Ask / explore | One chat session = one read-only runtime with the repo(s) mounted and gateway tools (knowledge, MCP). |
 | Start a run | Chat returns an intent `start_run {repo, package, brief, source: chat}`; the UI shows a confirm card; code creates the run linked to the conversation. |
 | Follow a run | The conversation subscribes to the run's events: state changes and user checks appear inline. |
-| Answer checks | The inline check card calls the same `answer(item_id, …)` as the inbox. |
+| Answer checks | The inline check card inserts the same `answer` request as the inbox. |
 | Draft a workflow / asset | Chat writes into a scratch package dir; code runs `package check`; an `asset_approve` item shows the diff; install, optionally publish to the team catalogue. |
 | Skills | AI assets from the knowledge server and the repo's `.claude/skills`; the composer can switch single ones off. EGM's brainstorm/draft skills are the first to add. |
 

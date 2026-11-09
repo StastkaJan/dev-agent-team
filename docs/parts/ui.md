@@ -4,7 +4,9 @@ Decision: [ADR 0005](../adr/0005-keep-tauri-react.md).
 
 ## Responsibility
 Show state and collect the member's decisions. The UI never holds credentials and never
-orchestrates; it reads the member's state DB through `api` and sends commands.
+orchestrates; it reads the member's state DB through `api` and turns every decision into a
+`requests` row that serve applies (single writer). Credentialed reads (ticket and review-request
+lists) go through the `dat` CLI.
 
 ## Navigation (by intent)
 | Group | Screen | Route | Content |
@@ -50,7 +52,8 @@ reduced motion respected. Check with axe on each screen during M3.
 
 ## Data flow
 Poll every 3 s (desktop) / 20 s (phone) plus `inbox-changed` / `runs-changed` events; actions
-call commands and refresh. Shared commands work identically over the relay for the phone.
+insert a request, show it as pending until serve sets `applied_at` (or shows its `error`), then
+refresh. Shared commands work identically over the relay for the phone.
 
 ## Port from `main`
 `app/src` screens (Tickets, Reviews, IssueDetail → Run detail, ReviewView, Chat, Terminals,

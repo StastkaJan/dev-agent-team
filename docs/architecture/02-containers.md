@@ -25,8 +25,7 @@ flowchart TB
     idx["indexer jobs"]
   end
 
-  ui -- "Tauri commands" --> serve
-  ui --> db
+  ui -- "reads; writes requests only" --> db
   phone -- "relay (Noise)" --> relay
   relay --> serve
   serve --> db
@@ -46,7 +45,7 @@ flowchart TB
 | Container | Responsibility | Holds secrets? | Talks to |
 |---|---|---|---|
 | `dat serve` | Run state machine, scheduling, connectors, intent execution, suspend/resume, cleanup | Tracker, VC, knowledge member token, model subscriptions | DB, compute daemons, gateway, tracker, VC, team server |
-| `dat-app` / mobile | Show state, collect decisions (inbox answers, reviews, starts) | No (calls `dat` for anything credentialed) | `dat serve` (local) or relay (phone) |
+| `dat-app` / mobile | Show state, collect decisions (inbox answers, reviews, starts) | No. Reads the DB, writes only `requests` rows; credentialed reads (ticket lists) via the `dat` CLI | `state.db` (local) or relay (phone) |
 | `state.db` | Source of truth for one member: runs, events, inbox, usage | Not tokens (those are in the secret store) | — |
 | MCP gateway | Expose MCP tools to jobs per grant; audit calls | External MCP and knowledge credentials | Runtimes, MCP servers, knowledge server |
 | Egress proxy | Allowlist per job key; injects the model credential and refuses foreign keys; read-only caching registry mirror | Model subscriptions (in memory, per job) | Runtimes, model API, registries |
@@ -88,15 +87,20 @@ the agent's loop.
 1. `core` depends on no other workspace crate and on no I/O crate (`tokio`, `reqwest`, `rusqlite`).
 2. `workflow` depends only on `core`. It decides transitions; it never calls a connector, the
    store or a runtime directly. Effects go through traits (`Effects`) that `dat` wires.
-3. `connectors`, `runtime`, `compute`, `knowledge`, `chat` depend on `core` (and `store` where
-   they record events), never on each other. Shared needs go to `core` or are wired in `dat`.
-4. `api` depends on `store` and `core`; it never holds a credential and shells out to `dat` for
-   credentialed actions.
-5. `dat` is the only crate that depends on everything; it contains wiring and CLI parsing, no logic.
-6. No dependency cycles (Cargo enforces between crates).
-7. One HTTP client and one async runtime in the tree (`cargo deny` bans duplicates).
-8. Frontend: screens never import other screens; shared code lives in `app/src/shared`
-   (dependency-cruiser).
+3. `connectors`, `runtime`, `compute`, `knowledge`, `chat` depend only on `core`: never on `store`
+   and never on each other. They return values; only `dat` records events and writes state.
+   Shared needs go to `core` or are wired in `dat`.
+4. `api` depends on `store` and `core`; it reads, inserts only `requests` rows, and never holds a
+   credential. Credentialed **reads** may call the `dat` CLI; no credentialed writes outside serve.
+5. `gateway` and `proxy` are separate processes depending only on `core`; they keep their own
+   audit log, which serve ingests as events.
+6. `team` (server side) depends only on `core`; it never links member-side crates (`store`,
+   `workflow`, `connectors`).
+7. `dat` is the only crate that depends on everything; it contains wiring and CLI parsing, no logic.
+8. No dependency cycles (Cargo enforces between crates).
+9. One HTTP client and one async runtime in the tree (`cargo deny` bans duplicates).
+10. Frontend: screens never import other screens; shared code lives in `app/src/shared`
+    (dependency-cruiser).
 
 Revisit rule 3 if wiring in `dat` grows past one screen per pair of parts; that means a missing
 concept in `core`.

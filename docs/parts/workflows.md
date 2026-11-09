@@ -124,7 +124,9 @@ assets: [skills/repo-conventions@^1]
 Interruptions (unplanned): `needs_info`, `escalation`, `ci_failure`, `host_wait`.
 
 Inbox item = `{id, run, kind, title, body, actions[]}`. The UI renders actions from the item; it
-doesn't know kinds (see [ui.md](ui.md)). Answering is one command: `answer(item_id, action, text?)`.
+doesn't know kinds (see [ui.md](ui.md)). Answering inserts one request
+`answer {item, action, text?, member}`; serve applies it with a `check_answered` event in the same
+transaction (single writer, see [data-model.md](../data-model.md#write-rules)).
 
 ## Bounds
 Per package: planning rounds, review rounds, gate fix rounds; per role: turns, wall clock,

@@ -46,8 +46,11 @@ CREATE TABLE inbox (
   body TEXT NOT NULL, actions TEXT NOT NULL, state TEXT NOT NULL,   -- open | answered | closed
   answer TEXT, answered_by TEXT, created_at INTEGER NOT NULL, answered_at INTEGER
 );
-CREATE TABLE requests (                       -- member commands for serve: stop, move, retry
-  id INTEGER PRIMARY KEY, run TEXT NOT NULL, kind TEXT NOT NULL, json TEXT, created_at INTEGER NOT NULL
+CREATE TABLE requests (                       -- the only table the app/phone write (via api)
+  id INTEGER PRIMARY KEY, run TEXT,            -- NULL for start
+  kind TEXT NOT NULL,                          -- answer | start | stop | move | retry
+  json TEXT,                                   -- answer: {item, action, text, member}
+  created_at INTEGER NOT NULL, applied_at INTEGER, error TEXT
 );
 CREATE TABLE effects (                        -- outbox, written in the state transaction (ADR 0013)
   id INTEGER PRIMARY KEY, run TEXT NOT NULL,
@@ -81,8 +84,10 @@ Changes from `main`: `issues` → `runs` with explicit `track`, `source`, `suspe
   runs pending effects, checks the far side by `idem_key` before acting, and sets `done_at`.
   A row past its retry bound raises an escalation for its run.
 - Events are append-only; never updated.
-- One writer: `dat serve`. The app writes only `inbox.answer`/`state` and `requests`, which serve
-  consumes.
+- One writer of state: `dat serve`. The app and phone (through `api`) insert only `requests`
+  rows. Serve applies each request together with its events (e.g. `check_answered`) and effects
+  in one transaction, then sets `applied_at` (or `error`, shown in the UI).
+- Library crates never write the DB; they return values and `dat` records events (dependency rule 3).
 - Migrations: numbered, forward-only, run at serve start; additive within a release.
 
 ## Run context (`runs.ctx`)
