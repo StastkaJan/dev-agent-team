@@ -85,7 +85,7 @@ repos the connection can see and writes this list.
 | Token expired | Connection `expired`; runs needing it fail fast at start with the fix in the message |
 | Rate limited | Respect `Retry-After`; poll interval backs off; no escalation |
 | API 5xx | Orchestrator step retries on its next tick; bound → escalation |
-| Write-back fails at DONE | Queued and retried; run stays DONE |
+| Write-back fails at DONE | Stays a pending row in `effects` and is retried by the executor; run stays DONE |
 
 ## Open questions
 - Keyring vs `.env` as default secret store on Linux desktops.

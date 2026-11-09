@@ -17,6 +17,7 @@
 | **Interruption** | An unplanned stop that needs the member: missing info, escalation, CI failure, host wait. |
 | **Inbox ("Needs you")** | The list of open user checks and interruptions. |
 | **Gate** | A deterministic check run as code (test, lint, typecheck, build). Gates run before any AI review. |
+| **Effect** | Something the orchestrator must do outside the state DB (start a job, open a PR, comment, clean up). Written to the `effects` outbox in the same transaction as the state change, then executed once by key. |
 | **Intent** | What an agent asks code to do on its behalf (open a PR, post a comment). Executed by the orchestrator with its credentials. |
 | **Runtime** | An isolated environment a job runs in: files, tools, egress allowlist, limits. Kinds: repository, own-site crawl, web crawl. |
 | **Box** | A repository runtime that also runs the project's docker compose stack. |

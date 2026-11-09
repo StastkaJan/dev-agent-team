@@ -15,8 +15,8 @@ Every arrow that crosses a process or network. "Retry owner" is the only layer t
 
 | From → to | Protocol | Timeout / deadline | Retry owner | Idempotency | When the far side is down |
 |---|---|---|---|---|---|
-| Orchestrator → tracker | HTTPS API or vendor CLI | per call **(confirm)** 30 s | Orchestrator poll loop (next tick) | Write-back keyed by run + kind; check before writing | Run continues; write-back queued; connection status red |
-| Orchestrator → VC host | HTTPS API / git over HTTPS | API 30 s, push per repo size **(confirm)** | Orchestrator step | PR found by branch before create; comments carry a marker | Step fails → escalation after its bound; CI wait just keeps polling |
+| Orchestrator → tracker | HTTPS API or vendor CLI | per call **(confirm)** 30 s | Effect executor (reads: poll loop) | Effect `idem_key`; comment marker checked before writing | Run continues; write-back stays a pending effect row; connection status red |
+| Orchestrator → VC host | HTTPS API / git over HTTPS | API 30 s, push per repo size **(confirm)** | Effect executor (reads: orchestrator step) | Effect `idem_key`; PR found by branch before create; comments carry a marker | Effect retried to its bound → escalation; CI wait just keeps polling |
 | Orchestrator → compute daemon | Unix socket (local), Noise over LAN or relay | connect 10 s; job deadline = role timeout | Orchestrator (op is resumable by id) | Op id; daemon keeps result until ack | Run suspends `host`; probe with backoff + jitter |
 | Compute daemon → relay | Noise over TCP | keepalive **(confirm)** 30 s | Daemon reconnect loop with backoff | Session ids survive reconnect | Sessions keep running; results wait for ack |
 | Runtime → model API | HTTPS via egress proxy | Agent CLI's own; job wall clock bounds it | Agent CLI (not us) | n/a | Job fails; quota classifier decides `quota` suspension vs error |

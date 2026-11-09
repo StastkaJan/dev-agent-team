@@ -15,8 +15,9 @@ Rules: secrets are passed by stdin or file, never argv; every captured log passe
 seeing a machine token can't act in the org).
 
 ## State
-- One SQLite DB per member is the source of truth. State change, its events and any cleanup
-  intent are written in **one transaction** (no dual writes).
+- One SQLite DB per member is the source of truth. State change, its events and its effects
+  (outbox rows) are written in **one transaction** (no dual writes); an executor runs effects
+  afterwards with idempotency keys (ADR 0013).
 - The run context is typed and grouped (issue, plan, chunk, pr, ci, host, op), stored as JSON;
   additive changes only, old rows must still load (serde defaults/aliases).
 - Job artefacts (input, output, transcript) on disk under `data/jobs/<job>/`, referenced by id.

@@ -49,9 +49,17 @@ CREATE TABLE inbox (
 CREATE TABLE requests (                       -- member commands for serve: stop, move, retry
   id INTEGER PRIMARY KEY, run TEXT NOT NULL, kind TEXT NOT NULL, json TEXT, created_at INTEGER NOT NULL
 );
-CREATE TABLE cleanup (                        -- intents written with the end state
-  id INTEGER PRIMARY KEY, run TEXT NOT NULL, machine TEXT, json TEXT NOT NULL, done_at INTEGER
+CREATE TABLE effects (                        -- outbox, written in the state transaction (ADR 0013)
+  id INTEGER PRIMARY KEY, run TEXT NOT NULL,
+  kind TEXT NOT NULL,                          -- start_job | cancel_job | open_pr | update_pr | comment
+                                               -- | post_review | transition | cleanup | …
+  json TEXT NOT NULL,
+  idem_key TEXT NOT NULL UNIQUE,               -- e.g. run + kind + state entry seq
+  machine TEXT,                                -- where it runs, if not here
+  attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+  created_at INTEGER NOT NULL, done_at INTEGER
 );
+CREATE INDEX effects_pending ON effects(done_at, run);
 CREATE TABLE subscriptions (                  -- model subscriptions state (tokens in secret store)
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
   five_hour REAL, seven_day REAL, five_hour_reset INTEGER, seven_day_reset INTEGER,
@@ -66,10 +74,12 @@ CREATE TABLE conversation_runs (conversation TEXT, run TEXT, PRIMARY KEY (conver
 ```
 Changes from `main`: `issues` → `runs` with explicit `track`, `source`, `suspension`, `engine`,
 `machine`; `stop_requests` + `move_requests` → `requests`; `credentials` → `subscriptions`;
-inbox carries its `actions`.
+`cleanup` → `effects` (cleanup is one effect kind); inbox carries its `actions`.
 
 ## Write rules
-- State change + its events + cleanup intent: one transaction (`BEGIN IMMEDIATE`).
+- State change + its events + its effects: one transaction (`BEGIN IMMEDIATE`). The executor
+  runs pending effects, checks the far side by `idem_key` before acting, and sets `done_at`.
+  A row past its retry bound raises an escalation for its run.
 - Events are append-only; never updated.
 - One writer: `dat serve`. The app writes only `inbox.answer`/`state` and `requests`, which serve
   consumes.

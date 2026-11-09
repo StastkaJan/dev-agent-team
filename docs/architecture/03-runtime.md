@@ -37,9 +37,10 @@ sequenceDiagram
   O->>T: write back (comment, link, status)
 ```
 
-Stored at every step: state change + events in one transaction; job input/output on disk; usage
-per job. A restart resumes from the stored state; side-effecting intents carry an idempotency key
-(the PR for a branch is found before one is created).
+Stored at every step: state change + events + effects (outbox) in one transaction; job
+input/output on disk; usage per job. A restart resumes from the stored state and runs pending
+effects; each effect carries an idempotency key (the PR for a branch is found before one is
+created).
 
 ## S2. Review request (review track)
 1. VC connector lists PRs where the member is a reviewer; the member starts one (or `auto`).

@@ -14,6 +14,11 @@ struct Decision { next: State, effects: Vec<Effect>, events: Vec<Event> }
 
 This makes the transition table testable without Docker, network or a DB.
 
+The orchestrator saves `next`, `events` and `effects` in **one transaction**: effects go to the
+`effects` outbox table, and an executor runs them afterwards with an idempotency key each
+([ADR 0013](../adr/0013-effects-outbox.md)). A crash between saving and executing loses nothing
+and repeats nothing outbound.
+
 ## Tracks and states
 Two tracks, each with its own state enum, sharing the suspension and terminal states.
 

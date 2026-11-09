@@ -19,3 +19,4 @@ team accepts or rejects each.
 | [0010](0010-model-subscriptions-per-member.md) | Model subscriptions stay per member, unchanged | proposed |
 | [0011](0011-sqlite-event-log-per-member.md) | SQLite with an event log per member as source of truth | proposed |
 | [0012](0012-accepted-risk-model-channel.md) | Accepted risk: the model API channel in repo runtimes | proposed |
+| [0013](0013-effects-outbox.md) | Effects outbox in the state transaction | proposed |

@@ -23,7 +23,8 @@ milestone and exit checks: [docs/roadmap.md](docs/roadmap.md).
 - No new crate, service, store, queue or framework without an approved ADR. Propose it, don't build it.
 - Every network call: timeout, one retry owner with jittered backoff, idempotency for side effects
   (see docs/architecture/04-deployment.md).
-- State change + events + cleanup intent in one SQLite transaction. Events are append-only.
+- State change + events + effects (outbox) in one SQLite transaction; effects run afterwards with
+  an idempotency key (docs/adr/0013). Events are append-only.
 
 ## Security invariants (tests enforce them)
 - No tracker, VC, MCP or knowledge credential inside a runtime. The proxy injects the model
