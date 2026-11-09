@@ -30,7 +30,10 @@ if src:
 if block:
     text = string.Template(open(block).read()).safe_substitute(SOURCE=entry.get("source", ""), UID=uid, GID=gid)
     entry.update(yaml.safe_load(text))
-    yaml.safe_dump(repos, open(path, "w"), sort_keys=False)
+    # Multi-line strings (`prepare`) stay readable `|` blocks, not one escaped line.
+    class Dumper(yaml.SafeDumper): pass
+    Dumper.add_representer(str, lambda d, s: d.represent_scalar("tag:yaml.org,2002:str", s, style="|" if "\n" in s else None))
+    yaml.dump(repos, open(path, "w"), Dumper=Dumper, sort_keys=False)
     print(f"wrote {repo} to {path}", file=sys.stderr)
 if "stack" not in entry:
     sys.exit(f"{repo} has no `stack:` in {path}: pass a block.yaml")
