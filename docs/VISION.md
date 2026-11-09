@@ -1,7 +1,7 @@
 # dev-agent-team — Vision
 
-Status: draft, 2026-11-09. Target picture for the refactor; [ARCHITECTURE.md](ARCHITECTURE.md)
-describes what is built today. Each part lists what exists and what is missing.
+Status: draft, 2026-11-09. Target picture for the refactor. Each part lists what exists and what
+is missing; "Today" paths refer to the `main` branch, where the previous code and docs remain.
 
 ## Picture
 
@@ -30,7 +30,7 @@ describes what is built today. Each part lists what exists and what is missing.
  UIs: desktop · mobile (same parts)
 ```
 
-Principles kept from ARCHITECTURE.md: code drives, agents think; deterministic gates before AI
+Principles: code drives, agents think; deterministic gates before AI
 gates; no service secrets in agent runtimes; everything is an event; bounded everything.
 
 ## Parts
@@ -105,7 +105,7 @@ A remote team server holding everything knowledge-related; agents ask it while t
   agent-fetched mid-job.
 - Indexing runs as background jobs on compute units.
 - Today: `skills/` (chat loads it and repos' `.claude/skills`), `kb/` mounted at `/kb`, `prompts/`.
-  ARCHITECTURE.md lists vector search as a non-goal; this changes that.
+  Vector search was a non-goal before; it is a goal now.
 - Missing: the server itself, the asset manifest, MCP tools (`search_assets`, `get_asset`,
   `search_code`, …), indexer, egress rule (runtimes reach it only through the gateway).
 
