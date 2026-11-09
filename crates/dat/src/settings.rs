@@ -1193,6 +1193,17 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
             }
         }
     }
+    // A worker's identity comes from the host that sends it the run (spec §11a).
+    if !dat_core::git::worker_mode() {
+        for (name, r) in &p.repos {
+            let Some(source) = r.source_path().filter(|s| s.join("HEAD").is_file() || s.join(".git").exists()) else { continue };
+            let label = format!("Commit identity ({name})");
+            out.push(match crate::git::commit_identity(&source) {
+                Ok(()) => ok(&label, "user.name and user.email set".into()),
+                Err(e) => fail(&label, format!("{e:#}")),
+            });
+        }
+    }
     for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()) {
         out.push(warn(&format!("setup_host ({name})"),
             "setup_host runs on the host in the agent-edited worktree; prefer setup (runs in a container)".into()));

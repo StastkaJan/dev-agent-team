@@ -1627,6 +1627,8 @@ impl App {
             self.finish_cleanups(key, Some(&self.run_host(ctx))).await?;
             let name = ctx.repo.clone().context("repository name")?;
             let source = repo.ensure_source(&self.root, &name).await?;
+            // Before any agent works: a checkpoint that can't commit loses the run's turns.
+            git::commit_identity(&source)?;
             let branch = self.profile.branch(key);
             let start = match ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()) {
                 Some(pr_branch) => pr_branch.to_string(),
