@@ -320,7 +320,7 @@ Android entry point ([phone.rs:146](../../app/src-tauri/src/phone.rs#L146)): plu
 ### app/src/Mobile.tsx, Connect.tsx, RemoteSettings.tsx
 
 - `Mobile.tsx`: the phone UI. Shows `Connect` while unpaired, refused, incompatible, or after `GRACE_MS = 3000` without a connection ([Mobile.tsx:12](../../app/src/Mobile.tsx#L12)); otherwise tabs Inbox, Reviews, Workflows, Terminals. The header shows "via relay" when `via === "relay"`.
-- `Connect.tsx`: `useRemoteStatus` (`remote_status` + `remote-status` event), host card with Forget, and `PairForm` (QR scan through `@tauri-apps/plugin-barcode-scanner`, or pasted text; default device name "Android phone").
+- `Connect.tsx`: `useRemoteStatus` (`remote_status` + `remote-status` event), `useSavedHosts` (`remote_hosts` + `remote-hosts` event), one card per saved host (the active one with its live status, the others with Connect via `remote_select`, all with Forget via `remote_forget`), "Pair another host", and `PairForm` (QR scan through `@tauri-apps/plugin-barcode-scanner`, or pasted text; default device name "Android phone").
 - `RemoteSettings.tsx`: desktop Settings -> Remote. Lists devices (`remote_devices`, which runs `dat remote devices --json` and adds fingerprints), opens a pairing (`remote_pair` -> `dat remote pair --json`), shows the SVG QR as a data-URL `<img>` with a countdown, polls devices every 3 s while the code is valid, revokes (`remote_revoke` -> `dat remote devices rm -- <name>`).
 
 ### scripts/android-*.sh
