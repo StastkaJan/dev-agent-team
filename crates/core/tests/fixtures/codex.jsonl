@@ -1,5 +1,0 @@
-{"type":"thread.started","thread_id":"01a18701-4888-7be3-a3e8-2f1ab461c5ee"}
-{"type":"turn.started"}
-{"type":"item.completed","item":{"id":"item_0","type":"command_execution","command":"ls","aggregated_output":"a\n","exit_code":0,"status":"completed"}}
-{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"{\"status\":\"done\",\"summary\":\"\" ,\"payload\":{ \"real\":false,\"relevant\":false,\"duplicate_of\":null,\"severity\":\"nit\",\"file\":\"\",\"line\":null,\"comment\":null,\"reason\":\"\"}}"}}
-{"type":"turn.completed","usage":{"input_tokens":18100,"cached_input_tokens":18000,"cache_write_input_tokens":0,"output_tokens":55,"reasoning_output_tokens":0}}

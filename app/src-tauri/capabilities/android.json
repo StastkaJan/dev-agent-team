@@ -1,7 +1,0 @@
-{
-  "identifier": "android",
-  "description": "The phone sends notifications from Rust and opens links only through the open_url command, so the webview gets neither the notification nor the opener plugin.",
-  "platforms": ["android"],
-  "windows": ["main"],
-  "permissions": ["core:default", "barcode-scanner:default"]
-}
