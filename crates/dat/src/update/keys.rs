@@ -7,7 +7,7 @@ use minisign_verify::PublicKey;
 /// drops the old one). The placeholder parses as no key (decision 6). CI's `verify` job fails a
 /// release whose signer isn't in the last published release's slots
 /// (`scripts/release-key-check.sh`; docs/MANUAL.md, "Signing").
-pub const CURRENT: &str = "PLACEHOLDER: the maintainer pastes the base64 line of release/minisign.pub here";
+pub const CURRENT: &str = "RWTSanxpCNa+UX/5TFagFCmucCxisD3QNL+OcaOfB9/Sp1TY0mv1rStY";
 pub const NEXT: Option<&str> = None;
 
 /// The build-time test slot (decision 8): only a build with `DAT_UPDATE_TEST_KEY` set has it;
