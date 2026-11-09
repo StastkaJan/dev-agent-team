@@ -33,4 +33,4 @@
 | **Team server** | The shared services a team runs: org (members, tokens, audit), relay, knowledge server, catalogue. |
 | **Relay** | Service that connects members' apps and machines across networks without opening ports. |
 | **Profile** | Team or member conventions: branch names, PR sections, tracker queries, review rules, repo list. |
-| **Event** | An append-only record of something that happened. The current state lives in `runs`; events are its history, committed in the same transaction (ADR 0011). UI timelines, cost and learning read events. |
+| **Event** | An append-only record of something that happened. The current state lives in `runs`; events are its history, committed in the same transaction (ADR 0011). UI timelines and learning read events; cost reads `usage`. |

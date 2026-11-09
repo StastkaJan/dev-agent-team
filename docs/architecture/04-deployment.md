@@ -4,7 +4,7 @@
 
 | Machine | Runs | Notes |
 |---|---|---|
-| Member's machine | `dat serve`, `dat-app`, gateway, proxy, local compute daemon, Docker | Orchestrator and compute daemon need **Linux, macOS or WSL2** (decided, ADR 0007); only `dat-app` runs natively on Windows, talking to dat inside WSL2 (**(confirm)** through `api` over a socket, not by opening `state.db` across the WSL boundary, where SQLite locking is unreliable); the orchestrator works without the team server (offline mode: no relay, no shared knowledge). |
+| Member's machine | `dat serve`, `dat-app`, gateway, proxy, local compute daemon, Docker | Orchestrator and compute daemon need **Linux, macOS or WSL2** (decided, ADR 0007); only `dat-app` runs natively on Windows, talking to `dat serve`'s `api` over a local socket that crosses into WSL2; it never opens `state.db` (SQLite locking across the WSL boundary is unreliable); the orchestrator works without the team server (offline mode: no relay, no shared knowledge). |
 | Personal worker | Compute daemon, Docker (Linux, macOS or WSL2) | Paired to one member. LAN or relay. |
 | Shared team machine | Compute daemon, Docker | Paired to the org; admits members by scope; per-member usage. |
 | Team server | org, relay, knowledge server, indexer | One host to start (systemd units, like `main`'s org-relay deploy). Split only for a named reason (e.g. indexer load). |
@@ -23,7 +23,7 @@ Every arrow that crosses a process or network. "Retry owner" is the only layer t
 | Runtime → gateway | MCP (stdio/HTTP) | per tool call **(confirm)** 60 s | Agent | Read tools are safe; write tools need an intent instead | Tool error returned to the agent |
 | Gateway → knowledge server | HTTPS | 10 s | Gateway, 1 retry with jitter for reads only | Reads only from runtimes | Tool returns "knowledge unavailable"; job continues |
 | Runtime → internet | HTTP(S) via proxy | — | — | — | Allowlist miss → refused + evented |
-| App → orchestrator | `requests` row in state.db (credentialed reads via `dat` CLI) | UI shows pending after 2 s | UI (user retries) | One open answer per inbox item | Request waits until serve runs; app shows it pending, keeps drafts |
+| App → orchestrator | `api` over a local socket (into WSL2 on Windows); `api` inserts a `requests` row; credentialed reads also via `api` | UI shows pending after 2 s | UI (user retries) | One open answer per inbox item | Request waits until serve runs; app shows it pending, keeps drafts |
 | Phone → orchestrator | Relay | 10 s | Phone | Same commands as desktop | "Away" state after grace period |
 | Orchestrator → team server (org) | HTTPS | 10 s | Orchestrator, backoff | Token refresh is idempotent | Cached grants used until expiry; then shared machines unavailable |
 

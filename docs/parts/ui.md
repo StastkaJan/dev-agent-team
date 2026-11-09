@@ -4,9 +4,10 @@ Decision: [ADR 0005](../adr/0005-keep-tauri-react.md).
 
 ## Responsibility
 Show state and collect the member's decisions. The UI never holds credentials and never
-orchestrates; it reads the member's state DB through `api` and turns every decision into a
-`requests` row that serve applies (single writer). Credentialed reads (ticket and review-request
-lists) go through the `dat` CLI.
+orchestrates. Everything goes through `api`, served by `dat serve` over a local socket (desktop,
+across into WSL2 on Windows) or the relay (phone): reads, credentialed reads (ticket and
+review-request lists), and decisions, which `api` turns into `requests` rows that serve applies
+(single writer). The app never opens `state.db`.
 
 ## Navigation (by intent)
 | Group | Screen | Route | Content |
@@ -52,7 +53,7 @@ reduced motion respected. Check with axe on each screen during M3.
 
 ## Data flow
 Poll every 3 s (desktop) / 20 s (phone) plus `inbox-changed` / `runs-changed` events; actions
-insert a request, show it as pending until serve sets `applied_at` (or shows its `error`), then
+call `api`, which inserts a request; the UI shows it as pending until serve sets `applied_at` (or shows its `error`), then
 refresh. Shared commands work identically over the relay for the phone.
 
 ## Port from `main`

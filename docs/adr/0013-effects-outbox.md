@@ -28,7 +28,8 @@ review posts, job starts and cancels are others.
 
 ## Consequences
 - Good: crash-safe hand-off; every outbound action has a row (who, when, done, error); retries
-  have one owner (the executor).
+  have one owner (the executor), with jittered exponential backoff between attempts and a bound
+  that escalates the run.
 - Bad: every effect kind needs an idempotency key and a way to check "already done" at the far
   side (e.g. find the PR by branch); a stuck row needs a visible status and a bound.
 - Revisit when: effects need ordering across runs (today ordering is per run only).

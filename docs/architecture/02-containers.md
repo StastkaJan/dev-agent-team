@@ -25,7 +25,7 @@ flowchart TB
     idx["indexer jobs"]
   end
 
-  ui -- "reads; writes requests only" --> db
+  ui -- "api over local socket (Windows: into WSL2)" --> serve
   phone -- "relay (Noise)" --> relay
   relay --> serve
   serve --> db
@@ -44,8 +44,8 @@ flowchart TB
 
 | Container | Responsibility | Holds secrets? | Talks to |
 |---|---|---|---|
-| `dat serve` | Run state machine, scheduling, connectors, intent execution, suspend/resume, cleanup | Tracker, VC, knowledge member token, model subscriptions | DB, compute daemons, gateway, tracker, VC, team server |
-| `dat-app` / mobile | Show state, collect decisions (inbox answers, reviews, starts) | No. Reads the DB, writes only `requests` rows; credentialed reads (ticket lists) via the `dat` CLI | `state.db` (local) or relay (phone) |
+| `dat serve` | Run state machine, scheduling, connectors, intent execution, suspend/resume, cleanup; serves `api` to the app (local socket) and phone (relay) | Tracker, VC, knowledge member token, model subscriptions | DB, compute daemons, gateway, tracker, VC, team server |
+| `dat-app` / mobile | Show state, collect decisions (inbox answers, reviews, starts) | No. Never opens `state.db`; every read, decision and credentialed read (ticket lists) goes through `api` | `dat serve` `api`: local socket (desktop, across into WSL2 on Windows) or relay (phone) |
 | `state.db` | Source of truth for one member: runs, events, inbox, usage | Not tokens (those are in the secret store) | — |
 | MCP gateway | Expose MCP tools to jobs per grant; audit calls | External MCP and knowledge credentials | Runtimes, MCP servers, knowledge server |
 | Egress proxy | Allowlist per job key; injects the model credential and refuses foreign keys; read-only caching registry mirror | Model subscriptions (in memory, per job) | Runtimes, model API, registries |
@@ -90,8 +90,10 @@ the agent's loop.
 3. `connectors`, `runtime`, `compute`, `knowledge`, `chat` depend only on `core`: never on `store`
    and never on each other. They return values; only `dat` records events and writes state.
    Shared needs go to `core` or are wired in `dat`.
-4. `api` depends on `store` and `core`; it reads, inserts only `requests` rows, and never holds a
-   credential. Credentialed **reads** may call the `dat` CLI; no credentialed writes outside serve.
+4. `api` runs inside `dat serve` and is the only way the desktop app (local socket) and the phone
+   (relay) reach dat. It depends on `store` and `core`: it reads, inserts only `requests` rows,
+   and holds no credential itself; credentialed reads (ticket lists) go through a trait `dat`
+   implements with the connectors. No credentialed writes outside serve's effect executor.
 5. `gateway` and `proxy` are separate processes depending only on `core`; they keep their own
    audit log, which serve ingests as events.
 6. `team` (server side) depends only on `core`; it never links member-side crates (`store`,

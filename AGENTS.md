@@ -21,7 +21,8 @@ milestone and exit checks: [docs/roadmap.md](docs/roadmap.md).
 - `core` has no I/O crates and no workspace deps. `workflow` depends only on `core` and does no I/O.
 - `connectors`, `runtime`, `compute`, `knowledge`, `chat` depend only on `core` (not `store`, not
   each other); they return values and only `dat` records events. Wiring lives in `dat`.
-- Single writer: only `dat serve` writes state. The app/phone insert `requests` rows, nothing else.
+- Single writer: only `dat serve` writes state. The app/phone only call `api` (inside serve),
+  which inserts `requests` rows; nothing else opens `state.db`.
 - No new crate, service, store, queue or framework without an approved ADR. Propose it, don't build it.
 - Every network call: timeout, one retry owner with jittered backoff, idempotency for side effects
   (see docs/architecture/04-deployment.md).
