@@ -20,8 +20,15 @@ with it. Durations are not estimated until M0 shows the pace.
 - Port from `main`: `crates/core`, `flow.rs` handlers (decide/execute split), `runner.rs`,
   `gates.rs`, `git.rs`, `pool.rs`, `crates/proxy`, `tracker.rs`/`vcs.rs` local parts,
   `prompts/`, `schemas/`, `config/agents.yaml`.
+- **Eval set (Q0):** **(confirm)** 10–20 tickets taken from `main`'s run history (mix of small,
+  multi-chunk and review-track), frozen with their repo SHA and acceptance criteria, replayed
+  against the local tracker/VC. `dat eval <package@version>` records pass rate (Q0 definition),
+  cost per run and checks answered with "changes"; results kept per package version and compared
+  on every prompt, role or package change. The M8 judge experiment uses the same set.
+- Spike: Claude/Codex CLIs behind the proxy with an injected credential (result into ADR 0012).
 - **Exit:** sandbox e2e: a local ticket reaches a local PR through plan approve and local review,
-  using Haiku; restart mid-run resumes; transition-table test walks every edge.
+  using Haiku; restart mid-run resumes; transition-table test walks every edge; the eval set runs
+  and records a baseline for `team` and `light`.
 
 ## M2. Real connectors and the review track
 - Connections model, auth resolution, whoami + scope tests, `dat doctor`.
@@ -70,7 +77,7 @@ with it. Durations are not estimated until M0 shows the pace.
 - `own-site-crawl` and `web-crawl` runtimes (Playwright image).
 - EGM: skills in chat (can start at M5), design-first package, drift check before local review.
 - TokenEconomizer: failure-loop judge behind a measurement, gateway tool pruning.
-- **Exit:** judge kept only if sandbox e2e shows lower cost per run at equal or better pass rate.
+- **Exit:** judge kept only if the eval set (Q0) shows lower cost per run at equal or better pass rate.
 
 ## Threat-model checks per milestone
 | Check (threat model #) | Milestone |

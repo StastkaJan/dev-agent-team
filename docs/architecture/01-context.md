@@ -43,6 +43,7 @@ proposals until the team agrees them.
 
 | # | Attribute | Scenario | Measure |
 |---|---|---|---|
+| Q0 | **Outcome** (goal 1) | A ticket from the fixed eval set runs on a package version | The PR needs only the member's review: gates green, no blocking finding from a fresh reviewer, acceptance criteria met as judged against the ticket. Tracked per `package@version`: pass rate, cost per run, member checks answered with "changes". **(confirm)** target pass rate once M1 gives a baseline. |
 | Q1 | **Security** | A prompt-injected ticket or web page tells an agent to exfiltrate a token | No tracker, VC or knowledge credential exists inside any runtime; egress outside the allowlist is refused and evented. Checked by a test per runtime kind. |
 | Q2 | **Recoverability** | The orchestrator or a worker restarts mid-run | The run resumes from its last stored state; no job runs twice with side effects; no PR or comment duplicated. **(confirm)** recovery ≤ 1 poll interval after restart. |
 | Q3 | **Control** | A workflow reaches a user check | Nothing is pushed, posted or written to the tracker beyond what the check allows until the member answers. 100% (it is a code path, not a probability). |

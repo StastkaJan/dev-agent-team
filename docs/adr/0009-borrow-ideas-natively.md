@@ -27,4 +27,4 @@ already owns the places where these ideas fit.
 - Revisit when: measurement shows the judge doesn't pay for itself (then drop it).
 
 ## Confirmation
-Sandbox e2e with and without the judge; cost per run and pass rate recorded before keeping it.
+The eval set (Q0, roadmap M1) run with and without the judge; cost per run and pass rate recorded before keeping it.
