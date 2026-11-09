@@ -1,8 +1,9 @@
-//! Android only: the app over the paired host. The shared commands and the terminals go to the
-//! host through `PhoneCore`; this adds pairing, the phone's link rule and the host's events.
+//! Android only: the app over the active one of the paired hosts. The shared commands and the
+//! terminals go to that host through `PhoneCore`; this adds pairing, switching and forgetting
+//! hosts, the phone's link rule and the host's events.
 
 use crate::commands::{self, AppBackend};
-use crate::phone_core::{clip_ui_error, should_notify, PhoneCore, PhoneStatus, RemoteConn};
+use crate::phone_core::{clip_ui_error, should_notify, PhoneCore, PhoneStatus, RemoteConn, SavedHost};
 use crate::terms::{self, AppTerms, Terms};
 use serde_json::json;
 use std::sync::Arc;
@@ -46,6 +47,12 @@ fn remote_status(backend: State<'_, AppBackend>) -> PhoneStatus {
     core(&backend).status().borrow().clone()
 }
 
+/// The saved hosts, in pairing order.
+#[tauri::command]
+fn remote_hosts(backend: State<'_, AppBackend>) -> Vec<SavedHost> {
+    core(&backend).hosts().borrow().clone()
+}
+
 #[tauri::command]
 async fn remote_pair(
     backend: State<'_, AppBackend>,
@@ -56,8 +63,13 @@ async fn remote_pair(
 }
 
 #[tauri::command]
-async fn remote_forget(backend: State<'_, AppBackend>) -> Result<(), String> {
-    core(&backend).forget().await
+async fn remote_select(backend: State<'_, AppBackend>, id: String) -> Result<PhoneStatus, String> {
+    core(&backend).select(&id).await
+}
+
+#[tauri::command]
+async fn remote_forget(backend: State<'_, AppBackend>, id: String) -> Result<(), String> {
+    core(&backend).forget(&id).await
 }
 
 /// "N item(s) waiting for you", asking for the permission first if it isn't settled. The
@@ -81,16 +93,21 @@ fn notify(app: &AppHandle, open: u64) {
     });
 }
 
-/// The host's events under their own names (and a notification when the inbox grew), and
-/// every status change as `remote-status`.
+/// The host's events under their own names (and a notification when the inbox grew), every
+/// status change as `remote-status` and every change of the saved hosts as `remote-hosts`.
 fn forward(app: &AppHandle, core: &Arc<PhoneCore>) {
-    let (a, mut events) = (app.clone(), core.events());
+    let (a, mut events, status) = (app.clone(), core.events(), core.status());
     tauri::async_runtime::spawn(async move {
-        let mut last = None;
+        // The count seen last, from the host it came from: another host starts over.
+        let (mut last, mut host) = (None, None);
         loop {
             match events.recv().await {
                 Ok((name, payload)) => {
                     if name == "inbox-changed" {
+                        let now = status.borrow().host_id.clone();
+                        if now != host {
+                            (last, host) = (None, now);
+                        }
                         let (yes, seen) = should_notify(last, &payload);
                         last = seen;
                         if yes {
@@ -110,6 +127,16 @@ fn forward(app: &AppHandle, core: &Arc<PhoneCore>) {
             let now = status.borrow_and_update().clone();
             let _ = a.emit("remote-status", now);
             if status.changed().await.is_err() {
+                return;
+            }
+        }
+    });
+    let (a, mut hosts) = (app.clone(), core.hosts());
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let now = hosts.borrow_and_update().clone();
+            let _ = a.emit("remote-hosts", now);
+            if hosts.changed().await.is_err() {
                 return;
             }
         }
@@ -135,7 +162,9 @@ pub fn run() {
             log_ui_error,
             open_url,
             remote_status,
+            remote_hosts,
             remote_pair,
+            remote_select,
             remote_forget,
             terms::term_roots,
             terms::term_list,

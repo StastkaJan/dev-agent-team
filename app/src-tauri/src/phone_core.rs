@@ -1,6 +1,6 @@
-//! The phone's link to its paired host: the pairing, the saved host, and a `Remote` that keeps
-//! the connection. Compiled on every target (the desktop tests it); only the Android app uses it.
-//! No lock here is held across an await.
+//! The phone's link to its paired hosts: the pairing, the saved hosts (one of them active), and
+//! a `Remote` that keeps the connection to the active one. Compiled on every target (the desktop
+//! tests it); only the Android app uses it. No lock here is held across an await.
 
 use crate::terms::TermConn;
 use anyhow::Context;
@@ -19,17 +19,19 @@ use std::sync::{
 use tokio::sync::{broadcast, watch};
 
 const NOT_PAIRED: &str = "not paired";
-const HOST_FILE: &str = "host.json";
-const HOST_BAD: &str = "host.json.bad";
+const HOSTS_FILE: &str = "hosts.json";
+/// The single host of older apps; moved into `hosts.json` on open.
+const LEGACY_FILE: &str = "host.json";
 const KEY_FILE: &str = "phone.key";
+const UNREADABLE: &str = "the saved host was unreadable; pair again";
 
-/// The host this phone is paired with: what `host.json` holds.
+/// A host this phone is paired with: an entry of `hosts.json` (or the whole of a legacy `host.json`).
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub struct PairedHost {
     /// Empty when the host is reached through the relay only.
     #[serde(default)]
     pub addr: String,
-    /// base64, 32 bytes
+    /// base64, 32 bytes; also the host's id on the phone.
     pub host_pubkey: String,
     pub host_name: String,
     pub device_name: String,
@@ -46,22 +48,61 @@ impl PairedHost {
     }
 }
 
+/// What `hosts.json` holds: the paired hosts in pairing order, and the id of the one in use.
+#[derive(Clone, Serialize, Deserialize, Default, PartialEq, Debug)]
+struct Hosts {
+    #[serde(default)]
+    active: Option<String>,
+    hosts: Vec<PairedHost>,
+}
+
+impl Hosts {
+    fn active(&self) -> Option<&PairedHost> {
+        let id = self.active.as_deref()?;
+        self.hosts.iter().find(|h| h.host_pubkey == id)
+    }
+
+    fn listed(&self) -> Vec<SavedHost> {
+        let hosts = self.hosts.iter();
+        hosts
+            .map(|h| SavedHost {
+                id: h.host_pubkey.clone(),
+                host_name: h.host_name.clone(),
+                device_name: h.device_name.clone(),
+                active: self.active.as_deref() == Some(h.host_pubkey.as_str()),
+            })
+            .collect()
+    }
+}
+
+/// A saved host as the UI lists it (the `remote-hosts` event).
+#[derive(Clone, Serialize, PartialEq, Debug)]
+pub struct SavedHost {
+    /// The host's base64 public key.
+    pub id: String,
+    pub host_name: String,
+    pub device_name: String,
+    pub active: bool,
+}
+
 /// What the UI shows as the connection state (the `remote-status` event).
 #[derive(Clone, Serialize, PartialEq, Debug)]
 pub struct PhoneStatus {
     pub state: &'static str,
     pub detail: Option<String>,
     pub host_name: Option<String>,
+    /// The active host's id; None when unpaired.
+    pub host_id: Option<String>,
     /// "direct" or "relay" while connected.
     pub via: Option<&'static str>,
 }
 
 impl PhoneStatus {
     fn unpaired() -> PhoneStatus {
-        PhoneStatus { state: "unpaired", detail: None, host_name: None, via: None }
+        PhoneStatus { state: "unpaired", detail: None, host_name: None, host_id: None, via: None }
     }
 
-    fn of(s: &Status, host: &str) -> PhoneStatus {
+    fn of(s: &Status, host: &PairedHost) -> PhoneStatus {
         let (state, detail) = match s {
             Status::Connecting => ("connecting", None),
             Status::Connected(_) => ("connected", None),
@@ -74,7 +115,13 @@ impl PhoneStatus {
             Status::Connected(v) => Some(v.as_str()),
             _ => None,
         };
-        PhoneStatus { state, detail, host_name: Some(host.into()), via }
+        PhoneStatus {
+            state,
+            detail,
+            host_name: Some(host.host_name.clone()),
+            host_id: Some(host.host_pubkey.clone()),
+            via,
+        }
     }
 }
 
@@ -82,10 +129,12 @@ pub struct PhoneCore {
     dir: PathBuf,
     key: Keypair,
     remote: Mutex<Option<Arc<Remote>>>,
-    host: Mutex<Option<PairedHost>>,
+    hosts: Mutex<Hosts>,
+    /// The saved hosts as the UI lists them, sent on every change of the list or the active one.
+    listed: watch::Sender<Vec<SavedHost>>,
     status: watch::Sender<PhoneStatus>,
     events: broadcast::Sender<(String, Value)>,
-    /// Serializes `pair` and `forget`, so a forget during a pair undoes it.
+    /// Serializes `pair`, `select` and `forget`, so a forget during a pair undoes it.
     pairing: tokio::sync::Mutex<()>,
     /// Bumped (under the `remote` lock) whenever the Remote is replaced or dropped, so the
     /// forwarders of an old Remote can't touch the status or the events any more.
@@ -93,52 +142,66 @@ pub struct PhoneCore {
 }
 
 impl PhoneCore {
-    /// Loads the key (created on first use) and `host.json`; starts the connection if paired.
-    /// An unreadable key is set aside with the host paired to it, and the phone starts unpaired
-    /// under a new key. Needs a tokio runtime when paired.
+    /// Loads the key (created on first use) and `hosts.json` (or a legacy `host.json`, moved
+    /// into it); connects to the active host if there is one. An unreadable key is set aside
+    /// with the hosts paired to it, and the phone starts unpaired under a new key; an unreadable
+    /// host list is set aside too. Needs a tokio runtime when paired.
     pub fn open(dir: &Path) -> anyhow::Result<Arc<PhoneCore>> {
         std::fs::create_dir_all(dir)?;
         let key_path = dir.join(KEY_FILE);
         let (key, bad_key) = match Keypair::load_or_create(&key_path) {
             Ok(k) => (k, false),
             Err(_) if key_path.exists() => {
-                // Kept for diagnosis, like an unreadable host.json.
+                // Kept for diagnosis, like an unreadable hosts.json.
                 std::fs::rename(&key_path, dir.join("phone.key.bad"))?;
-                match std::fs::rename(dir.join(HOST_FILE), dir.join(HOST_BAD)) {
-                    Ok(()) => {}
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e.into()),
-                }
+                set_aside(dir, HOSTS_FILE)?;
+                set_aside(dir, LEGACY_FILE)?;
                 (Keypair::load_or_create(&key_path)?, true)
             }
             Err(e) => return Err(e),
         };
+        // The file the hosts came from, set aside if they turn out unreadable.
+        let mut from = HOSTS_FILE;
         let mut unreadable = false;
-        let host = match std::fs::read(dir.join(HOST_FILE)) {
-            Ok(b) => match serde_json::from_slice::<PairedHost>(&b) {
-                Ok(h) => Some(h),
-                Err(_) => {
-                    unreadable = true;
-                    None
+        let mut hosts = match std::fs::read(dir.join(HOSTS_FILE)) {
+            Ok(b) => serde_json::from_slice::<Hosts>(&b).unwrap_or_else(|_| {
+                unreadable = true;
+                Hosts::default()
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => match std::fs::read(dir.join(LEGACY_FILE)) {
+                Ok(b) => {
+                    from = LEGACY_FILE;
+                    match serde_json::from_slice::<PairedHost>(&b) {
+                        Ok(h) => Hosts { active: Some(h.host_pubkey.clone()), hosts: vec![h] },
+                        Err(_) => {
+                            unreadable = true;
+                            Hosts::default()
+                        }
+                    }
                 }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Hosts::default(),
+                Err(e) => return Err(e.into()),
             },
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
             Err(e) => return Err(e.into()),
         };
+        if hosts.active().is_none() {
+            hosts.active = None;
+        }
         let core = Arc::new(PhoneCore {
             dir: dir.into(),
             key,
             remote: Mutex::new(None),
-            host: Mutex::new(host.clone()),
+            listed: watch::channel(hosts.listed()).0,
+            hosts: Mutex::new(hosts.clone()),
             status: watch::channel(PhoneStatus::unpaired()).0,
             events: broadcast::channel(64).0,
             pairing: tokio::sync::Mutex::new(()),
             generation: AtomicU64::new(0),
         });
-        if let Some(h) = host {
-            if core.connect(&h).is_err() {
+        if let Some(h) = hosts.active() {
+            if core.connect(h).is_err() {
                 unreadable = true;
-                *core.host.lock().unwrap() = None;
+                core.set_hosts(Hosts::default());
             }
         }
         if bad_key {
@@ -148,11 +211,11 @@ impl PhoneCore {
             });
         } else if unreadable {
             // Kept for diagnosis; the app starts unpaired instead of failing.
-            let _ = std::fs::rename(dir.join(HOST_FILE), dir.join(HOST_BAD));
-            core.status.send_replace(PhoneStatus {
-                detail: Some("the saved host was unreadable; pair again".into()),
-                ..PhoneStatus::unpaired()
-            });
+            let _ = set_aside(dir, from);
+            core.status.send_replace(PhoneStatus { detail: Some(UNREADABLE.into()), ..PhoneStatus::unpaired() });
+        } else if from == LEGACY_FILE {
+            core.save(&hosts)?;
+            std::fs::remove_file(dir.join(LEGACY_FILE))?;
         }
         Ok(core)
     }
@@ -172,15 +235,51 @@ impl PhoneCore {
             if let Some(old) = slot.replace(remote) {
                 old.stop();
             }
-            self.status.send_replace(PhoneStatus::of(&Status::Connecting, &h.host_name));
+            self.status.send_replace(PhoneStatus::of(&Status::Connecting, h));
             g
         };
-        tokio::spawn(forward_status(Arc::downgrade(self), generation, h.host_name.clone(), st));
+        tokio::spawn(forward_status(Arc::downgrade(self), generation, h.clone(), st));
         tokio::spawn(forward_events(Arc::downgrade(self), generation, ev));
         Ok(())
     }
 
-    /// Pairs with the host in `code`, saves it and connects. The error is fit for the UI.
+    /// Stops the connection, if any, and shows the phone unpaired.
+    fn disconnect(&self, detail: Option<String>) {
+        let mut slot = self.remote.lock().unwrap();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        if let Some(old) = slot.take() {
+            old.stop();
+        }
+        self.status.send_replace(PhoneStatus { detail, ..PhoneStatus::unpaired() });
+    }
+
+    fn save(&self, hosts: &Hosts) -> std::io::Result<()> {
+        let json = serde_json::to_vec_pretty(hosts)?;
+        write_private(&self.dir.join(HOSTS_FILE), &json)
+    }
+
+    fn set_hosts(&self, hosts: Hosts) {
+        self.listed.send_replace(hosts.listed());
+        *self.hosts.lock().unwrap() = hosts;
+    }
+
+    /// Saves `next` and connects to its active host. If that host can't be connected to, the
+    /// old list comes back (the old link was left running). The caller holds `pairing`.
+    fn switch(self: &Arc<Self>, next: Hosts) -> Result<PhoneStatus, String> {
+        let h = next.active().cloned().ok_or("no active host")?;
+        let prev = self.hosts.lock().unwrap().clone();
+        self.save(&next).map_err(|e| format!("can't save the host: {e}"))?;
+        self.set_hosts(next);
+        if let Err(e) = self.connect(&h) {
+            let _ = self.save(&prev);
+            self.set_hosts(prev);
+            return Err(format!("{e:#}"));
+        }
+        Ok(self.status.borrow().clone())
+    }
+
+    /// Pairs with the host in `code`, adds it to the saved hosts (replacing an older pairing
+    /// with the same host) and makes it the active one. The error is fit for the UI.
     pub async fn pair(self: &Arc<Self>, code: &str, name: &str) -> Result<PhoneStatus, String> {
         let code = PairCode::decode(code)?;
         // The host decides whether a code is still good; the phone's clock may be off.
@@ -201,34 +300,62 @@ impl PhoneCore {
             relay: code.relay.clone(),
             room: code.room.clone(),
         };
-        let json = serde_json::to_vec_pretty(&h).map_err(|e| e.to_string())?;
-        write_private(&self.dir.join(HOST_FILE), &json).map_err(|e| format!("can't save the host: {e}"))?;
-        *self.host.lock().unwrap() = Some(h.clone());
-        if let Err(e) = self.connect(&h) {
-            let _ = std::fs::remove_file(self.dir.join(HOST_FILE));
-            *self.host.lock().unwrap() = None;
-            return Err(format!("{e:#}"));
+        let mut next = self.hosts.lock().unwrap().clone();
+        next.active = Some(h.host_pubkey.clone());
+        match next.hosts.iter_mut().find(|x| x.host_pubkey == h.host_pubkey) {
+            Some(x) => *x = h,
+            None => next.hosts.push(h),
         }
-        Ok(self.status.borrow().clone())
+        self.switch(next)
     }
 
-    /// Unpairs: stops the connection and deletes `host.json` (the phone key stays). Waits for a
-    /// pair in flight, then undoes it.
-    pub async fn forget(&self) -> Result<(), String> {
+    /// Makes the saved host `id` the active one and connects to it.
+    pub async fn select(self: &Arc<Self>, id: &str) -> Result<PhoneStatus, String> {
         let _one_at_a_time = self.pairing.lock().await;
-        match std::fs::remove_file(self.dir.join(HOST_FILE)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("can't forget the host: {e}")),
+        let mut next = self.hosts.lock().unwrap().clone();
+        if !next.hosts.iter().any(|h| h.host_pubkey == id) {
+            return Err("unknown host".into());
         }
-        *self.host.lock().unwrap() = None;
-        let mut slot = self.remote.lock().unwrap();
-        self.generation.fetch_add(1, Ordering::SeqCst);
-        if let Some(old) = slot.take() {
-            old.stop();
+        if next.active.as_deref() == Some(id) {
+            return Ok(self.status.borrow().clone());
         }
-        self.status.send_replace(PhoneStatus::unpaired());
+        next.active = Some(id.into());
+        self.switch(next)
+    }
+
+    /// Removes the saved host `id` (the phone key stays). If it was the active one, connects to
+    /// the first host left, or goes unpaired. Waits for a pair in flight, then can undo it. An
+    /// unknown id is not an error.
+    pub async fn forget(self: &Arc<Self>, id: &str) -> Result<(), String> {
+        let _one_at_a_time = self.pairing.lock().await;
+        let mut next = self.hosts.lock().unwrap().clone();
+        let Some(i) = next.hosts.iter().position(|h| h.host_pubkey == id) else {
+            return Ok(());
+        };
+        next.hosts.remove(i);
+        let was_active = next.active.as_deref() == Some(id);
+        if was_active {
+            next.active = next.hosts.first().map(|h| h.host_pubkey.clone());
+        }
+        self.save(&next).map_err(|e| format!("can't forget the host: {e}"))?;
+        let fallback = next.active().cloned();
+        self.set_hosts(next);
+        if was_active {
+            match fallback {
+                Some(h) => {
+                    if self.connect(&h).is_err() {
+                        self.disconnect(Some(UNREADABLE.into()));
+                    }
+                }
+                None => self.disconnect(None),
+            }
+        }
         Ok(())
+    }
+
+    /// The saved hosts, in pairing order.
+    pub fn hosts(&self) -> watch::Receiver<Vec<SavedHost>> {
+        self.listed.subscribe()
     }
 
     pub fn status(&self) -> watch::Receiver<PhoneStatus> {
@@ -281,7 +408,7 @@ impl CoreEvents {
 }
 
 /// Mirrors one Remote's status into the core's, with the synthetic `inbox-changed` on Connected.
-async fn forward_status(core: Weak<PhoneCore>, generation: u64, host: String, mut st: watch::Receiver<Status>) {
+async fn forward_status(core: Weak<PhoneCore>, generation: u64, host: PairedHost, mut st: watch::Receiver<Status>) {
     let mut last = Status::Connecting;
     loop {
         let now = st.borrow_and_update().clone();
@@ -336,6 +463,14 @@ pub fn clip_ui_error(text: String) -> String {
     match text.char_indices().nth(dat_remote::MAX_UI_ERROR) {
         Some((end, _)) => text[..end].to_string(),
         None => text,
+    }
+}
+
+/// Renames `name` in `dir` to `<name>.bad`, if it exists.
+fn set_aside(dir: &Path, name: &str) -> std::io::Result<()> {
+    match std::fs::rename(dir.join(name), dir.join(format!("{name}.bad"))) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        _ => Ok(()),
     }
 }
 

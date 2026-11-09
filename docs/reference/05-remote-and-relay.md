@@ -302,18 +302,20 @@ tmux-backed terminals.
 
 Compiled on all targets (tested on desktop), used only on Android.
 
-- `PairedHost` ([phone_core.rs:28](../../app/src-tauri/src/phone_core.rs#L28)): what `host.json` holds (addr, host_pubkey, host_name, device_name, relay, room).
-- `PhoneStatus` ([phone_core.rs:51](../../app/src-tauri/src/phone_core.rs#L51)): `state` (unpaired, connecting, connected, reconnecting, refused, incompatible), `detail`, `host_name`, `via`.
-- `PhoneCore::open` ([phone_core.rs:99](../../app/src-tauri/src/phone_core.rs#L99)): loads or creates `phone.key`; an unreadable key is renamed `phone.key.bad` together with `host.json` -> `host.json.bad`, and the phone starts unpaired. An unreadable `host.json` is set aside likewise.
-- `connect` ([phone_core.rs:161](../../app/src-tauri/src/phone_core.rs#L161)): starts a `Remote`, replaces any old one, bumps `generation` so the old forwarders stop.
-- `pair` ([phone_core.rs:184](../../app/src-tauri/src/phone_core.rs#L184)), `forget` ([phone_core.rs:217](../../app/src-tauri/src/phone_core.rs#L217)): serialized by the `pairing` mutex; `forget` deletes `host.json`, keeps the key.
-- `subscribe_events` ([phone_core.rs:245](../../app/src-tauri/src/phone_core.rs#L245)) and `forward_status` ([phone_core.rs:284](../../app/src-tauri/src/phone_core.rs#L284)): a synthetic `inbox-changed` (null payload) on every transition to connected.
-- `should_notify` ([phone_core.rs:327](../../app/src-tauri/src/phone_core.rs#L327)): notify only when the count rises. `clip_ui_error` ([phone_core.rs:335](../../app/src-tauri/src/phone_core.rs#L335)).
-- `RemoteConn` ([phone_core.rs:360](../../app/src-tauri/src/phone_core.rs#L360)): `TermConn` for the shared terminal UI code.
+- `PairedHost` ([phone_core.rs:30](../../app/src-tauri/src/phone_core.rs#L30)): one saved host (addr, host_pubkey, host_name, device_name, relay, room); `host_pubkey` is its id.
+- `Hosts` ([phone_core.rs:53](../../app/src-tauri/src/phone_core.rs#L53)): what `hosts.json` holds, `{"active": id|null, "hosts": [PairedHost...]}` in pairing order. One host is connected at a time, the active one.
+- `SavedHost` ([phone_core.rs:80](../../app/src-tauri/src/phone_core.rs#L80)): a host as the UI lists it (`id`, `host_name`, `device_name`, `active`); `hosts()` ([phone_core.rs:357](../../app/src-tauri/src/phone_core.rs#L357)) is a watch of the list, sent on every change of the list or the active host.
+- `PhoneStatus` ([phone_core.rs:90](../../app/src-tauri/src/phone_core.rs#L90)): `state` (unpaired, connecting, connected, reconnecting, refused, incompatible), `detail`, `host_name`, `host_id` (the active host), `via`.
+- `PhoneCore::open` ([phone_core.rs:149](../../app/src-tauri/src/phone_core.rs#L149)): loads or creates `phone.key`; an unreadable key is renamed `phone.key.bad` together with `hosts.json` (and a legacy `host.json`) -> `*.bad`, and the phone starts unpaired. A legacy single-host `host.json` becomes the active host of a new `hosts.json` and is removed. An unreadable host list (or an active host that can't be connected to) is set aside likewise.
+- `connect` ([phone_core.rs:224](../../app/src-tauri/src/phone_core.rs#L224)): starts a `Remote`, replaces any old one, bumps `generation` so the old forwarders stop.
+- `pair` ([phone_core.rs:283](../../app/src-tauri/src/phone_core.rs#L283)), `select` ([phone_core.rs:313](../../app/src-tauri/src/phone_core.rs#L313)), `forget` ([phone_core.rs:329](../../app/src-tauri/src/phone_core.rs#L329)): serialized by the `pairing` mutex. `pair` adds the host (or replaces the entry with the same key) and makes it active; `select` switches the active host ("unknown host" otherwise); `forget` removes a host and, if it was active, connects to the first one left or goes unpaired. The key stays. `pair` and `select` go through `switch` ([phone_core.rs:268](../../app/src-tauri/src/phone_core.rs#L268)), which puts the old list back if the new host can't be connected to.
+- `subscribe_events` ([phone_core.rs:372](../../app/src-tauri/src/phone_core.rs#L372)) and `forward_status` ([phone_core.rs:411](../../app/src-tauri/src/phone_core.rs#L411)): a synthetic `inbox-changed` (null payload) on every transition to connected.
+- `should_notify` ([phone_core.rs:454](../../app/src-tauri/src/phone_core.rs#L454)): notify only when the count rises. `clip_ui_error` ([phone_core.rs:462](../../app/src-tauri/src/phone_core.rs#L462)).
+- `RemoteConn` ([phone_core.rs:495](../../app/src-tauri/src/phone_core.rs#L495)): `TermConn` for the shared terminal UI code.
 
 ### app/src-tauri/src/phone.rs
 
-Android entry point ([phone.rs:119](../../app/src-tauri/src/phone.rs#L119)): plugins (notification, opener, barcode scanner), `PhoneCore::open` in the app data dir, shared command handler plus `log_ui_error`, `open_url`, `remote_status`, `remote_pair`, `remote_forget` and the `term_*` commands. `forward` ([phone.rs:86](../../app/src-tauri/src/phone.rs#L86)) re-emits host events under their own names and status as `remote-status`, and posts "N item(s) waiting for you" notifications. `RunEvent::Resumed` calls `kick()` ([phone.rs:156](../../app/src-tauri/src/phone.rs#L156)). `open_url` refuses `local://` links ("open this link on the host").
+Android entry point ([phone.rs:146](../../app/src-tauri/src/phone.rs#L146)): plugins (notification, opener, barcode scanner), `PhoneCore::open` in the app data dir, shared command handler plus `log_ui_error`, `open_url`, `remote_status`, `remote_hosts`, `remote_pair`, `remote_select`, `remote_forget` (by host id) and the `term_*` commands. `forward` ([phone.rs:98](../../app/src-tauri/src/phone.rs#L98)) re-emits host events under their own names, status as `remote-status` and the saved hosts as `remote-hosts`, and posts "N item(s) waiting for you" notifications (the count seen last starts over when the active host changes). `RunEvent::Resumed` calls `kick()` ([phone.rs:185](../../app/src-tauri/src/phone.rs#L185)). `open_url` refuses `local://` links ("open this link on the host").
 
 ### app/src/Mobile.tsx, Connect.tsx, RemoteSettings.tsx
 
@@ -370,10 +372,10 @@ sequenceDiagram
     S->>FS: consume_pairing: same secret, unexpired, add device, delete pairing.json
     S->>S: refresh allowed set
     S-->>P: Msg Paired {host_name, stored device_name}
-    P->>P: write host.json (0600), start Remote
+    P->>P: add to hosts.json (0600) as active, start Remote
 ```
 
-The host only reads the pending secret during the handshake and consumes it after the `Pair` message, under the store lock, so two handshakes on one code pair one device ([mod.rs:944](../../crates/remote/src/server/mod.rs#L944), [store.rs:301](../../crates/remote/src/server/store.rs#L301)). A wrong secret fails msg3 decryption; no pending pairing is "no pairing open". The phone maps "refused the pairing" and closing-handshake errors to "this pairing code has expired or was already used" ([phone_core.rs:190](../../app/src-tauri/src/phone_core.rs#L190)). The phone does not check `exp` itself; the host decides.
+The host only reads the pending secret during the handshake and consumes it after the `Pair` message, under the store lock, so two handshakes on one code pair one device ([mod.rs:944](../../crates/remote/src/server/mod.rs#L944), [store.rs:301](../../crates/remote/src/server/store.rs#L301)). A wrong secret fails msg3 decryption; no pending pairing is "no pairing open". The phone maps "refused the pairing" and closing-handshake errors to "this pairing code has expired or was already used" ([phone_core.rs:289](../../app/src-tauri/src/phone_core.rs#L289)). The phone does not check `exp` itself; the host decides.
 
 ### Noise IK device handshake
 
@@ -606,7 +608,7 @@ Commands are defined in `RemoteCmd` ([main.rs:351](../../crates/dat/src/main.rs#
 - **DoS limits on the host**: 64 pre-auth handshakes, 8 per IP, 8 through the relay, 10 s handshake deadline, 32 calls in flight, 15 s write timeout, 16 MiB JSON cap, accept-error backoff, rate-limited refusal logging.
 - **DoS limits on the relay**: per-IP open sockets and upgrades, global upgrades, per-room pending phones, room count, early-message caps, write and idle timeouts, message cap `MAX_NOISE + 1`. Only room prefixes are logged.
 - **Local socket**: plaintext, trusted by file mode (socket 0600, dir 0700). Any process of the same user can use it.
-- **Secrets at rest**: `host.key`, `devices.json`, `pairing.json`, `remote.log` 0600 in a 0700 dir; `phone.key` and `host.json` 0600 in the app's data dir; relay secret in `config/local/<profile>/profile.yaml` (written private, `Debug` redacted).
+- **Secrets at rest**: `host.key`, `devices.json`, `pairing.json`, `remote.log` 0600 in a 0700 dir; `phone.key` and `hosts.json` 0600 in the app's data dir; relay secret in `config/local/<profile>/profile.yaml` (written private, `Debug` redacted).
 - Not covered by the code: forward secrecy beyond Noise ephemerals, rotation of the host key, rate limits per device on calls beyond the in-flight cap.
 
 ## Data
@@ -625,8 +627,9 @@ Commands are defined in `RemoteCmd` ([main.rs:351](../../crates/dat/src/main.rs#
 | host `~/.config/systemd/user/dat-remote.service` | | `install_unit` | user unit |
 | tmux server `-L dat` | session options `@title`, `@cwd`, `@created` | `Tmux::create_raw` | terminal metadata |
 | phone app data dir | `phone.key` | `PhoneCore::open` | phone keypair |
-| | `host.json` | `PhoneCore::pair` | `PairedHost` |
-| | `phone.key.bad`, `host.json.bad` | `PhoneCore::open` | set aside unreadable files |
+| | `hosts.json` | `PhoneCore::pair`, `select`, `forget` | `Hosts`: the saved hosts and the active one |
+| | `host.json` | older apps | one `PairedHost`; moved into `hosts.json` by `PhoneCore::open` |
+| | `phone.key.bad`, `hosts.json.bad`, `host.json.bad` | `PhoneCore::open` | set aside unreadable files |
 | relay | `--allow-rooms-file` | operator | one room per line, `#` comments |
 
 The relay keeps all state in memory.
@@ -636,7 +639,7 @@ The relay keeps all state in memory.
 - A phone's clock running behind the stored stamp is refused as "replayed handshake" until it catches up.
 - `pair` without `--addr` fails when `remote.listen` is empty or a wildcard and no relay is set ("pass --addr ...").
 - A pairing code is invalid after 300 s or one use; opening a new code replaces the old one.
-- Changing the relay (`relay init --force`) changes the room: every phone must re-pair. Existing codes and `host.json` keep the old relay/room.
+- Changing the relay (`relay init --force`) changes the room: every phone must re-pair. Existing codes and saved hosts keep the old relay/room.
 - New `agent_terminal_dirs` outside HOME need a serve restart (read at start). tmux missing or < 2.9 turns terminals off ("terminals are not enabled on this host" or "tmux is not installed on the host").
 - Terminal limits: `max_terminals` sessions per host, `2 * max` attachments per connection, input queue of 64 chunks (beyond: attachment dropped, "lagging").
 - Over 32 concurrent calls: "busy". A host not reading for 15 s, or silent 90 s, is dropped; the phone drops after 75 s without decrypted traffic.
