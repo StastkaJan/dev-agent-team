@@ -53,7 +53,7 @@
        },
        "refactor": {
         "type": "boolean",
-        "description": "true when the chunk must not change behaviour (tests must pass before and after)"
+        "description": "true when the chunk must not change behaviour, including coverage-only chunks (tests must pass before and after)"
        }
       },
       "required": [
