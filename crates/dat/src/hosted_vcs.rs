@@ -96,8 +96,9 @@ impl Hosted {
         if let Some(body) = body {
             req = req.json(&body);
         }
-        let response = req.send().await.map_err(|_| {
-            anyhow::anyhow!("PR provider request failed; check connectivity and API URL")
+        // Kept as the source (its URL dropped) so a lost connection retries instead of escalating.
+        let response = req.send().await.map_err(|e| {
+            anyhow::Error::new(e.without_url()).context("PR provider request failed; check connectivity and API URL")
         })?;
         let status = response.status();
         // Provider bodies may echo submitted content; don't put them into logs.

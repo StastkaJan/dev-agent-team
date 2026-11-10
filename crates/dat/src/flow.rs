@@ -34,6 +34,13 @@ const NO_CI_AFTER_SECS: i64 = 1800;
 /// A waiting run's reachability probe: one handshake within this, at most once a minute (spec §3.5).
 const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 const PROBE_EVERY: i64 = 60;
+/// A lost connection retries the step (as `retry` would) this long before it escalates.
+const OFFLINE_RETRY_SECS: i64 = 1800;
+
+/// DNS, refused, reset or timed-out request: the network, not the run, is at fault.
+fn offline(e: &anyhow::Error) -> bool {
+    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout()))
+}
 /// A worker's status answer about its images (`RemoteExecutor::images_ready`), at most: its
 /// gather is cut at 8 s.
 const IMAGES_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
@@ -164,6 +171,8 @@ pub struct Ctx {
     pub synced_sha: Option<String>,
     /// Head of what the last push put on the PR branch; later pushes add commits on top of it.
     pub pushed_sha: Option<String>,
+    /// When the step started failing for a lost connection (`OFFLINE_RETRY_SECS`).
+    pub offline_since: Option<i64>,
     /// Events (kind, data) about what this ctx records, written by the step's `save` in its
     /// transaction: a step retried before the save never logs them twice.
     #[serde(skip)]
@@ -1341,7 +1350,17 @@ impl App {
             return self.save(key, state, Planning, Some(state), &ctx);
         }
         let result = self.handle(key, state, &mut ctx).await;
+        let now = db::now();
+        let offline_for = match &result {
+            // A worker's own outage is `WAITING_HOST`'s, below.
+            Err(e) if offline(e) && crate::host::wait_cause(e).is_none() => now - *ctx.offline_since.get_or_insert(now),
+            _ => { ctx.offline_since = None; 0 }
+        };
         match result {
+            Err(e) if ctx.offline_since.is_some() && offline_for < OFFLINE_RETRY_SECS => {
+                ctx.note = Some(format!("connection lost, retrying: {e:#}"));
+                self.save(key, state, state, prev, &ctx)
+            }
             Ok(next) => self.save(key, state, next, if next == state { prev } else { Some(state) }, &ctx),
             Err(e) if e.downcast_ref::<NoQuota>().is_some() => {
                 ctx.note = Some("waiting for quota".into());
@@ -1354,14 +1373,21 @@ impl App {
                 ctx.note = Some(format!("waiting for {host}: {why}"));
                 self.save(key, state, IssueState::WaitingHost, Some(state), &ctx)
             }
+            // Already escalated with its card out: a failing check (tracker offline) waits on that
+            // card; re-escalating would make `retry` resume ESCALATED with no card left.
+            Err(e) if state == IssueState::Escalated && ctx.inbox.is_some() => {
+                ctx.note = Some(format!("{e:#}"));
+                self.save(key, state, state, prev, &ctx)
+            }
             Err(e) => {
                 let reason = format!("{e:#}");
                 ctx.note = Some(reason.clone());
+                ctx.offline_since = None; // A `retry` waits out the next outage afresh.
                 // A wait that fails for good ends: a retry resumes the state the run waited in
-                // (`save` closes the wait's card).
+                // (`save` closes the wait's card); an escalated run keeps the state it escalated from.
                 let from = match ctx.host_wait.take() {
                     Some(w) if state == IssueState::WaitingHost => w.resume_state,
-                    w => { ctx.host_wait = w; state }
+                    w => { ctx.host_wait = w; if state == IssueState::Escalated { prev.unwrap_or(state) } else { state } }
                 };
                 ctx.inbox = Some(self.inbox_add(key, "escalation", &format!("{key}: needs you ({state:?})"),
                     json!({"state": state, "reason": reason,
@@ -4223,6 +4249,18 @@ mod tests {
         std::fs::remove_file(path).unwrap();
         app.step(&key).await.unwrap();
         assert_eq!(app.load(&key).unwrap().0, IssueState::Escalated);
+        // Still failing while escalated: waits on the same card, and `retry` resumes MY_REVIEW.
+        let card = app.load(&key).unwrap().2.inbox.unwrap();
+        app.step(&key).await.unwrap();
+        let (state, prev, ctx) = app.load(&key).unwrap();
+        assert_eq!((state, prev, ctx.inbox.as_deref()), (IssueState::Escalated, Some(IssueState::MyReview), Some(card.as_str())));
+    }
+
+    #[tokio::test]
+    async fn a_lost_connection_counts_as_offline_through_context() {
+        let e = reqwest::get("http://127.0.0.1:1/").await.unwrap_err();
+        assert!(offline(&anyhow::Error::new(e.without_url()).context("PR provider request failed")));
+        assert!(!offline(&anyhow::anyhow!("404 Not Found")));
     }
 
     #[tokio::test]
