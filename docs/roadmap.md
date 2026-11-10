@@ -58,9 +58,11 @@ with it. Durations are not estimated until M0 shows the pace.
 
 ## M5. Chat
 - Conversations, model adapters, read-only chat runtime, start/follow runs, answer checks in chat,
-  draft a package → `asset_approve` → install.
+  draft a package → `asset_approve` → install; chat tools via the gateway, read-only dat debug tools
+  (`run_timeline`, `job_log`, `ticket_status`, …) served by `api`.
 - **Exit:** a chat request becomes a run that reaches local review; a chat-drafted package passes
-  `package check` and installs after approval.
+  `package check` and installs after approval; chat explains a stuck test run from `run_timeline` and
+  its proposed `retry` needs a click.
 
 ## M6. Team layer
 - org (members, tokens, scopes, audit), shared machines with admission and per-member usage.
@@ -71,10 +73,11 @@ with it. Durations are not estimated until M0 shows the pace.
   a team profile change reaches both.
 
 ## M7. Knowledge server
-- Starts as the git catalogue + grep behind the gateway; a server only when numbers call for it.
+- The server is an MCP server; starts as a small MCP server over the git catalogue + grep, behind the gateway; a server only when numbers call for it.
 - Asset manifest (`manifest: 1`), gateway tools (`search_assets`, `get_asset`, `get_facts`, `propose_fact`,
   `search_code`), assets mounted at job start with pinned versions, signed hooks/MCP configs.
-- Learned facts with 3-confirmation rule.
+- Learned facts with 3-confirmation rule; `tool_stats` for gateway pruning and the judge prompt shared
+  through the server.
 - Code index: access per ADR 0014 (confirm at M7); storage chosen after repo count/size are known.
 - **Exit:** an agent finds a function in another company repo via `search_code`; a hook returned
   by `get_asset` is never executed (test); unsigned or revoked hook refused (test); jobs record
@@ -106,3 +109,4 @@ with it. Durations are not estimated until M0 shows the pace.
 | Proxy job keys scoped and expiring (17); intent text redacted (18); size limits (8) | M1 |
 | `api` socket owner-only + install token (16); phone limited to shared commands (19); `skip` only tool-verified (21) | M3 |
 | Team profile commits signed and verified (20) | M6 |
+| Chat debug tools read-only, fixes only by member click (22) | M5 |

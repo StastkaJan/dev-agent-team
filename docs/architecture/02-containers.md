@@ -26,6 +26,7 @@ flowchart TB
   end
 
   ui -- "api over local socket (Windows: into WSL2)" --> serve
+  gw -- "dat debug tools (MCP, read-only) for chat" --> serve
   phone -- "relay (Noise)" --> relay
   relay --> serve
   serve --> db
@@ -47,7 +48,7 @@ flowchart TB
 | `dat serve` | Run state machine, scheduling, connectors, intent execution, suspend/resume, cleanup; serves `api` to the app (local socket) and phone (relay) | Tracker, VC, knowledge member token, model subscriptions | DB, compute daemons, gateway, tracker, VC, team server |
 | `dat-app` / mobile | Show state, collect decisions (inbox answers, reviews, starts) | No. Never opens `state.db`; every read, decision and credentialed read (ticket lists) goes through `api` | `dat serve` `api`: local socket (desktop, across into WSL2 on Windows) or relay (phone) |
 | `state.db` | Source of truth for one member: runs, events, inbox, usage | Not tokens (those are in the secret store) | — |
-| MCP gateway | Expose MCP tools to jobs per grant; audit calls | External MCP and knowledge credentials | Runtimes, MCP servers, knowledge server |
+| MCP gateway | Expose MCP tools to jobs per grant; audit calls | External MCP and knowledge credentials | Runtimes, MCP servers, knowledge server (MCP), `api` debug tools |
 | Egress proxy | Allowlist per job key; injects the model credential and refuses foreign keys; read-only caching registry mirror | Model subscriptions (in memory, per job) | Runtimes, model API, registries |
 | Runtime | Where one job works | None (the proxy injects the model credential; ADR 0012); boxes get dev-only box secrets | Gateway, proxy |
 | Compute daemon | Own tmux sessions on one machine; start runtimes; report results | Machine token | Orchestrator (LAN/relay) |
@@ -94,6 +95,7 @@ the agent's loop.
    (relay) reach dat. It depends on `store` and `core`: it reads, inserts only `requests` rows,
    and holds no credential itself; credentialed reads (ticket lists) go through a trait `dat`
    implements with the connectors. No credentialed writes outside serve's effect executor.
+   `api` also serves chat's read-only dat debug tools as an MCP server to the gateway (chat.md).
 5. `gateway` and `proxy` are separate processes depending only on `core`; they keep their own
    audit log, which serve ingests as events.
 6. `team` (server side) depends only on `core`; it never links member-side crates (`store`,

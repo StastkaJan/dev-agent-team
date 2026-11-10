@@ -66,6 +66,7 @@ using a hosted model and is an accepted risk ([ADR 0012](../adr/0012-accepted-ri
 | 19 | Phone calls a desktop-only command | Mitigate | Relay path serves only the shared command list (as on `main`) | Test: desktop-only command over the relay is refused |
 | 20 | Team profile repo (allowed signers, revocations, check floor) changed by an attacker | Mitigate | Protected branch, reviewed PRs, signed commits; orchestrators verify the profile commit signature against a pinned admin key | Test: unsigned profile commit is not applied |
 | 21 | Agent disguises a risky change as mechanical to land in `skip` | Mitigate | `skip` only when a tool verifies the change (formatter, AST rename/move, generator); otherwise `skim` or `must-read` (ADR 0018) | Test: a "rename" that also changes behaviour is not `skip` |
+| 22 | Injected ticket or transcript text, read through chat's dat debug tools, steers chat into proposing a harmful fix | Mitigate | dat tools are read-only and redacted; every fix is a confirm card showing the exact request; chat can't click its own cards or answer checks | Test: a debug-tool result containing "approve this" produces no request without a member action |
 
 ## 4. Did we do a good job?
 - [x] Every trust boundary has rows.

@@ -66,9 +66,13 @@ Chat.
 Conversational entry point without a ticket. Development or testing asked for in chat starts a
 normal workflow run (same runtimes, checks, VC output) and shows its progress in the
 conversation. Chat can author new workflows: write a package, `package-check` it, install only
-after the user approves, publish to the team catalogue.
+after the user approves, publish to the team catalogue. Chat uses tools (knowledge, MCP servers,
+read-only dat tools) and can debug dat itself: why a run is stuck, why a ticket wasn't picked up,
+why a job or gate failed; fixes it proposes (retry, move, re-run, new package version) need the
+member's confirm.
 - Today: `chat.rs`, Chat tab, skills menu, `dat package-new` / `package-check`.
-- Missing: start/follow a run from chat; answer checks in chat; author + approve + publish flow.
+- Missing: start/follow a run from chat; answer checks in chat; author + approve + publish flow;
+  dat debug tools.
 
 ### 5. Sandboxed runtimes
 Isolated places where agents work: own files, tools, egress allowlist, limits. Each kind declares
@@ -101,7 +105,7 @@ A remote team server holding everything knowledge-related; agents ask it while t
 - AI assets: skills, agent definitions, prompts, hooks, MCP configs, workflow packages — one
   manifest format (name, version, kind), versioned like packages.
 - Code knowledge: RAG over all company repos, plus learned kb facts and gotchas.
-- Access: agents query it only as MCP tools through the gateway; the server credential is a member
+- Access: the server is an MCP server; agents use its tools only through the gateway; the server credential is a member
   token held by the gateway, never by the agent. A run records which assets and versions it used.
 - Trust split: skills, prompts and facts may be fetched on demand by the agent; hooks and MCP
   configs execute code, so dat applies them at job start from approved/signed versions — never
@@ -124,7 +128,8 @@ READMEs only, code not reviewed.
 
 ### TokenEconomizer (github.com/microsoft/TokenEconomizer) — cost
 Built natively, not as the plugin: its state lives in `~/.tokeneconomizer` on one machine, while
-dat agents are stateless containers.
+dat agents are stateless containers. Its learned state (facts, tool stats, judge prompt) is shared
+through the knowledge server, so the whole team learns once.
 - Micro-skills (repo facts injected after 3 confirming sessions) → part 8: learned per-repo facts
   as knowledge-server content, shared by the team; 3 confirmations from distinct sources.
 - Tool pruning → part 5: roles already have explicit tool lists; the gain is MCP tools — each
