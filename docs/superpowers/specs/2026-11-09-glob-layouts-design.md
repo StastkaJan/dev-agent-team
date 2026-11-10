@@ -1,0 +1,123 @@
+# Glob layouts: role split for repos whose tests sit beside the code
+
+Status: implemented, 2026-11-10. Builds on [agent box shell](2026-10-29-agent-box-shell-design.md).
+
+## 1. Why
+
+A repo's `layout` names two directories, `src` and `tests`, and the default roles use them as
+workspace paths: the implementer can't write `{tests}`, the test author can't write `{src}`, qa
+writes only `{tests}/qa`. Go (and Rust unit tests, many JS repos) keep tests beside the code
+(`foo.go` + `foo_test.go`). For prebid-server the defaults point at `src/` and `tests/`, which
+don't exist: the split protects nothing, and every job gets empty `src/` and `tests/` dirs
+(`runner.rs` creates bind sources). In run PL-6574 the test author could have edited
+`module.go`, and the implementer the tests, without dat noticing.
+
+Goal: a repo can say "tests are the files matching a glob, src is everything else", and the
+same guarantees hold as for directory layouts.
+
+## 2. Goals, non-goals
+
+Goals:
+- `layout.tests` may be a glob: `tests: '**/*_test.go'`.
+- `layout.src: '.'` with a glob `tests`: everything that isn't a test file.
+- The implementer can't change test files; the test author can't change non-test files; qa
+  writes only its own folder. Same outcome for a role with or without `agent_shell`, on the
+  laptop and on a worker.
+- Directory layouts behave exactly as today.
+
+Non-goals:
+- Several globs, or globs in `src`. One test glob covers the cases we have (Go, `*.test.ts`).
+- Globs in `agents.yaml` paths other than through `{src}`/`{tests}`.
+
+## 3. Config
+
+```yaml
+prebid-server:
+  layout: {src: '.', tests: '**/*_test.go'}
+```
+
+A layout value is a glob when it contains `*`, `?` or `[`. Allowed combinations:
+- both plain paths (today);
+- `tests` a glob and `src` `.` (everything but tests).
+
+Anything else (`src` a glob, `tests` a glob with `src` a real directory, `{tests}/x` built on a
+glob) is a config error at load time, naming the repo and the role path.
+
+qa's writable `{tests}/qa` can't be built on a glob. With a glob `tests`, `{tests}/qa` expands to
+`qa` (a top-level folder), and the qa prompt's layout says so.
+
+## 4. Meaning of the expanded paths
+
+Expansion (`Repo::expand`) stays textual, but returns a typed path: `Dir(p)` or `Glob(g)` /
+`AllBut(g)`:
+- `{tests}` with a glob → `Glob(g)`; `{src}` with `.` and a glob `tests` → `AllBut(g)`.
+- Pathspecs: `Dir(p)` → `p`; `Glob(g)` → `:(glob)g`; `AllBut(g)` → `:/` + `:(exclude,glob)g`.
+
+So the implementer is `mode: rw, readonly: [Glob]`, and the test author `mode: rw, readonly:
+[AllBut]`, which is the same as `mode: ro, writable: [Glob]`. The test author is normalised to
+that form so the guard's existing whole-tree path handles it.
+
+## 5. Enforcement, place by place
+
+1. **Mounts** (`runner.rs`). Only `Dir` paths are bind-mounted (and created). A role with a glob
+   path gets `/work` read-write (for `AllBut`: the whole worktree, as `writable` can't be mounted
+   either). `check_workspace` skips the symlink walk for glob paths and rejects `..`, absolute
+   globs, `:` and `,` as now.
+2. **Put-back at job end** (`flow.rs` `readonly_base` / `put_back_readonly`, `git::put_back`).
+   Today it runs only for `agent_shell` repos, because mounts already stop the container. With
+   a glob path the mount doesn't, so put-back runs for every job of such a role, shell or not.
+   `readonly_specs` builds the pathspecs of §4. `put_back` already takes pathspecs (no literal
+   mode for the specs; names go back literally). Changes put back are counted in
+   `readonly_put_back` as now. A role whose read-only paths had to be put back gets a note in
+   its next round's input naming the count, so it learns rather than repeats.
+3. **Box-shell guard** (`boxshell/guard.rs`). `Glob(g)` read-only: the guard treats the
+   paths as pathspecs (it already passes them to `git ls-files`), but every place that treats a
+   path as a directory switches to whole-tree handling: `ro_ignore_files` takes `**/.gitignore`,
+   `outside_rules` takes the repository's `info/exclude` only, `ignored_dirs` and
+   `remove_special_rule_files` walk the whole tree. Any `.gitignore` anywhere can hide a test file,
+   so all of them are guarded, as for `whole: true`. `AllBut(g)` is `whole: true, except: [Glob]`.
+   A glob scope also guards what git doesn't list: ignored files in the scope (one by one, so the
+   test author's own tests in a new ignored directory stay), and new nested repositories.
+   Directories git can't open are unlocked and listed again.
+   **Every job, not only shell jobs** (added in review): no mount backs a glob, so a glob role's
+   job without a box shell gets the same guard in the executor (laptop and worker): baseline
+   before the container starts, box swept, restore after it exits, before any git command uses
+   the tree. A restore that fails resets the worktree to HEAD; a cancelled job, or a cancel
+   during the restore, leaves the worktree marked and owned until the restore ends, and the
+   next use resets a worktree still marked. The git put-back (2.) stays as a second layer.
+   **Accepted limits** (commit integrity is the bar: none of these reaches a commit):
+   - ignored directories (vendor/, node_modules/) and nested repositories that exist when the
+     job starts are opaque: the directory is guarded as an entry, what is in it isn't compared;
+   - the reset after a failed restore (`git reset --hard`, `git clean -fd`) can leave ignored
+     files behind;
+   - cost: a test author's job without a box shell copies every tracked file into the guard's
+     store (a reflink where the filesystem has them), as a box shell job already does.
+4. **Worker** (`worker/daemon.rs`). The shell-spec check compares the typed paths. No protocol
+   bump (decided in review): a directory path stays a plain JSON string, so other jobs are
+   unchanged on the wire; a glob is `{"glob": g}`, which a worker built before this can't parse:
+   it refuses the job (`bad agent_job args`) and never runs it, and the laptop words that as
+   "update it with `dat worker setup <name>`".
+
+## 6. Prompts
+
+The `layout` object the test author and implementer get gains `"tests_glob": "**/*_test.go"`
+when set, and their prompts say: tests are the files matching the glob, beside the code; the
+other role's files are put back after your job.
+
+## 7. Tests
+
+- `profile`: glob detection, allowed and rejected combinations, `{tests}/qa` → `qa`.
+- `runner`: no mount and no `create_dir_all` for glob paths; `check_workspace` cases.
+- `flow`: `readonly_specs` for `Glob` and `AllBut`; put-back runs without `agent_shell` for a
+  glob role and not for a dir role.
+- `git::put_back` with `:(glob)` and `:(exclude,glob)` specs: edit, create, delete, rename in
+  and across the boundary.
+- `guard`: for both roles: edit, create, delete, rename of a test file and of a source file, a
+  new `.gitignore` that hides a test file, a nested dir.
+- `daemon`: a glob shell spec is accepted when it matches, refused otherwise; old-proto refusal.
+- e2e: a sandbox repo with `layout: {src: '.', tests: '**/*_test.go'}` (dat-sandbox-e2e).
+
+## 8. Rollout
+
+Set `layout: {src: '.', tests: '**/*_test.go'}` on prebid-server (docs/stacks/prebid-server.yaml
+and repos.yaml) once merged, and re-run one ticket.
