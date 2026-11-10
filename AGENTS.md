@@ -41,7 +41,56 @@ milestone and exit checks: [docs/roadmap.md](docs/roadmap.md).
 - Hooks and MCP configs are applied at job start from approved versions; never fetched by an agent.
 - `web-crawl` runtimes never mount private code.
 
+## Code conventions
+Detail and reasons: the `code-design` skill. These are the rules agents break most often.
+- Reuse before writing: find the existing helper, type or pattern and follow it; never add a second one.
+- DRY means one place per piece of *knowledge* (a rule, a format, a state table), not per similar-looking
+  text. Merge duplicates on the third copy; until then a wrong abstraction costs more than a copy.
+- SOLID, read for Rust: one reason to change per module (SRP); depend on a trait only at a real
+  boundary with two implementations today (`Tracker`, `Vc`), not "for testing" (DIP/ISP);
+  no inheritance-style hierarchies, compose (LSP rarely applies).
+- Deep modules: a small public API hiding a lot. No `Manager`, `Helper`, `Util`; names from the
+  [glossary](docs/glossary.md).
+- Make illegal states unrepresentable: enums with data, not booleans + `Option` fields; `match`
+  exhaustively, no `_ =>` on our own enums.
+- Parse, don't validate: untrusted input (tickets, agent output, API bodies, config) is parsed once at
+  the edge with serde into a precise type; inner code never re-checks it.
+- Functional core, imperative shell: logic in pure functions (`workflow::step` is the model); I/O,
+  time and randomness in `dat`, passed in as values.
+- Errors: expected failures return `Result` with a typed error (`thiserror` in libraries, `anyhow`
+  only in `dat`); bugs panic. Never swallow an error or return a silent default.
+- Newtypes for ids and units (`RunKey`, `JobId`, `Usd`); no bare `String` across crate boundaries.
+- Tests: red first, then green; property tests for parsers and the transition table; tests name the
+  behaviour, not the function.
+- Refactors go in their own commit, separate from behaviour changes, with tests green before and after.
+- Minimal diffs; never rewrite a file to change a few lines.
+
+## Agent, prompt and data code
+- Prompts and schemas live in the package (`packages/<id>/prompts`, `schemas`); agent output is
+  parsed against its schema and rejected, not repaired, when it doesn't match.
+- Every loop that calls a model has a max-steps bound and ends in an escalation, never a silent stop.
+- SQLite: every invariant is a constraint (`UNIQUE`, FK, `CHECK`, `NOT NULL`); `INSERT … ON CONFLICT`
+  instead of check-then-insert; migrations numbered and forward-only (docs/data-model.md).
+- Never open a member's real `data/state.db` from tests or tools; use a temp DB.
+
+## App UI (`app/`)
+Detail: the `ui-design`, `ux-design` and `web-accessibility` skills.
+- Native elements first (`<button>`, `<a href>`, `<dialog>`); every control has an accessible name;
+  focus visible and managed on dialogs and route changes; contrast 4.5:1 in both themes; honour
+  `prefers-reduced-motion`.
+- The UI renders inbox actions from the item; it never hard-codes check kinds (docs/parts/ui.md).
+
+## Skills in this repo
+`.claude/skills/` holds copies of the maintainer's global skills that fit this codebase: `code-design`,
+`software-architecture`, `databases`, `agentic-engineering`, `ui-design`, `ux-design`,
+`web-accessibility`. Paths inside them to `*-kb` folders exist only on the maintainer's machine; the skills work
+without them. At M7 they move to the knowledge server as the first catalogue assets.
+
 ## Conventions
 - Docs: one topic per file; Mermaid diagrams; update the part spec in the same change as its code.
 - Accepted ADRs are never edited; supersede them.
 - Commits: Conventional Commits (`feat:`, `fix:`, `docs:`, `chore:`), small and one concern each.
+
+## Done means
+`scripts/check` green, the behaviour run once for real (not only tests), and the summary lists
+what was not verified.
