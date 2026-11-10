@@ -27,6 +27,10 @@ Goals:
 
 Non-goals:
 - Several globs, or globs in `src`. One test glob covers the cases we have (Go, `*.test.ts`).
+  Consequence, seen on S2S-102: the test author can't write test fixtures that don't match the
+  glob (`testdata/`, a config file a test loads). They are source, so the manager has to give
+  them to the implementer. If that becomes common, a second glob for fixtures, writable by the
+  test author, is the next step.
 - Globs in `agents.yaml` paths other than through `{src}`/`{tests}`.
 
 ## 3. Config

@@ -117,6 +117,26 @@ The team works in its own Git worktrees. They are created from a checkout:
 
 So a team profile can mention someone's local paths and still work for you.
 
+### Where the tests are (`layout`)
+
+A repository's `layout` tells the roles which files are tests. The test author can't change
+source files, and the implementer can't change tests.
+
+- Directories (the default): `layout: {src: src, tests: tests}`. QA writes `{tests}/qa`.
+- Tests beside the code (Go, `*.test.ts`): `layout: {src: '.', tests: '**/*_test.go'}`.
+  - Tests are the files that match the glob. Every other file is source.
+  - QA writes a top-level `qa/`.
+  - After each job, dat puts back any change a role made to the other role's files, and
+    the role's next job is told which files went back.
+  - The implementer's `.gitignore` edits stay only when they can't make git ignore anything
+    (negations, comments, removed rules). Any other edit is put back.
+  - Workers need this dat version to run such repositories.
+  - **Limit: the test author can write only files that match the glob.** Test fixtures that
+    don't match, such as `testdata/` files or a config file a test loads, are source. The
+    test author's copy is put back, so the manager has to give the fixture to the
+    implementer. That works for a fixture or two; a ticket that is mostly fixtures fits a
+    directory layout better.
+
 ## 4. Run it
 
 ```sh
