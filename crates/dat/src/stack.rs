@@ -849,6 +849,13 @@ pub fn scrub(root: &Path, key: &str, text: &str) -> String {
     }
 }
 
+/// `names` with box `key`'s mounted values redacted; `None` (withhold them) when its mounted
+/// files can't be read.
+pub fn scrub_names(root: &Path, key: &str, names: &[String]) -> Option<Vec<String>> {
+    let s = mounted_secrets(root, key).ok()?;
+    Some(names.iter().map(|n| crate::redact::redact(n, &s)).collect())
+}
+
 /// How to get a box whose mounted files can't be read for redaction going again.
 fn down_hint(key: &str) -> String {
     format!("fix the file or run `dat stack down {key}`, and the next box mounts today's `files:`")

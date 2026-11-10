@@ -270,6 +270,9 @@ pub struct Outcome {
     /// absent on the wire when none, so other jobs' outcomes are as before.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub restored: usize,
+    /// Their names, redacted (a name may hold a mounted value); empty when withheld.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub restored_paths: Vec<String>,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -2038,7 +2041,7 @@ exit 0
         let out = Outcome {
             output: Some(serde_json::json!({"status": "done"})), is_error: true, error: Some(ErrorKind::Transient),
             text: Some("t".into()), cost_usd: 0.25, tokens: dat_core::stream::Tokens { input: 1, output: 2, cache_read: 3, cache_write: 4 },
-            models: serde_json::json!({"haiku": {}}), timed_out: false, max_turns: true, restored: 0,
+            models: serde_json::json!({"haiku": {}}), timed_out: false, max_turns: true, restored: 2, restored_paths: vec![".gitignore".into()],
         };
         let back: Outcome = serde_json::from_value(serde_json::to_value(&out).unwrap()).unwrap();
         assert_eq!(format!("{back:?}"), format!("{out:?}"));

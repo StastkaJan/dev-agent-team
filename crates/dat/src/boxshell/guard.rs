@@ -539,6 +539,69 @@ fn move_back(root: &Path, rel: &Path, aside: Option<&OsStr>, store: &Path) -> Re
     Ok(())
 }
 
+/// What one `.gitignore` line can do: nothing (blank or a comment), un-ignore (`!…`), or ignore
+/// (anything else: also `\!…` and `\#…`, which are patterns, a line with a leading space or
+/// only a tab, and one git may read differently, such as a byte-order mark: safe side).
+#[derive(PartialEq)]
+enum RuleLine { Nothing, Unignore, Ignore }
+
+fn rule_line(l: &[u8]) -> RuleLine {
+    // Git drops trailing spaces (an escaped one, `\ `, stays, so the line isn't empty).
+    let end = l.iter().rposition(|b| *b != b' ').map_or(0, |i| i + 1);
+    match &l[..end] {
+        [] | [b'#', ..] => RuleLine::Nothing,
+        [b'!', ..] => RuleLine::Unignore,
+        _ => RuleLine::Ignore,
+    }
+}
+
+/// The biggest rule file an edit to stays: far below git's 100 MiB, past which it reads none.
+const MAX_KEPT_RULE_FILE: usize = 1 << 20;
+
+/// Lines compared before giving up (a rule file is small): past this an edit doesn't stay.
+const MAX_RULE_DIFF: usize = 1 << 22;
+
+/// Whether rule file `new` can never ignore a path `old` doesn't (Round 6, I1): `new` is `old`
+/// with lines that ignore removed and lines that un-ignore (or do nothing) inserted, the rest in
+/// the same order (a longest common subsequence of the lines). Last match wins in a file, and a
+/// deeper file only decides when it matches, so removing an ignoring line or adding a negation
+/// never makes git ignore a path: the decision can only move to not ignored. Reordering (a rule
+/// moved below a negation re-ignores) never passes.
+fn only_unignores(old: &[u8], new: &[u8]) -> bool {
+    // Git drops a rule file over 100 MiB whole, negations too (Round 7, I-1).
+    if old.len() > MAX_KEPT_RULE_FILE || new.len() > MAX_KEPT_RULE_FILE { return false; }
+    // Git reads a UTF-8 byte-order mark only at a file's start: a line that has one may be a
+    // negation or a pattern depending on where it ends up (Round 7, M-1).
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    if [old, new].iter().any(|f| f.windows(BOM.len()).any(|w| w == BOM)) { return false; }
+    let lines = |b: &[u8]| -> Vec<Vec<u8>> {
+        let mut v: Vec<Vec<u8>> = b.split(|c| *c == b'\n').map(<[u8]>::to_vec).collect();
+        if v.last().is_some_and(Vec::is_empty) { v.pop(); }
+        v
+    };
+    let (a, b) = (lines(old), lines(new));
+    if a.len().saturating_mul(b.len()) > MAX_RULE_DIFF { return false; }
+    // lcs[i][j]: the longest common subsequence of a[i..] and b[j..].
+    let mut lcs = vec![vec![0u32; b.len() + 1]; a.len() + 1];
+    for i in (0..a.len()).rev() {
+        for j in (0..b.len()).rev() {
+            lcs[i][j] = if a[i] == b[j] { lcs[i + 1][j + 1] + 1 } else { lcs[i + 1][j].max(lcs[i][j + 1]) };
+        }
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < a.len() || j < b.len() {
+        if i < a.len() && j < b.len() && a[i] == b[j] { i += 1; j += 1; }
+        else if i < a.len() && (j == b.len() || lcs[i + 1][j] >= lcs[i][j + 1]) {
+            if rule_line(&a[i]) == RuleLine::Unignore { return false; }
+            i += 1;
+        } else {
+            if rule_line(&b[j]) == RuleLine::Ignore { return false; }
+            j += 1;
+        }
+    }
+    true
+}
+
 /// What `take` guards, from a role's typed paths: pathspecs to list, directories to walk for
 /// rule files, and whether rule files are guarded in the whole tree. A glob read-only path is
 /// listed by its pathspec, but its rule files are the whole tree's (glob layouts spec §5.3);
@@ -658,6 +721,77 @@ impl Snapshot {
         })
     }
 
+    /// Whether the role's own `.gitignore` edits may stay (glob layouts spec §5.3, S2S-102): a
+    /// scope of read-only globs only (the implementer). Its rule files aren't its protected
+    /// files, they only decide what git sees of them; a role whose read-only paths include a
+    /// directory, or whose scope is the whole tree (the test author), keeps none.
+    fn keeps_rules(&self) -> bool {
+        self.glob && !self.whole && self.dirs.is_empty() && self.except.is_empty()
+    }
+
+    /// The protected files git ignores now: tracked ones a rule matches, and untracked ones,
+    /// one by one, in ignored directories too. Directories `take` found locked in ignored
+    /// trees stay left alone (as in `listing`).
+    fn ignored_protected(&self, wt: &Path) -> Result<BTreeSet<PathBuf>> {
+        let leave = &mut |d: &Path| self.locked.iter().any(|l| d.starts_with(l));
+        Ok(ls_entries(wt, &["--cached"], &["--ignored", "--exclude-standard"], &self.specs, leave)?.iter().map(|p| entry_path(p)).collect())
+    }
+
+    /// The role's `.gitignore`s that differ from `take`'s, as they are now (copied into
+    /// `own`), when they may stay pending the ignore check (`keeps_rules`): `None` when none
+    /// differs, or one can't stay whatever else it does: an edit that may make git ignore a
+    /// path (`only_unignores`: a test file the test author writes later included), not a regular
+    /// file (git doesn't read a symlinked one; nor one `take` saw), a `.gitignore` that is itself
+    /// a protected file, or one that can't be read.
+    fn own_rules(&self, wt: &Path, own: &Path, racy: i128) -> Option<Vec<(PathBuf, Option<Entry>)>> {
+        let mut rules = ro_ignore_files(wt, &self.dirs, self.tree, &self.except).ok()?;
+        rules.extend(self.files.keys().filter(|k| k.file_name() == Some(OsStr::new(".gitignore"))).cloned());
+        rules.sort();
+        rules.dedup();
+        let mut differ = vec![];
+        for rel in rules {
+            if !self.unchanged(wt, &rel, racy).ok()? { differ.push(rel); }
+        }
+        if differ.is_empty() { return None; }
+        if self.listing(wt).ok()?.iter().any(|p| p.file_name() == Some(OsStr::new(".gitignore"))) { return None; }
+        if std::fs::symlink_metadata(own).is_ok() { std::fs::remove_dir_all(own).ok()?; }
+        std::fs::create_dir(own).ok()?;
+        let mut n = 0;
+        let mut v = vec![];
+        for rel in differ {
+            let e = read(wt, &rel, own, &mut n).ok()?;
+            let bytes = |store: &Path, e: Option<&Entry>| -> Option<Vec<u8>> {
+                match e {
+                    None => Some(vec![]),
+                    Some(Entry::File { copy, .. }) => std::fs::read(store.join(copy)).ok(),
+                    Some(Entry::Link(_) | Entry::Dir) => None,
+                }
+            };
+            let (old, new) = (bytes(&self.store, self.files.get(&rel).and_then(Option::as_ref))?, bytes(own, e.as_ref())?);
+            if !only_unignores(&old, &new) { return None; }
+            v.push((rel, e));
+        }
+        Some(v)
+    }
+
+    /// Puts the role's own `.gitignore`s (`own_rules`) back in place of `take`'s, which the
+    /// restore just put back, when that changes no protected file's ignore status here (the
+    /// files as `take` saw them); else `take`'s go back again. True when they stay.
+    fn keep_own_rules(&self, wt: &Path, own: &Path, mine: &[(PathBuf, Option<Entry>)], racy: i128) -> Result<bool> {
+        let before = match self.ignored_protected(wt) {
+            Ok(b) => b,
+            Err(_) => return Ok(false),
+        };
+        let applied = mine.iter().try_for_each(|(rel, e)| set(wt, rel, e.as_ref(), own));
+        if applied.is_ok() && self.ignored_protected(wt).is_ok_and(|after| after == before) { return Ok(true); }
+        let mut errs = vec![];
+        for (rel, _) in mine {
+            if let Err(e) = self.fix(wt, rel, racy) { errs.push(format!("{}: {e:#}", rel.to_string_lossy())); }
+        }
+        ensure!(errs.is_empty(), "putting back the ignore files: {}", errs.join("; "));
+        Ok(false)
+    }
+
     /// Put `rel` back as `take` saw it; true when it differed.
     fn fix(&self, wt: &Path, rel: &Path, racy: i128) -> Result<bool> {
         // An unreadable file counts as changed.
@@ -683,10 +817,17 @@ impl Snapshot {
         let mut errs: BTreeMap<PathBuf, anyhow::Error> = BTreeMap::new();
         let mut other: Vec<String> = vec![];
         // Before git reads any rule file: none may be one it blocks on.
-        match remove_special_rule_files(wt, &self.dirs, self.tree, &self.ignored) {
-            Ok(gone) => changed.extend(gone),
-            Err(e) => other.push(format!("removing special rule files: {e:#}")),
-        }
+        let special = match remove_special_rule_files(wt, &self.dirs, self.tree, &self.ignored) {
+            Ok(gone) => { let none = gone.is_empty(); changed.extend(gone); none }
+            Err(e) => { other.push(format!("removing special rule files: {e:#}")); false }
+        };
+        // The role's own `.gitignore` edits (`keeps_rules`), before anything goes back. Not
+        // when it planted a rule file git would block on: those go back as before.
+        let own = self.store.join("own");
+        let mut mine = match self.keeps_rules() && special {
+            true => self.own_rules(wt, &own, racy),
+            false => None,
+        };
         let mut go = |rel: &Path| match self.fix(wt, rel, racy) {
             Ok(c) => {
                 errs.remove(rel);
@@ -707,6 +848,9 @@ impl Snapshot {
             if let Err(e) = set(wt, rel, want.as_ref(), &self.store) { listed = Err(e); break; }
         }
         let listed = listed.and_then(|()| {
+            // With the role's files as they are: which protected ones its own rules ignore.
+            let theirs = mine.as_ref().and_then(|_| self.ignored_protected(wt).ok());
+            if theirs.is_none() { mine = None; }
             // The ignore files under the read-only paths first, until none changes: a new one
             // can't hide files (or another ignore file) from the listing.
             for _ in 0..MAX_RULE_PASSES {
@@ -716,13 +860,19 @@ impl Snapshot {
                 ig.dedup();
                 let mut again = false;
                 for rel in ig { again |= go(&rel); }
-                if !again { return self.listing(wt); }
+                if !again {
+                    // The same files under `take`'s rules: the role's may stay only if they
+                    // ignore exactly these (a new or edited test file they hide is caught here).
+                    if theirs.is_some() && self.ignored_protected(wt).ok() != theirs { mine = None; }
+                    return self.listing(wt);
+                }
             }
             Err(anyhow!("the ignore files under the read-only paths kept changing"))
         });
         for (rel, a) in aside.iter().rev() {
             if let Err(e) = move_back(wt, rel, a.as_deref(), &self.store) { other.push(format!("{e:#}")); }
         }
+        if listed.is_err() { mine = None; }
         let mut all = listed.unwrap_or_else(|e| { other.push(format!("listing the read-only paths: {e:#}")); vec![] });
         // Today's rules too: a file the take-time rules hide (planted since, or there all along)
         // that today's don't is one git would commit. Not in the snapshot, so it goes.
@@ -734,6 +884,15 @@ impl Snapshot {
         all.sort();
         all.dedup();
         for rel in all { go(&rel); }
+        // Every protected file is as `take` saw it, and so are the rule files: the role's own
+        // go back in their place when they ignore exactly what `take`'s do.
+        if let (Some(m), true, true) = (mine.take(), errs.is_empty(), other.is_empty()) {
+            match self.keep_own_rules(wt, &own, &m, racy) {
+                Ok(true) => for (rel, _) in &m { changed.remove(&*rel.to_string_lossy()); },
+                Ok(false) => {}
+                Err(e) => other.push(format!("{e:#}")),
+            }
+        }
         other.extend(errs.iter().map(|(r, e)| format!("{}: {e:#}", r.to_string_lossy())));
         ensure!(other.is_empty(), "could not restore: {}", other.join("; "));
         Ok(())
@@ -1302,6 +1461,172 @@ mod tests {
 
     fn git_in(p: &Path, args: &[&str]) {
         assert!(Command::new("git").arg("-C").arg(p).args(args).status().unwrap().success(), "{args:?}");
+    }
+
+    fn commit_all(p: &Path) {
+        git_in(p, &["add", "-A"]);
+        git_in(p, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c"]);
+    }
+
+    /// S2S-102 (glob layouts spec §5.3): the implementer's own `.gitignore` edits stay when no
+    /// test file's ignore status changes: a rule that un-ignores a fixture, a new nested rule
+    /// file (one that ignores itself too), a deleted one. Its test file edits still go back,
+    /// and a later restore (the box shell's next call) leaves the kept rules alone.
+    #[test]
+    fn an_implementers_own_gitignore_edits_stay() {
+        let d = go_repo();
+        let p = d.path();
+        fs::write(p.join(".gitignore"), "vendor/\n*.yml\n").unwrap();
+        fs::write(p.join("pkg/.gitignore"), "*.log\n").unwrap();
+        commit_all(p);
+        let s = take(p, &[glob()], false, &[]);
+        let root = "vendor/\n*.yml\n!some/fixture.yml\n";
+        fs::write(p.join(".gitignore"), root).unwrap();
+        fs::create_dir_all(p.join("some")).unwrap();
+        fs::write(p.join("some/fixture.yml"), "f").unwrap();
+        fs::write(p.join("some/.gitignore"), "# fixtures\n!*.yml\n").unwrap();
+        fs::remove_file(p.join("pkg/.gitignore")).unwrap();
+        fs::write(p.join("a_test.go"), "X").unwrap();
+        assert_eq!(ok(s.restore(p)), ["a_test.go"]);
+        assert_eq!(fs::read_to_string(p.join("a_test.go")).unwrap(), "AT");
+        assert_eq!(fs::read_to_string(p.join(".gitignore")).unwrap(), root);
+        assert_eq!(fs::read_to_string(p.join("some/.gitignore")).unwrap(), "# fixtures\n!*.yml\n");
+        assert!(!p.join("pkg/.gitignore").exists());
+        assert_eq!(fs::read_to_string(p.join("some/fixture.yml")).unwrap(), "f");
+        assert!(ok(s.restore(p)).is_empty());
+        assert_eq!(fs::read_to_string(p.join(".gitignore")).unwrap(), root);
+    }
+
+    /// S2S-102 (glob layouts spec §5.3): an implementer's `.gitignore` edit that changes whether
+    /// git ignores a test file still goes back, whole: one that hides a tracked test file it
+    /// edits, a new test file, an untracked one it deleted, or un-hides an ignored one; and one
+    /// that isn't a regular file.
+    #[test]
+    fn an_implementers_gitignore_that_hides_a_test_file_goes_back() {
+        type Case = (&'static str, fn(&Path), &'static [&'static str]);
+        let cases: [Case; 6] = [
+            ("hides a tracked test file it edits", |p| {
+                fs::write(p.join(".gitignore"), "vendor/\npkg/\n").unwrap();
+                fs::write(p.join("pkg/b_test.go"), "X").unwrap();
+            }, &[".gitignore", "pkg/b_test.go"]),
+            ("a negation can't keep the test file", |p| {
+                fs::write(p.join(".gitignore"), "vendor/\npkg/*\n!pkg/b.go\n").unwrap();
+            }, &[".gitignore"]),
+            ("hides a new test file", |p| {
+                fs::write(p.join("pkg/.gitignore"), "new_test.go\n").unwrap();
+                fs::write(p.join("pkg/new_test.go"), "N").unwrap();
+            }, &["pkg/.gitignore", "pkg/new_test.go"]),
+            ("hides an untracked test file it deleted", |p| {
+                fs::remove_file(p.join("u_test.go")).unwrap();
+                fs::write(p.join(".gitignore"), "vendor/\ngen_test.go\nu_test.go\n").unwrap();
+            }, &[".gitignore", "u_test.go"]),
+            ("un-hides an ignored test file", |p| {
+                fs::write(p.join(".gitignore"), "vendor/\n").unwrap();
+            }, &[".gitignore"]),
+            ("a symlink in a rule file's place", |p| {
+                fs::write(p.join("rules"), "vendor/\ngen_test.go\n# x\n").unwrap();
+                fs::remove_file(p.join(".gitignore")).unwrap();
+                std::os::unix::fs::symlink("rules", p.join(".gitignore")).unwrap();
+            }, &[".gitignore"]),
+        ];
+        for (what, change, reverted) in cases {
+            let d = go_repo();
+            let p = d.path();
+            fs::write(p.join(".gitignore"), "vendor/\ngen_test.go\n").unwrap();
+            commit_all(p);
+            fs::write(p.join("gen_test.go"), "GEN").unwrap();
+            fs::write(p.join("u_test.go"), "U").unwrap();
+            let s = take(p, &[glob()], false, &[]);
+            change(p);
+            assert_eq!(ok(s.restore(p)), reverted, "{what}");
+            assert_eq!(fs::read_to_string(p.join(".gitignore")).unwrap(), "vendor/\ngen_test.go\n", "{what}");
+            assert!(!p.join("pkg/.gitignore").exists() && !p.join("pkg/new_test.go").exists(), "{what}");
+            for (f, c) in [("pkg/b_test.go", "BT"), ("u_test.go", "U"), ("gen_test.go", "GEN")] {
+                assert_eq!(fs::read_to_string(p.join(f)).unwrap(), c, "{what}: {f}");
+            }
+        }
+    }
+
+    /// Round 6, I1: only an edit that can never newly ignore a path stays (glob layouts spec
+    /// §5.3): added lines that are negations, comments or blank, removed lines that aren't
+    /// negations, the rest in the same order. A rule that matches no test file yet would hide the
+    /// test author's later one from every commit, so it goes back.
+    #[test]
+    fn only_an_implementers_un_ignoring_rule_edits_stay() {
+        let cases: [(&str, &str, &str, &str, bool); 13] = [
+            ("a rule no test file matches yet", "pkg/feat/.gitignore", "", "*_test.go\n", false),
+            ("S2S-102: a negation after the rule", ".gitignore", "vendor/\npbs.*\n", "vendor/\npbs.*\n!modules/r2b2/analytics/pbs.r2b2.yml\n", true),
+            ("a comment, a blank and a spaces-only line", ".gitignore", "vendor/\n", "vendor/\n# fixtures\n\n   \n!x.yml\r\n", true),
+            ("a positive line removed", ".gitignore", "vendor/\n*.log\n", "vendor/\n", true),
+            ("a file of positive lines deleted", "pkg/.gitignore", "*.log\n", "", true),
+            ("a negation removed", ".gitignore", "vendor/\n*.yml\n!keep.yml\n", "vendor/\n*.yml\n", false),
+            ("a file with a negation deleted", "pkg/.gitignore", "*.log\n!keep.log\n", "", false),
+            ("an escaped `\\!` is a pattern", ".gitignore", "vendor/\n", "vendor/\n\\!x.yml\n", false),
+            ("an escaped `\\#` is a pattern", ".gitignore", "vendor/\n", "vendor/\n\\#x\n", false),
+            ("a leading space is a pattern", ".gitignore", "vendor/\n", "vendor/\n !x.yml\n", false),
+            ("a tab-only line is a pattern", ".gitignore", "vendor/\n", "vendor/\n\t\n", false),
+            ("a positive line moved below a negation", ".gitignore", "vendor/\n*.yml\n!keep.yml\n", "vendor/\n!keep.yml\n*.yml\n", false),
+            ("a negation moved above its rule", ".gitignore", "*.yml\n!keep.yml\nvendor/\n", "!keep.yml\n*.yml\nvendor/\n", false),
+        ];
+        for (what, rel, old, new, kept) in cases {
+            let d = go_repo();
+            let p = d.path();
+            fs::create_dir_all(p.join("pkg/feat")).unwrap();
+            fs::write(p.join("pkg/feat/feat.go"), "F").unwrap();
+            match old.is_empty() {
+                true => { let _ = fs::remove_file(p.join(rel)); }
+                false => fs::write(p.join(rel), old).unwrap(),
+            }
+            commit_all(p);
+            let s = take(p, &[glob()], false, &[]);
+            match new.is_empty() {
+                true => fs::remove_file(p.join(rel)).unwrap(),
+                false => fs::write(p.join(rel), new).unwrap(),
+            }
+            let reverted = ok(s.restore(p));
+            let now = fs::read_to_string(p.join(rel)).unwrap_or_default();
+            match kept {
+                true => assert!(reverted.is_empty() && now == new, "{what}: kept, got {reverted:?} {now:?}"),
+                false => assert!(reverted == [rel] && now == old, "{what}: put back, got {reverted:?} {now:?}"),
+            }
+        }
+    }
+
+    /// Round 7: git drops a rule file over 100 MiB whole (its negations too), and reads a UTF-8
+    /// byte-order mark only at a file's start: an edit to a file over 1 MiB, or to one with a
+    /// BOM anywhere, before or after, goes back even when its lines only un-ignore.
+    #[test]
+    fn a_big_or_bom_rule_edit_goes_back() {
+        let big = format!("vendor/\n#{}\n!x.yml\n", "x".repeat(1 << 20));
+        let cases: [(&str, String, String); 4] = [
+            ("over 1 MiB", "vendor/\n".into(), big),
+            ("a BOM line removed", "\u{feff}!x.yml\nvendor/\n".into(), "vendor/\n".into()),
+            ("a comment above a BOM line", "\u{feff}!x.yml\nvendor/\n".into(), "# c\n\u{feff}!x.yml\nvendor/\n".into()),
+            ("a BOM in the new file", "vendor/\n".into(), "vendor/\n!x.yml\n\u{feff}# c\n".into()),
+        ];
+        for (what, old, new) in cases {
+            let d = go_repo();
+            let p = d.path();
+            fs::write(p.join(".gitignore"), &old).unwrap();
+            commit_all(p);
+            let s = take(p, &[glob()], false, &[]);
+            fs::write(p.join(".gitignore"), &new).unwrap();
+            assert_eq!(ok(s.restore(p)), [".gitignore"], "{what}");
+            assert_eq!(fs::read_to_string(p.join(".gitignore")).unwrap(), old, "{what}");
+        }
+    }
+
+    /// S2S-102: `.gitignore`s aren't test files, so the test author's edits to them still go back.
+    #[test]
+    fn the_test_authors_gitignore_edits_still_go_back() {
+        for form in [(vec![], true, vec![glob()]), (vec![WsPath::AllBut("**/*_test.go".into())], false, vec![])] {
+            let d = go_repo();
+            let p = d.path();
+            let s = take(p, &form.0, form.1, &form.2);
+            fs::write(p.join(".gitignore"), "vendor/\n!some/fixture.yml\n").unwrap();
+            assert_eq!(ok(s.restore(p)), [".gitignore"], "{form:?}");
+            assert_eq!(fs::read_to_string(p.join(".gitignore")).unwrap(), "vendor/\n", "{form:?}");
+        }
     }
 
     /// Grill round 1, C (implementer): git-ignored test files are guarded too: a pre-existing

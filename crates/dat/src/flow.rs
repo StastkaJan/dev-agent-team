@@ -164,6 +164,9 @@ pub struct Ctx {
     /// (glob layouts spec §5.2): its next job is told, so it learns rather than repeats.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub put_back: BTreeMap<String, usize>,
+    /// Per role, the names of those files (redacted), when known (S2S-102).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub put_back_paths: BTreeMap<String, Vec<String>>,
     /// The last checkpoint fetched back from the worker into `refs/dat/run/<key>`.
     pub synced_sha: Option<String>,
     /// Head of what the last push put on the PR branch; later pushes add commits on top of it.
@@ -837,7 +840,7 @@ impl App {
             obj.insert("requester_instructions".into(), json!(text));
         }
         if let (Some(n), Some(obj), false) = (ctx.put_back.get(role), input.as_object_mut(), finalize) {
-            obj.insert("put_back".into(), json!(put_back_note(*n)));
+            obj.insert("put_back".into(), json!(put_back_note(*n, ctx.put_back_paths.get(role).map_or(&[], Vec::as_slice))));
         }
         let mut agent = match ctx.package.as_ref().map(|s| s.package(&self.root)).transpose()? {
             Some(p) if p.engine == crate::packages::Engine::SingleAgent =>
@@ -1095,7 +1098,7 @@ impl App {
             }
             // Only a glob role's files go back for its own changes (a mount stops a directory
             // role's); the executor's filesystem guard counts what it restored.
-            if agent.workspace.has_glob() && note_put_back(ctx, role, back + out.restored) {
+            if agent.workspace.has_glob() && note_put_back(ctx, role, back + out.restored, &out.restored_paths) {
                 self.save_ctx(key, ctx)?;
             }
             match (&out.error, out.output) {
@@ -3209,18 +3212,39 @@ fn layout_json(repo: &profile::Repo) -> Value {
     layout
 }
 
-/// Records how many of `role`'s changes its job's put-back undid; true when that changed `ctx`.
-fn note_put_back(ctx: &mut Ctx, role: &str, back: usize) -> bool {
-    match back {
+/// Records how many of `role`'s changes its job's put-back undid, and the names the guard
+/// gave (redacted; S2S-102); true when that changed `ctx`.
+fn note_put_back(ctx: &mut Ctx, role: &str, back: usize, names: &[String]) -> bool {
+    let named = match names.is_empty() || back == 0 {
+        true => ctx.put_back_paths.remove(role).is_some(),
+        false => ctx.put_back_paths.insert(role.into(), names.to_vec()).as_deref() != Some(names),
+    };
+    let counted = match back {
         0 => ctx.put_back.remove(role).is_some(),
         n => ctx.put_back.insert(role.into(), n) != Some(n),
-    }
+    };
+    named | counted
 }
 
-/// What a role whose last job changed read-only files is told in its next job's input.
-fn put_back_note(n: usize) -> String {
+/// Names a put-back note lists; the rest are counted.
+const PUT_BACK_NAMES: usize = 20;
+
+/// What a role whose last job changed read-only files is told in its next job's input: the
+/// count, and the names the guard gave. The guard put them back, not git, and dat (not the
+/// role) stages and commits: S2S-102's implementer took the reverts for a read-only git index.
+fn put_back_note(n: usize, names: &[String]) -> String {
+    // The count may include the git put-back's files, which come without names (Round 6, M2).
+    let lead = if names.len() < n { ", including: " } else { ": " };
+    let named = match names.len() {
+        0 => String::new(),
+        k if k > PUT_BACK_NAMES => format!("{lead}{} and {} more", names[..PUT_BACK_NAMES].join(", "), k - PUT_BACK_NAMES),
+        _ => format!("{lead}{}", names.join(", ")),
+    };
     format!("{n} file(s) outside your own (the other role's: see `layout`) differed after your last job, from your \
-        changes or a stack service's, and were put back. Change only your own files.")
+        changes or a stack service's, and were put back by dat's guard when the job ended{named}. Those changes are not in \
+        your work and never will be: don't make them again, and don't work around the guard. Change only your own files. \
+        dat stages and commits your work after the job (you don't run `git add` or `git commit`); a change that is missing \
+        was put back, it is not a git index problem.")
 }
 
 /// A role's read-only paths as pathspecs: the whole tree but `writable` for `mode: ro`, else
@@ -3501,17 +3525,32 @@ mod tests {
     #[test]
     fn a_put_back_is_noted_for_the_roles_next_job() {
         let mut ctx = Ctx::default();
-        assert!(!super::note_put_back(&mut ctx, "implementer", 0), "nothing to note");
-        assert!(super::note_put_back(&mut ctx, "implementer", 2));
-        assert!(!super::note_put_back(&mut ctx, "implementer", 2), "unchanged");
+        let names = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(!super::note_put_back(&mut ctx, "implementer", 0, &[]), "nothing to note");
+        assert!(super::note_put_back(&mut ctx, "implementer", 2, &[]));
+        assert!(!super::note_put_back(&mut ctx, "implementer", 2, &[]), "unchanged");
         assert_eq!(ctx.put_back.get("implementer"), Some(&2));
         let saved: Ctx = serde_json::from_value(serde_json::to_value(&ctx).unwrap()).unwrap();
         assert_eq!(saved.put_back.get("implementer"), Some(&2), "it is saved with the run");
-        assert!(super::put_back_note(2).starts_with("2 file(s) outside your own"));
-        assert!(super::put_back_note(2).contains("or a stack service's"), "neutral: a service may have made them (Grill round 1, I)");
-        assert!(super::note_put_back(&mut ctx, "implementer", 0), "a clean job clears it");
-        assert!(ctx.put_back.is_empty());
-        assert!(serde_json::to_value(&ctx).unwrap().get("put_back").is_none(), "absent when empty");
+        assert!(super::put_back_note(2, &[]).starts_with("2 file(s) outside your own"));
+        assert!(super::put_back_note(2, &[]).contains("or a stack service's"), "neutral: a service may have made them (Grill round 1, I)");
+        // S2S-102: the guard's (redacted) names go with the count, and the note says dat's guard
+        // put them back and that dat, not the role, stages and commits.
+        assert!(super::note_put_back(&mut ctx, "implementer", 2, &names(&[".gitignore"])), "names changed");
+        let saved: Ctx = serde_json::from_value(serde_json::to_value(&ctx).unwrap()).unwrap();
+        assert_eq!(saved.put_back_paths.get("implementer"), Some(&names(&[".gitignore"])));
+        let note = super::put_back_note(1, &names(&[".gitignore"]));
+        assert!(note.contains("put back by dat's guard") && note.contains(": .gitignore."), "{note}");
+        // Round 6, M2: the count may include the git put-back's files, which have no names.
+        let note = super::put_back_note(3, &names(&[".gitignore"]));
+        assert!(note.contains("ended, including: .gitignore."), "{note}");
+        assert!(note.contains("dat stages and commits") && note.contains("not a git index"), "{note}");
+        let many: Vec<String> = (0..25).map(|i| format!("f{i}_test.go")).collect();
+        assert!(super::put_back_note(25, &many).contains("f19_test.go and 5 more"), "{}", super::put_back_note(25, &many));
+        assert!(super::note_put_back(&mut ctx, "implementer", 0, &[]), "a clean job clears it");
+        assert!(ctx.put_back.is_empty() && ctx.put_back_paths.is_empty());
+        let v = serde_json::to_value(&ctx).unwrap();
+        assert!(v.get("put_back").is_none() && v.get("put_back_paths").is_none(), "absent when empty");
     }
 
     #[test]

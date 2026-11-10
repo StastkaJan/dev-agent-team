@@ -161,6 +161,10 @@ struct Ctx {
     secrets: Mutex<Vec<String>>,
     /// A request got through: something may have run in the box (the close stops it).
     called: std::sync::atomic::AtomicBool,
+    /// Every path a restore put back in this job, as it is: the close counts them (S2S-102).
+    put_back: Mutex<std::collections::BTreeSet<String>>,
+    /// Every call's secrets: the close redacts the job's names with these too (Round 6, M1).
+    call_secrets: Mutex<std::collections::BTreeSet<String>>,
     /// The worktree's (`worktree_turn`): held until this gateway is gone, closed or not.
     _worktree: tokio::sync::OwnedMutexGuard<()>,
 }
@@ -311,7 +315,7 @@ impl Gateway {
         };
         std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
         LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let ctx = Arc::new(Ctx { job_id, target, run, stop, baseline, turn: Default::default(), secrets: Default::default(), called: Default::default(), _worktree: worktree });
+        let ctx = Arc::new(Ctx { job_id, target, run, stop, baseline, turn: Default::default(), secrets: Default::default(), called: Default::default(), put_back: Default::default(), call_secrets: Default::default(), _worktree: worktree });
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
         let c = ctx.clone();
         let accept = tokio::spawn(async move {
@@ -479,6 +483,10 @@ pub struct Closed {
     /// Read-only paths put back, as they are (the `box_shell_closed` event has them redacted).
     #[allow(dead_code)]
     pub reverted: Vec<String>,
+    /// Every path put back during the job (each call's and the close's), counted once.
+    pub put_back: usize,
+    /// Those paths as the events show them (redacted); empty when the names are withheld.
+    pub put_back_names: Vec<String>,
 }
 
 /// The guard's file copies: next to the socket's private directory, not in it (that one is
@@ -507,6 +515,14 @@ async fn secrets_off_runtime(t: &Target) -> Result<Vec<String>> {
 /// Paths as the agent and the events see them: a file name may hold a mounted value.
 fn shown_paths(paths: &[String], secrets: &[String]) -> Vec<String> {
     paths.iter().map(|p| redact(p, secrets)).collect()
+}
+
+/// Every call's secrets and the close's, for the job's names: once each, longest first, as
+/// `redact` needs (one may be a prefix of another; Round 7, M-2).
+fn every_secret(calls: &std::collections::BTreeSet<String>, close: &[String]) -> Vec<String> {
+    let mut all: Vec<String> = calls.iter().chain(close).cloned().collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+    all.sort_by_key(|s| std::cmp::Reverse(s.len()));
+    all
 }
 
 async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
@@ -538,6 +554,10 @@ async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
         None if reverted.is_empty() => vec![],
         None => vec![format!("{} paths (names withheld: the mounted files could not be read)", reverted.len())],
     };
+    // The whole job's, for the role's next job (glob layouts spec §5.2): named as the events
+    // name them, or not at all.
+    let all: Vec<String> = { let mut a = ctx.put_back.lock().unwrap(); a.extend(reverted.iter().cloned()); a.iter().cloned().collect() };
+    let put_back_names = secrets.as_ref().map(|s| shown_paths(&all, &every_secret(&ctx.call_secrets.lock().unwrap(), s))).unwrap_or_default();
     (t.sink)("box_shell_closed", json!({"job_id": ctx.job_id, "reverted": shown,
         "stopped": stopped.as_ref().map(Result::is_ok)}));
     let errs = match (&secrets, errs.is_empty()) {
@@ -548,7 +568,7 @@ async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
     anyhow::ensure!(errs.is_empty(), "closing the box shell: {errs}");
     // Closed cleanly: nothing of this shell runs any more.
     let _ = std::fs::remove_file(shell_marker(&t.wt));
-    Ok(Closed { reverted })
+    Ok(Closed { reverted, put_back: all.len(), put_back_names })
 }
 
 fn line(v: Value) -> String {
@@ -722,6 +742,8 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemapho
             if let Err(e) = &lock { add_error(&mut d, format!("box lock: {e:#}")); }
             let (reverted, err) = restore(&ctx).await;
             drop(lock);
+            ctx.put_back.lock().unwrap().extend(reverted.iter().cloned());
+            ctx.call_secrets.lock().unwrap().extend(secrets_.iter().cloned());
             d.reverted = shown_paths(&reverted, &secrets_);
             if let Some(e) = err { add_error(&mut d, format!("restoring read-only paths: {e:#}")); }
         }
@@ -1321,6 +1343,20 @@ mod tests {
         assert_eq!(closed, [json!({"job_id": "job-1", "reverted": ["tests/a.php"], "stopped": true})]);
     }
 
+    /// S2S-102: the close counts every path put back during the job, each call's and its own,
+    /// once, so the role's next job is told (glob layouts spec §5.2).
+    #[tokio::test]
+    async fn the_close_counts_what_every_call_put_back() {
+        let wt = repo();
+        let run = runner(|c| Box::pin(async move { std::fs::write(c.target.wt.join("tests/a.php"), "hacked").unwrap(); ok(0) }));
+        let (gw, sock, _events, _d) = start(wt.path(), "", &["tests"], run).await;
+        for _ in 0..2 { assert_eq!(call(&sock, json!({"command": "edit"})).await.last().unwrap()["reverted"], json!(["tests/a.php"])); }
+        std::fs::write(wt.path().join("tests/n.php"), "n").unwrap();
+        let closed = gw.shutdown().await.unwrap();
+        assert_eq!(closed.reverted, ["tests/n.php"]);
+        assert_eq!((closed.put_back, closed.put_back_names), (2, vec!["tests/a.php".to_string(), "tests/n.php".into()]));
+    }
+
     /// A box that can't be stopped may still run writers: the close fails (the job's work
     /// goes), the marker stays, and the next start stops the box and resets the worktree first.
     #[tokio::test]
@@ -1722,6 +1758,36 @@ mod tests {
         assert_eq!(left, ["J-1"]);
     }
 
+    /// Round 6, M1: a name an earlier call put back is redacted in the close's names with that
+    /// call's secrets too, also when the box mounts other values by the close.
+    #[tokio::test]
+    async fn put_back_names_are_redacted_with_every_calls_secrets() {
+        use std::os::unix::fs::PermissionsExt;
+        let wt = repo();
+        let tok: &str = concat!("glpat-", "earlier-secret-1234");
+        let fdir = tempfile::tempdir().unwrap();
+        let from = fdir.path().join("box.env");
+        std::fs::write(&from, format!("TOKEN={tok}\n")).unwrap();
+        std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let run = runner(move |c| { std::fs::write(c.target.wt.join(format!("tests/{tok}")), "x").unwrap(); Box::pin(async { ok(0) }) });
+        let extra = format!(", files: [{{path: .env.local, from: {}}}]", from.display());
+        let (gw, sock, _events, _d) = start(wt.path(), &extra, &["tests"], run).await;
+        assert_eq!(call(&sock, json!({"command": "x"})).await.last().unwrap()["reverted"], json!(["tests/[redacted]"]));
+        std::fs::write(&from, "TOKEN=another-value-5678\n").unwrap();
+        let closed = gw.shutdown().await.unwrap();
+        assert_eq!(closed.put_back_names, ["tests/[redacted]"]);
+    }
+
+    /// Round 7, M-2: the job's secrets are redacted longest first, once each: a secret that is a
+    /// prefix of another leaves nothing of the longer one.
+    #[test]
+    fn every_secret_is_longest_first() {
+        let calls: std::collections::BTreeSet<String> = ["abcd".to_string(), "abcdefgh5678".into()].into();
+        let all = every_secret(&calls, &["abcd".to_string(), "zz".into()]);
+        assert_eq!(shown_paths(&["tests/abcdefgh5678-abcd-zz".to_string()], &all), ["tests/[redacted]-[redacted]-[redacted]"]);
+        assert_eq!(all.len(), 3, "{all:?}");
+    }
+
     /// Grill X-6: a file named after a mounted value, reverted, doesn't carry it to the client or the event.
     #[tokio::test]
     async fn grill_a_secret_file_name_is_redacted_in_reverted() {
@@ -1738,7 +1804,8 @@ mod tests {
         let lines = call(&sock, json!({"command": "touch \"tests/$(cut -d= -f2 .env.local)\""})).await;
         assert_eq!(lines.last().unwrap()["reverted"], json!(["tests/[redacted]"]));
         std::fs::write(wt.path().join(format!("tests/{tok}")), "x").unwrap();
-        gw.shutdown().await.unwrap();
+        let closed = gw.shutdown().await.unwrap();
+        assert_eq!((closed.put_back, closed.put_back_names), (1, vec!["tests/[redacted]".to_string()]), "S2S-102: the note's names are redacted too");
         let all = serde_json::to_string(&events.lock().unwrap().iter().map(|(_, v)| v.clone()).collect::<Vec<_>>()).unwrap();
         assert!(!all.contains(tok), "{all}");
     }

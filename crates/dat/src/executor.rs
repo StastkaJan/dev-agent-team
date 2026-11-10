@@ -364,8 +364,11 @@ impl Drop for BoxShell {
 /// Closes a job's box shell once its agent is done: `out`, unless the read-only paths could
 /// not be put back. Then none of the job's work may stay: the close reset the worktree to HEAD
 /// (`boxshell::discard_work`, or left it marked for the next use to retry) and the job fails.
-async fn close_shell<T>(shell: BoxShell, out: Result<T>) -> Result<T> {
+/// For a `glob` role, what the shell put back during the job (each call's restore and the
+/// close's) is counted in `out` (S2S-102), so its next job is told (glob layouts spec §5.2).
+async fn close_shell(shell: BoxShell, out: Result<Outcome>, glob: bool) -> Result<Outcome> {
     let e = match shell.close().await {
+        Ok(c) if glob => return out.map(|mut o| { o.restored += c.put_back; o.restored_paths.extend(c.put_back_names); o }),
         Ok(_) => return out,
         Err(e) => e,
     };
@@ -410,7 +413,7 @@ impl GlobGuard {
     /// cancelled meanwhile leaves no writer behind that the next use doesn't wait for
     /// (`settle_worktree` waits for the lock, then resets a worktree still marked) (Grill round
     /// 2, item 3). The marker goes only once the restore, or the reset after a failed one, worked.
-    pub(crate) async fn restore(mut self) -> Result<usize> {
+    pub(crate) async fn restore(mut self) -> Result<Vec<String>> {
         // A marker that can't be written doesn't skip the restore (Grill round 3, item 4): the
         // restore below still runs, and one that fails still resets the worktree.
         let _ = std::fs::write(crate::boxshell::taint_marker(&self.wt), b"");
@@ -428,7 +431,7 @@ impl GlobGuard {
                     Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(anyhow::Error::new(e).context("unmarking the worktree")),
                     _ => {}
                 }
-                return Ok(changed.len());
+                return Ok(changed);
             };
             Err(match crate::boxshell::discard_work(&wt) {
                 Ok(()) => e.context("the worktree was reset to HEAD"),
@@ -450,7 +453,7 @@ impl Drop for GlobGuard {
 
 /// A sweep's and the restore after it's outcome: the restore runs either way, and neither
 /// error hides the other (Grill round 3, item 5).
-fn sweep_then_restore(swept: Result<()>, restored: Result<usize>) -> Result<usize> {
+fn sweep_then_restore<T>(swept: Result<()>, restored: Result<T>) -> Result<T> {
     match (swept, restored) {
         (Ok(()), r) => r,
         (Err(s), Ok(_)) => Err(s),
@@ -472,6 +475,12 @@ fn sweep_then_take<T>(swept: Result<()>, taken: Result<T>) -> Result<T> {
 /// name files, and they leave this machine (a worker stores op results; the laptop, events).
 fn scrubbed<T>(root: &Path, key: &str, r: Result<T>) -> Result<T> {
     r.map_err(|e| anyhow::anyhow!(stack::scrub(root, key, &format!("{e:#}"))))
+}
+
+/// The box key a job's text is redacted with: its shell's, else its worktree's name.
+fn key_of(spec: &JobSpec) -> String {
+    spec.shell.as_ref().map(|s| s.gate.key.clone())
+        .or_else(|| spec.worktree.as_ref().and_then(|w| w.file_name()).map(|n| n.to_string_lossy().into_owned())).unwrap_or_default()
 }
 
 /// One git op on `wt`.
@@ -615,7 +624,7 @@ impl LocalExecutor {
         };
         let out = runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await;
         let out = match shell {
-            Some(shell) => close_shell(shell, out).await,
+            Some(shell) => close_shell(shell, out, spec.agent.workspace.has_glob()).await,
             None => out,
         };
         let out = match glob_guard {
@@ -623,16 +632,19 @@ impl LocalExecutor {
             // restore can't remove: the box is swept first, as a box shell's close does (Grill
             // round 2, item 7). A no-op without a running box.
             Some(g) => match (sweep_then_restore(self.sweep_box(&spec, sweep_sink, "putting the read-only files back").await, g.restore().await), out) {
-                (Ok(n), out) => out.map(|mut o| { o.restored += n; o }),
+                (Ok(names), out) => out.map(|mut o| {
+                    o.restored += names.len();
+                    // Named as a box shell's are: redacted, or not at all (S2S-102).
+                    o.restored_paths.extend(stack::scrub_names(&self.root, &key_of(&spec), &names).unwrap_or_default());
+                    o
+                }),
                 (Err(e), Ok(_)) => Err(e),
                 (Err(e), Err(job)) => Err(e.context(format!("the job failed too: {job:#}"))),
             },
             None => out,
         };
         // A failed close or reset quotes git, which names files.
-        let key = spec.shell.as_ref().map(|s| s.gate.key.clone())
-            .or_else(|| spec.worktree.as_ref().and_then(|w| w.file_name()).map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
-        scrubbed(&self.root, &key, out)
+        scrubbed(&self.root, &key_of(&spec), out)
     }
 }
 
@@ -1064,18 +1076,64 @@ mod tests {
         let wt = go_worktree(tmp.path());
         let g = GlobGuard::take(tmp.path(), "K-1-implementer-1", &glob_agent("rw"), &wt).unwrap().expect("a glob role");
         std::fs::write(wt.join("pkg/a_test.go"), "forbidden").unwrap();
-        std::fs::set_permissions(wt.join(".gitignore"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(wt.join("pkg/a_test.go"), std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::create_dir_all(wt.join("vendor")).unwrap();
         std::fs::write(wt.join("vendor/zz_test.go"), "planted").unwrap();
         std::fs::write(wt.join("a.go"), "its own").unwrap();
-        assert_eq!(g.restore().await.unwrap(), 3);
+        assert_eq!(g.restore().await.unwrap(), ["pkg/a_test.go", "vendor/zz_test.go"]);
         assert_eq!(std::fs::read_to_string(wt.join("pkg/a_test.go")).unwrap(), "AT");
         assert!(!wt.join("vendor/zz_test.go").exists());
-        assert_ne!(std::fs::metadata(wt.join(".gitignore")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_ne!(std::fs::metadata(wt.join("pkg/a_test.go")).unwrap().permissions().mode() & 0o777, 0o755);
         assert_eq!(std::fs::read_to_string(wt.join("a.go")).unwrap(), "its own");
         let dirs = crate::config::Agent { workspace: crate::config::Workspace { mode: "rw".into(), readonly: vec!["tests".into()], writable: vec![] },
             ..crate::config::test_agent("implementer") };
         assert!(GlobGuard::take(tmp.path(), "K-1-implementer-2", &dirs, &wt).unwrap().is_none());
+    }
+
+    /// S2S-102 (glob layouts spec §5.3), without a box shell as with one: the implementer's own
+    /// `.gitignore` edit stays when it hides no test file (a fixture it un-ignores); one that
+    /// hides a test file goes back, with the test file.
+    #[tokio::test]
+    async fn an_implementers_gitignore_edit_stays_unless_it_hides_a_test_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = go_worktree(tmp.path());
+        let g = GlobGuard::take(tmp.path(), "K-1-implementer-1", &glob_agent("rw"), &wt).unwrap().unwrap();
+        std::fs::write(wt.join(".gitignore"), "vendor/\n!some/fixture.yml\n").unwrap();
+        assert!(g.restore().await.unwrap().is_empty());
+        assert_eq!(std::fs::read_to_string(wt.join(".gitignore")).unwrap(), "vendor/\n!some/fixture.yml\n");
+        let g = GlobGuard::take(tmp.path(), "K-1-implementer-2", &glob_agent("rw"), &wt).unwrap().unwrap();
+        std::fs::write(wt.join("pkg/.gitignore"), "a_test.go\n").unwrap();
+        std::fs::write(wt.join("pkg/a_test.go"), "hidden edit").unwrap();
+        assert_eq!(g.restore().await.unwrap(), ["pkg/.gitignore", "pkg/a_test.go"]);
+        assert!(!wt.join("pkg/.gitignore").exists());
+        assert_eq!(std::fs::read_to_string(wt.join("pkg/a_test.go")).unwrap(), "AT");
+        // The test author's edit to one still goes back: it isn't a test file.
+        let g = GlobGuard::take(tmp.path(), "K-1-test_author-3", &glob_agent("ro"), &wt).unwrap().unwrap();
+        std::fs::write(wt.join(".gitignore"), "vendor/\n").unwrap();
+        assert_eq!(g.restore().await.unwrap(), [".gitignore"]);
+        assert_eq!(std::fs::read_to_string(wt.join(".gitignore")).unwrap(), "vendor/\n!some/fixture.yml\n");
+    }
+
+    /// S2S-102: on an `agent_shell` repo the box shell's put-backs (each call's and the close's)
+    /// are counted for a glob role, with their (redacted) names, so its next job gets the
+    /// `put_back` note; a directory role's aren't (its mounts keep its read-only paths).
+    #[tokio::test]
+    async fn a_glob_roles_box_shell_put_backs_are_counted() {
+        for glob in [true, false] {
+            let tmp = tempfile::tempdir().unwrap();
+            let wt = go_worktree(tmp.path());
+            let exec = LocalExecutor::new(tmp.path(), Default::default());
+            let mut spec = shell_spec(&wt);
+            spec.readonly = vec![crate::config::WsPath::Glob("**/*_test.go".into())];
+            let shell = exec.open_shell("K-1-implementer-0123abcd", &spec, stack::noop_sink()).await.unwrap();
+            std::fs::write(wt.join("pkg/a_test.go"), "X").unwrap();
+            let out = close_shell(shell, Ok(runner::Outcome::default()), glob).await.unwrap();
+            assert_eq!(std::fs::read_to_string(wt.join("pkg/a_test.go")).unwrap(), "AT");
+            match glob {
+                true => assert_eq!((out.restored, out.restored_paths), (1, vec!["pkg/a_test.go".to_string()])),
+                false => assert_eq!((out.restored, out.restored_paths.len()), (0, 0)),
+            }
+        }
     }
 
     /// Grill round 1, F: a glob job whose restore fails, or that is dropped mid-job, never
@@ -1141,7 +1199,7 @@ mod tests {
     /// Grill round 3, item 5: a failed sweep and a failed restore are both reported.
     #[test]
     fn a_failed_sweep_hides_no_restore_error() {
-        let both = sweep_then_restore(Err(anyhow::anyhow!("sweep broke")), Err(anyhow::anyhow!("the worktree was reset to HEAD")));
+        let both = sweep_then_restore::<usize>(Err(anyhow::anyhow!("sweep broke")), Err(anyhow::anyhow!("the worktree was reset to HEAD")));
         let e = format!("{:#}", both.unwrap_err());
         assert!(e.contains("sweep broke") && e.contains("reset to HEAD"), "{e}");
         assert!(format!("{:#}", sweep_then_restore(Err(anyhow::anyhow!("sweep broke")), Ok(2)).unwrap_err()).contains("sweep broke"));
@@ -1170,7 +1228,7 @@ mod tests {
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
         let r = g.restore().await;
         std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
-        assert_eq!(r.unwrap(), 1);
+        assert_eq!(r.unwrap(), ["pkg/a_test.go"]);
         assert_eq!(std::fs::read_to_string(wt.join("pkg/a_test.go")).unwrap(), "AT");
     }
 
@@ -1238,7 +1296,7 @@ mod tests {
     async fn a_failed_restore_at_close_resets_the_worktree() {
         let tmp = tempfile::tempdir().unwrap();
         let (_exec, wt, _spec, shell, host) = shell_that_cannot_restore(tmp.path()).await;
-        let e = close_shell(shell, Ok(())).await.unwrap_err();
+        let e = close_shell(shell, Ok(runner::Outcome::default()), true).await.unwrap_err();
         assert!(format!("{e:#}").contains("reset to HEAD"), "{e:#}");
         assert!(std::fs::symlink_metadata(wt.join("backend")).unwrap().is_dir());
         assert_eq!(std::fs::read_to_string(wt.join("backend/tests/t.php")).unwrap(), "T");
@@ -1255,7 +1313,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let (exec, wt, spec, shell, _host) = shell_that_cannot_restore(tmp.path()).await;
         std::fs::write(wt.join(".git/index.lock"), "").unwrap();
-        let e = close_shell(shell, Ok(())).await.unwrap_err();
+        let e = close_shell(shell, Ok(runner::Outcome::default()), true).await.unwrap_err();
         assert!(format!("{e:#}").contains("resetting the worktree failed too"), "{e:#}");
         assert!(crate::boxshell::taint_marker(&wt).exists());
         let e = exec.open_shell("K-1-implementer-1123abcd", &spec, stack::noop_sink()).await.err().expect("refused");
