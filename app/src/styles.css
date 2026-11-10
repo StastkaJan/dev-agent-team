@@ -513,3 +513,5 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .connect textarea { font: 13px/1.4 ui-monospace, monospace; }
 .connect-scan { width: 100%; min-height: 48px !important; margin-top: 12px; font: inherit; font-weight: 600; color: #fff; background: var(--accent); border: 1px solid var(--accent); border-radius: 8px; cursor: pointer; }
 .connect-scan:disabled { opacity: 0.5; }
+.connect-host.idle { border-left-color: var(--line); }
+.connect-another { align-self: stretch; min-height: 44px; font: inherit; color: var(--accent); background: none; border: 1px dashed var(--line); border-radius: 8px; cursor: pointer; }
