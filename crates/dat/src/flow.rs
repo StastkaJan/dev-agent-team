@@ -164,6 +164,14 @@ pub struct Ctx {
     pub synced_sha: Option<String>,
     /// Head of what the last push put on the PR branch; later pushes add commits on top of it.
     pub pushed_sha: Option<String>,
+    /// What the run expects its PR branch to hold on the remote, the push's lease: a continued
+    /// PR's tip it started from or rebased onto, then its own last push. `None`: the branch must
+    /// not exist yet. Never the tracking ref, which a background fetch moves (`push_lease`).
+    pub remote_tip: Option<String>,
+    /// The commit a push is sending, saved before it goes: a crash that loses the save after it
+    /// still lets the retry recognise its own push (`adopt_interrupted_push`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publishing: Option<String>,
     /// Events (kind, data) about what this ctx records, written by the step's `save` in its
     /// transaction: a step retried before the save never logs them twice.
     #[serde(skip)]
@@ -1600,6 +1608,7 @@ impl App {
             let start = self.start_point(&*exec, name, &repo, &info.branch).await?;
             exec.restart(&wt, &branch, &start).await?;
             ctx.base_sha = Some(exec.head(&wt).await?);
+            ctx.remote_tip = ctx.base_sha.clone();
             if exec.worker().is_some() {
                 ctx.synced_sha = ctx.base_sha.clone();
             }
@@ -1661,6 +1670,7 @@ impl App {
                 }
             };
             ctx.base_sha = Some(exec.head(&wt).await?);
+            ctx.remote_tip = ctx.existing_pr.as_ref().and(ctx.base_sha.clone());
             if exec.worker().is_some() {
                 ctx.synced_sha = ctx.base_sha.clone();
                 // Made by this serve: nothing of a previous one to settle.
@@ -2436,7 +2446,11 @@ impl App {
         let remote = ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()).unwrap_or(&branch).to_string();
         if exec.worker().is_none() {
             if repo.vcs != "local" {
-                git::push(&Self::wt(ctx)?, &branch, &remote)?;
+                let wt = Self::wt(ctx)?;
+                let sha = git::rev_parse(&wt, &format!("refs/heads/{branch}^{{commit}}"))?;
+                self.intend_push(key, ctx, &wt, &remote, &sha)?;
+                ctx.remote_tip = Some(git::push(&wt, &branch, &remote, push_lease(ctx).as_deref())?);
+                ctx.publishing = None;
             }
             return Ok(());
         }
@@ -2454,8 +2468,23 @@ impl App {
             // The local VCS reads PR branches from the source checkout.
             git::update_ref(&source, &format!("refs/heads/{branch}"), &sha)
         } else {
-            git::push_ref(&source, &format!("refs/dat/run/{key}"), &remote)
+            let run_ref = format!("refs/dat/run/{key}");
+            let sha = git::rev_parse(&source, &format!("{run_ref}^{{commit}}"))?;
+            self.intend_push(key, ctx, &source, &remote, &sha)?;
+            ctx.remote_tip = Some(git::push_ref(&source, &run_ref, &remote, push_lease(ctx).as_deref())?);
+            ctx.publishing = None;
+            Ok(())
         }
+    }
+
+    /// Before a push of `sha` to `remote`: a push an earlier attempt recorded and the remote now
+    /// holds is adopted as the lease, then this one is recorded, saved before it goes.
+    fn intend_push(&self, key: &str, ctx: &mut Ctx, repo: &Path, remote: &str, sha: &str) -> Result<()> {
+        if ctx.publishing.is_some() {
+            adopt_interrupted_push(ctx, git::remote_branch_tip(repo, remote)?.as_deref());
+        }
+        ctx.publishing = Some(sha.to_string());
+        self.save_ctx(key, ctx)
     }
 
     pub(crate) fn wt(ctx: &Ctx) -> Result<PathBuf> {
@@ -2639,8 +2668,7 @@ impl App {
             bail!("{target} moved and conflicts with this run's changes in: {}. Rebase {} onto {target}, \
                 resolve, then `retry`.", conflicts.join(", "), ctx.branch.clone().unwrap_or_default());
         }
-        ctx.base_sha = Some(onto.clone());
-        ctx.pushed_sha = None; // the rebase rewrote what was pushed
+        rebased(ctx, &onto);
         self.event(key, "rebased", json!({"onto": onto, "branch": target}))?;
         self.save_ctx(key, ctx)?;
         let mut failed = false;
@@ -3103,6 +3131,31 @@ fn kept_readonly_base(r: Option<&RemoteOp>, ws: &crate::config::Workspace) -> Op
     r.filter(|_| ws.mode == "ro").map(|r| r.readonly_base.clone())
 }
 
+/// `ctx` after a rebase onto `onto`: what was pushed is rewritten, but the remote branch still
+/// holds it. The lease moves into `remote_tip` before `pushed_sha` goes, also for a run saved
+/// before `remote_tip` existed (Grill round 2, item 4); a continued PR's branch holds `onto`.
+fn rebased(ctx: &mut Ctx, onto: &str) {
+    ctx.remote_tip = push_lease(ctx);
+    ctx.base_sha = Some(onto.to_string());
+    ctx.pushed_sha = None;
+    if ctx.existing_pr.is_some() { ctx.remote_tip = Some(onto.to_string()); }
+}
+
+/// A push recorded as under way (`Ctx::publishing`) that the remote branch now holds: it went
+/// through before a crash lost the save after it, so it is the lease (Grill round 2, item 5).
+/// Anything else keeps the lease, so a branch someone else moved still refuses the push.
+fn adopt_interrupted_push(ctx: &mut Ctx, remote_now: Option<&str>) {
+    if let Some(p) = ctx.publishing.take() {
+        if remote_now == Some(p.as_str()) { ctx.remote_tip = Some(p); }
+    }
+}
+
+/// The push lease (`Ctx::remote_tip`). A run saved before the field had none: then its last
+/// push, or a continued PR's base (the tip it last built on); else the branch must not exist.
+fn push_lease(ctx: &Ctx) -> Option<String> {
+    ctx.remote_tip.clone().or_else(|| ctx.pushed_sha.clone()).or_else(|| ctx.existing_pr.as_ref().and(ctx.base_sha.clone()))
+}
+
 /// A role's read-only paths as pathspecs: the whole tree but `writable` for `mode: ro`, else
 /// `readonly`.
 fn readonly_specs(ws: &crate::config::Workspace) -> Vec<String> {
@@ -3249,6 +3302,58 @@ mod tests {
         assert!(super::readonly_specs(&ws("none", &["x"], &[])).is_empty());
     }
 
+
+    /// Grill round 2, item 4: a run saved before `remote_tip` that published its own branch
+    /// (`pushed_sha` only) keeps leasing against that branch after a rebase clears `pushed_sha`.
+    #[test]
+    fn a_rebase_keeps_a_legacy_runs_lease() {
+        let (c, onto) = ("c".repeat(40), "d".repeat(40));
+        let mut legacy: Ctx = serde_json::from_value(json!({"pushed_sha": c, "base_sha": "b".repeat(40), "branch": "dat-K-1"})).unwrap();
+        assert_eq!(legacy.remote_tip, None);
+        super::rebased(&mut legacy, &onto);
+        assert_eq!((legacy.pushed_sha.as_deref(), legacy.remote_tip.as_deref(), legacy.base_sha.as_deref()), (None, Some(c.as_str()), Some(onto.as_str())));
+        assert_eq!(super::push_lease(&legacy).as_deref(), Some(c.as_str()));
+        // A continued PR's branch holds `onto`; a run that never pushed still must not find one.
+        let mut pr = Ctx { existing_pr: Some(json!({"branch": "feature/x"})), remote_tip: Some(c.clone()), ..Default::default() };
+        super::rebased(&mut pr, &onto);
+        assert_eq!(pr.remote_tip.as_deref(), Some(onto.as_str()));
+        let mut fresh = Ctx::default();
+        super::rebased(&mut fresh, &onto);
+        assert_eq!(super::push_lease(&fresh), None);
+    }
+
+    /// Grill round 2, item 5: a push that went through before a crash lost the ctx save is
+    /// recognised on the retry from the recorded intent: the lease becomes what was pushed. A
+    /// remote tip that isn't the intended commit changes nothing.
+    #[test]
+    fn an_interrupted_push_is_adopted_from_its_intent() {
+        let (old, pushed) = ("a".repeat(40), "c".repeat(40));
+        let mut ctx = Ctx { remote_tip: Some(old.clone()), publishing: Some(pushed.clone()), ..Default::default() };
+        let saved: Ctx = serde_json::from_value(serde_json::to_value(&ctx).unwrap()).unwrap();
+        assert_eq!(saved.publishing.as_deref(), Some(pushed.as_str()), "the intent is saved with the run");
+        super::adopt_interrupted_push(&mut ctx, Some(&"e".repeat(40)));
+        assert_eq!((ctx.remote_tip.as_deref(), ctx.publishing.is_none()), (Some(old.as_str()), true), "someone else's commit: no adoption");
+        ctx.publishing = Some(pushed.clone());
+        super::adopt_interrupted_push(&mut ctx, Some(&pushed));
+        assert_eq!((ctx.remote_tip.as_deref(), ctx.publishing.is_none()), (Some(pushed.as_str()), true));
+        let mut none = Ctx { remote_tip: Some(old.clone()), ..Default::default() };
+        super::adopt_interrupted_push(&mut none, Some(&pushed));
+        assert_eq!(none.remote_tip.as_deref(), Some(old.as_str()), "no intent, nothing to adopt");
+    }
+
+    /// Grill round 1, A/B: the push lease is what the run knows, never a tracking ref.
+    #[test]
+    fn the_push_lease_is_what_the_run_knows() {
+        let pr = Some(json!({"branch": "feature/x"}));
+        assert_eq!(super::push_lease(&Ctx::default()), None, "a new branch must not exist");
+        assert_eq!(super::push_lease(&Ctx { remote_tip: Some("a".into()), pushed_sha: Some("b".into()), ..Default::default() }).as_deref(), Some("a"));
+        // Saved before `remote_tip`: the last push, else a continued PR's base.
+        assert_eq!(super::push_lease(&Ctx { pushed_sha: Some("b".into()), ..Default::default() }).as_deref(), Some("b"));
+        assert_eq!(super::push_lease(&Ctx { existing_pr: pr.clone(), base_sha: Some("c".into()), ..Default::default() }).as_deref(), Some("c"));
+        assert_eq!(super::push_lease(&Ctx { base_sha: Some("c".into()), ..Default::default() }), None);
+        let old: Ctx = serde_json::from_value(json!({"pushed_sha": "b"})).unwrap();
+        assert_eq!(old.remote_tip, None);
+    }
     #[test]
     fn recover_removes_only_this_roots_jobs() {
         let tmp = tempfile::tempdir().unwrap();
