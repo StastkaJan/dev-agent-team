@@ -15,19 +15,21 @@ workflows and AI assets, installed only after the member approves.
 | Follow a run | The conversation subscribes to the run's events: state changes and user checks appear inline. |
 | Answer checks | The inline check card inserts the same `answer` request as the inbox. |
 | Draft a workflow / asset | Chat writes into a scratch package dir; code runs `package check`; an `asset_approve` item shows the diff; install, optionally publish to the team catalogue. |
-| Use tools | The chat agent gets tools as MCP through the gateway: knowledge (`search_code`, `get_asset`, …), the member's approved MCP servers, and the dat tools below. Read tools run freely; anything that changes state is an intent with a confirm card. |
+| Use tools | The chat agent gets tools as MCP through the gateway: knowledge (`search_code`, `get_asset`, …), the member's approved MCP servers, and the dat tools below. dat and knowledge tools are reads. External MCP tools run freely only if the member's grant marks them read-only; any other tool call is an intent with a confirm card (threat model #23). |
 | Debug dat itself | Read-only `dat` tools (below) let chat explain why a run is stuck, why a ticket wasn't picked up, why a gate or job failed, and propose the fix as an intent. |
 | Skills | AI assets from the knowledge server and the repo's `.claude/skills`; the composer can switch single ones off. EGM's brainstorm/draft skills are the first to add. |
 
 ## dat tools (for debugging)
 Served by `api` inside serve as an MCP server the gateway exposes to the chat runtime; reads only.
+The gateway reaches it with its own token that `api` accepts **only** for these read tools, so
+nothing coming through the gateway can insert a `requests` row.
 | Tool | Returns |
 |---|---|
 | `list_runs(state?, repo?)` | Runs with state, suspension, package, machine |
 | `run_timeline(run)` | Events of the run, effects with attempts and `last_error`, open checks |
 | `job_log(job, part)` | Redacted transcript, gate log or output of a job |
 | `ticket_status(source, id)` | The normalized issue, whether the poller saw it (`seen`), and which filter skipped it |
-| `connection_test(name)` | Runs the whoami + scope test of a connection, returns the result |
+| `connection_test(name)` | Runs the whoami + scope test of a connection in serve (rate-limited), returns the result |
 | `package_show(id@version)` | Package YAML, `package check` result, check floor comparison |
 | `machine_status(name)` | Compute unit health, sessions, last probe |
 

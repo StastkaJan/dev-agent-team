@@ -109,4 +109,4 @@ with it. Durations are not estimated until M0 shows the pace.
 | Proxy job keys scoped and expiring (17); intent text redacted (18); size limits (8) | M1 |
 | `api` socket owner-only + install token (16); phone limited to shared commands (19); `skip` only tool-verified (21) | M3 |
 | Team profile commits signed and verified (20) | M6 |
-| Chat debug tools read-only, fixes only by member click (22) | M5 |
+| Chat debug tools read-only, fixes only by member click; gateway token read-only (22); MCP write tools in chat confirmed (23) | M5 |

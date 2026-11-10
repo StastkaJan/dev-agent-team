@@ -59,7 +59,7 @@ Detail and reasons: the `code-design` skill. These are the rules agents break mo
   time and randomness in `dat`, passed in as values.
 - Errors: expected failures return `Result` with a typed error (`thiserror` in libraries, `anyhow`
   only in `dat`); bugs panic. Never swallow an error or return a silent default.
-- Newtypes for ids and units (`RunKey`, `JobId`, `Usd`); no bare `String` across crate boundaries.
+- Newtypes for ids and units (`RunKey`, `JobId`, `Usd`); no bare `String` ids across crate boundaries.
 - Tests: red first, then green; property tests for parsers and the transition table; tests name the
   behaviour, not the function.
 - Refactors go in their own commit, separate from behaviour changes, with tests green before and after.
@@ -68,7 +68,8 @@ Detail and reasons: the `code-design` skill. These are the rules agents break mo
 ## Agent, prompt and data code
 - Prompts and schemas live in the package (`packages/<id>/prompts`, `schemas`); agent output is
   parsed against its schema and rejected, not repaired, when it doesn't match.
-- Every loop that calls a model has a max-steps bound and ends in an escalation, never a silent stop.
+- Every loop that calls a model has a max-steps bound; hitting it is an escalation in runs and a
+  visible error in chat, never a silent stop.
 - SQLite: every invariant is a constraint (`UNIQUE`, FK, `CHECK`, `NOT NULL`); `INSERT … ON CONFLICT`
   instead of check-then-insert; migrations numbered and forward-only (docs/data-model.md).
 - Never open a member's real `data/state.db` from tests or tools; use a temp DB.
@@ -85,6 +86,8 @@ Detail: the `ui-design`, `ux-design` and `web-accessibility` skills.
 `software-architecture`, `databases`, `agentic-engineering`, `ui-design`, `ux-design`,
 `web-accessibility`. Paths inside them to `*-kb` folders exist only on the maintainer's machine; the skills work
 without them. At M7 they move to the knowledge server as the first catalogue assets.
+Where a skill says `CLAUDE.md`, it means this file. Never add a `CLAUDE.md`: Claude Code reads
+`AGENTS.md` only when no `CLAUDE.md` exists. Area rules go in `.claude/rules/` (loaded alongside).
 
 ## Conventions
 - Docs: one topic per file; Mermaid diagrams; update the part spec in the same change as its code.
