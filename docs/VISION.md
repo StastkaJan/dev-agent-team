@@ -58,6 +58,9 @@ Chat.
 - Today: `PLAN_REVIEW`, `LOCAL_REVIEW` (`review_before_pr` flag), `PR_READY`/`PR_MONITOR`, inbox
   kinds in `App.tsx` `InboxCard`.
 - Missing: checks configurable per package; inbox card as a kind → actions table.
+- Reviewing agent code: the member reviews intent, the criterion → test → code trace, tests and
+  rule-based `must-read` hunks; verified findings and an evidence pack cover the rest
+  ([parts/review.md](parts/review.md), ADR 0018).
 
 ### 4. Chat
 Conversational entry point without a ticket. Development or testing asked for in chat starts a

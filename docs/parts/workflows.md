@@ -121,7 +121,7 @@ assets: [skills/repo-conventions@^1]
 | Check | Track | When | Answers | Nothing happens before it |
 |---|---|---|---|---|
 | `plan_approve` | issue | after planning, if enabled (`always`, `big_only`, `never`) | approve · corrections | no code written |
-| `local_review` | issue | branch done, gates green | approve · request changes (comments on diff) | nothing pushed |
+| `local_review` | issue | branch done, gates green, review pack built ([review.md](review.md)) | approve (only after every `must-read` hunk is opened) · request changes (comments on diff) | nothing pushed |
 | `remote_review` | issue | PR open, CI green | merged/approved → Done · changes → Planning | — (PR is the member's) |
 | `my_review` | review | drafted review ready | edit · submit · skip | nothing posted |
 | `asset_approve` | chat | chat drafted a package/asset | install · discard | nothing installed |

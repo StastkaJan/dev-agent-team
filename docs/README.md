@@ -23,6 +23,7 @@ Reading order:
    - [knowledge.md](parts/knowledge.md): knowledge server, AI assets, code RAG.
    - [team.md](parts/team.md): team layer, org, shared machines.
    - [ui.md](parts/ui.md): desktop and mobile UI.
+   - [review.md](parts/review.md): reviewing agent-written code (risk tiers, trace, evidence).
 5. [data-model.md](data-model.md): stores, tables, events, run context.
 6. [adr/](adr/README.md): decisions that are hard to reverse.
 7. [roadmap.md](roadmap.md): milestones, exit checks, what to port from `main`.

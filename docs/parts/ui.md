@@ -27,8 +27,8 @@ Needs you, Runs, Chat, Terminals.
 ## Run detail (`#/runs/<key>`)
 Header (key, title, state or suspension, machine, package@version, cost so far) · actions
 (stop, move, retry) · tabs: Overview (issue, plan or spec, answers) · Timeline (jobs, gates,
-events; a job opens its transcript and live session) · Code review (diff + comments, during
-`local_review`) · Findings (review track).
+events; a job opens its transcript and live session) · Code review (during `local_review`: intent → trace → tests → must-read
+hunks → findings → evidence, per [review.md](review.md)) · Findings (review track).
 
 ## Inbox items
 Rendered from data, not kind-specific code:

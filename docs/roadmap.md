@@ -41,7 +41,11 @@ with it. Durations are not estimated until M0 shows the pace.
 - `api` crate, Tauri shell, hash routes, Needs you, Runs, Run detail, Start, Usage, Settings
   (Connections with repo picker, Subscriptions, Packages).
 - Inbox items rendered from data.
-- **Exit:** a new member connects Jira + VC and starts a run without editing YAML; axe passes on
+- Review screen ([review.md](parts/review.md)): risk tiers by rule, trace, verified findings,
+  evidence pack (gates, red → green, screenshots); approval requires every `must-read` hunk opened.
+- **Exit:** a new member connects Jira + VC and starts a run without editing YAML; an approval
+  missing a `must-read` hunk is refused, and a deleted assert, a lockfile change and an untraced
+  hunk each land in `must-read` (tests); axe passes on
   every screen; app RSS measured and recorded in ADR 0005.
 
 ## M4. Compute units
@@ -80,6 +84,8 @@ with it. Durations are not estimated until M0 shows the pace.
 - `own-site-crawl` and `web-crawl` runtimes (Playwright image).
 - EGM: skills in chat (can start at M5), design-first package, drift check before local review.
 - TokenEconomizer: failure-loop judge behind a measurement, gateway tool pruning.
+- Review: mutation testing on changed lines; trust per package/repo (sampled `skim` hunks only
+  with a good measured record).
 - **Exit:** judge kept only if the eval set (Q0) shows lower cost per run at equal or better pass rate.
 
 ## Threat-model checks per milestone

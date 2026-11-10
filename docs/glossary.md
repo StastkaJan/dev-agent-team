@@ -15,6 +15,9 @@
 | **Suspension** | A paused run with a reason (`quota`, `host`, `escalation`) and the state it resumes into. One mechanism for all waits. |
 | **User check** | A planned stop where the member decides: plan approve, local code review, remote code review. |
 | **Interruption** | An unplanned stop that needs the member: missing info, escalation, CI failure, host wait. |
+| **Risk tier** | Where a hunk lands in local review: `must-read` (rule-matched risk, must be opened before approving), `skim`, or `skip` (tool-verified mechanical). |
+| **Trace** | Acceptance criterion → test → code hunks for one run; gaps are flagged and untraced hunks become `must-read`. |
+| **Evidence pack** | Gate output, red → green, mutation results, screenshots and samples attached to a review. |
 | **Inbox ("Needs you")** | The list of open user checks and interruptions. |
 | **Gate** | A deterministic check run as code (test, lint, typecheck, build). Gates run before any AI review. |
 | **Effect** | Something the orchestrator must do outside the state DB (start a job, open a PR, comment, clean up). Written to the `effects` outbox in the same transaction as the state change, then executed once by key. |

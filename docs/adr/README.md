@@ -24,3 +24,4 @@ say who accepted them; the rest stay **proposed** until the team accepts or reje
 | [0015](0015-asset-manifest-git-catalogue.md) | Asset manifest format and a git-repo catalogue | proposed |
 | [0016](0016-signing-and-revocation.md) | Signing keys and revocation for executable assets | proposed |
 | [0017](0017-compute-protocol-versioning.md) | Compute protocol and version negotiation | proposed |
+| [0018](0018-human-reviews-intent-tests-must-read.md) | The member reviews intent, tests and must-read hunks; machines review the rest | proposed |

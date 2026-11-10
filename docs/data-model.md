@@ -112,7 +112,8 @@ rows is ever needed.
 `state_changed`, `suspended`, `resumed`, `job_started`, `job_finished`, `gate`, `check_opened`,
 `check_answered`, `intent_executed` (pr, pr_updated, comment, review_posted, transition),
 `ci`, `out_of_turns`, `review_round`, `asset_used`, `fact_proposed`, `connection_failed`,
-`egress_denied`, `budget_hit`.
+`egress_denied`, `budget_hit`, `review_pack_built`, `finding_verified`, `finding_dismissed`,
+`hunk_opened`.
 
 ## Migration from `main`
 **(confirm)** No import of old `state.db`: finish or stop in-flight runs on `main`, start the
