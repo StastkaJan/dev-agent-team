@@ -15,7 +15,7 @@ work. Runtimes must not hold credentials (Q1), and some assets (hooks, MCP confi
 3. Copy everything into runtimes at start; no live queries.
 
 ## Decision
-Option 1.
+Option 1. The knowledge server speaks MCP (streamable HTTP); the gateway is its only client.
 
 ## Consequences
 - Good: no credential in runtimes; every query audited; backend (grep → RAG) swappable behind the

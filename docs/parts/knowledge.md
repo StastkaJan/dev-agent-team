@@ -2,9 +2,14 @@
 
 VISION part 8. Decision: [ADR 0008](../adr/0008-knowledge-via-gateway.md).
 
+## Protocol
+The knowledge server **is an MCP server** (streamable HTTP, member token). The gateway connects to
+it like to any other MCP server, holds the token, filters and audits calls, and exposes its tools
+to runtimes. No custom API: anything that speaks MCP can be the backend.
+
 ## Start small
 At M7 the "server" is a **git repo** (one directory per asset, tags `name@version` as versions,
-signed tags as signatures) and the gateway tools are a local clone + grep. A real server with a
+signed tags as signatures) and a small MCP server over a local clone serves the tools with grep. A real server with a
 DB and RAG comes only when search on grep is too slow or the numbers call for it (ADR 0015).
 
 ## Responsibility
@@ -22,6 +27,7 @@ MCP gateway.
 | `hook` | Agent CLI hooks | semver, signed | **Yes** |
 | `mcp` | MCP server config | semver, signed | **Yes** |
 | `fact` | "api-data tests need `npm run pacing-test`" | append + confirmations | No |
+| `tool_stats` | MCP tools used per role and repo, from job records | per day | No |
 | code index | Chunks/symbols/embeddings per repo revision | per repo SHA | No |
 
 Asset manifest ([ADR 0015](../adr/0015-asset-manifest-git-catalogue.md); a public contract,
@@ -45,7 +51,7 @@ files: [SKILL.md, examples.md]
 | `get_facts(repo, topic?)` | Confirmed facts for the repo |
 | `propose_fact(repo, text, evidence)` | Records a candidate fact (needs confirmations) |
 
-Names are placeholders until the server API is designed.
+MCP tool names; placeholders until the server is built.
 
 ## Trust split
 - Text assets (skills, prompts, facts) may be fetched on demand by the agent.
@@ -53,7 +59,14 @@ Names are placeholders until the server API is designed.
   from approved, signed versions pinned for the run. An agent can never fetch and run them.
 - Workflow packages need the member's `asset_approve` before install.
 
-## Learned facts (from TokenEconomizer)
+## Token optimisation (from TokenEconomizer), shared through the server
+TokenEconomizer keeps its learning on one machine; dat keeps it on the knowledge server so every
+member's runs learn from and use the same data:
+- learned facts (its micro-skills), below;
+- tool-use stats per role and repo, which the gateway reads to hide MCP extras a role never uses;
+- the failure-loop judge prompt, as a versioned `prompt` asset.
+
+## Learned facts
 - Candidate facts come from job outcomes (e.g. the test command that actually worked).
 - A fact is served after **3 confirming runs from distinct sources** (different tickets or PRs;
   runs on the same ticket count once); contradicted facts are retired.

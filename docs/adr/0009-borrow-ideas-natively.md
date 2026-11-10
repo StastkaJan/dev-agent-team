@@ -20,7 +20,7 @@ Option 1. TokenEconomizer keeps state in `~/.tokeneconomizer`, which stateless r
 already owns the places where these ideas fit.
 
 ## Consequences
-- Good: learned state shared by the team; costs visible in Usage; no third-party hooks in runtimes.
+- Good: learned state (facts, tool stats, judge prompt) shared by the team through the knowledge server; costs visible in Usage; no third-party hooks in runtimes.
 - Bad: we maintain our own versions and miss upstream improvements; the judge adds a model call
   to every job it watches.
 - Licence: keep Apache-2.0 notices with any copied EGM skill files.
