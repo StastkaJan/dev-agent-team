@@ -37,8 +37,7 @@ Manifest rules:
 - Bad: grep search is weak for large catalogues; publishing means a git push (chat publishing
   needs VC credentials, so it goes through the orchestrator as an effect); a repo of many assets
   grows slowly to clone.
-- Revisit when: catalogue search takes noticeably long, or asset count passes **(confirm)** a few
-  hundred.
+- Revisit when: catalogue search takes more than 2 s, or asset count passes 200.
 
 ## Confirmation
 `package check` tests: a `manifest: 1` package from M1 still loads after every later manifest

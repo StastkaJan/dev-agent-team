@@ -23,7 +23,7 @@ Auth resolution, one function for all kinds, in this order:
 3. Otherwise: error naming both ways to connect, shown on the connection and in `dat doctor`.
 
 Connection test: `whoami` + scope check, run on save, on demand, in `dat doctor` and before a run
-starts (cached for **(confirm)** 10 min).
+starts (cached for 10 min).
 
 | Kind | whoami | Scopes needed (verify against vendor docs) |
 |---|---|---|
@@ -87,6 +87,7 @@ repos the connection can see and writes this list.
 | API 5xx | Orchestrator step retries on its next tick; bound → escalation |
 | Write-back fails at DONE | Stays a pending row in `effects` and is retried by the executor; run stays DONE |
 
-## Open questions
-- Keyring vs `.env` as default secret store on Linux desktops.
-- Which second tracker first (GitHub Issues assumed).
+## Decisions (decided 2026-11-10)
+- Secret store: the OS keyring (Secret Service, macOS Keychain) when available; otherwise a 0600
+  `.env` file (headless machines, WSL2 without a keyring), which `dat doctor` reports.
+- Second tracker: GitHub Issues, reusing the GitHub connection.

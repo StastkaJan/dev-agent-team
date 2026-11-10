@@ -32,10 +32,50 @@ struct RuntimeSpec {
 `web-crawl` never has private code: it reads untrusted pages, so it must not also hold private
 data (threat model #2). Results come back as JSON for another job to use.
 
+**Agent terminal:** from Terminals the member can open an interactive Claude or Codex in a
+`repo`-like runtime (same hardening, proxy and mounts as an implementer, the chosen folder at
+`/work`) inside a named session. It is the member's own tool: no intents, no gates.
+
+## Mounts per role
+| Mode | `/work` | Used by |
+|---|---|---|
+| `rw` | Worktree read-write, the role's read-only sub-paths mounted read-only | `implementer` (`{tests}` ro), `test_author` (`{src}` ro), `lead` |
+| `ro` | Worktree read-only, the role's writable sub-paths read-write | reviewers, `scout`, `manager`, `verifier` |
+| `none` | No worktree, no refs | `log_checker`, crawl roles |
+
+Every role with a worktree also gets the common git dir read-only and `/refs/<repo>` (read-only
+checkouts of the profile's other repos). `{src}` and `{tests}` come from the repo's `layout`.
+
+## Box
+A `box` is a container under Sysbox (`sysbox-runc`) running its own `dockerd`, one per run, with
+the worktree at `/work` and the repo's compose stack (or Dockerfile image) inside; gates run as
+`compose exec`. Sysbox is Linux-only, so a compute unit offers `box` only when Sysbox is present
+(Linux, or WSL2 when `dat doctor`'s Sysbox probe starts a test box); other units take `repo` and `chat` jobs.
+
+| Topic | Rule (from `main`) |
+|---|---|
+| Network | Internal network per box. `proxy` (default): uplink is the egress proxy with a per-box key and allowlist. `open`: an egress container NATs to the internet, dropping private ranges and host addresses. `open` is set only in the profile's repo entry and is listed in the review evidence ([ADR 0020](../adr/0020-box-open-network-mode.md), threat model #24) |
+| Admission | Box memory against `boxes.memory_budget` (default half of RAM) and `boxes.max` (2); no fit → wait, polled every 15 s, give up after 2 h; never fits → escalation |
+| Setup | Preload images (copy from the host, or build in the box when the branch changed the context), `prepare`, compose up; a `ready` marker written last; boxes without it are never reused |
+| Failures | Branch-caused setup failure → failed gate `box` the agent fixes; machine-side failure → escalation |
+| Secrets | `files:` mounts git-ignored dev/test files read-only (threat model #1) |
+| Sweeps | After setup and every gate: `chown` `/work` back to the member and drop setuid/setgid; a setuid file left after a sweep fails the step |
+| Teardown | When the run leaves gate states; reaper every 60 s; a dirty worktree after teardown gets a fixer box, else escalation |
+| Cache | Per-repo inner Docker cache volumes, leased to one box at a time |
+| Timeouts | Gate 3600 s then kill by marker; compose up 900 s; image load 1800 s |
+
+**Agent box shell** (`stack.agent_shell: true`): the job gets a socket; `dat-box` in the image
+sends one shell command per call, run in the box under the same lock as gates, output redacted
+and capped (1 MiB). Afterwards the guard restores any file under the role's read-only paths the
+command changed.
+
 ## Gates
 Deterministic checks run as code in the `repo`/`box` runtime: `test`, `lint`, `typecheck`,
 `build` from the repo's profile entry, never from files the agent edited. Red-test check before
-implementation (tests must fail first) when the repo has a test gate.
+implementation (tests must fail first) when the repo has a test gate. `setup` (and `setup_host`,
+on the machine, 900 s cap) reruns only when the dependency stamp changes, so an agent editing a
+manifest triggers it. Agents get the last 6000 bytes of gate output; gate errors are scrubbed of
+mounted secret values. Repos without a stack run gates in a gate container behind the proxy.
 
 The command comes from the profile, but it still runs repo files (package.json scripts, test and
 CI config, lockfiles). An agent edit to any file a gate executes becomes a **local-review
@@ -46,13 +86,14 @@ finding** the member sees before approving (threat model #12).
 2. Worktree created or synced on that unit; base SHA recorded.
 3. Runtime started in a named session; job input written to `/job/input.json`.
 4. Output parsed and validated against the role's schema (untrusted input).
-5. Runtime removed; worktree kept until the run ends (+ retention, **(confirm)** 7 days after DONE).
+5. Runtime removed; worktree kept until the run ends (+ 7 days after Done, then a `cleanup` effect).
 
 ## Port from `main`
 `runner.rs` (job runs, stream parsing), `stack.rs` (boxes, compose overrides, egress, admission
-limits), `boxshell/`, `gates.rs`, `crates/proxy`, `git.rs` (worktrees). Split `stack.rs` along
-naming / admit / egress / images / compose.
+limits), `boxshell/`, `gates.rs`, `crates/proxy`, `git.rs` (worktrees), `agent_term.rs`, `images/`, `dat doctor`'s box
+checks (Sysbox registered, `nosuid,nodev` worktree mount, budget fit, preload images present).
+Split `stack.rs` along naming / admit / egress / images / compose.
 
-## Open questions
-- Browser: Playwright in an image (as `main`'s worker Playwright image) assumed.
-- Does `own-site-crawl` against a deployed preview need VC CI evidence first? Assumed yes.
+## Decisions (decided 2026-11-10)
+- Browser: Playwright in an image, ported from `main`'s `agent-playwright`.
+- `own-site-crawl` hits a deployed preview only once CI is green on that SHA.

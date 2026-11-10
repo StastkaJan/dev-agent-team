@@ -30,6 +30,22 @@ Header (key, title, state or suspension, machine, package@version, cost so far) 
 events; a job opens its transcript and live session) · Code review (during `local_review`: intent → trace → tests → must-read
 hunks → findings → evidence, per [review.md](review.md)) · Findings (review track).
 
+## Features
+The profile's `features: [coding, reviews, chat]` (default all; `main`'s `app_packages`) says what
+the member uses. Tickets, Usage and Settings are always on. Without `coding` there is no Start →
+send to team, Needs you only shows non-run items, and Runs is hidden; without `reviews` no Start →
+Reviews; without `chat` no Chat. Serve refuses requests for a disabled feature, so the CLI and
+phone follow the same rule. Example: a tickets-only profile (`features: []`).
+
+## Tray and notifications
+Desktop: tray icon with the open-item count; closing the window keeps the app in the tray; one
+OS notification per new inbox item, opening it. Phone: a notification per new item while paired.
+
+## Settings → Packages
+Installed packages with version, engine, checks and `package check` result. Each package shows
+its state diagram generated from the transition table, with the number of runs in each state
+(`main`'s Workflows tab). Install, upgrade (new runs only), remove.
+
 ## Inbox items
 Rendered from data, not kind-specific code:
 ```ts
@@ -58,4 +74,6 @@ refresh. Shared commands work identically over the relay for the phone.
 
 ## Port from `main`
 `app/src` screens (Tickets, Reviews, IssueDetail → Run detail, ReviewView, Chat, Terminals,
-Usage, Settings, Workers → Machines, Credentials → Subscriptions), `app/src-tauri`, `crates/api`.
+Usage, Settings, Workers → Machines, Credentials → Subscriptions, Packages, Workflows → Settings →
+Packages, Code → Run detail Code review, Mobile, Connect, RemoteSettings), `app/src-tauri`
+(tray, notifications, phone pairing), `crates/api`, the Android build scripts.

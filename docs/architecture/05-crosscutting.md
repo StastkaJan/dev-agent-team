@@ -26,7 +26,7 @@ seeing a machine token can't act in the org).
 ## Errors, bounds and suspension
 - Error classes: `quota` → suspend `quota`; `host` → suspend `host`; out of turns → continue
   next round with committed work; anything else → suspend `escalation` with the reason.
-- Bounds per role and per run (rounds, turns, wall clock, tokens, **(confirm)** cost). A bound
+- Bounds per role and per run (rounds, turns, wall clock, tokens, cost if the profile sets a budget). A bound
   hit is an escalation, never a silent retry.
 - One retry layer per boundary (see [04](04-deployment.md)); backoff with jitter.
 

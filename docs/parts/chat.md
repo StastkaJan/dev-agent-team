@@ -39,7 +39,9 @@ Chat never edits state, settings or connections directly.
 
 ## Models
 Claude and Codex through their CLIs inside the chat runtime (member's subscriptions); other
-providers through OpenAI-compatible APIs (API keys in the secret store). Chooser per conversation.
+providers through OpenAI-compatible APIs (API keys in the secret store): OpenAI, Gemini, Mistral,
+Groq, xAI, DeepSeek, OpenRouter, Ollama, as on `main`. Chooser per conversation. Replies stream;
+the composer sets the thinking level; stop ends the reply (and the chat runtime's job).
 
 ## Data
 `conversations(id, title, model, created_at, updated_at)`, `messages(conversation, seq, role, json)`,
@@ -56,6 +58,6 @@ providers through OpenAI-compatible APIs (API keys in the secret store). Chooser
 ## Port from `main`
 `chat.rs` (CLI adapters, OpenAI-compatible adapter, skills menu), `Chat.tsx`.
 
-## Open questions
-- Can chat start runs on review requests too ("review PR 41")? Assumed yes, same intent.
-- Is a chat conversation shared with the team? Assumed private to the member.
+## Decisions (decided 2026-11-10)
+- Chat starts review-track runs too ("review PR 41"), with the same `start_run` intent.
+- Conversations are private to the member (in their `state.db`); export as a file only.

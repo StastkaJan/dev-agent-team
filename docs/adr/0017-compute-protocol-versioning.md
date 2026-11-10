@@ -32,7 +32,7 @@ half-working case.
   status in the Machines list, never a mid-job failure.
 - Bad: the daemon must keep old protocol versions until no supported orchestrator needs them;
   every message change needs a protocol-level decision (additive or new version).
-- Revisit when: the supported range grows past **(confirm)** two protocol versions.
+- Revisit when: the supported range grows past two protocol versions.
 
 ## Confirmation
 Tests: orchestrator at protocol N talks to a daemon supporting N-1..N; a daemon with no overlap

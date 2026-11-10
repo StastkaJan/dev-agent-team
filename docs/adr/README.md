@@ -25,3 +25,5 @@ say who accepted them; the rest stay **proposed** until the team accepts or reje
 | [0016](0016-signing-and-revocation.md) | Signing keys and revocation for executable assets | proposed |
 | [0017](0017-compute-protocol-versioning.md) | Compute protocol and version negotiation | proposed |
 | [0018](0018-human-reviews-intent-tests-must-read.md) | The member reviews intent, tests and must-read hunks; machines review the rest | proposed |
+| [0019](0019-pairing-only-no-ssh-workers.md) | Compute units pair; no ssh transport | accepted |
+| [0020](0020-box-open-network-mode.md) | Box `open` network mode, from the profile only | accepted |

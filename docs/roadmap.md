@@ -16,12 +16,14 @@ with it. Durations are not estimated until M0 shows the pace.
   checks from package), `store` (schema, migrations, transactional save).
 - Local tracker and local VC connectors; `repo` runtime on this machine (Docker), egress proxy,
   gates; agent runner (Claude CLI stream parsing); model subscription pool.
-- CLI only: `dat serve`, `dat start`, `dat inbox`, `dat answer`, `dat stop`.
+- CLI only: the M1 commands of [cli.md](parts/cli.md) (`serve`, `start`, `inbox`, `answer`, `stop`, `creds`, …).
+- Model subscriptions per [subscriptions.md](parts/subscriptions.md); PR pipeline (rebase, squash,
+  CI failure card, templates) per [workflows.md](parts/workflows.md#pr-pipeline), against the local VC.
 - Port from `main`: `crates/core`, `flow.rs` handlers (decide/execute split), `runner.rs`,
   `gates.rs`, `git.rs`, `pool.rs`, `crates/proxy`, `tracker.rs`/`vcs.rs` local parts,
   `prompts/`, `schemas/`, `config/agents.yaml`.
-- **Eval set (Q0):** **(confirm)** 10–20 tickets taken from `main`'s run history (mix of small,
-  multi-chunk and review-track), frozen with their repo SHA and acceptance criteria, replayed
+- **Eval set (Q0):** 15 tickets taken from `main`'s run history (6 small, 5 multi-chunk,
+  4 review-track), frozen with their repo SHA and acceptance criteria, replayed
   against the local tracker/VC. `dat eval <package@version>` records pass rate (Q0 definition),
   cost per run and checks answered with "changes"; results kept per package version and compared
   on every prompt, role or package change. The M8 judge experiment uses the same set.
@@ -33,14 +35,18 @@ with it. Durations are not estimated until M0 shows the pace.
 ## M2. Real connectors and the review track
 - Connections model, auth resolution, whoami + scope tests, `dat doctor`.
 - Jira (API + `acli`), hosted VC (GitHub, GitLab, Bitbucket), CI status, write-back.
-- Review track (context, loop, my review, watch).
+- Review track (context, loop, my review, watch), `review.auto`; nit backlog and `cleanup_proposal`.
+- MCP gateway ([gateway.md](parts/gateway.md)): servers, grants, OAuth login, prefetch, optional
+  `log_checker` role. Port: `crates/mcp-gateway`, `mcp.rs`.
 - **Exit:** one real ticket → draft PR on a test repo per VC provider; one real review drafted
   and submitted; expired token shows `expired` before a run starts.
 
 ## M3. UI
 - `api` crate, Tauri shell, hash routes, Needs you, Runs, Run detail, Start, Usage, Settings
   (Connections with repo picker, Subscriptions, Packages).
-- Inbox items rendered from data.
+- Inbox items rendered from data; tray, notifications; profile `features:`; Settings → Packages
+  with per-package state diagrams and run counts.
+- Spike: the `api` socket crossing into WSL2 stays owner-only (result into threat model #16).
 - Review screen ([review.md](parts/review.md)): risk tiers by rule, trace, verified findings,
   evidence pack (gates, red → green, screenshots); approval requires every `must-read` hunk opened.
 - **Exit:** a new member connects Jira + VC and starts a run without editing YAML; an approval
@@ -52,7 +58,9 @@ with it. Durations are not estimated until M0 shows the pace.
 - Compute daemon with tmux sessions (local first, then remote over LAN and relay), placement,
   move, drain, update; Terminals shows all sessions; attach to running jobs.
 - `box` runtime (compose stacks) on any unit.
-- Port: `worker/`, `crates/remote`, `crates/relay`, `stack.rs`, `boxshell/`, `update/`.
+- Pairing only, no ssh transport; self-update from minisign-signed releases
+  ([04-deployment](architecture/04-deployment.md#updates-and-releases)).
+- Port: `worker/`, `crates/remote`, `crates/relay`, `stack.rs`, `boxshell/`, `agent_term.rs`, `update/`, `release/`.
 - **Exit:** a job on a remote worker survives a dropped link and returns its result; member
   attaches to it from the phone.
 
@@ -65,7 +73,8 @@ with it. Durations are not estimated until M0 shows the pace.
   its proposed `retry` needs a click.
 
 ## M6. Team layer
-- org (members, tokens, scopes, audit), shared machines with admission and per-member usage.
+- org (members, tokens, scopes, audit), hosted relay (admission, room quotas), shared machines with
+  admission and per-member usage.
 - Team profile and workflow catalogue start as **git repos** (ADR 0015); signed tags and
   `allowed_signers`/`revoked` for executable assets (ADR 0016).
 - Port: `crates/org`, org-relay deploy.
@@ -84,7 +93,8 @@ with it. Durations are not estimated until M0 shows the pace.
   assets used.
 
 ## M8. Crawl runtimes and borrowed ideas
-- `own-site-crawl` and `web-crawl` runtimes (Playwright image).
+- `own-site-crawl` and `web-crawl` runtimes (Playwright image); the `Uat` state and `uat` role on
+  `own-site-crawl` ([workflows.md](parts/workflows.md#pr-pipeline)).
 - EGM: skills in chat (can start at M5), design-first package, drift check before local review.
 - TokenEconomizer: failure-loop judge behind a measurement, gateway tool pruning.
 - Review: mutation testing on changed lines; trust per package/repo (sampled `skim` hunks only
@@ -102,6 +112,7 @@ with it. Durations are not estimated until M0 shows the pace.
 | No outbound write outside allowed states (3) | M1 |
 | Gates come from profile, not worktree (4) | M1 |
 | Pairing and attach scope (6, 7) | M4, M6 |
+| Box `open` mode only from profile, no private addresses (24) | M4 |
 | Hooks never fetched by agents (5) | M7 |
 | Knowledge filtered by repo access, checked server-side (9) | M7 |
 | Indexing credential only on the team server (15) | M7 |

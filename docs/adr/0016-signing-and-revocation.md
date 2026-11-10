@@ -27,7 +27,7 @@ identity flow; option 3 makes push access equal to code execution on every membe
 Rules:
 - Only `hook`, `mcp` and `workflow` assets need a signature; text assets don't.
 - Verification: tag signed by a key in `allowed_signers`, key and tag not in `revoked`.
-- The team profile (with both files) is fetched on start and every **(confirm)** 10 min; a run
+- The team profile (with both files) is fetched on start and every 10 min; a run
   whose pinned asset was revoked stops at its next job start with an escalation.
 - Members' local packages (not from the catalogue) are trusted by that member only.
 

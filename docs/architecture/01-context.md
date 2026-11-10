@@ -45,12 +45,12 @@ proposals until the team agrees them.
 |---|---|---|---|
 | Q0 | **Outcome** (goal 1) | A ticket from the fixed eval set runs on a package version | The PR needs only the member's review: gates green, no blocking finding from a fresh reviewer, acceptance criteria met as judged against the ticket. Tracked per `package@version`: pass rate, cost per run, member checks answered with "changes". **(confirm)** target pass rate once M1 gives a baseline. |
 | Q1 | **Security** | A prompt-injected ticket or web page tells an agent to exfiltrate a token | No tracker, VC or knowledge credential exists inside any runtime; egress outside the allowlist is refused and evented. Checked by a test per runtime kind. |
-| Q2 | **Recoverability** | The orchestrator or a worker restarts mid-run | The run resumes from its last stored state; no job runs twice with side effects; no PR or comment duplicated. **(confirm)** recovery ≤ 1 poll interval after restart. |
+| Q2 | **Recoverability** | The orchestrator or a worker restarts mid-run | The run resumes from its last stored state; no job runs twice with side effects; no PR or comment duplicated. Recovery ≤ 1 poll interval after restart. |
 | Q3 | **Control** | A workflow reaches a user check | Nothing is pushed, posted or written to the tracker beyond what the check allows until the member answers. 100% (it is a code path, not a probability). |
-| Q4 | **Cost** | A member runs a typical ticket | Cost per run, role and model visible within one poll interval of each job ending. **(confirm)** a budget per run that suspends the run when exceeded. |
+| Q4 | **Cost** | A member runs a typical ticket | Cost per run, role and model visible within one poll interval of each job ending. A per-run budget, if the profile sets one (no default), escalates the run when exceeded. |
 | Q5 | **Modifiability** | The team adds a workflow, tracker or runtime kind | Touches one package or one connector/runtime module plus config; no change in the state machine core. Checked by the dependency rules in [02](02-containers.md). |
-| Q6 | **Usability** | A new member sets up dat | Connected to tracker and VC with a passing connection test, and first run started, **(confirm)** within 15 minutes, without editing YAML by hand. |
-| Q7 | **Observability** | A member wants to see what an agent is doing now | Any running job is attachable as a live session from desktop or phone within **(confirm)** 2 s. |
+| Q6 | **Usability** | A new member sets up dat | Connected to tracker and VC with a passing connection test, and first run started, within 15 minutes, without editing YAML by hand. |
+| Q7 | **Observability** | A member wants to see what an agent is doing now | Any running job is attachable as a live session from desktop or phone within 2 s. |
 | Q8 | **Availability of offload** | A shared machine goes offline | Runs placed there suspend with reason `host` and resume or move; nothing is lost. The member's own machine keeps working without the team server. |
 
 Open: team size, runs per day per member, number of repos for code RAG. These decide sizing of
