@@ -34,24 +34,24 @@ using a hosted model and is an accepted risk ([ADR 0012](../adr/0012-accepted-ri
 ## 2. What can go wrong?
 | Element | S | T | R | I | D | E |
 |---|---|---|---|---|---|---|
-| B1 app/phone → orchestrator | Stolen phone pairing | Forged inbox answer | Who approved? | Tokens shown in UI | Command flood | Phone calls desktop-only command |
+| B1 app/phone → orchestrator (`api` socket, relay) | Stolen phone pairing; another local process connects to the `api` socket | Forged inbox answer | Who approved? | Tokens shown in UI | Command flood | Phone calls desktop-only command |
 | B2 runtime | — | Agent edits gates/tests to pass; edits repo scripts the gates execute | — | Agent reads secrets from env/mounts | Runaway job cost | Container escape; Docker socket |
 | B3 gateway/proxy | Job uses another job's key; agent uses its own model key | Tool output injection | Unaudited tool call | Exfiltration via allowed host (registry paths, model API with a foreign key) | Tool call storm | Write tool used without intent |
 | B4 compute unit | Fake machine pairs | Result tampered | — | Shared machine sees other member's code | Machine hogged | Session attached by wrong member |
-| B5 team server | Forged member token | Poisoned asset/skill or hook; poisoned learned fact | Who published? | Index leaks repos to non-members | Server down | Member gets admin scope; package lowers the team's checks |
+| B5 team server | Forged member token; forged change to the team profile repo (trust root) | Poisoned asset/skill or hook; poisoned learned fact | Who published? | Index leaks repos to non-members | Server down | Member gets admin scope; package lowers the team's checks |
 | B6 tracker/VC input | — | Prompt injection in ticket/PR | — | Agent quotes secrets into PR text | Huge PR/diff | Injected text triggers write intent |
 
 ## 3. What are we going to do about it?
 | # | Threat | Decision | Fix | Check |
 |---|---|---|---|---|
 | 1 | Secrets reachable in runtime | Eliminate | No tracker/VC/MCP/knowledge credential; model credential injected by the proxy ((confirm) for CLI OAuth tokens, else ADR 0012); env scrubbed. Box-only secrets are dev/test credentials only, never production | Test per runtime kind: env + mounts contain no known secret except box secrets marked `dev_only` |
-| 2 | Exfiltration via egress | Mitigate | Per-job allowlist; default deny; proxy refuses model API calls with a key it didn't inject; registries only via a read-only caching mirror; crawl runtimes have no private code mounted. Residual: the model provider itself (ADR 0012) | Proxy tests (foreign key refused, registry host refused); crawl runtime spec forbids repo mounts |
+| 2 | Exfiltration via egress | Mitigate | Per-job allowlist; default deny; proxy refuses model API calls with a key it didn't inject; registries only via a read-only caching mirror; crawl runtimes have no private code mounted. Residual: the model provider itself (ADR 0012). The mirror still serves any public package, so a malicious dependency an agent adds is caught as a lockfile/manifest edit in `must-read` (#12) | Proxy tests (foreign key refused, registry host refused); crawl runtime spec forbids repo mounts |
 | 3 | Injected write actions | Mitigate | Agents return intents; code validates against schema and run state; outbound only at allowed states; user checks before push/post | State machine tests: no VC/tracker write outside allowed states |
 | 4 | Agent weakens gates | Mitigate | Gate commands come from profile, not the worktree; red-test check before implementation | Gate test with a tampered repo |
 | 5 | Poisoned AI asset / hook | Mitigate | Hooks and MCP configs only at job start from approved, signed versions; agent-fetched assets are text only | Test: hook from `get_asset` is never executed |
 | 6 | Shared machine data leak | Mitigate | Per-member sessions and workspaces; cleanup after run; member scope checked on attach | Attach test with wrong member token |
 | 7 | Forged machine / phone | Mitigate | Pairing code + Noise keys; org admission; revocation | Pairing tests ported from `main` |
-| 8 | Runaway cost | Mitigate | Bounds per role/run, budget suspension, failure-loop judge | Bound tests; usage alert |
+| 8 | Runaway cost; huge PR/diff or ticket | Mitigate | Bounds per role/run, budget suspension, failure-loop judge; size limits on ticket text, diff and job input (over the limit → escalation) | Bound tests; size-limit tests; usage alert |
 | 9 | Index leaks repos | Mitigate | Knowledge queries filtered by the member's repo access | Query test as a member without access |
 | 10 | Approval repudiation | Mitigate | Every user check answer is an event with member, time, item | Event exists for every transition out of a check |
 | 11 | Docker socket abuse | Eliminate | Runtimes never get the Docker socket; only the daemon does | Mount test |
@@ -59,6 +59,13 @@ using a hosted model and is an accepted risk ([ADR 0012](../adr/0012-accepted-ri
 | 13 | Poisoned learned fact (all confirmations from runs on one injected ticket) | Mitigate | A fact counts only confirmations from distinct runs with different sources (tickets/PRs); team-wide only after a member approves it | Test: 3 confirmations from one source don't publish the fact |
 | 14 | Package lowers checks (e.g. chat-drafted `local_review: false`) | Mitigate | Team profile sets a check floor; `package check` refuses packages below it | `package check` test with a package under the floor |
 | 15 | Central read-only indexing credential stolen or over-shared (exception to ADR 0002) | Mitigate | Held only by the team server; short-lived per-job tokens if indexing runs on a compute unit; read-only scope; access lists refreshed from the VC host; queries filtered server-side (ADR 0014) | Test: indexing credential absent from compute unit config and runtime env; scope check at start |
+
+| 16 | Local process drives `api` (answers checks, starts runs) | Mitigate | `api` socket owner-only (0600 in WSL2/Linux/macOS); a per-install token the app presents on connect; **(confirm)** how the socket crosses into WSL2 keeps that restriction | Test: connect without the token is refused; socket mode check at serve start |
+| 17 | Proxy holding model tokens is abused | Mitigate | Random job key per job, valid only for that job's lifetime; proxy injects only for requests carrying that job's key, only to the model API host; tokens in memory only | Proxy tests: expired key refused; job A's key can't get job B's credential |
+| 18 | Secret written into PR/comment/tracker text | Mitigate | Redactor runs over every intent's text before its effect executes (same secret list as logs) | Test: an intent containing a known secret posts redacted text |
+| 19 | Phone calls a desktop-only command | Mitigate | Relay path serves only the shared command list (as on `main`) | Test: desktop-only command over the relay is refused |
+| 20 | Team profile repo (allowed signers, revocations, check floor) changed by an attacker | Mitigate | Protected branch, reviewed PRs, signed commits; orchestrators verify the profile commit signature against a pinned admin key | Test: unsigned profile commit is not applied |
+| 21 | Agent disguises a risky change as mechanical to land in `skip` | Mitigate | `skip` only when a tool verifies the change (formatter, AST rename/move, generator); otherwise `skim` or `must-read` (ADR 0018) | Test: a "rename" that also changes behaviour is not `skip` |
 
 ## 4. Did we do a good job?
 - [x] Every trust boundary has rows.

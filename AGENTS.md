@@ -34,7 +34,8 @@ milestone and exit checks: [docs/roadmap.md](docs/roadmap.md).
   credential and refuses foreign keys; registries only through the read-only mirror. Box secrets
   are dev/test only. Residual risk: docs/adr/0012.
 - Packages never go below the team's check floor; edits to files gates execute are a review finding.
-- Secrets via stdin or files, never argv or logs; all captured output goes through the redactor.
+- Secrets via stdin or files, never argv or logs; all captured output and
+  every intent's text (PRs, comments) go through the redactor.
 - Agents return intents; only the orchestrator calls outside systems, and only in allowed states.
 - Gate commands come from the profile, never from files in the worktree.
 - Hooks and MCP configs are applied at job start from approved versions; never fetched by an agent.

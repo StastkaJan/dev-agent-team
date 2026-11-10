@@ -103,3 +103,6 @@ with it. Durations are not estimated until M0 shows the pace.
 | Knowledge filtered by repo access, checked server-side (9) | M7 |
 | Indexing credential only on the team server (15) | M7 |
 | Every check answer evented (10) | M1 |
+| Proxy job keys scoped and expiring (17); intent text redacted (18); size limits (8) | M1 |
+| `api` socket owner-only + install token (16); phone limited to shared commands (19); `skip` only tool-verified (21) | M3 |
+| Team profile commits signed and verified (20) | M6 |
