@@ -29,6 +29,9 @@
 | **Connector** | Adapter to an outside system: tracker, VC host, knowledge server. |
 | **Connection** | A named, tested account a connector uses (`jira`, `bitbucket`, …), with auth and status. |
 | **Model subscription** | A Claude/Codex login or API key agents run on. Per member, rotated, quota-aware. |
+| **Prefetch** | MCP tool results the gateway fetches at job start for a role and writes into `/job/input.json` (`mcp_prefetch`). |
+| **Nit backlog** | Per-repo list of verified nits not fixed in their run; at a threshold the inbox proposes one cleanup issue. |
+| **Feature** | What a member's profile turns on: `coding`, `reviews`, `chat` (`main`'s app packages). |
 | **MCP gateway** | Process that gives agents MCP tools while holding the tools' credentials itself. |
 | **Egress proxy** | Per-job network allowlist for runtimes; injects the model credential and refuses foreign keys; read-only registry mirror. |
 | **Knowledge server** | Team-level remote service with AI assets, code RAG and learned facts. Reached by agents only through the MCP gateway. |

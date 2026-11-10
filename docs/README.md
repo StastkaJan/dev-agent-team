@@ -24,9 +24,13 @@ Reading order:
    - [team.md](parts/team.md): team layer, org, shared machines.
    - [ui.md](parts/ui.md): desktop and mobile UI.
    - [review.md](parts/review.md): reviewing agent-written code (risk tiers, trace, evidence).
+   - [subscriptions.md](parts/subscriptions.md): model subscriptions, quota, credential choice.
+   - [gateway.md](parts/gateway.md): MCP gateway, grants, prefetch.
+   - [cli.md](parts/cli.md): the `dat` commands.
 5. [data-model.md](data-model.md): stores, tables, events, run context.
 6. [adr/](adr/README.md): decisions that are hard to reverse.
 7. [roadmap.md](roadmap.md): milestones, exit checks, what to port from `main`.
+8. [parity.md](parity.md): every `main` feature and where the rebuild keeps, changes or drops it.
 
 Rules for these docs: one topic per file; decisions go in an ADR, never edited once accepted
 (supersede instead); diagrams are Mermaid next to the text; "Today" means the `main` branch.
