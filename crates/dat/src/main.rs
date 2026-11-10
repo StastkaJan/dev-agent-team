@@ -991,6 +991,7 @@ async fn main() -> Result<()> {
             // Only automation starts agent containers.
             if automation { runner::require_isolated_gateways()?; }
             let mut agents = if automation { config::load_agents(&root)? } else { Default::default() };
+            profile::check_layouts(&profile, &agents)?;
             if let Some(ref m) = model {
                 agents.values_mut().for_each(|a| a.model = m.clone());
             }

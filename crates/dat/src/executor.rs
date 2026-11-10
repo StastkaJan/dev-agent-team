@@ -8,7 +8,7 @@ use crate::gates::{self, GateResult};
 use crate::profile::{Boxes, Repo};
 use crate::runner::{self, Outcome};
 use crate::{git, stack};
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use dat_core::stream::Signal;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -375,6 +375,99 @@ async fn close_shell<T>(shell: BoxShell, out: Result<T>) -> Result<T> {
     })
 }
 
+/// The write limits of a glob role's job without a box shell (Grill round 1, C–F, H): no
+/// mount enforces a glob, so the box shell guard's filesystem baseline is taken before the
+/// container starts and restored after it ends, before anything commits the worktree. It
+/// covers what git can't see (ignored files, nested repositories) and modes. A restore that
+/// fails resets the worktree to HEAD (`boxshell::discard_work`, marked until that works); a
+/// guard dropped unrestored (a cancelled job) marks the worktree, and its next use resets it
+/// (`settle_worktree`), after the container is gone. Cost (Grill round 2, item 8): a test
+/// author's baseline copies every tracked file into the store (a reflink where the filesystem
+/// has them), as a box shell job's already does; accepted, see glob layouts spec §5.3.
+pub(crate) struct GlobGuard {
+    snap: Option<crate::boxshell::guard::Snapshot>,
+    wt: PathBuf,
+    /// Tests: the restore waits for a message before it starts.
+    #[cfg(test)]
+    pause: Option<std::sync::mpsc::Receiver<()>>,
+}
+
+impl GlobGuard {
+    /// `None` for a role whose paths are all directories.
+    pub(crate) fn take(root: &Path, job_id: &str, a: &Agent, wt: &Path) -> Result<Option<GlobGuard>> {
+        let ws = &a.workspace;
+        if !ws.has_glob() { return Ok(None); }
+        ws.check_globs()?;
+        stack::check_key(job_id)?;
+        let store = root.join("data/jobs").join(format!("{job_id}.guard"));
+        std::fs::create_dir_all(root.join("data/jobs"))?;
+        let snap = crate::boxshell::guard::take(wt, &ws.readonly, ws.mode == "ro", &ws.writable, &store)?;
+        Ok(Some(GlobGuard { snap: Some(snap), wt: wt.into(), #[cfg(test)] pause: None }))
+    }
+
+    /// Puts the read-only files back; how many differed. The worktree is marked before anything
+    /// and owned (`boxshell::worktree_lock`) by the blocking restore until it ends, so a caller
+    /// cancelled meanwhile leaves no writer behind that the next use doesn't wait for
+    /// (`settle_worktree` waits for the lock, then resets a worktree still marked) (Grill round
+    /// 2, item 3). The marker goes only once the restore, or the reset after a failed one, worked.
+    pub(crate) async fn restore(mut self) -> Result<usize> {
+        // A marker that can't be written doesn't skip the restore (Grill round 3, item 4): the
+        // restore below still runs, and one that fails still resets the worktree.
+        let _ = std::fs::write(crate::boxshell::taint_marker(&self.wt), b"");
+        let owned = crate::boxshell::worktree_lock(&self.wt).lock_owned().await;
+        let (snap, wt) = (self.snap.take().expect("restored once"), self.wt.clone());
+        #[cfg(test)]
+        let pause = self.pause.take();
+        let done = tokio::task::spawn_blocking(move || {
+            let _owned = owned;
+            #[cfg(test)]
+            if let Some(p) = pause { let _ = p.recv(); }
+            let (changed, err) = snap.restore(&wt);
+            let Some(e) = err else {
+                match std::fs::remove_file(crate::boxshell::taint_marker(&wt)) {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(anyhow::Error::new(e).context("unmarking the worktree")),
+                    _ => {}
+                }
+                return Ok(changed.len());
+            };
+            Err(match crate::boxshell::discard_work(&wt) {
+                Ok(()) => e.context("the worktree was reset to HEAD"),
+                Err(r) => e.context(format!("resetting the worktree failed too: {r:#}")),
+            })
+        }).await;
+        done.unwrap_or_else(|e| Err(anyhow::anyhow!("restoring the read-only files: {e}")))
+            .map_err(|e| e.context("putting the role's read-only files back"))
+    }
+}
+
+impl Drop for GlobGuard {
+    fn drop(&mut self) {
+        if self.snap.is_some() {
+            let _ = std::fs::write(crate::boxshell::taint_marker(&self.wt), b"");
+        }
+    }
+}
+
+/// A sweep's and the restore after it's outcome: the restore runs either way, and neither
+/// error hides the other (Grill round 3, item 5).
+fn sweep_then_restore(swept: Result<()>, restored: Result<usize>) -> Result<usize> {
+    match (swept, restored) {
+        (Ok(()), r) => r,
+        (Err(s), Ok(_)) => Err(s),
+        (Err(s), Err(r)) => Err(r.context(format!("{s:#}"))),
+    }
+}
+
+/// A sweep's and the take after it's outcome (Grill round 4, R4-M1): the take runs either way,
+/// and a sweep that failed matters only when the take failed too (it may be why).
+fn sweep_then_take<T>(swept: Result<()>, taken: Result<T>) -> Result<T> {
+    match (swept, taken) {
+        (_, Ok(t)) => Ok(t),
+        (Ok(()), Err(e)) => Err(e),
+        (Err(s), Err(e)) => Err(e.context(format!("the box's sweep before it failed too: {s:#}"))),
+    }
+}
+
 /// `r`, its error scrubbed of box `key`'s mounted values (`stack::scrub`): git and gate errors
 /// name files, and they leave this machine (a worker stores op results; the laptop, events).
 fn scrubbed<T>(root: &Path, key: &str, r: Result<T>) -> Result<T> {
@@ -481,9 +574,32 @@ impl LocalExecutor {
         runner::ensure_network(&self.root)?;
         let job_dir = runner::job_dir(&self.root, &spec.id, &spec.input)?;
         if let Some(wt) = &spec.worktree { self.settle(wt).await?; }
+        let sweep_sink = sink.clone();
         let shell = match &spec.shell {
             Some(s) => Some(scrubbed(&self.root, &s.gate.key, self.open_shell(&spec.id, s, sink).await)?),
             None => None,
+        };
+        // Taken before the container starts; on a cancel it is dropped after it (declared first).
+        let glob_guard = match (&spec.shell, &spec.worktree) {
+            (None, Some(wt)) => {
+                let key = wt.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                // A stack service may have left root-owned files the take can't read or open
+                // since the last gate (a `logs/` behind `*.log`, a 0600 ignored file): the box is
+                // swept first, as before the restore (Grill round 4, R4-M1). Glob roles only:
+                // `GlobGuard::take` does nothing for the others.
+                let swept = match spec.agent.workspace.has_glob() {
+                    true => self.sweep_box(&spec, sweep_sink.clone(), "recording the read-only files").await,
+                    false => Ok(()),
+                };
+                let wt = wt.clone();
+                let (root, id, agent) = (self.root.clone(), spec.id.clone(), spec.agent.clone());
+                let taken = tokio::task::spawn_blocking(move || GlobGuard::take(&root, &id, &agent, &wt)).await?;
+                if let (Err(s), Ok(_)) = (&swept, &taken) {
+                    eprintln!("job {}: {}", spec.id, stack::scrub(&self.root, &key, &format!("{s:#}")));
+                }
+                scrubbed(&self.root, &key, sweep_then_take(swept, taken).map_err(|e| e.context("recording the role's read-only files")))?
+            }
+            _ => None,
         };
         let job = runner::Job {
             id: &spec.id,
@@ -502,10 +618,31 @@ impl LocalExecutor {
             Some(shell) => close_shell(shell, out).await,
             None => out,
         };
+        let out = match glob_guard {
+            // A stack service may have left root-owned files since the last gate, which the
+            // restore can't remove: the box is swept first, as a box shell's close does (Grill
+            // round 2, item 7). A no-op without a running box.
+            Some(g) => match (sweep_then_restore(self.sweep_box(&spec, sweep_sink, "putting the read-only files back").await, g.restore().await), out) {
+                (Ok(n), out) => out.map(|mut o| { o.restored += n; o }),
+                (Err(e), Ok(_)) => Err(e),
+                (Err(e), Err(job)) => Err(e.context(format!("the job failed too: {job:#}"))),
+            },
+            None => out,
+        };
         // A failed close or reset quotes git, which names files.
         let key = spec.shell.as_ref().map(|s| s.gate.key.clone())
             .or_else(|| spec.worktree.as_ref().and_then(|w| w.file_name()).map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
         scrubbed(&self.root, &key, out)
+    }
+}
+
+impl LocalExecutor {
+    /// `stack::sweep_waiting` of the box of `spec`'s worktree (named for its run's key), before
+    /// `before`. A no-op without a running box.
+    async fn sweep_box(&self, spec: &JobSpec, sink: stack::Sink, before: &str) -> Result<()> {
+        let Some(key) = spec.worktree.as_ref().and_then(|w| w.file_name()).and_then(|n| n.to_str()) else { return Ok(()) };
+        if !stack::valid_key(key) { return Ok(()); }
+        stack::sweep_waiting(&self.root, key, &sink, crate::boxshell::MAX_TIMEOUT).await.with_context(|| format!("sweeping the box before {before}"))
     }
 }
 
@@ -805,9 +942,49 @@ mod tests {
         let v = serde_json::to_value(&job).unwrap();
         let back: JobSpec = serde_json::from_value(v.clone()).unwrap();
         let shell = back.shell.as_ref().expect("the shell survives");
-        assert_eq!((shell.gate.key.as_str(), shell.readonly.as_slice(), shell.whole_ro), ("K-1", &["tests".to_string()][..], false));
+        assert_eq!((shell.gate.key.as_str(), shell.readonly.as_slice(), shell.whole_ro), ("K-1", &["tests".into()][..], false));
         assert!(shell.gate.repo.stack.as_ref().unwrap().agent_shell);
         assert_eq!(serde_json::to_value(&back).unwrap(), v);
+    }
+
+    /// Glob layouts, no protocol bump: a job with directory paths is on the wire exactly as
+    /// before (plain strings), so any worker reads it as it always did.
+    #[test]
+    fn directory_paths_go_on_the_wire_as_plain_strings() {
+        let mut job = crate::worker::testing::fake_job(&["x"], 0);
+        job.agent.workspace = crate::config::Workspace { mode: "ro".into(), readonly: vec!["src".into()], writable: vec!["tests/qa".into()] };
+        let mut shell = shell_spec(Path::new("/w/data/worktrees/K-1"));
+        shell.writable = vec!["tests/qa".into()];
+        job.shell = Some(shell);
+        let v = serde_json::to_value(&job).unwrap();
+        assert_eq!(v["agent"]["workspace"], serde_json::json!({"mode": "ro", "readonly": ["src"], "writable": ["tests/qa"]}));
+        assert_eq!((&v["shell"]["readonly"], &v["shell"]["writable"]), (&serde_json::json!(["tests"]), &serde_json::json!(["tests/qa"])));
+        assert_eq!(serde_json::to_string(&v["agent"]["workspace"]).unwrap(), r#"{"mode":"ro","readonly":["src"],"writable":["tests/qa"]}"#);
+    }
+
+    /// Glob layouts, fail closed on an older worker: its `Workspace` and `ShellSpec` hold
+    /// `Vec<String>` paths (mirrored here), so a glob path, an object, doesn't parse: the
+    /// daemon's `serde_json::from_value::<JobSpec>` fails and it answers `bad agent_job args`
+    /// without running anything. It is never read as a directory, nor dropped.
+    #[test]
+    fn an_older_worker_cannot_parse_a_glob_path() {
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct OldWorkspace { mode: String, #[serde(default)] readonly: Vec<String>, #[serde(default)] writable: Vec<String> }
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code)]
+        struct OldShell { readonly: Vec<String>, whole_ro: bool, #[serde(default)] writable: Vec<String> }
+        let g = || crate::config::WsPath::Glob("**/*_test.go".into());
+        for ws in [crate::config::Workspace { mode: "rw".into(), readonly: vec![g()], writable: vec![] },
+            crate::config::Workspace { mode: "ro".into(), readonly: vec![], writable: vec![g()] }] {
+            let v = serde_json::to_value(&ws).unwrap();
+            assert!(serde_json::from_value::<OldWorkspace>(v).is_err(), "{ws:?}");
+        }
+        let mut shell = shell_spec(Path::new("/w/data/worktrees/K-1"));
+        (shell.readonly, shell.whole_ro, shell.writable) = (vec![], true, vec![g()]);
+        assert!(serde_json::from_value::<OldShell>(serde_json::to_value(&shell).unwrap()).is_err());
+        let dirs = crate::config::Workspace { mode: "rw".into(), readonly: vec!["tests".into()], writable: vec![] };
+        assert_eq!(serde_json::from_value::<OldWorkspace>(serde_json::to_value(&dirs).unwrap()).unwrap().readonly, ["tests"]);
     }
 
     #[tokio::test]
@@ -852,6 +1029,207 @@ mod tests {
         std::fs::write(wt.join("old-backend/tests/EvilTest.php"), "e").unwrap();
         std::os::unix::fs::symlink(host.path(), wt.join("backend")).unwrap();
         (exec, wt, spec, shell, host)
+    }
+
+    /// A Go-style worktree `<root>/wt`, committed.
+    fn go_worktree(root: &Path) -> PathBuf {
+        let wt = root.join("wt");
+        for (f, c) in [("a.go", "A"), ("pkg/a_test.go", "AT"), (".gitignore", "vendor/\n")] {
+            std::fs::create_dir_all(wt.join(f).parent().unwrap()).unwrap();
+            std::fs::write(wt.join(f), c).unwrap();
+        }
+        for args in [vec!["init", "-q"], vec!["add", "."], vec!["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "i"]] {
+            assert!(Command::new("git").arg("-C").arg(&wt).args(args).status().unwrap().success());
+        }
+        wt
+    }
+
+    fn glob_agent(mode: &str) -> crate::config::Agent {
+        let g = crate::config::WsPath::Glob("**/*_test.go".into());
+        let workspace = match mode {
+            "rw" => crate::config::Workspace { mode: "rw".into(), readonly: vec![g], writable: vec![] },
+            _ => crate::config::Workspace { mode: "ro".into(), readonly: vec![], writable: vec![g] },
+        };
+        crate::config::Agent { workspace, ..crate::config::test_agent("implementer") }
+    }
+
+    /// Grill round 1, C–F, H: a glob role's job without a box shell is guarded from the
+    /// filesystem, like a box shell's: content, ignored files, nested repositories and modes go
+    /// back at job end, counted. A directory role or a shell job gets none (the mounts or the
+    /// gateway do it).
+    #[tokio::test]
+    async fn a_glob_job_without_a_shell_is_guarded_from_the_filesystem() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = go_worktree(tmp.path());
+        let g = GlobGuard::take(tmp.path(), "K-1-implementer-1", &glob_agent("rw"), &wt).unwrap().expect("a glob role");
+        std::fs::write(wt.join("pkg/a_test.go"), "forbidden").unwrap();
+        std::fs::set_permissions(wt.join(".gitignore"), std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::create_dir_all(wt.join("vendor")).unwrap();
+        std::fs::write(wt.join("vendor/zz_test.go"), "planted").unwrap();
+        std::fs::write(wt.join("a.go"), "its own").unwrap();
+        assert_eq!(g.restore().await.unwrap(), 3);
+        assert_eq!(std::fs::read_to_string(wt.join("pkg/a_test.go")).unwrap(), "AT");
+        assert!(!wt.join("vendor/zz_test.go").exists());
+        assert_ne!(std::fs::metadata(wt.join(".gitignore")).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_to_string(wt.join("a.go")).unwrap(), "its own");
+        let dirs = crate::config::Agent { workspace: crate::config::Workspace { mode: "rw".into(), readonly: vec!["tests".into()], writable: vec![] },
+            ..crate::config::test_agent("implementer") };
+        assert!(GlobGuard::take(tmp.path(), "K-1-implementer-2", &dirs, &wt).unwrap().is_none());
+    }
+
+    /// Grill round 1, F: a glob job whose restore fails, or that is dropped mid-job, never
+    /// leaves its tree for the next job to adopt: the worktree goes back to HEAD, or is marked
+    /// for the next use to reset first.
+    #[tokio::test]
+    async fn a_glob_job_that_cannot_be_restored_leaves_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = go_worktree(tmp.path());
+        let host = tempfile::tempdir().unwrap();
+        let g = GlobGuard::take(tmp.path(), "K-1-implementer-1", &glob_agent("rw"), &wt).unwrap().unwrap();
+        std::fs::write(wt.join("a.go"), "work").unwrap();
+        std::fs::rename(wt.join("pkg"), wt.join("old-pkg")).unwrap();
+        std::os::unix::fs::symlink(host.path(), wt.join("pkg")).unwrap();
+        let e = g.restore().await.unwrap_err();
+        assert!(format!("{e:#}").contains("reset to HEAD"), "{e:#}");
+        assert_eq!(std::fs::read_to_string(wt.join("a.go")).unwrap(), "A", "none of the job's work stays");
+        assert!(std::fs::read_dir(host.path()).unwrap().next().is_none(), "nothing written through the link");
+        assert!(std::fs::symlink_metadata(wt.join("pkg")).unwrap().is_dir() && !wt.join("old-pkg").exists());
+        assert!(!crate::boxshell::taint_marker(&wt).exists());
+        // Dropped (a cancelled job): marked, and the next use of the worktree resets it.
+        let g = GlobGuard::take(tmp.path(), "K-1-test_author-2", &glob_agent("ro"), &wt).unwrap().unwrap();
+        std::fs::write(wt.join("a.go"), "forbidden").unwrap();
+        drop(g);
+        assert!(crate::boxshell::taint_marker(&wt).exists());
+        crate::boxshell::settle_worktree(tmp.path(), "wt", &wt).await.unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("a.go")).unwrap(), "A");
+        assert!(!crate::boxshell::taint_marker(&wt).exists());
+    }
+
+    /// Grill round 2, item 3: a restore cancelled while it runs keeps the worktree marked and
+    /// owned until it is done: the next use waits for it, and nothing it writes lands on the
+    /// next role's work.
+    #[tokio::test]
+    async fn a_cancelled_restore_keeps_the_worktree_until_it_ends() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = go_worktree(tmp.path());
+        let mut g = GlobGuard::take(tmp.path(), "K-1-implementer-1", &glob_agent("rw"), &wt).unwrap().unwrap();
+        let (go, wait) = std::sync::mpsc::channel();
+        g.pause = Some(wait);
+        std::fs::write(wt.join("pkg/a_test.go"), "forbidden").unwrap();
+        let restoring = tokio::spawn(g.restore());
+        let t0 = std::time::Instant::now();
+        while crate::boxshell::worktree_lock(&wt).try_lock().is_ok() {
+            assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the restore never took the worktree");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        restoring.abort();
+        let _ = restoring.await;
+        assert!(crate::boxshell::taint_marker(&wt).exists(), "marked while the restore runs on");
+        let next = tokio::spawn({
+            let (root, wt) = (tmp.path().to_path_buf(), wt.clone());
+            async move { crate::boxshell::settle_worktree(&root, "wt", &wt).await }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!next.is_finished(), "the next use waits for the restore");
+        go.send(()).unwrap();
+        next.await.unwrap().unwrap();
+        assert_eq!(std::fs::read_to_string(wt.join("pkg/a_test.go")).unwrap(), "AT");
+        assert!(!crate::boxshell::taint_marker(&wt).exists());
+    }
+
+    /// Grill round 3, item 5: a failed sweep and a failed restore are both reported.
+    #[test]
+    fn a_failed_sweep_hides_no_restore_error() {
+        let both = sweep_then_restore(Err(anyhow::anyhow!("sweep broke")), Err(anyhow::anyhow!("the worktree was reset to HEAD")));
+        let e = format!("{:#}", both.unwrap_err());
+        assert!(e.contains("sweep broke") && e.contains("reset to HEAD"), "{e}");
+        assert!(format!("{:#}", sweep_then_restore(Err(anyhow::anyhow!("sweep broke")), Ok(2)).unwrap_err()).contains("sweep broke"));
+        assert_eq!(sweep_then_restore(Ok(()), Ok(2)).unwrap(), 2);
+    }
+
+    /// Grill round 4, R4-M1: the sweep before a take doesn't fail a take that worked, and a
+    /// failed take keeps the sweep's error.
+    #[test]
+    fn a_failed_sweep_before_the_take_is_kept_only_with_a_failed_take() {
+        assert_eq!(sweep_then_take(Err(anyhow::anyhow!("sweep broke")), Ok(2)).unwrap(), 2);
+        let e = format!("{:#}", sweep_then_take::<u8>(Err(anyhow::anyhow!("sweep broke")), Err(anyhow::anyhow!("reading logs/app.log"))).unwrap_err());
+        assert!(e.contains("sweep broke") && e.contains("logs/app.log"), "{e}");
+        assert!(format!("{:#}", sweep_then_take::<u8>(Ok(()), Err(anyhow::anyhow!("x"))).unwrap_err()) == "x");
+    }
+
+    /// Grill round 3, item 4: a taint marker that can't be written doesn't skip the restore.
+    #[tokio::test]
+    async fn a_restore_runs_when_the_worktree_cannot_be_marked() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = go_worktree(tmp.path());
+        let g = GlobGuard::take(tmp.path(), "K-1-implementer-1", &glob_agent("rw"), &wt).unwrap().unwrap();
+        std::fs::write(wt.join("pkg/a_test.go"), "forbidden").unwrap();
+        // The marker sits next to the worktree.
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = g.restore().await;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(r.unwrap(), 1);
+        assert_eq!(std::fs::read_to_string(wt.join("pkg/a_test.go")).unwrap(), "AT");
+    }
+
+    /// Grill round 4, R4-M2: a marker that can't be written doesn't stop the reset after a
+    /// failed restore either, and the error doesn't promise a retry that no marker asks for.
+    #[tokio::test]
+    async fn a_failed_restore_resets_an_unmarkable_worktree() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = go_worktree(tmp.path());
+        let g = GlobGuard::take(tmp.path(), "K-1-implementer-1", &glob_agent("rw"), &wt).unwrap().unwrap();
+        std::fs::write(wt.join("pkg/a_test.go"), "forbidden").unwrap();
+        std::fs::write(wt.join("b.go"), "work").unwrap();
+        // The restore fails: the copies it puts back are gone.
+        std::fs::remove_dir_all(tmp.path().join("data/jobs/K-1-implementer-1.guard")).unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = g.restore().await;
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("reset to HEAD") && !e.contains("retries"), "{e}");
+        assert_eq!(std::fs::read_to_string(wt.join("pkg/a_test.go")).unwrap(), "AT");
+        assert!(!wt.join("b.go").exists(), "none of the job's work stays");
+        assert!(!crate::boxshell::taint_marker(&wt).exists());
+    }
+
+    /// R4-M2: when the reset fails as well, an unmarked worktree's error says so.
+    #[test]
+    fn an_unmarked_failed_reset_promises_no_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = go_worktree(tmp.path());
+        std::fs::write(wt.join(".git/index.lock"), "").unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = crate::boxshell::discard_work(&wt);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("resetting the worktree") && e.contains("could not be marked") && !e.contains("next use retries"), "{e}");
+        std::fs::remove_file(wt.join(".git/index.lock")).unwrap();
+        let e = format!("{:#}", {
+            std::fs::write(wt.join(".git/index.lock"), "").unwrap();
+            crate::boxshell::discard_work(&wt).unwrap_err()
+        });
+        assert!(e.contains("next use retries") && crate::boxshell::taint_marker(&wt).exists(), "{e}");
+    }
+
+    /// Round 5 N1: on a box-shell path the shell marker stays when the taint marker can't be
+    /// written, and it makes the next use retry the reset; the error must not say otherwise.
+    #[test]
+    fn an_unmarkable_reset_under_a_shell_marker_promises_the_retry() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = go_worktree(tmp.path());
+        std::fs::write(crate::boxshell::shell_marker(&wt), "").unwrap();
+        std::fs::write(wt.join(".git/index.lock"), "").unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = crate::boxshell::discard_work(&wt);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        let e = format!("{:#}", r.unwrap_err());
+        assert!(e.contains("could not be marked") && e.contains("next use retries") && !e.contains("does not retry"), "{e}");
     }
 
     /// Final review I2: a failed restore at close fails the job and resets the worktree, so the

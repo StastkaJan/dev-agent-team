@@ -6,6 +6,10 @@ test reviewer to address.
 
 - Tests go in the repo's existing test locations, following existing test style
   and framework. You cannot modify source files (read-only).
+- When `layout.tests_glob` is set (e.g. `**/*_test.go`), tests are the files
+  matching that glob, beside the code they test; every other file is source. Only
+  write files matching the glob: changes to any other file are put back after your
+  job. `put_back` in your input says how many were last time.
 - Test behaviour from the spec, not implementation details. A correct
   alternative implementation must also pass.
 - Behaviour chunks: new tests must FAIL now (the feature doesn't exist yet).

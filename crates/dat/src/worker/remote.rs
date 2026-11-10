@@ -673,6 +673,16 @@ pub fn remote_error(worker: &str, err: &str) -> anyhow::Error {
     }
 }
 
+/// A glob job's failure on a worker built before glob layouts: its `JobSpec` has string
+/// workspace paths, so a `{"glob": …}` path fails to parse and the daemon answers only `bad
+/// agent_job args` (it never runs the job). Said in words the owner can act on; the worker's
+/// own text stays in the chain. Anything else passes unchanged.
+fn glob_refused(e: anyhow::Error, glob: bool, worker: &str) -> anyhow::Error {
+    if !glob || !format!("{e:#}").ends_with("bad agent_job args") { return e; }
+    e.context(format!("this job's repository uses a glob layout; worker {worker} runs an older dat that can't read it: \
+        update it with `dat worker setup {worker}`"))
+}
+
 /// The daemon's refusal of the `start` of op `id`, read from its `Started` status and only from
 /// where the daemon puts it (spec §6.5): `error: updating: …` is `WorkerUpdating` naming `id`
 /// (no such op was created), `error: forbidden: …` goes through `worker::forbidden`. Any other
@@ -1798,7 +1808,7 @@ impl Executor for RemoteExecutor {
             let args = serde_json::to_value(&spec)?;
             let out = self.follow_job(op, &spec.id, args, big_input, on_line, &sink, unstarted.as_ref()).await;
             self.revoke_if_settled(op, &out);
-            out
+            out.map_err(|e| glob_refused(e, spec.agent.workspace.has_glob(), &self.name))
         })
     }
 
@@ -1875,6 +1885,19 @@ mod tests {
     use tokio::io::AsyncBufReadExt;
     use super::proto::McpCall;
     use base64::{engine::general_purpose::STANDARD as B64, Engine};
+
+    /// An older worker's parse failure of a glob job says what to do; other failures, and the
+    /// same text for a job without globs, pass unchanged.
+    #[test]
+    fn a_glob_job_refused_by_an_older_worker_says_update_it() {
+        let e = glob_refused(remote_error("desk", "bad agent_job args"), true, "desk");
+        let s = format!("{e:#}");
+        assert!(s.starts_with("this job's repository uses a glob layout; worker desk runs an older dat") && s.contains("`dat worker setup desk`")
+            && s.ends_with("worker desk: bad agent_job args"), "{s}");
+        assert!(crate::worker::settled_err(&e) && !crate::worker::escalates(&e), "still a verdict about the op, as before");
+        assert_eq!(format!("{:#}", glob_refused(remote_error("desk", "bad agent_job args"), false, "desk")), "worker desk: bad agent_job args");
+        assert_eq!(format!("{:#}", glob_refused(remote_error("desk", "boom"), true, "desk")), "worker desk: boom");
+    }
 
     fn fast() -> Timing {
         Timing { base: Duration::from_millis(50), max: Duration::from_millis(200), give_up: Duration::from_secs(10) }

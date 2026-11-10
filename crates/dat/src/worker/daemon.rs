@@ -1855,6 +1855,7 @@ impl Daemon {
         ensure!(a.tools.iter().any(|t| t == "Bash"), "a box shell is for roles with Bash");
         ensure!(!a.egress.is_empty(), "a box shell is for roles with egress");
         let ws = &a.workspace;
+        ws.check_globs()?;
         ensure!(ws.mode != "none" && shell.readonly == ws.readonly && shell.writable == ws.writable && shell.whole_ro == (ws.mode == "ro"),
             "a box shell guards the job's own workspace paths");
         Ok(())
@@ -3000,6 +3001,46 @@ mod tests {
         let mut job = shell_job(&wt, vec![]);
         shell(&mut job).gate.repo.stack.as_mut().unwrap().files = vec![serde_yaml::from_str(".env.local").unwrap()];
         assert!(run(&job).await.unwrap_err().contains("shipped"));
+    }
+
+    /// Glob layouts spec §5.4: the shell spec's typed paths must be the job's own: a glob is
+    /// not the directory of the same name, and only sits where a glob may.
+    #[tokio::test]
+    async fn glob_shell_specs_must_match_the_job() {
+        use crate::config::{Workspace, WsPath};
+        use crate::worker::testing::shell_job;
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let wt = tmp.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let mut n = 0;
+        let mut run = async |job: &JobSpec| {
+            n += 1;
+            c.run(&format!("g{n}"), "agent_job", serde_json::to_value(job).unwrap()).await
+        };
+        let g = || WsPath::Glob("**/*_test.go".into());
+        let job = |ws: Workspace, readonly: Vec<WsPath>, whole_ro: bool, writable: Vec<WsPath>| {
+            let mut j = shell_job(&wt, vec![]);
+            j.agent.workspace = ws;
+            let s = j.shell.as_mut().unwrap();
+            (s.readonly, s.whole_ro, s.writable) = (readonly, whole_ro, writable);
+            j
+        };
+        let implementer = || Workspace { mode: "rw".into(), readonly: vec![g()], writable: vec![] };
+        let author = || Workspace { mode: "ro".into(), readonly: vec![], writable: vec![g()] };
+        assert_eq!(run(&job(implementer(), vec![g()], false, vec![])).await.unwrap()["output"]["status"], "done");
+        assert_eq!(run(&job(author(), vec![], true, vec![g()])).await.unwrap()["output"]["status"], "done");
+        let e = run(&job(implementer(), vec!["**/*_test.go".into()], false, vec![])).await.unwrap_err();
+        assert!(e.contains("workspace"), "a glob is not a directory of that name: {e}");
+        let e = run(&job(author(), vec![], true, vec!["**/*_test.go".into()])).await.unwrap_err();
+        assert!(e.contains("workspace"), "{e}");
+        let e = run(&job(implementer(), vec![], false, vec![])).await.unwrap_err();
+        assert!(e.contains("workspace"), "{e}");
+        // Matching, but a glob where none may be: refused before any guard runs.
+        let odd = Workspace { mode: "rw".into(), readonly: vec![WsPath::AllBut("**/*_test.go".into())], writable: vec![] };
+        let e = run(&job(odd.clone(), odd.readonly.clone(), false, vec![])).await.unwrap_err();
+        assert!(e.contains("glob may only"), "{e}");
     }
 
     #[tokio::test]

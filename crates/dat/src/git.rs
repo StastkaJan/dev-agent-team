@@ -215,23 +215,65 @@ pub fn head(wt: &Path) -> Result<String> {
 /// Commit everything; None when there was nothing to commit. Hooks are skipped:
 /// gates already ran the checks in containers.
 pub fn commit_all(wt: &Path, message: &str) -> Result<Option<String>> {
-    git(wt, &["add", "-A"])?;
-    if git(wt, &["status", "--porcelain"])?.is_empty() {
+    git_within(wt, &["add", "-A"])?;
+    if git_within(wt, &["status", "--porcelain"])?.is_empty() {
         return Ok(None);
     }
-    git(wt, &["commit", "-q", "-m", message])?;
+    git_within(wt, &["commit", "-q", "-m", message])?;
     head(wt).map(Some)
+}
+
+/// After a git command was killed at its limit: the index lock it held goes, or every later
+/// git command in `dir` fails on it (Grill round 3, item 3). Only dat's own commands run there
+/// while it does this, so the lock is the killed one's.
+fn drop_stale_index_lock(dir: &Path) {
+    if let Ok(p) = git(dir, &["rev-parse", "--git-path", "index.lock"]) {
+        let p = if Path::new(&p).is_absolute() { PathBuf::from(p) } else { dir.join(p) };
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// `index`'s lock file (`<index>.lock`): a killed command's on a scratch index.
+fn lock_of(index: &Path) -> PathBuf {
+    let mut name = index.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// `git`, bounded (`guard::GIT_LIMIT`): for commands that read an agent's tree, where a fifo
+/// rule or attributes file would block git forever (Grill round 2, item 9).
+fn git_within(dir: &Path, args: &[&str]) -> Result<String> {
+    use crate::boxshell::guard::{output_within, GIT_LIMIT};
+    let mut cmd = git_cmd(dir)?;
+    cmd.args(args);
+    let out = output_within(cmd, GIT_LIMIT).inspect_err(|_| drop_stale_index_lock(dir)).with_context(|| format!("git {}", args.join(" ")))?;
+    if !out.status.success() {
+        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
 
 /// The worktree as a tree object (everything `add -A` would commit), without touching the
 /// index: built in a scratch index under the git dir. Its id.
+///
+/// It reads the agent-reachable tree at every `mode: ro` job's start, so like `put_back` a rule
+/// file git would block on goes first and every git call is bounded; a killed one's lock on
+/// the scratch index goes too (Grill round 4, R4-M3). `put_back` removes the same files from
+/// the same whole tree before that job's commit, so removing them here changes nothing else.
 pub fn snapshot_tree(wt: &Path) -> Result<String> {
+    use crate::boxshell::guard::{output_within, remove_special_rule_files, GIT_LIMIT};
     let index = git(wt, &["rev-parse", "--git-path", "dat-snapshot.index"])?;
     let index = if Path::new(&index).is_absolute() { PathBuf::from(index) } else { wt.join(index) };
+    // A lock a killed dat left on the scratch index: no one else uses it.
     let _ = std::fs::remove_file(&index);
+    let _ = std::fs::remove_file(lock_of(&index));
+    remove_special_rule_files(wt, &[], true, &Default::default()).context("removing special rule files")?;
     // Git's stderr names files (one may hold a mounted value; a worker stores op results).
     let run = |args: &[&str]| -> Result<String> {
-        let out = git_cmd(wt)?.env("GIT_INDEX_FILE", &index).args(args).output()?;
+        let mut cmd = git_cmd(wt)?;
+        cmd.env("GIT_INDEX_FILE", &index).args(args);
+        // With `GIT_INDEX_FILE` git locks the scratch index, never `index.lock`.
+        let out = output_within(cmd, GIT_LIMIT).inspect_err(|_| { let _ = std::fs::remove_file(lock_of(&index)); }).with_context(|| format!("git {} in {}", args.join(" "), wt.display()))?;
         ensure!(out.status.success(), "git {} failed in {} ({})", args.join(" "), wt.display(), out.status);
         Ok(String::from_utf8(out.stdout)?.trim().to_string())
     };
@@ -246,48 +288,56 @@ pub fn snapshot_tree(wt: &Path) -> Result<String> {
 ///
 /// Returns how many: the names stay here (one may hold a mounted value, and a worker stores op
 /// results). They reach git on stdin, not argv (thousands of them), and no error quotes one.
+/// The tree is untrusted (Grill round 1): a rule file git would block on goes first, every git
+/// call is bounded, names are bytes, and specs that match nothing are zero changes.
 pub fn put_back(wt: &Path, base: &str, specs: &[String]) -> Result<usize> {
+    use crate::boxshell::guard::{output_within, remove_special_rule_files, GIT_LIMIT};
     if specs.is_empty() { return Ok(0); }
+    remove_special_rule_files(wt, &[], true, &Default::default()).context("removing special rule files")?;
     let with = |args: &[&str]| -> Vec<String> { args.iter().map(|s| s.to_string()).chain(["--".into()]).chain(specs.iter().cloned()).collect() };
-    let run = |args: Vec<String>, literal: bool| -> Result<Vec<u8>> {
+    let run = |args: Vec<String>| -> Result<Vec<u8>> {
         let mut cmd = git_cmd(wt)?;
-        if literal { cmd.env("GIT_LITERAL_PATHSPECS", "1"); }
-        let out = cmd.args(&args).output()?;
+        cmd.args(&args);
         // Not git's stderr: it names files.
+        let out = output_within(cmd, GIT_LIMIT).inspect_err(|_| drop_stale_index_lock(wt)).with_context(|| format!("git {} in {}", args[0], wt.display()))?;
         ensure!(out.status.success(), "git {} failed in {} ({})", args[0], wt.display(), out.status);
         Ok(out.stdout)
     };
-    run(with(&["add", "-A"]), false)?;
-    let out = run(with(&["diff", "--cached", "--name-only", "-z", "--no-renames", base]), false)?;
-    let names: Vec<String> = String::from_utf8(out)?.split('\0').filter(|n| !n.is_empty()).map(String::from).collect();
-    let (mut old, mut new) = (vec![], vec![]);
-    for n in &names {
-        let there = git_cmd(wt)?.args(["cat-file", "-e", &format!("{base}:{n}")]).output()?.status.success();
-        if there { old.push(n.clone()) } else { new.push(n.clone()) }
+    let split = |out: Vec<u8>| -> Vec<Vec<u8>> { out.split(|b| *b == 0).filter(|n| !n.is_empty()).map(<[u8]>::to_vec).collect() };
+    // `add` refuses specs that match no file; nothing there to stage then (a deletion from the
+    // index still shows in the diff).
+    if !split(run(with(&["ls-files", "-z", "--cached", "--others", "--exclude-standard"]))?).is_empty() {
+        run(with(&["add", "-A"]))?;
     }
-    let from_stdin = |args: &[&str], names: &[String]| -> Result<()> {
+    // Status, name, status, name…: `A` (added; no renames) is what `base` doesn't hold.
+    let listed = split(run(with(&["diff", "--cached", "--name-status", "-z", "--no-renames", base]))?);
+    ensure!(listed.len() % 2 == 0, "git diff: unexpected output");
+    let (mut old, mut new) = (vec![], vec![]);
+    for pair in listed.chunks(2) {
+        if pair[0] == b"A" { new.push(pair[1].clone()) } else { old.push(pair[1].clone()) }
+    }
+    let names = listed.len() / 2;
+    let from_stdin = |args: &[&str], names: &[Vec<u8>]| -> Result<()> {
         if names.is_empty() { return Ok(()); }
-        use std::io::Write;
-        let mut child = git_cmd(wt)?.env("GIT_LITERAL_PATHSPECS", "1").args(args).args(["--pathspec-from-file=-", "--pathspec-file-nul"])
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
-        let mut input = child.stdin.take().context("git's stdin")?;
-        let list: Vec<u8> = names.iter().flat_map(|n| n.bytes().chain([0])).collect();
-        let wrote = input.write_all(&list);
-        drop(input);
-        let status = child.wait()?;
-        wrote.context("writing names to git")?;
-        ensure!(status.success(), "git {} of {} read-only paths failed ({status})", args[0], names.len());
+        let list: Vec<u8> = names.iter().flat_map(|n| n.iter().copied().chain([0])).collect();
+        let dir = tempfile::tempdir().context("a scratch directory")?;
+        let file = dir.path().join("names");
+        std::fs::write(&file, &list).context("writing names for git")?;
+        let mut cmd = git_cmd(wt)?;
+        cmd.env("GIT_LITERAL_PATHSPECS", "1").args(args).arg(format!("--pathspec-from-file={}", file.display())).arg("--pathspec-file-nul");
+        let out = output_within(cmd, GIT_LIMIT).inspect_err(|_| drop_stale_index_lock(wt)).with_context(|| format!("git {}", args[0]))?;
+        ensure!(out.status.success(), "git {} of {} read-only paths failed ({})", args[0], names.len(), out.status);
         Ok(())
     };
     from_stdin(&["checkout", base], &old)?;
     from_stdin(&["rm", "-q", "-r", "-f"], &new)?;
-    Ok(names.len())
+    Ok(names)
 }
 
 /// Back to a checkpoint after a killed job (§8.3).
 pub fn reset_to(wt: &Path, sha: &str) -> Result<()> {
-    git(wt, &["reset", "-q", "--hard", sha])?;
-    git(wt, &["clean", "-qfd"])?;
+    git_within(wt, &["reset", "-q", "--hard", sha])?;
+    git_within(wt, &["clean", "-qfd"])?;
     Ok(())
 }
 
@@ -706,6 +756,127 @@ mod tests {
         assert_eq!(std::fs::read_to_string(wt.join("tests/qa/t.js")).unwrap(), "qa work");
     }
 
+    /// Glob layouts spec §5.2: the implementer's `:(glob)` and the test author's `:/` +
+    /// `:(exclude,glob)` put back edits, new files, deletions and renames of the other role's
+    /// files, in and across the boundary, at any depth; their own files stay.
+    #[test]
+    fn put_back_with_glob_pathspecs() {
+        let g = "**/*_test.go";
+        let setup = || {
+            let tmp = tempfile::tempdir().unwrap();
+            let wt = tmp.path().join("wt");
+            init_repo(&wt, "main");
+            for (f, c) in [("a.go", "a"), ("a_test.go", "at"), ("pkg/b.go", "b"), ("pkg/deep/c_test.go", "ct"), ("pkg/d_test.go", "dt")] {
+                std::fs::create_dir_all(wt.join(f).parent().unwrap()).unwrap();
+                std::fs::write(wt.join(f), c).unwrap();
+            }
+            git(&wt, &["add", "-A"]).unwrap();
+            git(&wt, &["commit", "-qm", "base"]).unwrap();
+            let base = head(&wt).unwrap();
+            (tmp, wt, base)
+        };
+        let read = |wt: &Path, f: &str| std::fs::read_to_string(wt.join(f)).ok();
+        let work = |wt: &Path| {
+            std::fs::write(wt.join("a.go"), "src edit").unwrap();
+            std::fs::write(wt.join("a_test.go"), "test edit").unwrap();
+            std::fs::write(wt.join("pkg/new.go"), "new src").unwrap();
+            std::fs::create_dir_all(wt.join("pkg/n")).unwrap();
+            std::fs::write(wt.join("pkg/n/new_test.go"), "new test").unwrap();
+            std::fs::remove_file(wt.join("pkg/deep/c_test.go")).unwrap();
+            std::fs::remove_file(wt.join("pkg/b.go")).unwrap();
+            // Across the boundary both ways.
+            std::fs::rename(wt.join("pkg/d_test.go"), wt.join("pkg/d.go")).unwrap();
+        };
+
+        // Implementer: the tests go back; its source work stays.
+        let (_t, wt, base) = setup();
+        work(&wt);
+        assert_eq!(put_back(&wt, &base, &[format!(":(glob){g}")]).unwrap(), 4);
+        assert_eq!(read(&wt, "a_test.go").as_deref(), Some("at"));
+        assert_eq!(read(&wt, "pkg/deep/c_test.go").as_deref(), Some("ct"));
+        assert_eq!(read(&wt, "pkg/d_test.go").as_deref(), Some("dt"));
+        assert_eq!(read(&wt, "pkg/n/new_test.go"), None);
+        assert_eq!(read(&wt, "a.go").as_deref(), Some("src edit"));
+        assert_eq!(read(&wt, "pkg/new.go").as_deref(), Some("new src"));
+        assert_eq!(read(&wt, "pkg/d.go").as_deref(), Some("dt"), "the renamed copy is its source file now");
+        assert_eq!(read(&wt, "pkg/b.go"), None);
+
+        // Test author: everything but the tests goes back; its test work stays.
+        let (_t, wt, base) = setup();
+        work(&wt);
+        std::fs::rename(wt.join("a.go"), wt.join("a2_test.go")).unwrap();
+        assert_eq!(put_back(&wt, &base, &[":/".into(), format!(":(exclude,glob){g}")]).unwrap(), 4);
+        assert_eq!(read(&wt, "a.go").as_deref(), Some("a"));
+        assert_eq!(read(&wt, "pkg/b.go").as_deref(), Some("b"));
+        assert_eq!(read(&wt, "pkg/new.go"), None);
+        assert_eq!(read(&wt, "pkg/d.go"), None);
+        assert_eq!(read(&wt, "a_test.go").as_deref(), Some("test edit"));
+        assert_eq!(read(&wt, "pkg/n/new_test.go").as_deref(), Some("new test"));
+        assert_eq!(read(&wt, "pkg/deep/c_test.go"), None);
+        assert_eq!(read(&wt, "a2_test.go").as_deref(), Some("src edit"), "the renamed copy is its test file now");
+    }
+
+    /// Grill round 1, G/F/E: no test file at all is zero changes, not a failed job; a name
+    /// that isn't UTF-8 is put back like any other; a fifo `.gitignore` can't hang the put-back.
+    #[test]
+    fn put_back_survives_empty_globs_odd_names_and_fifos() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        init_repo(&wt, "main");
+        std::fs::write(wt.join("a.go"), "a").unwrap();
+        git(&wt, &["add", "-A"]).unwrap();
+        git(&wt, &["commit", "-qm", "base"]).unwrap();
+        let base = head(&wt).unwrap();
+        std::fs::write(wt.join("a.go"), "its own").unwrap();
+        assert_eq!(put_back(&wt, &base, &[":(glob)**/*_test.go".into()]).unwrap(), 0, "no test file matches");
+        // The test author's specs: an odd name it may not create goes, with its source edit.
+        let odd = wt.join(std::ffi::OsStr::from_bytes(b"bad\xff.go"));
+        std::fs::write(&odd, "x").unwrap();
+        assert_eq!(put_back(&wt, &base, &[":/".into(), ":(exclude,glob)**/*_test.go".into()]).unwrap(), 2);
+        assert!(!odd.exists());
+        assert_eq!(std::fs::read_to_string(wt.join("a.go")).unwrap(), "a");
+        // A fifo where git reads rules: removed first, never opened.
+        assert!(Command::new("mkfifo").arg(wt.join(".gitignore")).status().unwrap().success());
+        std::fs::write(wt.join("a.go"), "again").unwrap();
+        let t0 = std::time::Instant::now();
+        assert_eq!(put_back(&wt, &base, &[":/".into(), ":(exclude,glob)**/*_test.go".into()]).unwrap(), 1);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10));
+        assert!(std::fs::symlink_metadata(wt.join(".gitignore")).is_err());
+    }
+
+    /// Grill round 2, item 9: a fifo `.gitattributes` (git opens it in `add` and `checkout`)
+    /// is removed before a put-back, and can't hang a checkpoint commit or a reset: those are
+    /// bounded and fail instead.
+    #[test]
+    fn a_fifo_gitattributes_hangs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        init_repo(&wt, "main");
+        std::fs::write(wt.join("a_test.go"), "t").unwrap();
+        git(&wt, &["add", "-A"]).unwrap();
+        git(&wt, &["commit", "-qm", "base"]).unwrap();
+        let base = head(&wt).unwrap();
+        let fifo = || assert!(Command::new("mkfifo").arg(wt.join(".gitattributes")).status().unwrap().success());
+        fifo();
+        std::fs::write(wt.join("a_test.go"), "changed").unwrap();
+        let t0 = std::time::Instant::now();
+        assert_eq!(put_back(&wt, &base, &[":(glob)**/*_test.go".into()]).unwrap(), 1);
+        assert!(std::fs::symlink_metadata(wt.join(".gitattributes")).is_err(), "removed first");
+        fifo();
+        std::fs::write(wt.join("a_test.go"), "again").unwrap();
+        // Each fails for the fifo, after its limit, and leaves no `index.lock` that would fail
+        // every later git command (Grill round 3, item 3).
+        let lock = wt.join(git(&wt, &["rev-parse", "--git-path", "index.lock"]).unwrap());
+        let e = format!("{:#}", commit_all(&wt, "wip").unwrap_err());
+        assert!(e.contains("did not finish"), "{e}");
+        assert!(!lock.exists(), "a stale index.lock");
+        let e = format!("{:#}", reset_to(&wt, &base).unwrap_err());
+        assert!(e.contains("did not finish"), "{e}");
+        assert!(!lock.exists(), "a stale index.lock");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(30), "{:?}", t0.elapsed());
+    }
+
     /// A review fetch while the background refs fetch holds `origin/main`'s lock waits for it
     /// instead of escalating the review (sales-agent-pr144, 2026-11-06).
     #[test]
@@ -745,6 +916,44 @@ mod tests {
         assert!(argv > 2 * 1024 * 1024, "{argv} bytes: would fit on a command line");
         assert_eq!(put_back(&wt, &base, &["tests".into()]).unwrap(), 3_200);
         assert_eq!(std::fs::read_dir(wt.join("tests")).unwrap().count(), 1);
+    }
+
+    /// Grill round 4, R4-M3: a fifo `.gitattributes` at the start of a `mode: ro` job (planted
+    /// by gate code or a box service) doesn't hang `snapshot_tree`: it goes first, and git is
+    /// bounded. One git blocks on anyway (here the git dir's own attributes file) fails after
+    /// the limit and leaves no lock on the scratch index or the real one.
+    #[test]
+    fn a_fifo_gitattributes_does_not_hang_the_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        init_repo(&wt, "main");
+        std::fs::write(wt.join("a"), "a").unwrap();
+        git(&wt, &["add", "-A"]).unwrap();
+        git(&wt, &["commit", "-qm", "base"]).unwrap();
+        let fifo = |p: &Path| assert!(Command::new("mkfifo").arg(p).status().unwrap().success());
+        let t0 = std::time::Instant::now();
+        fifo(&wt.join(".gitattributes"));
+        std::fs::write(wt.join("a"), "b").unwrap();
+        // Run off this thread: a hang fails the test instead of wedging it.
+        let w = wt.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(snapshot_tree(&w).map_err(|e| format!("{e:#}"))); });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("snapshot_tree hung");
+        assert!(r.is_ok(), "{r:?}");
+        assert!(std::fs::symlink_metadata(wt.join(".gitattributes")).is_err(), "removed first");
+        let attrs = wt.join(".git/info/attributes");
+        std::fs::create_dir_all(attrs.parent().unwrap()).unwrap();
+        fifo(&attrs);
+        let w = wt.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(snapshot_tree(&w).map_err(|e| format!("{e:#}"))); });
+        let e = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("snapshot_tree hung").unwrap_err();
+        std::fs::remove_file(&attrs).unwrap();
+        assert!(e.contains("did not finish"), "{e}");
+        for lock in ["dat-snapshot.index.lock", "index.lock"] {
+            assert!(!wt.join(".git").join(lock).exists(), "a stale {lock}");
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(30), "{:?}", t0.elapsed());
     }
 
     /// Grill round 4: git's errors name files (one may hold a mounted value), and a worker

@@ -209,6 +209,36 @@ impl Default for Layout {
     }
 }
 
+/// A value holds glob characters: `*`, `?` or `[` (glob layouts spec §3).
+pub fn is_glob(s: &str) -> bool {
+    s.contains(['*', '?', '['])
+}
+
+impl Layout {
+    /// `tests` when it is a glob: test files sit beside the code, and `src` (`.`) is everything
+    /// else. Only with `src: '.'` (Grill round 1, K): a directory layout whose names hold `?` or
+    /// `[` (`spec[1]`) stays a directory layout, as before.
+    pub fn tests_glob(&self) -> Option<&str> {
+        (self.src == "." && is_glob(&self.tests)).then_some(self.tests.as_str())
+    }
+
+    /// Plain paths, or a glob `tests` with `src: '.'`. A `*` anywhere else is a glob meant as one:
+    /// an error, not a directory named `*`.
+    pub fn check(&self) -> Result<()> {
+        let Some(g) = self.tests_glob() else {
+            for (k, v) in [("src", &self.src), ("tests", &self.tests)] {
+                anyhow::ensure!(!v.contains('*'), "`{k}` {v:?} is a glob: only `tests` may be one, and then `src` must be '.' (every file but the tests)");
+            }
+            return Ok(());
+        };
+        anyhow::ensure!(!g.starts_with('/') && !g.split('/').any(|c| c == ".." || c.is_empty()) && !g.contains([':', ',', '\\']),
+            "`tests` {g:?} must be a relative glob without `..`, `:`, `,` or `\\`");
+        // In a pathspec glob `*` stops at `/`: `*.test.ts` would be the root's files only.
+        anyhow::ensure!(g.contains('/'), "`tests` {g:?} matches files at the repository root only; for test files anywhere use `**/{g}`");
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Commands {
     /// Runs on the host in the worktree, with the user's own git/npm access (private
@@ -769,6 +799,39 @@ impl Repo {
         path.replace("{src}", &self.layout.src).replace("{tests}", &self.layout.tests)
     }
 
+    /// One agent workspace path, typed (glob layouts spec §4). With a glob `tests`: `{tests}`
+    /// is the test files, `{src}` every other file, and `{tests}/qa` the top-level `qa`;
+    /// anything else built on the glob is an error.
+    pub fn expand_path(&self, path: &crate::config::WsPath) -> Result<crate::config::WsPath> {
+        use crate::config::WsPath;
+        let WsPath::Dir(t) = path else { anyhow::bail!("{:?}: workspace globs come only from the repository's `layout`", path.text()) };
+        let Some(g) = self.layout.tests_glob() else { return Ok(WsPath::Dir(self.expand(t))) };
+        Ok(match t.as_str() {
+            "{tests}" => WsPath::Glob(g.into()),
+            "{src}" => WsPath::AllBut(g.into()),
+            "{tests}/qa" => WsPath::Dir("qa".into()),
+            t if t.contains("{src}") || t.contains("{tests}") =>
+                anyhow::bail!("workspace path {t:?} can't be built on the glob `tests: {g}`; use `{{src}}`, `{{tests}}` or `{{tests}}/qa`"),
+            t => WsPath::Dir(t.into()),
+        })
+    }
+
+    /// An agent's workspace with this repo's layout. A role whose read-only path is `AllBut`
+    /// (every file but the tests) becomes `mode: ro` with the tests writable: the same files,
+    /// in the form the guard and put-back handle as the whole tree.
+    pub fn workspace(&self, ws: &crate::config::Workspace) -> Result<crate::config::Workspace> {
+        use crate::config::WsPath;
+        let expand = |v: &[WsPath]| v.iter().map(|p| self.expand_path(p)).collect::<Result<Vec<_>>>();
+        let mut out = crate::config::Workspace { mode: ws.mode.clone(), readonly: expand(&ws.readonly)?, writable: expand(&ws.writable)? };
+        if let Some(g) = out.readonly.iter().find_map(|p| match p { WsPath::AllBut(g) => Some(g.clone()), _ => None }) {
+            anyhow::ensure!(out.mode == "rw" && out.readonly.len() == 1 && out.writable.is_empty(),
+                "`{{src}}` with the glob `tests: {g}` must be the only path of an `rw` workspace");
+            out = crate::config::Workspace { mode: "ro".into(), readonly: vec![], writable: vec![WsPath::Glob(g)] };
+        }
+        out.check_globs()?;
+        Ok(out)
+    }
+
     pub fn has_uat(&self) -> bool {
         !(self.uat.is_null() || self.uat.as_str() == Some("none"))
     }
@@ -872,6 +935,17 @@ fn check_run_on(workers: &BTreeMap<String, Worker>, v: &str) -> Result<()> {
     Ok(())
 }
 
+/// Every role's workspace paths expand on every repository's layout: a path built on a glob
+/// `tests` that can't be (`{tests}/fixtures`) is a config error at start, not at the job.
+pub fn check_layouts(p: &Profile, agents: &BTreeMap<String, crate::config::Agent>) -> Result<()> {
+    for (name, repo) in p.repos.iter().filter(|(_, r)| r.layout.tests_glob().is_some()) {
+        for (role, a) in agents {
+            repo.workspace(&a.workspace).with_context(|| format!("repository {name}: layout, role {role}"))?;
+        }
+    }
+    Ok(())
+}
+
 pub fn load(root: &Path, name: &str) -> Result<Profile> {
     let dir = root.join("profiles").join(name);
     let (team, mine) = layered(root, name, "profile.yaml")?;
@@ -905,6 +979,7 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
             check_run_on(&p.workers, v).with_context(|| format!("repository {name}"))?;
         }
         r.check_stack().with_context(|| format!("repository {name}: stack"))?;
+        r.layout.check().with_context(|| format!("repository {name}: layout"))?;
         if r.workspace.is_empty() {
             r.workspace = p.vcs_defaults.workspace.clone();
         }
@@ -1000,6 +1075,79 @@ mod tests {
     fn a_repo_without_layout_gets_the_default_dirs() {
         let r: super::Repo = serde_yaml::from_str("vcs: local").unwrap();
         assert_eq!(r.expand("{src}|{tests}"), "src|tests");
+    }
+
+    /// Glob layouts spec §3: a value is a glob when it holds `*`, `?` or `[`; only `tests` may
+    /// be one, and then `src` is '.'.
+    #[test]
+    fn glob_layouts_are_detected_and_checked() {
+        let layout = |src: &str, tests: &str| super::Layout { src: src.into(), tests: tests.into() };
+        for g in ["**/*_test.go", "src/?.spec.ts", "t[0-9]/x"] { assert!(super::is_glob(g), "{g}"); }
+        for d in ["tests", "backend/tests", "."] { assert!(!super::is_glob(d), "{d}"); }
+        assert_eq!(layout(".", "**/*_test.go").tests_glob(), Some("**/*_test.go"));
+        assert_eq!(layout("src", "tests").tests_glob(), None);
+        for ok in [layout("src", "tests"), layout(".", "tests"), layout(".", "**/*_test.go"), layout(".", "**/*.test.ts")] {
+            ok.check().unwrap();
+        }
+        for (bad, why) in [(layout("src/*", "tests"), "'.'"), (layout("src", "**/*_test.go"), "'.'"),
+            (layout("**/*.go", "**/*_test.go"), "'.'"), (layout(".", "/abs/*_test.go"), "relative"),
+            (layout(".", "../*_test.go"), "relative"), (layout(".", "a:b/*_test.go"), "relative"), (layout(".", "x/*,x"), "relative")] {
+            let e = bad.check().unwrap_err().to_string();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
+        // Grill round 1, J: `*` doesn't cross `/` in a pathspec glob: one without `/` would only
+        // match the root. Refused, with the glob that means "anywhere".
+        let e = layout(".", "*.test.ts").check().unwrap_err().to_string();
+        assert!(e.contains("**/*.test.ts"), "{e}");
+        // Grill round 1, K: a directory layout with `?` or `[` in a name loads as before.
+        for dirs in [layout("app", "spec[1]"), layout("src?", "tests"), layout("[x]", "t")] {
+            dirs.check().unwrap();
+            assert_eq!(dirs.tests_glob(), None, "{dirs:?}");
+        }
+        assert_eq!(layout(".", "spec[1]/x").tests_glob(), Some("spec[1]/x"), "with src '.' it is a glob");
+        let tmp = tempfile::tempdir().unwrap();
+        test_bundle(tmp.path(), "{}\n", "go: {vcs: local, layout: {src: pkg, tests: '**/*_test.go'}}\n");
+        let e = format!("{:#}", load(tmp.path(), "t").unwrap_err());
+        assert!(e.contains("repository go") && e.contains("layout"), "{e}");
+    }
+
+    /// Glob layouts spec §3–4: role paths expand to typed paths; the test author's `{src}` is
+    /// normalised to `mode: ro` with the tests writable; `{tests}/qa` is the top-level `qa`.
+    #[test]
+    fn workspace_paths_expand_on_a_glob_layout() {
+        use crate::config::{Workspace, WsPath};
+        let ws = |mode: &str, ro: &[&str], w: &[&str]| Workspace { mode: mode.into(),
+            readonly: ro.iter().map(|s| WsPath::from(*s)).collect(), writable: w.iter().map(|s| WsPath::from(*s)).collect() };
+        let go: super::Repo = serde_yaml::from_str("vcs: local\nlayout: {src: '.', tests: '**/*_test.go'}").unwrap();
+        let g = || WsPath::Glob("**/*_test.go".into());
+        let implementer = go.workspace(&ws("rw", &["{tests}"], &[])).unwrap();
+        assert_eq!((implementer.mode.as_str(), implementer.readonly, implementer.writable), ("rw", vec![g()], vec![]));
+        let author = go.workspace(&ws("rw", &["{src}"], &[])).unwrap();
+        assert_eq!((author.mode.as_str(), author.readonly, author.writable), ("ro", vec![], vec![g()]));
+        let qa = go.workspace(&ws("ro", &[], &["{tests}/qa"])).unwrap();
+        assert_eq!((qa.mode.as_str(), qa.writable), ("ro", vec![WsPath::Dir("qa".into())]));
+        assert_eq!(go.expand_path(&"{src}".into()).unwrap(), WsPath::AllBut("**/*_test.go".into()));
+        assert_eq!(go.expand_path(&"docs".into()).unwrap(), WsPath::Dir("docs".into()));
+        for (bad, why) in [(ws("rw", &["{tests}/fixtures"], &[]), "can't be built"), (ws("rw", &["{src}/x"], &[]), "can't be built"),
+            (ws("rw", &["{src}", "docs"], &[]), "only path"), (ws("ro", &[], &["{src}"]), "glob may only"),
+            (ws("ro", &["{tests}"], &[]), "glob may only"), (ws("rw", &[], &["{tests}"]), "glob may only")] {
+            let e = go.workspace(&bad).unwrap_err().to_string();
+            assert!(e.contains(why), "{bad:?}: {e}");
+        }
+        assert!(go.expand_path(&WsPath::Glob("x*".into())).is_err(), "globs come only from the layout");
+        // Directory layouts: as today, textual.
+        let dirs: super::Repo = serde_yaml::from_str("vcs: local\nlayout: {src: app, tests: spec}").unwrap();
+        let w = dirs.workspace(&ws("ro", &[], &["{tests}/qa"])).unwrap();
+        assert_eq!(w.writable, vec![WsPath::Dir("spec/qa".into())]);
+        assert_eq!(dirs.workspace(&ws("rw", &["{src}"], &[])).unwrap().readonly, vec![WsPath::Dir("app".into())]);
+        // Load time: a role path a glob layout can't build names the repo and the role.
+        let tmp = tempfile::tempdir().unwrap();
+        test_bundle(tmp.path(), "{}\n", "go: {vcs: local, layout: {src: '.', tests: '**/*_test.go'}}\ncalc: {vcs: local}\n");
+        let p = load(tmp.path(), "t").unwrap();
+        let agent = |w: Workspace| crate::config::Agent { workspace: w, ..crate::config::test_agent("r") };
+        super::check_layouts(&p, &[("implementer".to_string(), agent(ws("rw", &["{tests}"], &[])))].into()).unwrap();
+        let e = format!("{:#}", super::check_layouts(&p, &[("qa2".to_string(), agent(ws("ro", &[], &["{tests}/fixtures"])))].into()).unwrap_err());
+        assert!(e.contains("repository go") && e.contains("role qa2"), "{e}");
     }
 
     #[test]

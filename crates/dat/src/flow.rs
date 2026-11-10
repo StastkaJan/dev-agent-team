@@ -160,6 +160,10 @@ pub struct Ctx {
     /// can show a cancel still waiting for that worker.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_op: Option<StoppedOp>,
+    /// Per role, how many of its changes to its read-only paths its last job's put-back undid
+    /// (glob layouts spec §5.2): its next job is told, so it learns rather than repeats.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub put_back: BTreeMap<String, usize>,
     /// The last checkpoint fetched back from the worker into `refs/dat/run/<key>`.
     pub synced_sha: Option<String>,
     /// Head of what the last push put on the PR branch; later pushes add commits on top of it.
@@ -832,6 +836,9 @@ impl App {
         if let (Some(text), Some(obj)) = (&ctx.instructions, input.as_object_mut()) {
             obj.insert("requester_instructions".into(), json!(text));
         }
+        if let (Some(n), Some(obj), false) = (ctx.put_back.get(role), input.as_object_mut(), finalize) {
+            obj.insert("put_back".into(), json!(put_back_note(*n)));
+        }
         let mut agent = match ctx.package.as_ref().map(|s| s.package(&self.root)).transpose()? {
             Some(p) if p.engine == crate::packages::Engine::SingleAgent =>
                 p.agent(&self.root, role, ctx.package.as_ref().is_some_and(|s| s.subagents))?,
@@ -857,8 +864,11 @@ impl App {
             }
         }
         if let Ok(repo) = self.repo(ctx) {
-            agent.workspace.readonly = agent.workspace.readonly.iter().map(|p| repo.expand(p)).collect();
-            agent.workspace.writable = agent.workspace.writable.iter().map(|p| repo.expand(p)).collect();
+            agent.workspace = repo.workspace(&agent.workspace).with_context(|| format!("role {role}: workspace"))?;
+            // Every round of a glob role says which files are whose, not only the first.
+            if let (true, Some(obj)) = (agent.workspace.has_glob(), input.as_object_mut()) {
+                obj.entry("layout").or_insert_with(|| layout_json(repo));
+            }
             if !finalize {
                 for e in &repo.mcp {
                     let (s, t) = e.split_once(':').with_context(|| format!("repo mcp entry {e:?} must be server:tool"))?;
@@ -1079,8 +1089,14 @@ impl App {
             if wt.is_some() && writes {
                 self.sweep_box(key, ctx).await?;
             }
+            let mut back = 0;
             if let (Some(w), Some(base)) = (&wt, &readonly_base) {
-                self.put_back_readonly(key, &*exec, w, base, role, &agent.workspace).await?;
+                back = self.put_back_or_discard(key, &*exec, w, base, role, &agent.workspace, checkpoint.as_deref()).await?;
+            }
+            // Only a glob role's files go back for its own changes (a mount stops a directory
+            // role's); the executor's filesystem guard counts what it restored.
+            if agent.workspace.has_glob() && note_put_back(ctx, role, back + out.restored) {
+                self.save_ctx(key, ctx)?;
             }
             match (&out.error, out.output) {
                 (Some(ErrorKind::Quota | ErrorKind::Auth), _) => {
@@ -2126,15 +2142,17 @@ impl App {
         crate::executor::event_sink(&self.root, key)
     }
 
-    /// What a job's read-only paths go back to (`put_back_readonly`); `None` outside
-    /// `agent_shell` repos or for a role without read-only paths. A role with a `readonly` list:
+    /// What a job's read-only paths go back to (`put_back_readonly`); `None` for a role without
+    /// read-only paths, or outside `agent_shell` repos for a role whose paths are all
+    /// directories (its mounts keep them; a glob's can't). A role with a `readonly` list:
     /// its checkpoint (`sha`), HEAD, so what a gate's service wrote there before the job is put
     /// back too. A `mode: ro` role (the whole tree but `writable`): the worktree at job start,
     /// as uncommitted changes from before the job there are the run's own (a lockfile setup
     /// wrote) and must reach the commit. The box is swept first: `add -A` can't read a
     /// root-owned file a stack service left since the last gate.
     async fn readonly_base(&self, key: &str, ctx: &Ctx, exec: &dyn Executor, wt: &Path, sha: &str, ws: &crate::config::Workspace) -> Result<Option<String>> {
-        if !self.repo(ctx).is_ok_and(|r| r.stack.as_ref().is_some_and(|s| s.agent_shell)) || readonly_specs(ws).is_empty() { return Ok(None); }
+        let shell = self.repo(ctx).is_ok_and(|r| r.stack.as_ref().is_some_and(|s| s.agent_shell));
+        if !(shell || ws.has_glob()) || readonly_specs(ws).is_empty() { return Ok(None); }
         Ok(Some(match ws.mode.as_str() {
             "ro" => {
                 exec.sweep(key, self.box_sink(key)).await?;
@@ -2149,14 +2167,35 @@ impl App {
     /// is something else's: a stack service the last gate started, or code the gates ran. It is
     /// put back (to `readonly_base`) before the job's work is committed, not committed with it:
     /// failing the job instead would throw its work away for something it didn't do.
+    /// A role with a glob path (glob layouts spec §5.2): no mount stops it, so this is where
+    /// its own changes to the other role's files go back, in every repo.
     async fn put_back_readonly(&self, key: &str, exec: &dyn Executor, wt: &Path, base: &str, role: &str,
-        ws: &crate::config::Workspace) -> Result<()> {
+        ws: &crate::config::Workspace) -> Result<usize> {
         let back = exec.put_back(wt, base, &readonly_specs(ws)).await?;
         if back > 0 {
             // Only the count: a name may hold a mounted value.
             self.event(key, "readonly_put_back", json!({"role": role, "count": back}))?;
         }
-        Ok(())
+        Ok(back)
+    }
+
+    /// `put_back_readonly`. When it fails for a glob role, its tree is never the next job's
+    /// start (Grill round 1, F: a `mode: ro` base is a snapshot of the tree): the job's work goes
+    /// (back to `checkpoint`) before the error.
+    #[allow(clippy::too_many_arguments)]
+    async fn put_back_or_discard(&self, key: &str, exec: &dyn Executor, wt: &Path, base: &str, role: &str,
+        ws: &crate::config::Workspace, checkpoint: Option<&str>) -> Result<usize> {
+        let e = match self.put_back_readonly(key, exec, wt, base, role, ws).await {
+            Ok(n) => return Ok(n),
+            Err(e) => e,
+        };
+        match (ws.has_glob(), checkpoint) {
+            (true, Some(sha)) => {
+                exec.reset_to(wt, sha).await.with_context(|| format!("{e:#}; discarding the job's work failed too"))?;
+                Err(e.context("the job's work was discarded"))
+            }
+            _ => Err(e),
+        }
     }
 
     /// Box repos: a running stack may have created root-owned files since the last gate, which
@@ -2494,7 +2533,7 @@ impl App {
     async fn chunk(&self, key: &str, ctx: &mut Ctx, chunk: &Value) -> Result<()> {
         let repo = self.repo(ctx)?.clone();
         let wt = Self::wt(ctx)?;
-        let layout = json!({"src": repo.layout.src, "tests": repo.layout.tests});
+        let layout = layout_json(&repo);
         let base = |ctx: &Ctx| json!({"chunk": chunk, "layout": layout, "brief": ctx.brief});
         loop {
             match ctx.chunk_step.as_str() {
@@ -2524,12 +2563,12 @@ impl App {
                             bail!(if refactor { "guard tests fail on the current code" } else { "new tests still pass before any implementation" });
                         }
                         findings = if refactor {
-                            json!([{"id": "guard", "severity": "blocker", "file": repo.layout.tests,
+                            json!([{"id": "guard", "severity": "blocker", "file": tests_file(&repo),
                                 "claim": "This is a refactor, but the tests fail on the current code.",
                                 "suggestion": format!("Tests must pin today's behaviour. Output:\n{}",
                                     run.map(|r| r.output).unwrap_or_default())}])
                         } else {
-                            json!([{"id": "red", "severity": "blocker", "file": repo.layout.tests,
+                            json!([{"id": "red", "severity": "blocker", "file": tests_file(&repo),
                                 "claim": "The test suite passes, so the new tests don't exercise the new behaviour.",
                                 "suggestion": "Assert the behaviour described in the chunk acceptance criteria."}])
                         };
@@ -3156,12 +3195,41 @@ fn push_lease(ctx: &Ctx) -> Option<String> {
     ctx.remote_tip.clone().or_else(|| ctx.pushed_sha.clone()).or_else(|| ctx.existing_pr.as_ref().and(ctx.base_sha.clone()))
 }
 
+/// What a gate finding about the tests names as its file: the tests directory, or `tests` on
+/// a glob layout (the glob is no file).
+fn tests_file(repo: &profile::Repo) -> &str {
+    if repo.layout.tests_glob().is_some() { "tests" } else { &repo.layout.tests }
+}
+
+/// The `layout` a role's input names; `tests_glob` when the tests are the files matching a glob,
+/// beside the code (glob layouts spec §6).
+fn layout_json(repo: &profile::Repo) -> Value {
+    let mut layout = json!({"src": repo.layout.src, "tests": repo.layout.tests});
+    if let Some(g) = repo.layout.tests_glob() { layout["tests_glob"] = json!(g); }
+    layout
+}
+
+/// Records how many of `role`'s changes its job's put-back undid; true when that changed `ctx`.
+fn note_put_back(ctx: &mut Ctx, role: &str, back: usize) -> bool {
+    match back {
+        0 => ctx.put_back.remove(role).is_some(),
+        n => ctx.put_back.insert(role.into(), n) != Some(n),
+    }
+}
+
+/// What a role whose last job changed read-only files is told in its next job's input.
+fn put_back_note(n: usize) -> String {
+    format!("{n} file(s) outside your own (the other role's: see `layout`) differed after your last job, from your \
+        changes or a stack service's, and were put back. Change only your own files.")
+}
+
 /// A role's read-only paths as pathspecs: the whole tree but `writable` for `mode: ro`, else
-/// `readonly`.
+/// `readonly` (glob layouts spec §4). A writable path no pathspec can exclude (`AllBut`, which
+/// `Repo::workspace` never leaves there) stays read-only: a bigger put-back, never a smaller one.
 fn readonly_specs(ws: &crate::config::Workspace) -> Vec<String> {
     match ws.mode.as_str() {
-        "ro" => std::iter::once(":/".to_string()).chain(ws.writable.iter().map(|w| format!(":(exclude){}", w.trim_end_matches('/')))).collect(),
-        "rw" => ws.readonly.iter().map(|p| p.trim_end_matches('/').to_string()).collect(),
+        "ro" => std::iter::once(":/".to_string()).chain(ws.writable.iter().filter_map(|w| w.exclude_spec())).collect(),
+        "rw" => ws.readonly.iter().flat_map(|p| p.pathspecs()).collect(),
         _ => vec![],
     }
 }
@@ -3249,7 +3317,9 @@ mod tests {
         fn cancel<'a>(&'a self, o: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.cancel(o) }
         fn gate<'a>(&'a self, s: &'a GateSpec, g: GateKind, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, Vec<GateResult>> { crate::worker::testing::FakeExecutor.gate(s, g, k) }
         fn git<'a>(&'a self, w: &'a Path, op: crate::executor::GitOp) -> crate::executor::BoxFut<'a, crate::executor::GitOut> {
+            let fail = matches!(op, crate::executor::GitOp::PutBack { .. }) && self.0.lock().unwrap().first().is_some_and(|f| f == "fail put_back");
             self.0.lock().unwrap().push(format!("git {op:?}"));
+            if fail { return Box::pin(async { anyhow::bail!("git checkout of 1 read-only paths failed") }); }
             crate::worker::testing::FakeExecutor.git(w, op)
         }
         fn sweep<'a>(&'a self, k: &'a str, s: crate::stack::Sink) -> crate::executor::BoxFut<'a, ()> {
@@ -3295,13 +3365,85 @@ mod tests {
     #[test]
     fn readonly_specs_per_mode() {
         let ws = |mode: &str, ro: &[&str], w: &[&str]| crate::config::Workspace { mode: mode.into(),
-            readonly: ro.iter().map(|s| s.to_string()).collect(), writable: w.iter().map(|s| s.to_string()).collect(), ..Default::default() };
+            readonly: ro.iter().map(|s| s.to_string().into()).collect(), writable: w.iter().map(|s| s.to_string().into()).collect(), ..Default::default() };
         assert_eq!(super::readonly_specs(&ws("rw", &["tests/"], &[])), ["tests"]);
         assert_eq!(super::readonly_specs(&ws("ro", &[], &["tests/qa/"])), [":/", ":(exclude)tests/qa"]);
         assert!(super::readonly_specs(&ws("rw", &[], &[])).is_empty());
         assert!(super::readonly_specs(&ws("none", &["x"], &[])).is_empty());
     }
 
+    /// Glob layouts spec §4: `Glob(g)` → `:(glob)g`; `AllBut(g)` → `:/` + `:(exclude,glob)g`,
+    /// the same files as the test author's normalised `mode: ro, writable: [Glob]`.
+    #[test]
+    fn readonly_specs_for_globs() {
+        use crate::config::{Workspace, WsPath};
+        let g = || "**/*_test.go".to_string();
+        let ws = |mode: &str, readonly: Vec<WsPath>, writable: Vec<WsPath>| Workspace { mode: mode.into(), readonly, writable };
+        assert_eq!(super::readonly_specs(&ws("rw", vec![WsPath::Glob(g())], vec![])), [":(glob)**/*_test.go"]);
+        assert_eq!(super::readonly_specs(&ws("rw", vec![WsPath::AllBut(g())], vec![])), [":/", ":(exclude,glob)**/*_test.go"]);
+        assert_eq!(super::readonly_specs(&ws("ro", vec![], vec![WsPath::Glob(g()), "qa".into()])),
+            [":/", ":(exclude,glob)**/*_test.go", ":(exclude)qa"]);
+        // Fail closed: what no pathspec can exclude stays read-only.
+        assert_eq!(super::readonly_specs(&ws("ro", vec![], vec![WsPath::AllBut(g())])), [":/"]);
+    }
+
+    /// Glob layouts spec §5.2: no mount stops a glob role, so its read-only files are put back
+    /// after every job, `agent_shell` or not; a directory role's only with `agent_shell`.
+    #[tokio::test]
+    async fn put_back_runs_without_agent_shell_only_for_glob_roles() {
+        use crate::config::{Workspace, WsPath};
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "go:\n  vcs: local\n  layout: {src: '.', tests: '**/*_test.go'}\nplain:\n  vcs: local\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let wt = tmp.path().join("wt");
+        let base = async |repo: &str, ws: &Workspace| {
+            let ctx = Ctx { repo: Some(repo.into()), worktree: Some(wt.clone()), ..Default::default() };
+            let exec = Recording(Mutex::new(vec![]));
+            let b = app.readonly_base("S-1", &ctx, &exec, &wt, "f00d", ws).await.unwrap();
+            (b, exec.0.into_inner().unwrap())
+        };
+        let go = app.profile.repos["go"].clone();
+        let implementer = go.workspace(&Workspace { mode: "rw".into(), readonly: vec!["{tests}".into()], writable: vec![] }).unwrap();
+        assert_eq!(base("go", &implementer).await, (Some("f00d".into()), vec![]), "the checkpoint");
+        let author = go.workspace(&Workspace { mode: "rw".into(), readonly: vec!["{src}".into()], writable: vec![] }).unwrap();
+        assert_eq!(author.writable, [WsPath::Glob("**/*_test.go".into())]);
+        assert_eq!(base("go", &author).await, (Some("7ree".into()), vec!["sweep S-1".into(), "git SnapshotTree".into()]), "the job start");
+        let dirs = Workspace { mode: "rw".into(), readonly: vec!["tests".into()], writable: vec![] };
+        assert_eq!(base("plain", &dirs).await, (None, vec![]), "a mount keeps a directory");
+        let qa = Workspace { mode: "ro".into(), readonly: vec![], writable: vec!["tests/qa".into()] };
+        assert_eq!(base("plain", &qa).await, (None, vec![]));
+    }
+
+    /// Grill round 1, F: a glob role's failed put-back discards the job's work (back to its
+    /// checkpoint) before the error, so a retry's snapshot can't adopt it; a directory role's
+    /// failure stays as it was.
+    #[tokio::test]
+    async fn a_failed_put_back_discards_a_glob_jobs_work() {
+        use crate::config::{Workspace, WsPath};
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "plain:\n  vcs: local\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let wt = tmp.path().join("wt");
+        let author = Workspace { mode: "ro".into(), readonly: vec![], writable: vec![WsPath::Glob("**/*_test.go".into())] };
+        let exec = Recording(Mutex::new(vec!["fail put_back".into()]));
+        let e = app.put_back_or_discard("S-1", &exec, &wt, "7ree", "test_author", &author, Some(&"c".repeat(40))).await.unwrap_err();
+        assert!(format!("{e:#}").contains("discarded"), "{e:#}");
+        assert!(exec.0.lock().unwrap().iter().any(|r| r.starts_with("git ResetTo")), "{:?}", exec.0.lock().unwrap());
+        let dirs = Workspace { mode: "ro".into(), readonly: vec![], writable: vec!["tests/qa".into()] };
+        let exec = Recording(Mutex::new(vec!["fail put_back".into()]));
+        assert!(app.put_back_or_discard("S-1", &exec, &wt, "7ree", "qa", &dirs, Some(&"c".repeat(40))).await.is_err());
+        assert!(!exec.0.lock().unwrap().iter().any(|r| r.starts_with("git ResetTo")), "a directory role as before");
+    }
+
+    /// Grill round 1, L: a gate finding names the tests directory, never a glob.
+    #[test]
+    fn gate_findings_name_no_glob() {
+        let repo = |l: &str| serde_yaml::from_str::<profile::Repo>(&format!("vcs: local\nlayout: {l}")).unwrap();
+        assert_eq!(super::tests_file(&repo("{src: '.', tests: '**/*_test.go'}")), "tests");
+        assert_eq!(super::tests_file(&repo("{src: app, tests: spec}")), "spec");
+    }
 
     /// Grill round 2, item 4: a run saved before `remote_tip` that published its own branch
     /// (`pushed_sha` only) keeps leasing against that branch after a rebase clears `pushed_sha`.
@@ -3354,6 +3496,24 @@ mod tests {
         let old: Ctx = serde_json::from_value(json!({"pushed_sha": "b"})).unwrap();
         assert_eq!(old.remote_tip, None);
     }
+
+    /// Glob layouts spec §5.2: a glob role whose changes were put back is told in its next job.
+    #[test]
+    fn a_put_back_is_noted_for_the_roles_next_job() {
+        let mut ctx = Ctx::default();
+        assert!(!super::note_put_back(&mut ctx, "implementer", 0), "nothing to note");
+        assert!(super::note_put_back(&mut ctx, "implementer", 2));
+        assert!(!super::note_put_back(&mut ctx, "implementer", 2), "unchanged");
+        assert_eq!(ctx.put_back.get("implementer"), Some(&2));
+        let saved: Ctx = serde_json::from_value(serde_json::to_value(&ctx).unwrap()).unwrap();
+        assert_eq!(saved.put_back.get("implementer"), Some(&2), "it is saved with the run");
+        assert!(super::put_back_note(2).starts_with("2 file(s) outside your own"));
+        assert!(super::put_back_note(2).contains("or a stack service's"), "neutral: a service may have made them (Grill round 1, I)");
+        assert!(super::note_put_back(&mut ctx, "implementer", 0), "a clean job clears it");
+        assert!(ctx.put_back.is_empty());
+        assert!(serde_json::to_value(&ctx).unwrap().get("put_back").is_none(), "absent when empty");
+    }
+
     #[test]
     fn recover_removes_only_this_roots_jobs() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3606,8 +3766,8 @@ mod tests {
         let agent = |mode: &str, readonly: &[&str], writable: &[&str]| Agent {
             subagents: false, role: "r".into(), image: "i".into(), model: "sonnet".into(), prompt: "p.md".into(),
             tools: vec!["Read".into(), "Bash".into()],
-            workspace: crate::config::Workspace { mode: mode.into(), readonly: readonly.iter().map(|s| s.to_string()).collect(),
-                writable: writable.iter().map(|s| s.to_string()).collect() },
+            workspace: crate::config::Workspace { mode: mode.into(), readonly: readonly.iter().map(|s| s.to_string().into()).collect(),
+                writable: writable.iter().map(|s| s.to_string().into()).collect() },
             egress: vec!["api.anthropic.com".into()], timeout_secs: 1200, max_turns: 10, output_schema: "s.json".into(),
             mcp: vec![], prefetch: None, mcp_max_calls: 30,
         };
@@ -3616,7 +3776,7 @@ mod tests {
         let (spec, note) = app.box_shell("S-1", &ctx("shell"), &mut a, false).unwrap();
         let spec = spec.expect("an implementer in Chunks of an agent_shell repo");
         assert_eq!(a.timeout_secs, 2700);
-        assert_eq!((spec.readonly, spec.whole_ro, spec.writable), (vec!["tests".to_string()], false, vec![]));
+        assert_eq!((spec.readonly, spec.whole_ro, spec.writable), (vec!["tests".into()], false, vec![]));
         assert_eq!((spec.gate.key.as_str(), spec.gate.wt.as_path()), ("S-1", wt.as_path()));
         assert!(note.contains("dat-box") && note.contains("codecept") && note.contains("services: app, db"), "{note}");
         // A longer timeout stays.
@@ -3627,7 +3787,7 @@ mod tests {
         // qa: the whole tree, apart from what it may write.
         let mut a = agent("ro", &[], &["tests/qa"]);
         let spec = app.box_shell("S-1", &ctx("shell"), &mut a, false).unwrap().0.unwrap();
-        assert_eq!((spec.whole_ro, spec.writable), (true, vec!["tests/qa".to_string()]));
+        assert_eq!((spec.whole_ro, spec.writable), (true, vec!["tests/qa".into()]));
 
         let unchanged = |repo: &str, remote: bool| {
             let mut a = agent("rw", &["tests"], &[]);

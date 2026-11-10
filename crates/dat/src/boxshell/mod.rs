@@ -30,12 +30,12 @@ const MAX_EVENT_COMMAND: usize = 500;
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ShellSpec {
     pub gate: crate::executor::GateSpec,
-    pub readonly: Vec<String>,
+    pub readonly: Vec<crate::config::WsPath>,
     /// `mode: ro` roles: the whole worktree is read-only, apart from `writable`.
     pub whole_ro: bool,
     /// The role's writable paths (expanded): never reverted.
     #[serde(default)]
-    pub writable: Vec<String>,
+    pub writable: Vec<crate::config::WsPath>,
 }
 
 /// Whether a job gets a shell/check socket: an enabled repo, a state with a
@@ -174,7 +174,7 @@ impl Drop for Ctx {
 /// One lock per worktree in this process: a gateway holds it from its start until it is gone,
 /// its close (or a dropped one's background close) done. Another gateway on the worktree, and
 /// the executor's git and gate work there, wait for it (`wait_closed`).
-fn worktree_lock(wt: &Path) -> Arc<tokio::sync::Mutex<()>> {
+pub(crate) fn worktree_lock(wt: &Path) -> Arc<tokio::sync::Mutex<()>> {
     static LOCKS: std::sync::LazyLock<Mutex<std::collections::HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> =
         std::sync::LazyLock::new(Default::default);
     LOCKS.lock().unwrap().entry(wt.to_path_buf()).or_default().clone()
@@ -421,7 +421,7 @@ async fn finish(ctx: &Arc<Ctx>) -> Result<Closed> {
     let wt = ctx.target.wt.clone();
     Err(match tokio::task::spawn_blocking(move || discard_work(&wt)).await {
         Ok(Ok(())) => e.context("the worktree was reset to HEAD"),
-        Ok(Err(r)) => e.context(format!("resetting the worktree failed too, the next use of it retries: {r:#}")),
+        Ok(Err(r)) => e.context(format!("resetting the worktree failed too: {r:#}")),
         Err(r) => e.context(format!("resetting the worktree failed too: {r}")),
     })
 }
@@ -430,7 +430,7 @@ async fn finish(ctx: &Arc<Ctx>) -> Result<Closed> {
 /// as after a failed close, the worktree goes back to HEAD, or stays marked for the next start.
 fn discard_after_drop(ctx: &Ctx) {
     if let Err(e) = discard_work(&ctx.target.wt) {
-        eprintln!("box shell {}: {e:#}; the next box shell on this worktree retries the reset", ctx.job_id);
+        eprintln!("box shell {}: {e:#}", ctx.job_id);
     }
 }
 
@@ -446,13 +446,31 @@ pub fn taint_marker(wt: &Path) -> PathBuf {
 /// box shell could not put the read-only paths back. Until that worked `taint_marker` stays,
 /// and the next box shell on `wt` tries again first and refuses to start if it still fails.
 /// Rule files git would block on go first: git reads them for `clean`.
+///
+/// A marker that can't be written doesn't stop the reset, and a failed reset's error says
+/// whether the next use retries it (Grill round 4, R4-M2).
 pub fn discard_work(wt: &Path) -> Result<()> {
     let marker = taint_marker(wt);
-    std::fs::write(&marker, b"").with_context(|| marker.display().to_string())?;
-    guard::remove_special_rule_files(wt, &[], true, &Default::default()).context("removing special rule files")?;
-    crate::git::reset_to(wt, "HEAD").context("resetting the worktree to HEAD")?;
-    std::fs::remove_file(&marker).with_context(|| marker.display().to_string())?;
-    Ok(())
+    let marking = std::fs::write(&marker, b"").with_context(|| marker.display().to_string());
+    let reset = guard::remove_special_rule_files(wt, &[], true, &Default::default()).context("removing special rule files")
+        .and_then(|_| crate::git::reset_to(wt, "HEAD").context("resetting the worktree to HEAD"));
+    match reset {
+        Ok(()) => match std::fs::remove_file(&marker) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(anyhow::Error::new(e).context(marker.display().to_string())),
+            _ => Ok(()),
+        },
+        Err(e) if std::fs::symlink_metadata(&marker).is_ok() => Err(e.context("the worktree stays marked: its next use retries the reset")),
+        Err(e) => {
+            let why = marking.err().unwrap_or_else(|| anyhow::anyhow!("the marker is gone"));
+            // A box shell's own marker (dat died, or this is its close) makes the next use
+            // reset too (`settle_worktree`), so only without it is there no retry.
+            Err(e.context(if std::fs::symlink_metadata(shell_marker(wt)).is_ok() {
+                format!("the worktree could not be marked ({why:#}), but its box shell marker stays: its next use retries the reset")
+            } else {
+                format!("the worktree could not be marked ({why:#}): its next use does not retry the reset")
+            }))
+        }
+    }
 }
 
 /// What `shutdown` did.
@@ -778,7 +796,7 @@ mod tests {
     fn spec(t: &Target, ro: &[&str]) -> ShellSpec {
         let gate = crate::executor::GateSpec { key: t.key.clone(), repo_name: t.repo_name.clone(), repo: t.repo.clone(),
             wt: t.wt.clone(), base_sha: None, managed: false, files: vec![] };
-        ShellSpec { gate, readonly: ro.iter().map(|s| s.to_string()).collect(), whole_ro: false, writable: vec![] }
+        ShellSpec { gate, readonly: ro.iter().map(|s| s.to_string().into()).collect(), whole_ro: false, writable: vec![] }
     }
 
     fn ok(exit: i32) -> anyhow::Result<ShellResult> {
@@ -1390,7 +1408,8 @@ mod tests {
                 rt.block_on(async move {
                     drop(gw);
                     let t0 = Instant::now();
-                    while wt_dirty(&w) {
+                    // The marker goes after the reset returns: wait for both.
+                    while wt_dirty(&w) || taint_marker(&w).exists() {
                         assert!(t0.elapsed() < Duration::from_secs(10), "not reset");
                         tokio::time::sleep(Duration::from_millis(20)).await;
                     }
