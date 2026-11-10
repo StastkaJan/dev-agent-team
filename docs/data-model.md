@@ -49,6 +49,7 @@ CREATE TABLE inbox (
 CREATE TABLE requests (                       -- the only table `api` writes (for app and phone)
   id INTEGER PRIMARY KEY, run TEXT,            -- NULL for start
   kind TEXT NOT NULL,                          -- answer | start | stop | move | retry
+                                               -- | settings | connection | subscription | mcp | machine
   json TEXT,                                   -- answer: {item, action, text, member}
   created_at INTEGER NOT NULL, applied_at INTEGER, error TEXT
 );
@@ -70,6 +71,11 @@ CREATE TABLE subscriptions (                  -- model subscriptions state (toke
 );
 CREATE TABLE quota_samples (subscription TEXT, ts INTEGER, five_hour REAL, seven_day REAL);
 CREATE TABLE findings (run TEXT, id TEXT, json TEXT, PRIMARY KEY (run, id));
+CREATE TABLE nit_backlog (                    -- kept nits not fixed in their run (workflows.md)
+  repo TEXT NOT NULL, run TEXT NOT NULL, finding TEXT NOT NULL,
+  created_at INTEGER NOT NULL, cleared_at INTEGER,
+  PRIMARY KEY (run, finding), FOREIGN KEY (run, finding) REFERENCES findings(run, id)
+);
 CREATE TABLE seen (source TEXT, id TEXT, hash TEXT, PRIMARY KEY (source, id));  -- poller dedupe
 CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT, model TEXT, created_at INTEGER, updated_at INTEGER);
 CREATE TABLE messages (conversation TEXT, seq INTEGER, role TEXT, json TEXT, PRIMARY KEY (conversation, seq));
@@ -116,5 +122,5 @@ rows is ever needed.
 `hunk_opened`.
 
 ## Migration from `main`
-**(confirm)** No import of old `state.db`: finish or stop in-flight runs on `main`, start the
+No import of old `state.db` (decided 2026-11-10): finish or stop in-flight runs on `main`, start the
 rebuild with a fresh DB. Subscriptions and connections are re-entered (secrets stay where they are).

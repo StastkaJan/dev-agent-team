@@ -41,7 +41,11 @@ stateDiagram-v2
     LocalReview --> Planning: changes
     LocalReview --> PrDraft: approve
     PrDraft --> CiWait
+    PrDraft --> Planning: gates fail after rebase
     CiWait --> RemoteReview
+    CiWait --> Uat: repo has uat
+    Uat --> RemoteReview
+    Uat --> Planning: confirmed UAT findings
     CiWait --> Chunks: CI fix (team)
     CiWait --> Planning: CI fix (single-agent)
     RemoteReview --> Planning: changes requested
@@ -68,9 +72,10 @@ Every non-terminal state may suspend (see below) or end with `stop`. Single-agen
 Transition table: `fn allowed(track, from) -> &[State]`, checked on every save (debug assert +
 test that walks all decisions). The diagrams above are generated from it.
 
-States removed compared to `main`: `UAT` (was a pass-through), `VERIFY` (folded into
-`CodeReview`), `WAITING_QUOTA`, `WAITING_HOST`, `ESCALATED` (now suspension reasons). Old names
-parse to their successor.
+States removed compared to `main`: `VERIFY` (its QA and pentest roles were never called; folded
+into `CodeReview`), `PR_READY` and `PR_MONITOR` (now `RemoteReview`), `WAITING_QUOTA`,
+`WAITING_HOST`, `ESCALATED` (now suspension reasons). `Uat` stays but does real work now (a
+pass-through on `main`): see [PR pipeline](#pr-pipeline). Old names parse to their successor.
 
 ## Suspension
 ```rust
@@ -87,11 +92,66 @@ Chosen once at run start from the package and stored on the run:
 - `team`: Triage → Planning (scout, manager) → Chunks (test_author, test_reviewer, implementer,
   gates, chunk_reviewer) → CodeReview (code_reviewer, gap_hunter, verifier).
 - `single-agent`: Planning runs one `lead` role that implements; gates; then CodeReview is a
-  single review role. No Chunks state.
+  single review role (plus a Codex reviewer when the member has a Codex credential), deduped,
+  no verifier. No Chunks state.
+
+CodeReview (team) runs the review track's `Loop` as a sub-flow (lenses, `gap_hunter`, verifier,
+min/max rounds; decided 2026-11-10), on the run's own branch; confirmed blocking findings go back
+to Planning once per head (`auto_fixes` bound), the rest go to the review pack. This costs more
+per run than `main`'s single self-review pass; the eval set measures it.
+
+### Chunk loop (team engine)
+Per chunk, saved after every sub-step so a restart resumes inside the chunk:
+1. `test_author` writes tests (`src` read-only). **Red check:** a behaviour change must make the
+   suite fail on a green baseline; a chunk marked `refactor` must pass. Up to 2 more rounds.
+2. `test_reviewer`; unresolved findings after the bound go to `manager_tiebreak`. Tests are then
+   frozen for the chunk.
+3. `implementer` (tests read-only) makes them pass, or returns `dispute` ("the test is wrong"):
+   `manager_tiebreak` decides; if the tests lose, `test_author` fixes them first. A second dispute
+   in the chunk → escalation.
+4. Gates (green): initial run + up to `gate_fix_rounds` (3) implementer fix jobs with the gate
+   output (last 6000 bytes); then escalation.
+5. `chunk_reviewer`, up to 3 rounds; nits are deferred and never block; unresolved blocking
+   findings → `manager_tiebreak`. Then the chunk is committed on the run branch.
 
 `design-first` (later, from EGM) is a **package on the `team` engine**, not an engine: it sets
 `planning: design-first`, so Planning becomes brainstorm → draft spec → fresh-context review loop
 → resolve; PlanApprove approves the spec; a drift check runs before LocalReview.
+
+## PR pipeline
+Each outbound step is an effect with an idempotency key ([ADR 0013](../adr/0013-effects-outbox.md)).
+
+| State | What code does | Idempotent by |
+|---|---|---|
+| `PrDraft` | Rebase the run's commits on the newest base (conflict → escalation; gates fail after the rebase → Planning with the output); `pr_writer` (or the `lead`'s output) writes title and body from the profile's PR template and required sections; squash commits after `pushed_sha`; push `--force-with-lease`; open the PR as draft, or update the known one (a continued PR keeps its description) | `pushed_sha`; PR found by branch before create |
+| `CiWait` | Poll CI of the pushed commit every 60 s. Failure with a new, readable log → fix round (Chunks / Planning) with the log; unreadable log or a failure already attempted → `ci_failure` interruption (paste output · `retry` · `stop`) while polling continues; CI green closes it | Last attempted commit + execution stored, so a restart doesn't repeat a fix |
+| `Uat` (M8; only when the repo has `uat:`) | Resolve the testing URL (`uat.testing_url`: from a PR comment pattern or a command; unresolvable → `needs_info`); optional `ready_check` probe; `uat` role in `own-site-crawl` against it; findings verified like review findings | URL + head SHA |
+| leaving `CiWait`/`Uat` | Mark the PR ready (PRs stay draft until UAT when `draft_until_uat`); tracker comment from the profile template once if `comment_on_pr` (not for chat runs); open the `remote_review` check | `pr.commented`; comment marker |
+| `RemoteReview` | Poll PR state and comments every 10 min; new non-empty comments → Planning with them; merged → Done; closed → Done | Seen comment ids |
+
+Templates live in the profile: PR body, commit message, tracker comment; `pr.required_sections`
+and `required_fields` are checked before the PR is opened. Local VC: PR records under
+`data/local/prs/<repo>/`, CI always green.
+
+## Review track
+| State | What happens |
+|---|---|
+| `Context` | PR still open (else Done); pin the head as a new generation, check it out detached on the placed machine, read CI status and the linked ticket |
+| `Loop` | Round 0: `code_reviewer` per lens; later rounds: `gap_hunter` with known, rejected and unread files; `verifier` per candidate (kept = real, relevant, not a duplicate; nits over `review.max_nits` rejected with a reason). Stop when round ≥ `review.min_rounds` (2), no new kept blocking finding and every changed file was opened; or at `review.max_rounds` (4), flagged "PR probably needs rework" |
+| `MyReview` | `my_review` check: drafted inline comments (prefixed `review.comment_prefix`) to edit, delete or add; submit as approve · request changes · comment, or skip. Posting checks the PR head is still the reviewed one; else nothing is posted, the member's comments carry to the next draft and the run returns to `Context` |
+| `Watch` | New head → `Context` with an incremental pass (diff since the last reviewed head when it's an ancestor); merged or declined → Done |
+
+Each inline comment is its own effect (no double posts); comments on lines outside the diff become
+file-level, files outside the diff are skipped. `review.auto` (default `false`) starts a review
+run for every new review request; otherwise a member click or a chat intent starts it. Review
+checkouts are removed by a `cleanup` effect at Done.
+
+## Findings and nits
+Every verifier verdict is stored in `findings` (kept or rejected, with reason). Kept nits never
+block: they ride along when the same round fixes a blocker or major finding, else they go to the
+repo's **nit backlog**. When a repo's backlog reaches `findings.nit_batch_threshold` (default 8)
+the inbox gets a `cleanup_proposal` item (create issue · dismiss); "create issue" opens one
+tracker issue listing them as an effect and clears the backlog.
 
 ## Packages
 ```yaml
@@ -126,7 +186,10 @@ assets: [skills/repo-conventions@^1]
 | `my_review` | review | drafted review ready | edit · submit · skip | nothing posted |
 | `asset_approve` | chat | chat drafted a package/asset | install · discard | nothing installed |
 
-Interruptions (unplanned): `needs_info`, `escalation`, `ci_failure`, `host_wait`.
+Interruptions (unplanned): `needs_info`, `escalation`, `ci_failure`, `host_wait`; not tied to one
+run: `relogin` (a subscription turned invalid, [subscriptions.md](subscriptions.md)),
+`mcp_login` / `mcp_down` ([gateway.md](gateway.md)), `cleanup_proposal` (nit backlog). Each new
+item also raises a desktop notification ([ui.md](ui.md#tray-and-notifications)).
 
 Inbox item = `{id, run, kind, title, body, actions[]}`. The UI renders actions from the item; it
 doesn't know kinds (see [ui.md](ui.md)). Answering inserts one request
@@ -135,15 +198,15 @@ transaction (single writer, see [data-model.md](../data-model.md#write-rules)).
 
 ## Bounds
 Per package: planning rounds, review rounds, gate fix rounds; per role: turns, wall clock,
-tokens; per run: **(confirm)** budget. Hitting one → `escalation` with which bound and the
+tokens; per run: budget, none by default (the team profile may set one; USD is an estimate on
+subscriptions). Hitting one → `escalation` with which bound and the
 numbers. Out of turns in a single-agent run continues next round from committed work, counted
 against planning rounds.
 
 ## Port from `main`
-`flow.rs` (handlers per state), `review.rs`, `gates.rs`, `packages.rs`, `prompts/`, `schemas/`,
-`config/agents.yaml` roles. Order: [roadmap M1](../roadmap.md#m1-local-end-to-end-no-network).
+`flow.rs` (handlers per state), `review.rs`, `review_snapshot.rs`, `gates.rs`, `packages.rs`,
+`prompts/`, `schemas/`, `config/agents.yaml` roles, `profiles/*/templates/`. Scaffolding
+(`package new`) and the `create-package` GitHub workflow that shares a package as a draft PR. Order: [roadmap M1](../roadmap.md#m1-local-end-to-end-no-network).
 
 ## Open questions
-- Should `CodeReview` reuse the review track's loop as a sub-flow (VISION said "same as the review
-  track")? Assumed yes.
-- Per-run budget default.
+- None open; decisions of 2026-11-10 are in [parity.md](../parity.md#decisions-jan-šťástka-2026-11-10).

@@ -49,7 +49,8 @@ member's own runs:
 - A finding must cite `file:line` and give a concrete failing input or scenario.
 - A verifier job confirms each finding against the code; unconfirmed findings are hidden (one
   click to see them, counted in the header).
-- Nits are batched into one item past `findings.nit_batch_threshold` (from the profile), or dropped.
+- Nits are shown collapsed in one group; they ride along with a blocker/major fix round or go to
+  the repo's nit backlog ([workflows.md](workflows.md#findings-and-nits)).
 - Findings the member dismisses are recorded (`finding_dismissed` event), so the eval set can
   measure false-positive rates per reviewer role.
 
@@ -58,7 +59,7 @@ Attached to the review item, generated in the run's runtime:
 - Gate results with logs.
 - Red → green: each new test's failing output before implementation and passing after.
 - **Mutation testing on changed lines only** (tool per language, e.g. `cargo-mutants`, Stryker,
-  `mutmut`), time-bounded **(confirm)** 10 min; survivors listed next to their hunk and those
+  `mutmut`), time-bounded 10 min (unfinished mutants shown as not finished); survivors listed next to their hunk and those
   hunks move from `skim` to `must-read`.
 - UI changes: before/after screenshots from the `box` runtime.
 - API changes: a sample request and response against the box.
@@ -68,7 +69,8 @@ Missing evidence is shown as missing, never silently left out.
 ## Trust per package and repo
 Tracked from events: how often local review requested changes, how often problems escaped
 (later CI failures, reverts, remote review "changes requested"), and the eval-set pass rate (Q0).
-With a good record a member may **(confirm)** sample `skim` hunks instead of showing all of them.
+With a good record a member may opt in (off by default, M8) to sample `skim` hunks instead of
+showing all of them.
 `must-read` is never sampled or reduced by trust.
 
 ## Explain a hunk
