@@ -215,23 +215,65 @@ pub fn head(wt: &Path) -> Result<String> {
 /// Commit everything; None when there was nothing to commit. Hooks are skipped:
 /// gates already ran the checks in containers.
 pub fn commit_all(wt: &Path, message: &str) -> Result<Option<String>> {
-    git(wt, &["add", "-A"])?;
-    if git(wt, &["status", "--porcelain"])?.is_empty() {
+    git_within(wt, &["add", "-A"])?;
+    if git_within(wt, &["status", "--porcelain"])?.is_empty() {
         return Ok(None);
     }
-    git(wt, &["commit", "-q", "-m", message])?;
+    git_within(wt, &["commit", "-q", "-m", message])?;
     head(wt).map(Some)
+}
+
+/// After a git command was killed at its limit: the index lock it held goes, or every later
+/// git command in `dir` fails on it (Grill round 3, item 3). Only dat's own commands run there
+/// while it does this, so the lock is the killed one's.
+fn drop_stale_index_lock(dir: &Path) {
+    if let Ok(p) = git(dir, &["rev-parse", "--git-path", "index.lock"]) {
+        let p = if Path::new(&p).is_absolute() { PathBuf::from(p) } else { dir.join(p) };
+        let _ = std::fs::remove_file(p);
+    }
+}
+
+/// `index`'s lock file (`<index>.lock`): a killed command's on a scratch index.
+fn lock_of(index: &Path) -> PathBuf {
+    let mut name = index.as_os_str().to_os_string();
+    name.push(".lock");
+    PathBuf::from(name)
+}
+
+/// `git`, bounded (`guard::GIT_LIMIT`): for commands that read an agent's tree, where a fifo
+/// rule or attributes file would block git forever (Grill round 2, item 9).
+fn git_within(dir: &Path, args: &[&str]) -> Result<String> {
+    use crate::boxshell::guard::{output_within, GIT_LIMIT};
+    let mut cmd = git_cmd(dir)?;
+    cmd.args(args);
+    let out = output_within(cmd, GIT_LIMIT).inspect_err(|_| drop_stale_index_lock(dir)).with_context(|| format!("git {}", args.join(" ")))?;
+    if !out.status.success() {
+        bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim());
+    }
+    Ok(String::from_utf8(out.stdout)?.trim().to_string())
 }
 
 /// The worktree as a tree object (everything `add -A` would commit), without touching the
 /// index: built in a scratch index under the git dir. Its id.
+///
+/// It reads the agent-reachable tree at every `mode: ro` job's start, so like `put_back` a rule
+/// file git would block on goes first and every git call is bounded; a killed one's lock on
+/// the scratch index goes too (Grill round 4, R4-M3). `put_back` removes the same files from
+/// the same whole tree before that job's commit, so removing them here changes nothing else.
 pub fn snapshot_tree(wt: &Path) -> Result<String> {
+    use crate::boxshell::guard::{output_within, remove_special_rule_files, GIT_LIMIT};
     let index = git(wt, &["rev-parse", "--git-path", "dat-snapshot.index"])?;
     let index = if Path::new(&index).is_absolute() { PathBuf::from(index) } else { wt.join(index) };
+    // A lock a killed dat left on the scratch index: no one else uses it.
     let _ = std::fs::remove_file(&index);
+    let _ = std::fs::remove_file(lock_of(&index));
+    remove_special_rule_files(wt, &[], true, &Default::default()).context("removing special rule files")?;
     // Git's stderr names files (one may hold a mounted value; a worker stores op results).
     let run = |args: &[&str]| -> Result<String> {
-        let out = git_cmd(wt)?.env("GIT_INDEX_FILE", &index).args(args).output()?;
+        let mut cmd = git_cmd(wt)?;
+        cmd.env("GIT_INDEX_FILE", &index).args(args);
+        // With `GIT_INDEX_FILE` git locks the scratch index, never `index.lock`.
+        let out = output_within(cmd, GIT_LIMIT).inspect_err(|_| { let _ = std::fs::remove_file(lock_of(&index)); }).with_context(|| format!("git {} in {}", args.join(" "), wt.display()))?;
         ensure!(out.status.success(), "git {} failed in {} ({})", args.join(" "), wt.display(), out.status);
         Ok(String::from_utf8(out.stdout)?.trim().to_string())
     };
@@ -246,48 +288,56 @@ pub fn snapshot_tree(wt: &Path) -> Result<String> {
 ///
 /// Returns how many: the names stay here (one may hold a mounted value, and a worker stores op
 /// results). They reach git on stdin, not argv (thousands of them), and no error quotes one.
+/// The tree is untrusted (Grill round 1): a rule file git would block on goes first, every git
+/// call is bounded, names are bytes, and specs that match nothing are zero changes.
 pub fn put_back(wt: &Path, base: &str, specs: &[String]) -> Result<usize> {
+    use crate::boxshell::guard::{output_within, remove_special_rule_files, GIT_LIMIT};
     if specs.is_empty() { return Ok(0); }
+    remove_special_rule_files(wt, &[], true, &Default::default()).context("removing special rule files")?;
     let with = |args: &[&str]| -> Vec<String> { args.iter().map(|s| s.to_string()).chain(["--".into()]).chain(specs.iter().cloned()).collect() };
-    let run = |args: Vec<String>, literal: bool| -> Result<Vec<u8>> {
+    let run = |args: Vec<String>| -> Result<Vec<u8>> {
         let mut cmd = git_cmd(wt)?;
-        if literal { cmd.env("GIT_LITERAL_PATHSPECS", "1"); }
-        let out = cmd.args(&args).output()?;
+        cmd.args(&args);
         // Not git's stderr: it names files.
+        let out = output_within(cmd, GIT_LIMIT).inspect_err(|_| drop_stale_index_lock(wt)).with_context(|| format!("git {} in {}", args[0], wt.display()))?;
         ensure!(out.status.success(), "git {} failed in {} ({})", args[0], wt.display(), out.status);
         Ok(out.stdout)
     };
-    run(with(&["add", "-A"]), false)?;
-    let out = run(with(&["diff", "--cached", "--name-only", "-z", "--no-renames", base]), false)?;
-    let names: Vec<String> = String::from_utf8(out)?.split('\0').filter(|n| !n.is_empty()).map(String::from).collect();
-    let (mut old, mut new) = (vec![], vec![]);
-    for n in &names {
-        let there = git_cmd(wt)?.args(["cat-file", "-e", &format!("{base}:{n}")]).output()?.status.success();
-        if there { old.push(n.clone()) } else { new.push(n.clone()) }
+    let split = |out: Vec<u8>| -> Vec<Vec<u8>> { out.split(|b| *b == 0).filter(|n| !n.is_empty()).map(<[u8]>::to_vec).collect() };
+    // `add` refuses specs that match no file; nothing there to stage then (a deletion from the
+    // index still shows in the diff).
+    if !split(run(with(&["ls-files", "-z", "--cached", "--others", "--exclude-standard"]))?).is_empty() {
+        run(with(&["add", "-A"]))?;
     }
-    let from_stdin = |args: &[&str], names: &[String]| -> Result<()> {
+    // Status, name, status, name…: `A` (added; no renames) is what `base` doesn't hold.
+    let listed = split(run(with(&["diff", "--cached", "--name-status", "-z", "--no-renames", base]))?);
+    ensure!(listed.len() % 2 == 0, "git diff: unexpected output");
+    let (mut old, mut new) = (vec![], vec![]);
+    for pair in listed.chunks(2) {
+        if pair[0] == b"A" { new.push(pair[1].clone()) } else { old.push(pair[1].clone()) }
+    }
+    let names = listed.len() / 2;
+    let from_stdin = |args: &[&str], names: &[Vec<u8>]| -> Result<()> {
         if names.is_empty() { return Ok(()); }
-        use std::io::Write;
-        let mut child = git_cmd(wt)?.env("GIT_LITERAL_PATHSPECS", "1").args(args).args(["--pathspec-from-file=-", "--pathspec-file-nul"])
-            .stdin(std::process::Stdio::piped()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).spawn()?;
-        let mut input = child.stdin.take().context("git's stdin")?;
-        let list: Vec<u8> = names.iter().flat_map(|n| n.bytes().chain([0])).collect();
-        let wrote = input.write_all(&list);
-        drop(input);
-        let status = child.wait()?;
-        wrote.context("writing names to git")?;
-        ensure!(status.success(), "git {} of {} read-only paths failed ({status})", args[0], names.len());
+        let list: Vec<u8> = names.iter().flat_map(|n| n.iter().copied().chain([0])).collect();
+        let dir = tempfile::tempdir().context("a scratch directory")?;
+        let file = dir.path().join("names");
+        std::fs::write(&file, &list).context("writing names for git")?;
+        let mut cmd = git_cmd(wt)?;
+        cmd.env("GIT_LITERAL_PATHSPECS", "1").args(args).arg(format!("--pathspec-from-file={}", file.display())).arg("--pathspec-file-nul");
+        let out = output_within(cmd, GIT_LIMIT).inspect_err(|_| drop_stale_index_lock(wt)).with_context(|| format!("git {}", args[0]))?;
+        ensure!(out.status.success(), "git {} of {} read-only paths failed ({})", args[0], names.len(), out.status);
         Ok(())
     };
     from_stdin(&["checkout", base], &old)?;
     from_stdin(&["rm", "-q", "-r", "-f"], &new)?;
-    Ok(names.len())
+    Ok(names)
 }
 
 /// Back to a checkpoint after a killed job (§8.3).
 pub fn reset_to(wt: &Path, sha: &str) -> Result<()> {
-    git(wt, &["reset", "-q", "--hard", sha])?;
-    git(wt, &["clean", "-qfd"])?;
+    git_within(wt, &["reset", "-q", "--hard", sha])?;
+    git_within(wt, &["clean", "-qfd"])?;
     Ok(())
 }
 
@@ -329,10 +379,47 @@ pub fn rebase(wt: &Path, from: &str, onto: &str) -> Result<Vec<String>> {
     Ok(files.lines().map(String::from).collect())
 }
 
-/// `remote` differs from `branch` when continuing someone's existing PR branch.
-pub fn push(wt: &Path, branch: &str, remote: &str) -> Result<()> {
-    git(wt, &["push", "-q", "--force-with-lease", "-u", "origin", &format!("{branch}:{remote}")])?;
-    Ok(())
+/// `remote` differs from `branch` when continuing someone's existing PR branch. `expected`:
+/// see `leased_push`. Returns the commit pushed.
+pub fn push(wt: &Path, branch: &str, remote: &str, expected: Option<&str>) -> Result<String> {
+    leased_push(wt, branch, remote, expected, &["-u"])
+}
+
+/// Pushes `local` to origin's `remote` branch, expecting it to hold `expected`: what the run
+/// itself knows (the PR tip it built on, then its own last push), never a tracking ref a
+/// background fetch may have moved past someone else's commit. `None`: the branch must not
+/// exist. A branch the run expects but that is gone on the remote (deleted on merge) is pushed
+/// as new: nothing is there to overwrite. Returns the commit pushed.
+fn leased_push(repo: &Path, local: &str, remote: &str, expected: Option<&str>, extra: &[&str]) -> Result<String> {
+    if let Some(e) = expected { ensure!(valid_sha(e), "push lease {e:?} is not a commit id"); }
+    let sha = git(repo, &["rev-parse", "--verify", "-q", &format!("{local}^{{commit}}")])?;
+    let attempt = |lease: &str| -> Result<String> {
+        let lease = format!("--force-with-lease=refs/heads/{remote}:{lease}");
+        let mut args = vec!["push", "-q", lease.as_str()];
+        args.extend_from_slice(extra);
+        let spec = format!("{local}:refs/heads/{remote}");
+        args.extend(["origin", spec.as_str()]);
+        git(repo, &args)
+    };
+    let e = match attempt(expected.unwrap_or_default()) {
+        Ok(_) => return Ok(sha),
+        Err(e) => e,
+    };
+    let Some(expected) = expected else { return Err(e) };
+    // Git's own reason stays unless the branch really holds something else (Grill round 2, item 6).
+    match remote_branch_tip(repo, remote) {
+        Ok(None) => attempt("").map(|_| sha),
+        Ok(Some(tip)) if tip != expected => Err(e.context(format!("push to {remote}: the branch moved on the remote since this run built on it (stale info)"))),
+        _ => Err(e),
+    }
+}
+
+/// What origin's branch `remote` holds now; `None` when there is no such branch.
+pub fn remote_branch_tip(repo: &Path, remote: &str) -> Result<Option<String>> {
+    let out = git(repo, &["ls-remote", "origin", &format!("refs/heads/{remote}")])?;
+    let tip = out.lines().find_map(|l| l.split_once('\t').filter(|(_, r)| *r == format!("refs/heads/{remote}")).map(|(s, _)| s.to_string()));
+    if let Some(t) = &tip { ensure!(valid_sha(t), "ls-remote: {t:?} is not a commit id"); }
+    Ok(tip)
 }
 
 /// A review pass's commits, pinned on this machine (spec §5.2).
@@ -560,10 +647,10 @@ pub fn fresh_start(source: &Path, base: &str) -> Result<String> {
 }
 
 /// Pushes a laptop ref (a worker run's `refs/dat/run/<key>`) to origin's `remote` branch.
-pub fn push_ref(source: &Path, local_ref: &str, remote: &str) -> Result<()> {
+pub fn push_ref(source: &Path, local_ref: &str, remote: &str, expected: Option<&str>) -> Result<String> {
     check_own_ref(local_ref)?;
     check_branch(remote)?;
-    git(source, &["push", "-q", "--force-with-lease", "origin", &format!("{local_ref}:refs/heads/{remote}")]).map(drop)
+    leased_push(source, local_ref, remote, expected, &[])
 }
 
 /// Run commits need `user.name` and `user.email` in `source` (its own config or this
@@ -669,6 +756,127 @@ mod tests {
         assert_eq!(std::fs::read_to_string(wt.join("tests/qa/t.js")).unwrap(), "qa work");
     }
 
+    /// Glob layouts spec §5.2: the implementer's `:(glob)` and the test author's `:/` +
+    /// `:(exclude,glob)` put back edits, new files, deletions and renames of the other role's
+    /// files, in and across the boundary, at any depth; their own files stay.
+    #[test]
+    fn put_back_with_glob_pathspecs() {
+        let g = "**/*_test.go";
+        let setup = || {
+            let tmp = tempfile::tempdir().unwrap();
+            let wt = tmp.path().join("wt");
+            init_repo(&wt, "main");
+            for (f, c) in [("a.go", "a"), ("a_test.go", "at"), ("pkg/b.go", "b"), ("pkg/deep/c_test.go", "ct"), ("pkg/d_test.go", "dt")] {
+                std::fs::create_dir_all(wt.join(f).parent().unwrap()).unwrap();
+                std::fs::write(wt.join(f), c).unwrap();
+            }
+            git(&wt, &["add", "-A"]).unwrap();
+            git(&wt, &["commit", "-qm", "base"]).unwrap();
+            let base = head(&wt).unwrap();
+            (tmp, wt, base)
+        };
+        let read = |wt: &Path, f: &str| std::fs::read_to_string(wt.join(f)).ok();
+        let work = |wt: &Path| {
+            std::fs::write(wt.join("a.go"), "src edit").unwrap();
+            std::fs::write(wt.join("a_test.go"), "test edit").unwrap();
+            std::fs::write(wt.join("pkg/new.go"), "new src").unwrap();
+            std::fs::create_dir_all(wt.join("pkg/n")).unwrap();
+            std::fs::write(wt.join("pkg/n/new_test.go"), "new test").unwrap();
+            std::fs::remove_file(wt.join("pkg/deep/c_test.go")).unwrap();
+            std::fs::remove_file(wt.join("pkg/b.go")).unwrap();
+            // Across the boundary both ways.
+            std::fs::rename(wt.join("pkg/d_test.go"), wt.join("pkg/d.go")).unwrap();
+        };
+
+        // Implementer: the tests go back; its source work stays.
+        let (_t, wt, base) = setup();
+        work(&wt);
+        assert_eq!(put_back(&wt, &base, &[format!(":(glob){g}")]).unwrap(), 4);
+        assert_eq!(read(&wt, "a_test.go").as_deref(), Some("at"));
+        assert_eq!(read(&wt, "pkg/deep/c_test.go").as_deref(), Some("ct"));
+        assert_eq!(read(&wt, "pkg/d_test.go").as_deref(), Some("dt"));
+        assert_eq!(read(&wt, "pkg/n/new_test.go"), None);
+        assert_eq!(read(&wt, "a.go").as_deref(), Some("src edit"));
+        assert_eq!(read(&wt, "pkg/new.go").as_deref(), Some("new src"));
+        assert_eq!(read(&wt, "pkg/d.go").as_deref(), Some("dt"), "the renamed copy is its source file now");
+        assert_eq!(read(&wt, "pkg/b.go"), None);
+
+        // Test author: everything but the tests goes back; its test work stays.
+        let (_t, wt, base) = setup();
+        work(&wt);
+        std::fs::rename(wt.join("a.go"), wt.join("a2_test.go")).unwrap();
+        assert_eq!(put_back(&wt, &base, &[":/".into(), format!(":(exclude,glob){g}")]).unwrap(), 4);
+        assert_eq!(read(&wt, "a.go").as_deref(), Some("a"));
+        assert_eq!(read(&wt, "pkg/b.go").as_deref(), Some("b"));
+        assert_eq!(read(&wt, "pkg/new.go"), None);
+        assert_eq!(read(&wt, "pkg/d.go"), None);
+        assert_eq!(read(&wt, "a_test.go").as_deref(), Some("test edit"));
+        assert_eq!(read(&wt, "pkg/n/new_test.go").as_deref(), Some("new test"));
+        assert_eq!(read(&wt, "pkg/deep/c_test.go"), None);
+        assert_eq!(read(&wt, "a2_test.go").as_deref(), Some("src edit"), "the renamed copy is its test file now");
+    }
+
+    /// Grill round 1, G/F/E: no test file at all is zero changes, not a failed job; a name
+    /// that isn't UTF-8 is put back like any other; a fifo `.gitignore` can't hang the put-back.
+    #[test]
+    fn put_back_survives_empty_globs_odd_names_and_fifos() {
+        use std::os::unix::ffi::OsStrExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        init_repo(&wt, "main");
+        std::fs::write(wt.join("a.go"), "a").unwrap();
+        git(&wt, &["add", "-A"]).unwrap();
+        git(&wt, &["commit", "-qm", "base"]).unwrap();
+        let base = head(&wt).unwrap();
+        std::fs::write(wt.join("a.go"), "its own").unwrap();
+        assert_eq!(put_back(&wt, &base, &[":(glob)**/*_test.go".into()]).unwrap(), 0, "no test file matches");
+        // The test author's specs: an odd name it may not create goes, with its source edit.
+        let odd = wt.join(std::ffi::OsStr::from_bytes(b"bad\xff.go"));
+        std::fs::write(&odd, "x").unwrap();
+        assert_eq!(put_back(&wt, &base, &[":/".into(), ":(exclude,glob)**/*_test.go".into()]).unwrap(), 2);
+        assert!(!odd.exists());
+        assert_eq!(std::fs::read_to_string(wt.join("a.go")).unwrap(), "a");
+        // A fifo where git reads rules: removed first, never opened.
+        assert!(Command::new("mkfifo").arg(wt.join(".gitignore")).status().unwrap().success());
+        std::fs::write(wt.join("a.go"), "again").unwrap();
+        let t0 = std::time::Instant::now();
+        assert_eq!(put_back(&wt, &base, &[":/".into(), ":(exclude,glob)**/*_test.go".into()]).unwrap(), 1);
+        assert!(t0.elapsed() < std::time::Duration::from_secs(10));
+        assert!(std::fs::symlink_metadata(wt.join(".gitignore")).is_err());
+    }
+
+    /// Grill round 2, item 9: a fifo `.gitattributes` (git opens it in `add` and `checkout`)
+    /// is removed before a put-back, and can't hang a checkpoint commit or a reset: those are
+    /// bounded and fail instead.
+    #[test]
+    fn a_fifo_gitattributes_hangs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        init_repo(&wt, "main");
+        std::fs::write(wt.join("a_test.go"), "t").unwrap();
+        git(&wt, &["add", "-A"]).unwrap();
+        git(&wt, &["commit", "-qm", "base"]).unwrap();
+        let base = head(&wt).unwrap();
+        let fifo = || assert!(Command::new("mkfifo").arg(wt.join(".gitattributes")).status().unwrap().success());
+        fifo();
+        std::fs::write(wt.join("a_test.go"), "changed").unwrap();
+        let t0 = std::time::Instant::now();
+        assert_eq!(put_back(&wt, &base, &[":(glob)**/*_test.go".into()]).unwrap(), 1);
+        assert!(std::fs::symlink_metadata(wt.join(".gitattributes")).is_err(), "removed first");
+        fifo();
+        std::fs::write(wt.join("a_test.go"), "again").unwrap();
+        // Each fails for the fifo, after its limit, and leaves no `index.lock` that would fail
+        // every later git command (Grill round 3, item 3).
+        let lock = wt.join(git(&wt, &["rev-parse", "--git-path", "index.lock"]).unwrap());
+        let e = format!("{:#}", commit_all(&wt, "wip").unwrap_err());
+        assert!(e.contains("did not finish"), "{e}");
+        assert!(!lock.exists(), "a stale index.lock");
+        let e = format!("{:#}", reset_to(&wt, &base).unwrap_err());
+        assert!(e.contains("did not finish"), "{e}");
+        assert!(!lock.exists(), "a stale index.lock");
+        assert!(t0.elapsed() < std::time::Duration::from_secs(30), "{:?}", t0.elapsed());
+    }
+
     /// A review fetch while the background refs fetch holds `origin/main`'s lock waits for it
     /// instead of escalating the review (sales-agent-pr144, 2026-11-06).
     #[test]
@@ -708,6 +916,44 @@ mod tests {
         assert!(argv > 2 * 1024 * 1024, "{argv} bytes: would fit on a command line");
         assert_eq!(put_back(&wt, &base, &["tests".into()]).unwrap(), 3_200);
         assert_eq!(std::fs::read_dir(wt.join("tests")).unwrap().count(), 1);
+    }
+
+    /// Grill round 4, R4-M3: a fifo `.gitattributes` at the start of a `mode: ro` job (planted
+    /// by gate code or a box service) doesn't hang `snapshot_tree`: it goes first, and git is
+    /// bounded. One git blocks on anyway (here the git dir's own attributes file) fails after
+    /// the limit and leaves no lock on the scratch index or the real one.
+    #[test]
+    fn a_fifo_gitattributes_does_not_hang_the_snapshot() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wt = tmp.path().join("wt");
+        init_repo(&wt, "main");
+        std::fs::write(wt.join("a"), "a").unwrap();
+        git(&wt, &["add", "-A"]).unwrap();
+        git(&wt, &["commit", "-qm", "base"]).unwrap();
+        let fifo = |p: &Path| assert!(Command::new("mkfifo").arg(p).status().unwrap().success());
+        let t0 = std::time::Instant::now();
+        fifo(&wt.join(".gitattributes"));
+        std::fs::write(wt.join("a"), "b").unwrap();
+        // Run off this thread: a hang fails the test instead of wedging it.
+        let w = wt.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(snapshot_tree(&w).map_err(|e| format!("{e:#}"))); });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("snapshot_tree hung");
+        assert!(r.is_ok(), "{r:?}");
+        assert!(std::fs::symlink_metadata(wt.join(".gitattributes")).is_err(), "removed first");
+        let attrs = wt.join(".git/info/attributes");
+        std::fs::create_dir_all(attrs.parent().unwrap()).unwrap();
+        fifo(&attrs);
+        let w = wt.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || { let _ = tx.send(snapshot_tree(&w).map_err(|e| format!("{e:#}"))); });
+        let e = rx.recv_timeout(std::time::Duration::from_secs(30)).expect("snapshot_tree hung").unwrap_err();
+        std::fs::remove_file(&attrs).unwrap();
+        assert!(e.contains("did not finish"), "{e}");
+        for lock in ["dat-snapshot.index.lock", "index.lock"] {
+            assert!(!wt.join(".git").join(lock).exists(), "a stale {lock}");
+        }
+        assert!(t0.elapsed() < std::time::Duration::from_secs(30), "{:?}", t0.elapsed());
     }
 
     /// Grill round 4: git's errors name files (one may hold a mounted value), and a worker
@@ -1274,14 +1520,148 @@ mod tests {
         git(&work, &["push", "-q", "origin", "main"]).unwrap();
         assert_eq!(fresh_start(&work, "main").unwrap(), c, "the commit origin's main points at");
         update_ref(&work, "refs/dat/run/K-1", &c).unwrap();
-        push_ref(&work, "refs/dat/run/K-1", "dat-K-1").unwrap();
+        push_ref(&work, "refs/dat/run/K-1", "dat-K-1", None).unwrap();
         assert_eq!(git(&origin, &["rev-parse", "refs/heads/dat-K-1"]).unwrap(), c);
         assert_eq!(config_get(&work, "user.name").as_deref(), Some("Test"));
         assert_eq!(config_get(&work, "no.such-key"), None);
         // Names that could pass for options never reach git.
-        assert!(push_ref(&work, "refs/dat/run/K-1", "-x").is_err());
-        assert!(push_ref(&work, "--force", "dat-K-1").is_err());
+        assert!(push_ref(&work, "refs/dat/run/K-1", "-x", None).is_err());
+        assert!(push_ref(&work, "--force", "dat-K-1", None).is_err());
+        assert!(push_ref(&work, "refs/dat/run/K-1", "dat-K-1", Some("--force")).is_err(), "a lease is a commit id");
         assert!(fresh_start(&work, "-x").is_err());
+    }
+
+    /// A bare origin, a contributor's clone pushing `main` and `feature/x`, and dat's bare clone
+    /// (no `remote.origin.fetch`; branches fetched by explicit refspec, as `fetch_all` does) with
+    /// a worktree on branch `dat-K-1` at `feature/x`.
+    fn push_fixture() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let origin = tmp.path().join("origin.git");
+        git(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]).unwrap();
+        let other = tmp.path().join("other");
+        init_repo(&other, "main");
+        std::fs::write(other.join("f"), "1").unwrap();
+        commit_all(&other, "one").unwrap();
+        git(&other, &["remote", "add", "origin", origin.to_str().unwrap()]).unwrap();
+        git(&other, &["push", "-q", "origin", "main:main", "main:feature/x"]).unwrap();
+        let clone = tmp.path().join("clone.git");
+        git(tmp.path(), &["clone", "-q", "--bare", origin.to_str().unwrap(), clone.to_str().unwrap()]).unwrap();
+        assert!(config_get(&clone, "remote.origin.fetch").is_none());
+        git(&clone, &["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"]).unwrap();
+        let wt = tmp.path().join("wt");
+        git(&clone, &["worktree", "add", "-q", "-b", "dat-K-1", wt.to_str().unwrap(), "refs/remotes/origin/feature/x"]).unwrap();
+        git(&wt, &["config", "user.name", "Test"]).unwrap();
+        git(&wt, &["config", "user.email", "t@example.com"]).unwrap();
+        (tmp, origin, other, clone, wt)
+    }
+
+    /// Someone else's commit on `feature/x`, on top of what the branch holds now.
+    fn push_theirs(other: &Path) -> String {
+        git(other, &["fetch", "-q", "origin", "feature/x"]).unwrap();
+        git(other, &["checkout", "-q", "-B", "x", "FETCH_HEAD"]).unwrap();
+        std::fs::write(other.join("g"), "theirs").unwrap();
+        let c = commit_all(other, "theirs").unwrap().unwrap();
+        git(other, &["push", "-q", "origin", "x:feature/x"]).unwrap();
+        c
+    }
+
+    /// The lease is the tip the run built on, then its own last push: never the shared
+    /// tracking ref (Grill round 1, A).
+    #[test]
+    fn a_run_pushes_onto_an_existing_pr_branch_from_a_bare_clone() {
+        let (_t, origin, other, _clone, wt) = push_fixture();
+        let mut tip = git(&wt, &["rev-parse", "HEAD"]).unwrap();
+        for n in ["2", "3"] {
+            std::fs::write(wt.join("f"), n).unwrap();
+            let c = commit_all(&wt, n).unwrap().unwrap();
+            tip = push(&wt, "dat-K-1", "feature/x", Some(&tip)).unwrap();
+            assert_eq!(tip, c);
+            assert_eq!(git(&origin, &["rev-parse", "refs/heads/feature/x"]).unwrap(), c, "push {n}");
+        }
+        // Someone pushes to the branch and dat hasn't fetched since: the lease refuses to clobber it.
+        let theirs = push_theirs(&other);
+        std::fs::write(wt.join("f"), "4").unwrap();
+        commit_all(&wt, "4").unwrap();
+        assert!(push(&wt, "dat-K-1", "feature/x", Some(&tip)).unwrap_err().to_string().contains("stale info"));
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/feature/x"]).unwrap(), theirs);
+    }
+
+    /// Grill round 1, A: a background `fetch_all` between the run's rebase and its push moves
+    /// `refs/remotes/origin/feature/x` to someone else's commit. The push still expects the tip
+    /// the run built on, so it fails instead of force-pushing over their commit.
+    #[test]
+    fn a_fetch_before_the_push_does_not_renew_the_lease() {
+        let (_t, origin, other, clone, wt) = push_fixture();
+        let start = git(&wt, &["rev-parse", "HEAD"]).unwrap();
+        std::fs::write(wt.join("f"), "ours").unwrap();
+        commit_all(&wt, "ours").unwrap();
+        let theirs = push_theirs(&other);
+        git(&clone, &["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"]).unwrap();
+        assert_eq!(git(&clone, &["rev-parse", "refs/remotes/origin/feature/x"]).unwrap(), theirs, "the discovery fetch moved it");
+        assert!(push(&wt, "dat-K-1", "feature/x", Some(&start)).unwrap_err().to_string().contains("stale info"));
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/feature/x"]).unwrap(), theirs, "their commit stays");
+        assert!(push_ref(&clone, "refs/heads/dat-K-1", "feature/x", Some(&start)).is_err(), "the worker path too");
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/feature/x"]).unwrap(), theirs);
+    }
+
+    /// A new branch must not exist yet; one deleted on the remote (merged with "delete source
+    /// branch") doesn't wedge a run, even with a stale tracking ref (Grill round 1, B).
+    #[test]
+    fn new_and_deleted_branches() {
+        let (_t, origin, other, clone, wt) = push_fixture();
+        git(&other, &["push", "-q", "origin", "main:dat-K-2"]).unwrap();
+        std::fs::write(wt.join("f"), "run").unwrap();
+        commit_all(&wt, "run").unwrap();
+        assert!(push(&wt, "dat-K-1", "dat-K-2", None).is_err(), "a branch dat never saw must not exist yet");
+        let first = push(&wt, "dat-K-1", "dat-K-3", None).unwrap();
+        git(&clone, &["fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*"]).unwrap();
+        git(&other, &["push", "-q", "origin", ":dat-K-3"]).unwrap();
+        assert!(git(&clone, &["rev-parse", "-q", "--verify", "refs/remotes/origin/dat-K-3"]).is_ok(), "the tracking ref is stale");
+        std::fs::write(wt.join("f"), "again").unwrap();
+        let c = commit_all(&wt, "again").unwrap().unwrap();
+        assert_eq!(push(&wt, "dat-K-1", "dat-K-3", Some(&first)).unwrap(), c, "the run's lease names a branch that is gone");
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/dat-K-3"]).unwrap(), c);
+        // A fresh run of the same key (no lease) after the branch went: must not exist, and it doesn't.
+        git(&other, &["push", "-q", "origin", ":dat-K-3"]).unwrap();
+        assert_eq!(push(&wt, "dat-K-1", "dat-K-3", None).unwrap(), c);
+    }
+
+    /// Grill round 2, item 5: after a crash that lost the run's record of a push, the retry
+    /// re-squashes into another commit; the remote tip (the commit it pushed) is found and leased
+    /// against, so the run's own push doesn't wedge it.
+    #[test]
+    fn a_run_recovers_its_own_unrecorded_push() {
+        let (_t, origin, _other, _clone, wt) = push_fixture();
+        std::fs::write(wt.join("f"), "ours").unwrap();
+        let c = commit_all(&wt, "ours").unwrap().unwrap();
+        assert_eq!(push(&wt, "dat-K-1", "dat-K-1", None).unwrap(), c);
+        // The crash: the run still thinks the branch must not exist. The retry squashes again.
+        git(&wt, &["-c", "user.name=T", "-c", "user.email=t@t", "commit", "-q", "--amend", "--no-edit", "--date=2001-01-01T00:00:00"]).unwrap();
+        let d = head(&wt).unwrap();
+        assert_ne!(c, d);
+        assert!(push(&wt, "dat-K-1", "dat-K-1", None).is_err(), "the stale lease refuses");
+        assert_eq!(remote_branch_tip(&wt, "dat-K-1").unwrap().as_deref(), Some(c.as_str()));
+        assert_eq!(remote_branch_tip(&wt, "dat-K-9").unwrap(), None);
+        assert_eq!(push(&wt, "dat-K-1", "dat-K-1", Some(&c)).unwrap(), d);
+        assert_eq!(git(&origin, &["rev-parse", "refs/heads/dat-K-1"]).unwrap(), d);
+    }
+
+    /// Grill round 2, item 6: a leased push refused for another reason (a hook, a permission)
+    /// keeps git's own error; "moved" only when the remote tip differs from the lease.
+    #[test]
+    fn a_refused_push_keeps_gits_reason() {
+        let (_t, origin, _other, _clone, wt) = push_fixture();
+        let tip = git(&wt, &["rev-parse", "HEAD"]).unwrap();
+        let hook = origin.join("hooks/pre-receive");
+        std::fs::write(&hook, "#!/bin/sh\necho protected branch, ask an admin >&2\nexit 1\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(wt.join("f"), "ours").unwrap();
+        commit_all(&wt, "ours").unwrap();
+        let e = format!("{:#}", push(&wt, "dat-K-1", "feature/x", Some(&tip)).unwrap_err());
+        assert!(e.contains("protected branch") && !e.contains("moved"), "{e}");
+        let e = format!("{:#}", push(&wt, "dat-K-1", "feature/x", Some(&"e".repeat(40))).unwrap_err());
+        assert!(e.contains("moved"), "{e}");
     }
 
     #[test]

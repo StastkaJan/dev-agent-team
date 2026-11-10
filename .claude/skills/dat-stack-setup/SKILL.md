@@ -35,6 +35,8 @@ those steps don't catch.
 | Secrets agents shouldn't hold go in a `files:` entry `{path, from}`: `from` is a 0600/0400 file outside the checkout, holding a read-only or scoped token | agents read the worktree; redaction covers only `dat-box` and gate output |
 | The app's log and debug output stays out of the worktree, or debug is off (Tracy `backend/log`, Laravel `storage/logs` with `APP_DEBUG`) | error pages dump the environment where agents can Read it |
 | `network: open` only when tools ignore `HTTPS_PROXY` | open boxes bypass the egress allowlist |
+| `layout` matches where the tests are: directories (`{src: src, tests: tests}`) or tests beside the code (`{src: '.', tests: '**/*_test.go'}`, MANUAL §3) | with the wrong layout a role's changes are put back after every job |
+| With a glob layout, check whether the tests need fixtures that don't match the glob (`testdata/`, a config file `init()` reads, like prebid-server's `pbs.r2b2.yml`) | the test author can't write them; the manager must give them to the implementer, and a fixture that `.gitignore` covers needs a negation the implementer adds |
 
 ## Machine and worker checks
 - After changing `images/agent-base`, run `dat worker setup` on each worker. Package agents

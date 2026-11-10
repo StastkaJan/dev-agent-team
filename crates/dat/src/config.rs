@@ -12,10 +12,118 @@ pub struct Workspace {
     pub mode: String,
     /// Read-only sub-paths overlaid on an `rw` workspace.
     #[serde(default)]
-    pub readonly: Vec<String>,
+    pub readonly: Vec<WsPath>,
     /// For `ro` workspaces: the only writable sub-paths.
     #[serde(default)]
-    pub writable: Vec<String>,
+    pub writable: Vec<WsPath>,
+}
+
+impl Workspace {
+    /// Whether a path is a glob (`Glob`/`AllBut`): no mount can enforce it, so the job's
+    /// worktree is mounted read-write and its read-only files are put back after the job.
+    pub fn has_glob(&self) -> bool {
+        self.readonly.iter().chain(&self.writable).any(|p| !matches!(p, WsPath::Dir(_)))
+    }
+
+    /// The only places an expanded glob may be: read-only in an `rw` workspace (the
+    /// implementer's `{tests}`) or writable in an `ro` one (the test author's, normalised).
+    /// `AllBut` never leaves `Repo::workspace`.
+    pub fn check_globs(&self) -> Result<()> {
+        let dir = |p: &WsPath| matches!(p, WsPath::Dir(_));
+        let glob = |p: &WsPath| matches!(p, WsPath::Dir(_) | WsPath::Glob(_));
+        let ok = match self.mode.as_str() {
+            "rw" => self.readonly.iter().all(glob) && self.writable.iter().all(dir),
+            "ro" => self.readonly.iter().all(dir) && self.writable.iter().all(glob),
+            _ => !self.has_glob(),
+        };
+        anyhow::ensure!(ok, "workspace {}: a glob may only be read-only in an `rw` workspace or writable in an `ro` one", self.mode);
+        Ok(())
+    }
+}
+
+/// A workspace sub-path after `{src}`/`{tests}` expansion (glob layouts spec §4): a directory,
+/// the files matching a glob (`layout.tests`), or every file but those (`{src}` of `src: '.'`).
+/// A directory is a plain string in YAML and JSON; a glob is `{"glob": g}` / `{"all_but": g}`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(from = "WsPathRepr", into = "WsPathRepr")]
+pub enum WsPath {
+    Dir(String),
+    Glob(String),
+    AllBut(String),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum WsPathRepr {
+    Dir(String),
+    Tagged(GlobRepr),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+enum GlobRepr {
+    Glob(String),
+    AllBut(String),
+}
+
+impl From<WsPathRepr> for WsPath {
+    fn from(r: WsPathRepr) -> Self {
+        match r {
+            WsPathRepr::Dir(p) => WsPath::Dir(p),
+            WsPathRepr::Tagged(GlobRepr::Glob(g)) => WsPath::Glob(g),
+            WsPathRepr::Tagged(GlobRepr::AllBut(g)) => WsPath::AllBut(g),
+        }
+    }
+}
+
+impl From<WsPath> for WsPathRepr {
+    fn from(p: WsPath) -> Self {
+        match p {
+            WsPath::Dir(p) => WsPathRepr::Dir(p),
+            WsPath::Glob(g) => WsPathRepr::Tagged(GlobRepr::Glob(g)),
+            WsPath::AllBut(g) => WsPathRepr::Tagged(GlobRepr::AllBut(g)),
+        }
+    }
+}
+
+impl From<&str> for WsPath {
+    fn from(p: &str) -> Self {
+        WsPath::Dir(p.into())
+    }
+}
+
+impl From<String> for WsPath {
+    fn from(p: String) -> Self {
+        WsPath::Dir(p)
+    }
+}
+
+impl WsPath {
+    /// The path or glob as written, whichever kind it is.
+    pub fn text(&self) -> &str {
+        match self {
+            WsPath::Dir(p) | WsPath::Glob(p) | WsPath::AllBut(p) => p,
+        }
+    }
+
+    /// The git pathspecs of the files this path covers (spec §4).
+    pub fn pathspecs(&self) -> Vec<String> {
+        match self {
+            WsPath::Dir(p) => vec![p.trim_end_matches('/').to_string()],
+            WsPath::Glob(g) => vec![format!(":(glob){g}")],
+            WsPath::AllBut(g) => vec![":/".into(), format!(":(exclude,glob){g}")],
+        }
+    }
+
+    /// The pathspec that leaves this path out of a listing; `None` for `AllBut`, which one
+    /// pathspec can't exclude.
+    pub fn exclude_spec(&self) -> Option<String> {
+        match self {
+            WsPath::Dir(p) => Some(format!(":(exclude){}", p.trim_end_matches('/'))),
+            WsPath::Glob(g) => Some(format!(":(exclude,glob){g}")),
+            WsPath::AllBut(_) => None,
+        }
+    }
 }
 
 fn ro() -> String {
@@ -125,6 +233,7 @@ pub fn load_agents(root: &Path) -> Result<BTreeMap<String, Agent>> {
             };
             anyhow::ensure!(!REVIEW_ROLES.contains(&role.as_str()) || (agent.workspace.mode != "rw" && agent.workspace.writable.is_empty()),
                 "{role}: PR review roles are read-only (workspace mode ro or none, no writable paths)");
+            anyhow::ensure!(!agent.workspace.has_glob(), "{role}: workspace globs come only from a repository's `layout` (`{{tests}}`)");
             Ok((role, agent))
         })
         .collect()

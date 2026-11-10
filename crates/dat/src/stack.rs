@@ -849,6 +849,13 @@ pub fn scrub(root: &Path, key: &str, text: &str) -> String {
     }
 }
 
+/// `names` with box `key`'s mounted values redacted; `None` (withhold them) when its mounted
+/// files can't be read.
+pub fn scrub_names(root: &Path, key: &str, names: &[String]) -> Option<Vec<String>> {
+    let s = mounted_secrets(root, key).ok()?;
+    Some(names.iter().map(|n| crate::redact::redact(n, &s)).collect())
+}
+
 /// How to get a box whose mounted files can't be read for redaction going again.
 fn down_hint(key: &str) -> String {
     format!("fix the file or run `dat stack down {key}`, and the next box mounts today's `files:`")
@@ -1351,6 +1358,23 @@ pub async fn sweep_now(root: &Path, key: &str, sink: &Sink) -> Result<()> {
         return Ok(());
     }
     let Some(_lock) = try_lock_key(root, key)? else { return Ok(()) };
+    sweep_locked(root, key, sink).await
+}
+
+/// `sweep_now`, but a busy key lock is waited for (at most `wait`) instead of skipped: for a
+/// caller that needs the sweep done before it goes on, as a box shell's close does (Grill
+/// round 3, item 5).
+pub async fn sweep_waiting(root: &Path, key: &str, sink: &Sink, wait: std::time::Duration) -> Result<()> {
+    if !box_running(key)? {
+        return Ok(());
+    }
+    let _lock = tokio::time::timeout(wait, lock_key(root, key)).await
+        .with_context(|| format!("box lock {key}: busy for {} s", wait.as_secs()))??;
+    sweep_locked(root, key, sink).await
+}
+
+/// The sweep, with `key`'s lock held.
+async fn sweep_locked(root: &Path, key: &str, sink: &Sink) -> Result<()> {
     let swept = sweep(key).await;
     if tolerate_sweep_error(swept.is_ok(), box_running(key).unwrap_or(true)) {
         // The box died (crash, OOM) between the check and the sweep: nothing writes as root

@@ -72,7 +72,7 @@ docker build -q -t dat/box "$root/images/box" >/dev/null
 docker build -q -t dat/egress "$root/images/egress" >/dev/null
 # Preload images with a `context` get their dat.context label here; the others are the project's
 # own images (doctor reports any that are missing).
-"$dat" stack images "$repo" | grep '^docker build' | bash >/dev/null 2>&1
+"$dat" stack images "$repo" | { grep '^docker build' || true; } | bash >/dev/null 2>&1
 echo "built dat/box, dat/egress and the $repo context images"
 
 wt=$root/data/worktrees
