@@ -42,7 +42,9 @@ the member reaches the machine to install dat.
   Docker, Sysbox, git and the mount, installs into its own home, builds images, starts the daemon
   and connector units, reports whether linger is on); `connector relay init <url>` (self-hosted
   relay: allow the printed room; hosted: `--token-file` with a machine token); `pair` prints a
-  5-minute code.
+  5-minute code. Its direct address: `--direct`, else the first non-wildcard `connector.listen`,
+  else the machine's Tailscale IP on a wildcard listener's port (`tailscale ip -4`, 2 s limit; a
+  tailnet IP stays the same wherever the machine is), else relay only.
 - On the member's side: `dat machine add <name> --pair <code>` or Settings → Machines. Both sides
   show the fingerprint; the machine's owner compares it and confirms. The machine's key is pinned.
 - Later: `pair --endpoints` + `machine update-endpoints` (new room or address, no secret);

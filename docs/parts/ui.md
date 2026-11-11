@@ -41,6 +41,16 @@ phone follow the same rule. Example: a tickets-only profile (`features: []`).
 Desktop: tray icon with the open-item count; closing the window keeps the app in the tray; one
 OS notification per new inbox item, opening it. Phone: a notification per new item while paired.
 
+## Phone hosts
+The phone pairs with several hosts (e.g. home and work orchestrators) and connects to one at a
+time, the active one; Settings → Remote lists them with the active one's live status, Connect to
+switch, Forget per host, and "Pair another host". Saved in `hosts.json` (0600) keyed by host
+public key; pairing a known key replaces its entry. Status carries a sequence number so the UI
+keeps the newest of an event and a command's answer; events from a previous host's connection
+are dropped, and the new-item notification restarts its count on a switch. The pairing code's
+address follows the same rule as machines: `--addr`, the first non-wildcard `remote.listen`, else
+the Tailscale IP on a wildcard listener's port.
+
 ## Settings → Packages
 Installed packages with version, engine, checks and `package check` result. Each package shows
 its state diagram generated from the transition table, with the number of runs in each state

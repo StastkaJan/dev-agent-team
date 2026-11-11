@@ -42,6 +42,9 @@ Releases (kept from `main`, decided 2026-11-10):
 - Catalogue assets use SSH-signed git tags instead ([ADR 0016](../adr/0016-signing-and-revocation.md));
   the two keys and tools stay separate.
 - CI builds and publishes releases (`release.yml`) and package bundles (`packages.yml`).
+- Services run a copy in `bin/` (installed by temp name + rename), never `target/release/`: a
+  rebuild rewrites that file in place and the running service dies (SIGBUS on `main`). Updates
+  swap the copy the same way, so a running process keeps its old file.
 - Desktop: `install-desktop.sh` (Linux) and the Tauri bundles; Android: `android-build.sh`
   (debug-signed by default; release signed with the member's keystore, or by CI).
 - Port: `release/`, `scripts/release-manifest.sh`, `scripts/release-key-check.sh`,

@@ -4,6 +4,8 @@ Every user-facing feature of `main` (its `docs/features/`, `docs/reference/` and
 the rebuild covers it. **Kept** = same behaviour, ported; **changed** = new design, linked;
 **dropped** = not carried over, with the reason. Update the row in the same change as the spec.
 
+Compared up to `main` at `5d5ecfb` (2026-11-11).
+
 ## Decisions (Jan Šťástka, 2026-11-10)
 | Question | Decision |
 |---|---|
@@ -50,6 +52,9 @@ the rebuild covers it. **Kept** = same behaviour, ported; **changed** = new desi
 | `VERIFY` (QA, pentest roles) | dropped: configured on `main` but never called; folded into `CodeReview` | [workflows.md](parts/workflows.md#tracks-and-states) |
 | Local review before push (`review_before_pr`) | changed: `local_review` check, risk tiers | [review.md](parts/review.md) |
 | Rebase on newest base, gates after rebase, squash, push, draft PR | kept | [workflows.md](parts/workflows.md#pr-pipeline) |
+| Push lease from the run's own known tip (not the tracking ref); continue someone's existing PR branch; crash-safe push adoption | kept | [workflows.md](parts/workflows.md#pr-pipeline) |
+| Lost connection to tracker/VC retried up to 30 min before escalating; escalated run stays resumable | kept | [05-crosscutting](architecture/05-crosscutting.md#errors-bounds-and-suspension) |
+| Coverage-only chunks count as `refactor`; a behaviour chunk whose tests can't fail escalates | kept | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
 | CI wait, fix from failing log, `ci_failure` card when the log is unreadable | kept | [workflows.md](parts/workflows.md#pr-pipeline) |
 | "Known flaky: rerun once" | dropped: in `main`'s feature doc only, not in its code | — |
 | UAT on a testing URL, `ready_check`, `draft_until_uat` | changed: M8, `own-site-crawl` | [workflows.md](parts/workflows.md#pr-pipeline) |
@@ -110,6 +115,7 @@ the rebuild covers it. **Kept** = same behaviour, ported; **changed** = new desi
 | Sysbox boxes, compose stack, `proxy`/`open` network, admission, reaper, sweeps, fixer | kept | [runtimes.md](parts/runtimes.md#box) |
 | Box secret files (`files:`) | kept, dev/test only | [runtimes.md](parts/runtimes.md#box) |
 | Agent box shell (`agent_shell`, guard restores read-only paths) | kept | [runtimes.md](parts/runtimes.md#box) |
+| Glob test layouts (tests beside the code), guard put-back with `put_back` feedback | kept | [runtimes.md](parts/runtimes.md#mounts-per-role) |
 | Agent terminal (interactive Claude/Codex in a hardened container) | kept | [runtimes.md](parts/runtimes.md#kinds) |
 | `dat stack gate / ls / down / images` | kept | [cli.md](parts/cli.md) |
 
@@ -123,6 +129,8 @@ the rebuild covers it. **Kept** = same behaviour, ported; **changed** = new desi
 | Laptop status messages per worker condition | kept | [compute-units.md](parts/compute-units.md#status-shown-to-the-member) |
 | Supported link envelope (1 Mbit/s, 300 ms, blob and tunnel limits, `history_depth`) | kept | [compute-units.md](parts/compute-units.md#supported-envelope) |
 | Phone app: Noise pairing (QR), inbox, answers, reviews, terminals; direct or relay | kept | [ui.md](parts/ui.md), [compute-units.md](parts/compute-units.md) |
+| Phone pairs with several hosts and switches between them | kept | [ui.md](parts/ui.md#phone-hosts) |
+| Pairing code uses the Tailscale IP on a wildcard listener | kept | [compute-units.md](parts/compute-units.md#transport-and-pairing), [ui.md](parts/ui.md#phone-hosts) |
 | Host terminals (tmux) from desktop and phone | kept | [compute-units.md](parts/compute-units.md#model) |
 | `dat-relay` self-hosted (room allowlist) and hosted (token admission, room quotas) | kept | [team.md](parts/team.md#relay) |
 | `dat-org`: orgs, handles, member/machine tokens, scopes, expiry, revocation, audit, retention | kept | [team.md](parts/team.md) |
@@ -150,4 +158,5 @@ the rebuild covers it. **Kept** = same behaviour, ported; **changed** = new desi
 | `dat doctor` | kept | [cli.md](parts/cli.md), [connectors.md](parts/connectors.md) |
 | `dat run ROLE --input FILE` (one role, for testing) | kept | [cli.md](parts/cli.md) |
 | Releases: tarball, minisign manifest, `policy.json`, desktop install, Android build | kept | [04-deployment](architecture/04-deployment.md#updates-and-releases) |
+| Services run from a `bin/` copy so a rebuild can't crash them | kept | [04-deployment](architecture/04-deployment.md#updates-and-releases) |
 | Dev scripts (Jira snapshot import, event watcher, quota summary, e2e and acceptance scripts) | port per part with their tests | [roadmap.md](roadmap.md) |

@@ -103,7 +103,7 @@ per run than `main`'s single self-review pass; the eval set measures it.
 ### Chunk loop (team engine)
 Per chunk, saved after every sub-step so a restart resumes inside the chunk:
 1. `test_author` writes tests (`src` read-only). **Red check:** a behaviour change must make the
-   suite fail on a green baseline; a chunk marked `refactor` must pass. Up to 2 more rounds.
+   suite fail on a green baseline; a chunk marked `refactor` (also coverage-only chunks: tests for behaviour the code already has) must pass; a behaviour chunk whose new tests can't fail escalates. Up to 2 more rounds.
 2. `test_reviewer`; unresolved findings after the bound go to `manager_tiebreak`. Tests are then
    frozen for the chunk.
 3. `implementer` (tests read-only) makes them pass, or returns `dispute` ("the test is wrong"):
@@ -123,11 +123,19 @@ Each outbound step is an effect with an idempotency key ([ADR 0013](../adr/0013-
 
 | State | What code does | Idempotent by |
 |---|---|---|
-| `PrDraft` | Rebase the run's commits on the newest base (conflict → escalation; gates fail after the rebase → Planning with the output); `pr_writer` (or the `lead`'s output) writes title and body from the profile's PR template and required sections; squash commits after `pushed_sha`; push `--force-with-lease`; open the PR as draft, or update the known one (a continued PR keeps its description) | `pushed_sha`; PR found by branch before create |
+| `PrDraft` | Rebase the run's commits on the newest base (conflict → escalation; gates fail after the rebase → Planning with the output); `pr_writer` (or the `lead`'s output) writes title and body from the profile's PR template and required sections; squash commits after `pushed_sha`; push `--force-with-lease` against the tip the run itself knows (see below); open the PR as draft, or update the known one (a continued PR keeps its description) | `pushed_sha`; PR found by branch before create |
 | `CiWait` | Poll CI of the pushed commit every 60 s. Failure with a new, readable log → fix round (Chunks / Planning) with the log; unreadable log or a failure already attempted → `ci_failure` interruption (paste output · `retry` · `stop`) while polling continues; CI green closes it | Last attempted commit + execution stored, so a restart doesn't repeat a fix |
 | `Uat` (M8; only when the repo has `uat:`) | Resolve the testing URL (`uat.testing_url`: from a PR comment pattern or a command; unresolvable → `needs_info`); optional `ready_check` probe; `uat` role in `own-site-crawl` against it; findings verified like review findings | URL + head SHA |
 | leaving `CiWait`/`Uat` | Mark the PR ready (PRs stay draft until UAT when `draft_until_uat`); tracker comment from the profile template once if `comment_on_pr` (not for chat runs); open the `remote_review` check | `pr.commented`; comment marker |
 | `RemoteReview` | Poll PR state and comments every 10 min; new non-empty comments → Planning with them; merged → Done; closed → Done | Seen comment ids |
+
+**Push lease** (from `main`, 2026-11-11): the lease is what the run knows the remote branch
+holds: a continued PR's tip it built on or rebased onto, then its own last push; `None` for a new
+branch. Never the tracking ref, which a background fetch moves past someone else's commit. A
+continued PR's branch may differ from the local branch name. The commit being pushed is saved
+before the push, so a retry after a crash adopts a push that went through; a branch the run
+expects but that is gone (deleted on merge) is pushed as new. Anything else that moved the
+branch refuses the push → escalation.
 
 Templates live in the profile: PR body, commit message, tracker comment; `pr.required_sections`
 and `required_fields` are checked before the PR is opened. Local VC: PR records under

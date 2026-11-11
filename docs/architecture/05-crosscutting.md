@@ -26,6 +26,12 @@ seeing a machine token can't act in the org).
 ## Errors, bounds and suspension
 - Error classes: `quota` → suspend `quota`; `host` → suspend `host`; out of turns → continue
   next round with committed work; anything else → suspend `escalation` with the reason.
+- Lost connection (DNS, refused, reset, timeout) to a tracker or VC host is not the run's fault:
+  the step is retried as `retry` would, for up to 30 min, then escalates. A machine's outage is
+  `host`, not this.
+- A failure while already suspended `escalation` with its check open doesn't re-suspend: the run
+  waits on that check and `retry` resumes the state it suspended from (a `main` bug: re-escalating
+  lost the card and stuck the run).
 - Bounds per role and per run (rounds, turns, wall clock, tokens, cost if the profile sets a budget). A bound
   hit is an escalation, never a silent retry.
 - One retry layer per boundary (see [04](04-deployment.md)); backoff with jitter.

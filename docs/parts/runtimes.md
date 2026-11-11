@@ -46,6 +46,17 @@ data (threat model #2). Results come back as JSON for another job to use.
 Every role with a worktree also gets the common git dir read-only and `/refs/<repo>` (read-only
 checkouts of the profile's other repos). `{src}` and `{tests}` come from the repo's `layout`.
 
+**Layout** (from `main`, 2026-11-11): directories (`{src: src, tests: tests}`, the default; the
+mounts enforce the split) or tests beside the code (`{src: '.', tests: '**/*_test.go'}`). A glob
+can't be a mount, so after each job (and each `dat-box` call) the guard puts back the role's
+changes to the other role's files (edits, new files, deletions, renames, at any depth) and the
+role's next job gets the redacted `put_back` list. The implementer's `.gitignore` edits stay only
+when they can't make git ignore anything (negations, comments, removed rules). Limit: the
+`test_author` writes only files matching the glob, so fixtures outside it (`testdata/`, a config a
+test loads) go through the implementer via the plan. The guard treats the tree as untrusted:
+every git call on it is time-bounded, and FIFO `.gitignore`/`.gitattributes` files are removed
+first so git can't block; a killed command's index lock is cleared.
+
 ## Box
 A `box` is a container under Sysbox (`sysbox-runc`) running its own `dockerd`, one per run, with
 the worktree at `/work` and the repo's compose stack (or Dockerfile image) inside; gates run as
