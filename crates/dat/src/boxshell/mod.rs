@@ -103,9 +103,9 @@ pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shel
         on the first call: for `--timeout N`, set your Bash tool timeout to at least (N+120)*1000 ms (at most 1800000). "
     });
     if !peers.is_empty() {
-        note.push_str(&format!(" `dat-box --repo <peer> …` runs in a peer's stack (its default service unless `--service`): {}.", peers.join(", ")));
+        note.push_str(&format!("`dat-box --repo <peer> …` runs in a peer's stack (its default service unless `--service`): {}. ", peers.join(", ")));
     }
-    note.push_str(" Files you may not edit are put back after each call.");
+    note.push_str("Files you may not edit are put back after each call.");
     let c = &repo.commands;
     let checks: Vec<String> = [&c.test, &c.lint, &c.typecheck, &c.build].into_iter().flatten().map(|cmd| format!("`dat-box -- '{cmd}'`")).collect();
     if !checks.is_empty() {
@@ -1453,8 +1453,21 @@ mod tests {
         let peers = ["pr".to_string(), "lib".into()];
         let on = stack_note(&aym(true), None, true, false, &peers);
         assert!(on.contains("dat-box --repo <peer>") && on.contains("pr, lib"), "{on}");
+        assert!(on.contains("on the first call: for `--timeout N`, set your Bash tool timeout to at least (N+120)*1000 ms (at most 1800000). \
+            `dat-box --repo <peer> …` runs in a peer's stack (its default service unless `--service`): pr, lib. \
+            Files you may not edit are put back after each call. Run the checks"), "{on}");
         let one = stack_note(&aym(true), None, true, false, &[]);
-        assert!(!one.contains("--repo"), "{one}");
+        // Byte for byte the single-repo note before peers (5d5ecfb).
+        assert_eq!(one, "This repository's stack runs in a box next to this container, which has no project runtime \
+            (don't install one). Run commands in the stack with `dat-box`:\n\
+            `dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'`\n\
+            Pass the shell command as ONE quoted argument, e.g. `dat-box -- 'composer install && vendor/bin/phpunit'` \
+            (unquoted, `&&` and the rest would run here). It runs `sh -c <shell command>` in service `app` (workdir `/var/www/backend`), \
+            or in the one `--service` names. Output streams back and it exits with the command's exit code (124: timed out; 125: dat's error). \
+            `--timeout` defaults to 480 s, at most 1680 s. Calls run one at a time, and a cold box can take minutes to start \
+            on the first call: for `--timeout N`, set your Bash tool timeout to at least (N+120)*1000 ms (at most 1800000). \
+            Files you may not edit are put back after each call. \
+            Run the checks dat runs after your job the same way: `dat-box -- 'vendor/bin/codecept run unit'`, `dat-box -- 'composer lint'`.");
     }
 
     /// Final review M4: a gateway dropped outside a runtime restores only once it holds the

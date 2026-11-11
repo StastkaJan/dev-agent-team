@@ -1511,9 +1511,6 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-/// What `--on` did, for the line printed after a start.
-/// `dat start`'s peers: `None` = the refiner chooses, `Some(v)` = fixed (empty = `--no-peers`).
-/// An invalid, unknown or repeated `--peer`, or one with `--on <worker>`, is a start error.
 /// `dat stack gate --peer <repo>=<worktree>`: configured compose repos, canonical worktrees.
 fn gate_peers(profile: &profile::Profile, primary: &str, peer: &[String]) -> Result<Vec<stack::PeerTarget>> {
     let mut args = Vec::new();
@@ -1521,12 +1518,16 @@ fn gate_peers(profile: &profile::Profile, primary: &str, peer: &[String]) -> Res
     for p in peer {
         let (name, wt) = p.split_once('=').with_context(|| format!("invalid --peer {p:?}: expected `<repo>=<worktree>`"))?;
         args.push(peers::PeerArg { repo: name.trim().to_string(), r#ref: None });
-        wts.push(std::fs::canonicalize(wt).with_context(|| format!("peer {name}: worktree {wt}"))?);
+        let canon = std::fs::canonicalize(wt).with_context(|| format!("peer {name}: worktree {wt}"))?;
+        anyhow::ensure!(canon.is_dir(), "peer {name}: worktree {wt} is not a directory");
+        wts.push(canon);
     }
     peers::validate(profile, primary, &args)?;
     Ok(args.into_iter().zip(wts).map(|(a, wt)| stack::PeerTarget { repo: profile.repos[&a.repo].clone(), repo_name: a.repo, wt }).collect())
 }
 
+/// `dat start`'s peers: `None` = the refiner chooses, `Some(v)` = fixed (empty = `--no-peers`).
+/// An invalid, unknown or repeated `--peer`, or one with `--on <worker>`, is a start error.
 fn start_peers(profile: &profile::Profile, peer: &[String], no_peers: bool, choice: &host::HostChoice) -> Result<Option<Vec<peers::PeerArg>>> {
     let peers = if no_peers { Some(vec![]) } else if peer.is_empty() { None }
         else { Some(peer.iter().map(|s| peers::parse_arg(s)).collect::<Result<Vec<_>>>()?) };
@@ -1537,6 +1538,7 @@ fn start_peers(profile: &profile::Profile, peer: &[String], no_peers: bool, choi
     Ok(peers)
 }
 
+/// What `--on` did, for the line printed after a start.
 fn placement(choice: &host::HostChoice) -> String {
     match choice {
         host::HostChoice::Default => String::new(),
@@ -1555,6 +1557,21 @@ mod tests {
         let cli = Cli::try_parse_from(["dat", "stack", "gate", "calcstack", "test", "--worktree", "w", "--peer", "calcpeer=data/worktrees/peers/calcpeer/w"]).unwrap();
         let Cmd::Stack { action: StackCmd::Gate { peer, .. } } = cli.cmd else { panic!() };
         assert_eq!(peer, ["calcpeer=data/worktrees/peers/calcpeer/w"]);
+    }
+
+    #[test]
+    fn a_gate_peer_worktree_must_be_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        let p = profile::load(tmp.path(), "t").unwrap();
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let e = gate_peers(&p, "aym", &[format!("pr={}", file.display())]).unwrap_err().to_string();
+        assert!(e.contains("peer pr") && e.contains("is not a directory"), "{e}");
+        let dir = tmp.path().join("wt");
+        std::fs::create_dir(&dir).unwrap();
+        let t = gate_peers(&p, "aym", &[format!("pr={}", dir.display())]).unwrap();
+        assert_eq!(t[0].wt, std::fs::canonicalize(&dir).unwrap());
     }
 
     #[test]

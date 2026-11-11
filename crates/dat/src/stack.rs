@@ -1324,26 +1324,32 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
 }
 
 /// Before a gate (spec §8): each peer project's containers. A down service (restarting,
-/// exited non-zero, or the stack's own service missing) gets one `up -d`; still down is an
-/// error that escalates, "peer <repo>: <service> is down", with why `up -d` failed if it did.
+/// exited non-zero, or the stack's own service missing or not running) gets one `up -d`; still
+/// down, or a failed `up -d`, is an error that escalates, "peer <repo>: <service> is down",
+/// with why `up -d` failed if it did.
 /// Caller holds the key lock; the box is up.
 async fn check_peers(t: &Target) -> Result<()> {
     for c in checkouts(t)?.iter().filter(|c| !c.is_primary()) {
         let Some(compose) = &c.stack.compose else { continue };
-        if peer_down(t, c, compose).await?.is_none() { continue; }
+        let Some(first) = peer_down(t, c, compose).await? else { continue };
         let up = match in_box_at(&t.key, &c.mount, &[], &compose_sh(c, compose, "", true, "up -d"), Duration::from_secs(900)).await {
             Ok((true, _)) => None,
             Ok((false, out)) => Some(scrub(&t.root, &t.key, out.trim())),
             Err(e) => Some(scrub(&t.root, &t.key, &format!("{e:#}"))),
         };
-        if let Some(svc) = peer_down(t, c, compose).await? {
-            match up {
-                Some(why) => bail!("peer {}: {svc} is down (up -d failed: {why})", c.repo),
-                None => bail!("peer {}: {svc} is down", c.repo),
-            }
-        }
+        recovery_verdict(&c.repo, &first, up, peer_down(t, c, compose).await?)?;
     }
     Ok(())
+}
+
+/// After one `up -d` for peer `repo`'s down service `first`: still down is an error; a failed
+/// `up -d` is one even when the second look finds nothing down (naming `first`), with why.
+fn recovery_verdict(repo: &str, first: &str, up: Option<String>, after: Option<String>) -> Result<()> {
+    match (after, up) {
+        (None, None) => Ok(()),
+        (Some(svc), None) => bail!("peer {repo}: {svc} is down"),
+        (svc, Some(why)) => bail!("peer {repo}: {} is down (up -d failed: {why})", svc.as_deref().unwrap_or(first)),
+    }
 }
 
 /// The first down service of peer `c`'s project, if any (`peers::peer_down`).
@@ -2274,7 +2280,17 @@ fn write_state(dir: &Path, s: &State) -> Result<()> {
     if !s.peers.is_empty() {
         v["peers"] = s.peers.iter().map(|p| json!({"repo": p.repo, "wt": p.wt, "sha": p.sha})).collect();
     }
-    Ok(std::fs::write(dir.join("state.json"), v.to_string())?)
+    // Atomic (tmp + fsync + rename): an unreadable state.json blocks the box until fixed by hand.
+    let (path, tmp) = (dir.join("state.json"), dir.join("state.json.tmp"));
+    {
+        use std::io::Write;
+        let mut f = std::fs::File::create(&tmp).with_context(|| format!("creating {}", tmp.display()))?;
+        f.write_all(v.to_string().as_bytes()).and_then(|()| f.sync_all())
+            .with_context(|| format!("writing {}", tmp.display()))?;
+    }
+    std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+    if let Ok(d) = std::fs::File::open(dir) { let _ = d.sync_all(); }
+    Ok(())
 }
 
 /// `Ok(None)`: no state.json. One that exists but can't be read is an error, never "no
@@ -2954,10 +2970,21 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_recovery_is_down_even_when_the_second_look_is_clean() {
+        let e = recovery_verdict("pr", "echo", Some("no such image".into()), None).unwrap_err().to_string();
+        assert_eq!(e, "peer pr: echo is down (up -d failed: no such image)");
+        let e = recovery_verdict("pr", "echo", Some("x".into()), Some("db".into())).unwrap_err().to_string();
+        assert_eq!(e, "peer pr: db is down (up -d failed: x)");
+        let e = recovery_verdict("pr", "echo", None, Some("echo".into())).unwrap_err().to_string();
+        assert_eq!(e, "peer pr: echo is down");
+        recovery_verdict("pr", "echo", None, None).unwrap();
+    }
+
+    #[test]
     fn compose_warnings_around_a_ps_listing_are_not_json() {
         let out = "time=\"x\" level=warning msg=\"version is obsolete\"\n{\"Service\":\"w\",\"State\":\"exited\",\"ExitCode\":2}\n";
         assert_eq!(ps_listing(out), "{\"Service\":\"w\",\"State\":\"exited\",\"ExitCode\":2}");
-        assert_eq!(crate::peers::down_service(&ps_listing(out)).unwrap().as_deref(), Some("w"));
+        assert_eq!(crate::peers::peer_down(&ps_listing(out), "w").unwrap().as_deref(), Some("w"));
         assert_eq!(ps_listing("[]"), "[]");
     }
 
@@ -3077,6 +3104,25 @@ mod tests {
         assert!(!same_peers(&s(vec![peer("pr", "/r/data/worktrees/peers/pr/AYM-1")]), &[]), "a peer removed");
         assert!(!same_peers(&s(vec![peer("pr", "/elsewhere")]), &t.peers), "another worktree");
         assert!(same_peers(&s(vec![]), &[]), "no peers either side");
+    }
+
+    #[test]
+    fn state_json_is_replaced_atomically_and_its_tmp_is_ignored() {
+        let dir = tempfile::tempdir().unwrap();
+        let s = State { wt: "/w".into(), proxy_key: None, managed: true, peers: vec![] };
+        write_state(dir.path(), &s).unwrap();
+        // A link to the old file keeps the old bytes: the new state was renamed in, not truncated over it.
+        let old = dir.path().join("old.json");
+        std::fs::hard_link(dir.path().join("state.json"), &old).unwrap();
+        let before = std::fs::read_to_string(&old).unwrap();
+        // A tmp left by a crash mid-write is never read as the state, and the next write replaces it.
+        std::fs::write(dir.path().join("state.json.tmp"), "{not json").unwrap();
+        assert_eq!(read_state(dir.path()).unwrap(), Some(s.clone()));
+        let s2 = State { wt: "/w2".into(), ..s };
+        write_state(dir.path(), &s2).unwrap();
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), before, "state.json was rewritten in place");
+        assert!(!dir.path().join("state.json.tmp").exists(), "no tmp file is left behind");
+        assert_eq!(read_state(dir.path()).unwrap(), Some(s2));
     }
 
     #[test]
@@ -3891,7 +3937,7 @@ mod tests {
         let (ok, out) = in_box(key, "docker kill $(docker ps -q --filter label=com.docker.compose.service=echo)", Duration::from_secs(60)).await.unwrap();
         assert!(ok, "{out}");
         let ps = in_box_at(key, "/peers/pr", &[], &peer_ps(&checkouts(&t).unwrap()[1], "dc.yml"), Duration::from_secs(60)).await.unwrap().1;
-        assert_eq!(crate::peers::down_service(&ps_listing(&ps)).unwrap().as_deref(), Some("echo"), "{ps}");
+        assert_eq!(crate::peers::peer_down(&ps_listing(&ps), "echo").unwrap().as_deref(), Some("echo"), "{ps}");
         check_peers(&t).await.unwrap();
         gate("after the restart").await;
 

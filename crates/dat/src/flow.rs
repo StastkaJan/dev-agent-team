@@ -37,7 +37,6 @@ const PROBE_EVERY: i64 = 60;
 /// A lost connection retries the step (as `retry` would) this long before it escalates.
 const OFFLINE_RETRY_SECS: i64 = 1800;
 
-/// DNS, refused, reset or timed-out request: the network, not the run, is at fault.
 /// Appends the "Tested with" section when the run has peers; single-repo text is unchanged.
 fn with_tested_with(text: &str, peers: &[peers::Peer], green: &BTreeMap<String, String>) -> String {
     if peers.is_empty() {
@@ -46,6 +45,7 @@ fn with_tested_with(text: &str, peers: &[peers::Peer], green: &BTreeMap<String, 
     format!("{text}\n\n{}", peers::tested_with(peers, green))
 }
 
+/// DNS, refused, reset or timed-out request: the network, not the run, is at fault.
 fn offline(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout()))
 }
@@ -1587,18 +1587,18 @@ impl App {
         };
         ctx.inbox = None;
         let a = answer.trim();
+        if state == Escalated {
+            // An explicit retry/direction (or `peers:`) grants another bounded attempt: a fresh
+            // budget for a lead, one more replan for the team (its rounds also catch replan loops).
+            // A run escalated by the cap holds MAX + 1 (planning() counts before it checks).
+            ctx.planning_rounds = if ctx.package.as_ref().is_some_and(|p| p.id != "team") {
+                0
+            } else { ctx.planning_rounds.min(MAX_PLANNING_ROUNDS).saturating_sub(1) };
+        }
         if matches!(state, NeedsInfo | PlanReview | Escalated) && ctx.review.is_none() {
             if let Some(parsed) = peers::parse_answer(a) {
                 return self.answer_peers(key, state, ctx, parsed?).await;
             }
-        }
-        if state == Escalated {
-            // An explicit retry/direction grants another bounded attempt: a fresh budget for a
-            // lead, one more replan for the team (its rounds also catch replan loops). A run
-            // escalated by the cap holds MAX + 1 (planning() counts before it checks).
-            ctx.planning_rounds = if ctx.package.as_ref().is_some_and(|p| p.id != "team") {
-                0
-            } else { ctx.planning_rounds.min(MAX_PLANNING_ROUNDS).saturating_sub(1) };
         }
         Ok(match state {
             NeedsInfo => {
@@ -1785,7 +1785,14 @@ impl App {
                 }
             };
             if to == from && clean { continue; }
-            self.executor(ctx)?.refresh_peer(&self.gate_spec(key, ctx)?, &p.repo, &to, self.box_sink(key)).await?;
+            let spec = self.gate_spec(key, ctx)?;
+            if let Err(e) = self.executor(ctx)?.refresh_peer(&spec, &p.repo, &to, self.box_sink(key)).await {
+                // Its checkout may have moved before the failure: forget the commit, so the
+                // next refresh point redoes the whole refresh (`ensure_peer_checkouts`, F29).
+                ctx.peers[i].sha = None;
+                self.save_ctx(key, ctx)?;
+                return Err(e);
+            }
             ctx.peers[i].sha = Some(to.clone());
             self.event(key, "peer_updated", json!({"repo": p.repo, "from": from, "to": to}))?;
             self.save_ctx(key, ctx)?;
@@ -3776,7 +3783,9 @@ mod tests {
         }
         fn reap<'a>(&'a self, k: Vec<String>) -> crate::executor::BoxFut<'a, crate::executor::Reaped> { crate::worker::testing::FakeExecutor.reap(k) }
         fn refresh_peer<'a>(&'a self, _s: &'a GateSpec, repo: &'a str, sha: &'a str, _k: crate::stack::Sink) -> crate::executor::BoxFut<'a, ()> {
+            let fail = self.0.lock().unwrap().first().is_some_and(|f| f == "fail refresh_peer");
             self.0.lock().unwrap().push(format!("refresh_peer {repo} {sha}"));
+            if fail { return Box::pin(async { anyhow::bail!("peer pr: build failed: boom") }); }
             Box::pin(async { Ok(()) })
         }
     }
@@ -4436,6 +4445,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_peers_answer_to_an_escalation_grants_a_light_package_another_attempt() {
+        let (_tmp, app, _) = desk_default_app();
+        let light = |id: &str| Some(crate::packages::Selection { id: id.into(), version: 1, subagents: false, claude: true, codex: false });
+        let at_cap = |id: &str| Ctx { repo: Some("aym".into()), host: Some(Host::Local), package: light(id),
+            planning_rounds: MAX_PLANNING_ROUNDS, inbox: Some(answered(&app, "P-4", "escalation", "peers: pr")), ..Default::default() };
+        let mut ctx = at_cap("light");
+        assert_eq!(app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap(), IssueState::Planning);
+        assert_eq!(ctx.planning_rounds, 0, "the same reset as any other answer to an escalation");
+        // The team package gets one more replan, as for any other answer.
+        let mut ctx = at_cap("team");
+        app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap();
+        assert_eq!(ctx.planning_rounds, MAX_PLANNING_ROUNDS - 1);
+    }
+
+    #[tokio::test]
     async fn a_peers_answer_keeps_the_run_on_this_machine() {
         let (tmp, app, _) = desk_default_app();
         let desk = Host::Worker("desk".into());
@@ -4636,6 +4660,29 @@ mod tests {
         std::fs::write(crate::peers::worktree(tmp.path(), "pr", "P-1").join("left-by-a-service"), "x").unwrap();
         app.refresh_peers("P-1", &mut ctx).await.unwrap();
         assert_eq!(refreshes(&rec).len(), 2);
+    }
+
+    /// A refresh that fails part-way (its checkout may have moved) forgets the peer's commit:
+    /// the next refresh point redoes the whole refresh, even when nothing moved since.
+    #[tokio::test]
+    async fn a_failed_refresh_is_redone_at_the_next_refresh_point() {
+        let (tmp, app, pr, rec) = peered_app();
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        std::fs::write(pr.join("moved.txt"), "x").unwrap();
+        sh_git(&pr, &["add", "moved.txt"]);
+        sh_git(&pr, &["commit", "-qm", "move"]);
+        let new = crate::worker::testing::git(&pr, &["rev-parse", "master"]);
+        rec.0.lock().unwrap().insert(0, "fail refresh_peer".into());
+        let e = app.refresh_peers("P-1", &mut ctx).await.unwrap_err().to_string();
+        assert!(e.contains("build failed"), "{e}");
+        assert_eq!(ctx.peers[0].sha, None, "the commit the box has is unknown");
+        // As if the checkout step had moved the worktree before the failure.
+        sh_git(&crate::peers::worktree(tmp.path(), "pr", "P-1"), &["checkout", "-q", "--detach", &new]);
+        rec.0.lock().unwrap().clear();
+        app.refresh_peers("P-1", &mut ctx).await.unwrap();
+        assert_eq!(refreshes(&rec), [format!("refresh_peer pr {new}")]);
+        assert_eq!(ctx.peers[0].sha.as_deref(), Some(new.as_str()));
     }
 
     /// F29: a sha-less peer whose worktree already exists (its branch changed) is moved through

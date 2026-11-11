@@ -230,19 +230,12 @@ pub fn describe(peers: &[Peer]) -> String {
         .join(", ")
 }
 
-/// The first service of a `compose ps -a --format json` listing that is restarting or exited
-/// non-zero; `None` when all are fine.
-pub fn down_service(ps: &str) -> Result<Option<String>> {
-    for v in ps_items(ps)? {
-        let state = v["State"].as_str().unwrap_or("");
-        // An exited entry whose code can't be read counts as down; `dead` is down too.
-        let clean_exit = v["ExitCode"].as_i64() == Some(0);
-        if matches!(state, "restarting" | "dead") || (state == "exited" && !clean_exit) {
-            let svc = v["Service"].as_str().ok_or_else(|| anyhow!("compose ps entry without a Service"))?;
-            return Ok(Some(svc.to_string()));
-        }
-    }
-    Ok(None)
+/// A `compose ps -a --format json` entry that is restarting, dead, or exited non-zero.
+fn is_down(v: &Value) -> bool {
+    let state = v["State"].as_str().unwrap_or("");
+    // An exited entry whose code can't be read counts as down; `dead` is down too.
+    let clean_exit = v["ExitCode"].as_i64() == Some(0);
+    matches!(state, "restarting" | "dead") || (state == "exited" && !clean_exit)
 }
 
 /// A `compose ps --format json` listing: one array, or one object per line.
@@ -257,14 +250,21 @@ fn ps_items(ps: &str) -> Result<Vec<Value>> {
     })
 }
 
-/// A peer project's down service (spec §8): `down_service`'s, else `service` (the stack's
-/// own) when the listing has no container of it, as when the project is gone (`down`, a reset,
+/// A peer project's down service (spec §8): the first entry that is down, where `service` (the
+/// stack's own) is down unless running and the others by `is_down`; else `service`
+/// when the listing has no container of it, as when the project is gone (`down`, a reset,
 /// a failed recreate).
 pub fn peer_down(ps: &str, service: &str) -> Result<Option<String>> {
-    if let Some(svc) = down_service(ps)? {
-        return Ok(Some(svc));
+    let items = ps_items(ps)?;
+    for v in &items {
+        let svc = v["Service"].as_str().ok_or_else(|| anyhow!("compose ps entry without a Service"))?;
+        // The stack's own service is up only while running; the others keep `is_down`'s rule.
+        let down = if svc == service { v["State"].as_str() != Some("running") } else { is_down(v) };
+        if down {
+            return Ok(Some(svc.to_string()));
+        }
     }
-    Ok((!ps_items(ps)?.iter().any(|v| v["Service"].as_str() == Some(service))).then(|| service.to_string()))
+    Ok((!items.iter().any(|v| v["Service"].as_str() == Some(service))).then(|| service.to_string()))
 }
 
 #[cfg(test)]
@@ -402,6 +402,28 @@ mod tests {
         assert_eq!(peer_down(both, "echo").unwrap(), None);
         let failed = "{\"Service\":\"db\",\"State\":\"exited\",\"ExitCode\":3}\n{\"Service\":\"echo\",\"State\":\"running\",\"ExitCode\":0}\n";
         assert_eq!(peer_down(failed, "echo").unwrap().as_deref(), Some("db"), "a failed service is named first");
+    }
+
+    #[test]
+    fn the_stacks_own_service_is_up_only_while_running() {
+        let row = |svc: &str, state: &str, code: i64| format!("{{\"Service\":\"{svc}\",\"State\":\"{state}\",\"ExitCode\":{code}}}\n");
+        for (state, code) in [("created", 0), ("paused", 0), ("exited", 0), ("exited", 1), ("restarting", 0), ("dead", 0), ("removing", 0)] {
+            let ps = row("init", "exited", 0) + &row("echo", state, code);
+            assert_eq!(peer_down(&ps, "echo").unwrap().as_deref(), Some("echo"), "{state} {code}");
+        }
+        let ps = row("init", "exited", 0) + &row("echo", "running", 0);
+        assert_eq!(peer_down(&ps, "echo").unwrap(), None, "a one-shot that exited 0 beside a running service is fine");
+        let ps = row("echo", "running", 0) + &row("echo", "exited", 0);
+        assert_eq!(peer_down(&ps, "echo").unwrap().as_deref(), Some("echo"), "every replica of the service runs");
+        for state in ["created", "paused"] {
+            assert_eq!(peer_down(&(row("db", state, 0) + &row("echo", "running", 0)), "echo").unwrap(), None,
+                "other services keep today's rule: {state}");
+        }
+    }
+
+    /// The first entry `is_down` names (the rule for services other than the stack's own).
+    fn down_service(ps: &str) -> Result<Option<String>> {
+        Ok(ps_items(ps)?.iter().find(|v| is_down(v)).map(|v| v["Service"].as_str().unwrap_or_default().to_string()))
     }
 
     #[test]

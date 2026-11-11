@@ -653,7 +653,7 @@ flowchart TD
 
 Codex models cannot use MCP ([`runner.rs:703`](../../crates/dat/src/runner.rs#L703)). The finalize step clears MCP. The serve
 loop sweeps expired grants and closes inbox items once health is ok again
-([`flow.rs:2775`](../../crates/dat/src/flow.rs#L2775), `mcp_recheck`). A worker job's grant file
+([`flow.rs:2782`](../../crates/dat/src/flow.rs#L2782), `mcp_recheck`). A worker job's grant file
 is written when the worker reports the job started (`{"mcp": "started"}`), so its expiry runs from
 the start, not the queueing. Refs: `mcp_prepare` in [`flow.rs:1047`](../../crates/dat/src/flow.rs#L1047), the grant choice [`flow.rs:922`](../../crates/dat/src/flow.rs#L922), `prepare` [mcp.rs:41](../../crates/dat/src/mcp.rs#L41), `grant_for` [mcp.rs:289](../../crates/dat/src/mcp.rs#L289), `worker_grant` [mcp.rs:355](../../crates/dat/src/mcp.rs#L355), runner args in [02-agent-runtime.md](02-agent-runtime.md).
 
