@@ -1,0 +1,263 @@
+use anyhow::{anyhow, bail, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+/// A peer repo a run brings up in its box. `sha` is set once its worktree is made.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Peer {
+    pub repo: String,
+    pub r#ref: String,
+    pub sha: Option<String>,
+}
+
+/// A peer as asked for (`--peer repo[@branch]`, a `peers:` answer, a refiner pick).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PeerArg {
+    pub repo: String,
+    pub r#ref: Option<String>,
+}
+
+#[allow(dead_code)] // used by Task 9
+pub fn parse_arg(s: &str) -> Result<PeerArg> {
+    let s = s.trim();
+    let (repo, r#ref) = match s.split_once('@') {
+        Some((r, b)) => (r, Some(b)),
+        None => (s, None),
+    };
+    if repo.is_empty() {
+        bail!("invalid peer {s:?}: expected `repo` or `repo@branch`");
+    }
+    if let Some(b) = r#ref {
+        crate::git::check_branch(b)?;
+    }
+    Ok(PeerArg { repo: repo.to_string(), r#ref: r#ref.map(str::to_string) })
+}
+
+/// `peers: none` / `peers: a, b@x`; `None` when the answer isn't a peers answer.
+#[allow(dead_code)] // used by Task 9
+pub fn parse_answer(a: &str) -> Option<Result<Vec<PeerArg>>> {
+    let a = a.trim();
+    if !a.get(..6)?.eq_ignore_ascii_case("peers:") {
+        return None;
+    }
+    let rest = a[6..].trim();
+    if rest.eq_ignore_ascii_case("none") {
+        return Some(Ok(vec![]));
+    }
+    Some(rest.split(',').map(parse_arg).collect())
+}
+
+fn name_ok(n: &str) -> bool {
+    let mut c = n.chars();
+    matches!(c.next(), Some(f) if f.is_ascii_lowercase() || f.is_ascii_digit())
+        && c.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
+}
+
+fn has_compose(profile: &crate::profile::Profile, repo: &str) -> bool {
+    profile
+        .repos
+        .get(repo)
+        .is_some_and(|r| r.stack.as_ref().and_then(|s| s.compose.as_ref()).is_some())
+}
+
+/// Each peer is configured, has a compose stack, a valid project name, and appears once.
+#[allow(dead_code)] // used by Task 9
+pub fn check_known(profile: &crate::profile::Profile, args: &[PeerArg]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for a in args {
+        if !profile.repos.contains_key(&a.repo) {
+            bail!("{} is not a configured repository", a.repo);
+        }
+        if !has_compose(profile, &a.repo) {
+            bail!("{} has no compose `stack:`", a.repo);
+        }
+        if !name_ok(&a.repo) {
+            bail!("{}: peer names must be compose project names (lowercase letters, digits, `-`, `_`)", a.repo);
+        }
+        if !seen.insert(a.repo.as_str()) {
+            bail!("{} is listed twice", a.repo);
+        }
+    }
+    Ok(())
+}
+
+#[allow(dead_code)] // used by Task 9
+pub fn validate(profile: &crate::profile::Profile, primary: &str, args: &[PeerArg]) -> Result<()> {
+    if args.is_empty() {
+        return Ok(());
+    }
+    if !has_compose(profile, primary) {
+        bail!("{primary} has no compose `stack:`, so it can't share networks with peers");
+    }
+    for a in args {
+        if a.repo == primary {
+            bail!("{} is the run's own repository", a.repo);
+        }
+    }
+    check_known(profile, args)
+}
+
+/// Repos that could be peers: a compose stack and a valid project name.
+#[allow(dead_code)] // used by Task 9
+pub fn candidates(profile: &crate::profile::Profile) -> Vec<String> {
+    profile.repos.keys().filter(|r| has_compose(profile, r) && name_ok(r)).cloned().collect()
+}
+
+#[allow(dead_code)] // used by Task 9
+pub fn from_args(args: &[PeerArg]) -> Vec<Peer> {
+    args.iter().map(|a| Peer { repo: a.repo.clone(), r#ref: a.r#ref.clone().unwrap_or_default(), sha: None }).collect()
+}
+
+#[allow(dead_code)] // used by Task 6
+pub fn worktree(root: &Path, repo: &str, key: &str) -> PathBuf {
+    root.join("data/worktrees/peers").join(repo).join(key)
+}
+
+#[allow(dead_code)] // used by Task 10
+pub fn shas(peers: &[Peer]) -> BTreeMap<String, String> {
+    peers.iter().filter_map(|p| p.sha.clone().map(|s| (p.repo.clone(), s))).collect()
+}
+
+/// First 12 characters of a sha.
+pub fn short(sha: &str) -> &str {
+    sha.get(..12).unwrap_or(sha)
+}
+
+#[allow(dead_code)] // used by Task 10
+pub fn moved_note(peers: &[Peer], green: &BTreeMap<String, String>) -> Option<String> {
+    let moved: Vec<String> = peers
+        .iter()
+        .filter_map(|p| {
+            let (sha, g) = (p.sha.as_deref()?, green.get(&p.repo)?);
+            (g != sha).then(|| format!("{} moved {}→{} since the last green gate", p.repo, short(g), short(sha)))
+        })
+        .collect();
+    (!moved.is_empty()).then(|| moved.join("; "))
+}
+
+#[allow(dead_code)] // used by Task 10
+pub fn tested_with(peers: &[Peer], green: &BTreeMap<String, String>) -> String {
+    if peers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("### Tested with\n\n");
+    for p in peers {
+        let sha = green.get(&p.repo).or(p.sha.as_ref()).map_or("not checked out", |s| short(s));
+        out.push_str(&format!("- {} @ {} ({sha})\n", p.repo, p.r#ref));
+    }
+    out
+}
+
+#[allow(dead_code)] // used by Task 9
+pub fn describe(peers: &[Peer]) -> String {
+    peers
+        .iter()
+        .map(|p| format!("{} @ {}", p.repo, if p.r#ref.is_empty() { "default branch" } else { &p.r#ref }))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+/// The first service of a `compose ps -a --format json` listing that is restarting or exited
+/// non-zero; `None` when all are fine.
+#[allow(dead_code)] // used by Task 8
+pub fn down_service(ps: &str) -> Result<Option<String>> {
+    let ps = ps.trim();
+    if ps.is_empty() {
+        return Ok(None);
+    }
+    let items: Vec<Value> = if ps.starts_with('[') {
+        serde_json::from_str(ps)?
+    } else {
+        ps.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect::<Result<_, _>>()?
+    };
+    for v in items {
+        let state = v["State"].as_str().unwrap_or("");
+        let code = v["ExitCode"].as_i64().unwrap_or(0);
+        if state == "restarting" || (state == "exited" && code != 0) {
+            let svc = v["Service"].as_str().ok_or_else(|| anyhow!("compose ps entry without a Service"))?;
+            return Ok(Some(svc.to_string()));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn profile() -> crate::profile::Profile {
+        let tmp = tempfile::tempdir().unwrap();
+        crate::profile::test_bundle(tmp.path(), "{}\n",
+            "aym: {vcs: local, stack: {compose: docker-compose.yml, service: app}}\n\
+             pr: {vcs: local, stack: {compose: c.yml, service: app}}\n\
+             df: {vcs: local, stack: {dockerfile: Dockerfile}}\n\
+             plain: {vcs: local}\n\
+             Bad_Name: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        crate::profile::load(tmp.path(), "t").unwrap()
+    }
+
+    #[test]
+    fn args_and_answers_parse() {
+        assert_eq!(parse_arg("pr").unwrap(), PeerArg { repo: "pr".into(), r#ref: None });
+        assert_eq!(parse_arg("pr@feat/x").unwrap(), PeerArg { repo: "pr".into(), r#ref: Some("feat/x".into()) });
+        for bad in ["", "@x", "pr@", "pr@-x", "pr@a b"] { assert!(parse_arg(bad).is_err(), "{bad:?}"); }
+        assert!(parse_answer("approve").is_none());
+        assert_eq!(parse_answer("peers: none").unwrap().unwrap(), vec![]);
+        assert_eq!(parse_answer("Peers:  pr@x , aym ").unwrap().unwrap(),
+            vec![PeerArg { repo: "pr".into(), r#ref: Some("x".into()) }, PeerArg { repo: "aym".into(), r#ref: None }]);
+        assert!(parse_answer("peers: pr@").unwrap().is_err());
+    }
+
+    #[test]
+    fn validation_names_what_is_wrong() {
+        let p = profile();
+        let a = |s: &str| parse_arg(s).unwrap();
+        assert!(validate(&p, "aym", &[a("pr")]).is_ok());
+        assert!(validate(&p, "df", &[]).is_ok(), "no peers: nothing to check");
+        for (primary, args, want) in [
+            ("aym", vec![a("nope")], "nope is not a configured repository"),
+            ("aym", vec![a("plain")], "plain has no compose `stack:`"),
+            ("aym", vec![a("df")], "df has no compose `stack:`"),
+            ("aym", vec![a("aym")], "aym is the run's own repository"),
+            ("aym", vec![a("pr"), a("pr@x")], "pr is listed twice"),
+            ("df", vec![a("pr")], "df has no compose `stack:`, so it can't share networks with peers"),
+            ("aym", vec![a("Bad_Name")], "Bad_Name: peer names must be compose project names"),
+        ] {
+            let e = validate(&p, primary, &args).unwrap_err().to_string();
+            assert!(e.contains(want), "{e}");
+        }
+        assert_eq!(candidates(&p), ["aym", "pr"]);
+    }
+
+    #[test]
+    fn notes_and_sections() {
+        let peers = vec![Peer { repo: "pr".into(), r#ref: "master".into(), sha: Some("bbbbbbbbbbbbbbbbbbbb".into()) }];
+        let green = BTreeMap::from([("pr".to_string(), "aaaaaaaaaaaaaaaaaaaa".to_string())]);
+        assert_eq!(moved_note(&peers, &green).unwrap(), "pr moved aaaaaaaaaaaa→bbbbbbbbbbbb since the last green gate");
+        assert_eq!(moved_note(&peers, &shas(&peers)), None);
+        assert_eq!(moved_note(&peers, &BTreeMap::new()), None, "no green gate yet: nothing moved");
+        assert_eq!(tested_with(&peers, &green), "### Tested with\n\n- pr @ master (aaaaaaaaaaaa)\n");
+        assert_eq!(tested_with(&peers, &BTreeMap::new()), "### Tested with\n\n- pr @ master (bbbbbbbbbbbb)\n", "no green gate: current sha");
+        assert_eq!(tested_with(&[], &green), "");
+        assert_eq!(describe(&[Peer { repo: "aym".into(), ..Default::default() }]), "aym @ default branch");
+        let old: crate::flow::Ctx = serde_json::from_str(r#"{"repo":"aym"}"#).unwrap();
+        assert!(old.peers.is_empty() && !old.peers_fixed && old.peers_green.is_empty(), "old records load as single-repo");
+        let raw = serde_json::to_string(&crate::flow::Ctx::default()).unwrap();
+        assert!(!raw.contains("peers"), "single-repo records don't change: {raw}");
+        assert_eq!(serde_json::to_value(&peers[0]).unwrap()["ref"], "master");
+    }
+
+    #[test]
+    fn a_restarting_or_failed_service_is_down() {
+        let nd = "{\"Service\":\"app\",\"State\":\"running\",\"ExitCode\":0}\n{\"Service\":\"init\",\"State\":\"exited\",\"ExitCode\":0}\n";
+        assert_eq!(down_service(nd).unwrap(), None, "a one-shot that exited 0 is fine");
+        assert_eq!(down_service("{\"Service\":\"w\",\"State\":\"restarting\",\"ExitCode\":1}\n").unwrap().as_deref(), Some("w"));
+        assert_eq!(down_service("[{\"Service\":\"w\",\"State\":\"exited\",\"ExitCode\":137}]").unwrap().as_deref(), Some("w"), "array form");
+        assert_eq!(down_service("").unwrap(), None);
+        assert!(down_service("garbage").is_err());
+        assert_eq!(worktree(Path::new("/r"), "pr", "K-1"), PathBuf::from("/r/data/worktrees/peers/pr/K-1"));
+    }
+}

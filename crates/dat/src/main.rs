@@ -13,6 +13,7 @@ mod gates;
 mod git;
 mod mcp;
 mod org;
+mod peers;
 mod pool;
 mod profile;
 mod remote_cli;

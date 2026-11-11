@@ -191,6 +191,15 @@ pub struct Ctx {
     pub publishing: Option<String>,
     /// When the step started failing for a lost connection (`OFFLINE_RETRY_SECS`).
     pub offline_since: Option<i64>,
+    /// Other repos' stacks this run brings up in its box (peer repos spec §4).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<crate::peers::Peer>,
+    /// Set by `--peer`/`--no-peers` or a `peers:` answer: the refiner no longer chooses them.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peers_fixed: bool,
+    /// Peer shas at the last all-green Green gate (spec §8, §9).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub peers_green: BTreeMap<String, String>,
     /// Events (kind, data) about what this ctx records, written by the step's `save` in its
     /// transaction: a step retried before the save never logs them twice.
     #[serde(skip)]
