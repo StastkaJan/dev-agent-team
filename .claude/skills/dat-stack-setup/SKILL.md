@@ -38,6 +38,14 @@ those steps don't catch.
 | `layout` matches where the tests are: directories (`{src: src, tests: tests}`) or tests beside the code (`{src: '.', tests: '**/*_test.go'}`, MANUAL §3) | with the wrong layout a role's changes are put back after every job |
 | With a glob layout, check whether the tests need fixtures that don't match the glob (`testdata/`, a config file `init()` reads, like prebid-server's `pbs.r2b2.yml`) | the test author can't write them; the manager must give them to the implementer, and a fixture that `.gitignore` covers needs a negation the implementer adds |
 
+## Peer repos
+A ticket can run another repo's stack next to the primary's in the same box (chosen by the refiner, `dat start --peer <repo>` / `--no-peers`, a `peers:` answer, or the app start dialog). Local runs only; workers refuse peers. To serve as a peer, a repo needs nothing beyond a working `stack:` block with `compose`:
+- Peer worktrees live under `data/worktrees/peers/<repo>/<key>`, inside the existing `data/worktrees` mount: no second mount, nothing to set up.
+- `prepare` must write cache dirs under `$DAT_CACHE` (`"${DAT_CACHE:-/var/lib/docker/dat-cache}/<svc>/$i"`), not a hard-coded path: a peer's cache root is `dat-cache/<repo>`. See `docs/stacks/prebid-server.yaml`.
+- The repo name must be a valid compose project name (lowercase letters, digits, `-`, `_`): it becomes `docker compose -p <repo>`.
+- A peer's `memory` and `cpus` add to the box, so check `boxes.memory_budget` can hold the sum.
+- After changing `images/agent-base`, rebuild it: agents reach a peer with `dat-box --repo <peer>`. An old serve ignores `--repo` and runs in the primary.
+
 ## Machine and worker checks
 - After changing `images/agent-base`, run `dat worker setup` on each worker. Package agents
   (opus-light, team) always use `dat/agent-base`, and an old image has no `dat-box`.
