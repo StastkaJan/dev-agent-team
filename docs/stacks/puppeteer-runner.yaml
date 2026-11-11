@@ -1,0 +1,40 @@
+# puppeteer-runner repo block for scripts/setup-stack.sh:
+#   scripts/setup-stack.sh puppeteer-runner docs/stacks/puppeteer-runner.yaml
+# Runs alone or as a peer of aym (`dat start <KEY> --peer puppeteer-runner`): both join the
+# external `intranet` network, where the consumers reach aym's RabbitMQ as `aym-rabbit`.
+# Chrome runs headless (src/shared/launch-options.ts) and the code drops DISPLAY, so the
+# compose file's X11 mount and DISPLAY are harmless in a box.
+vcs: gitlab
+workspace: ''
+project: r2b2/puppeteer-runner
+api_url: https://gitlab.r2b2.cz/api/v4
+base: master
+layout: {src: '.', tests: '**/*.test.ts'}
+stack:
+  compose: docker-compose.yml
+  service: node
+  workdir: /var/docker
+  user: "$UID"
+  # small: as a peer its memory and cpus add to the primary's box (aym 8g + this)
+  memory: 2g
+  cpus: 2
+  # Chrome jobs reach arbitrary ad-platform sites; same mode as aym, its usual primary
+  network: open
+  preload_images:
+    # compose builds it from .docker/node as <project>-node; build it on the host once:
+    # docker compose build (in a puppeteer-runner checkout)
+    - {image: puppeteer-runner-node, context: .docker/node}
+  # yarn's download cache, kept between runs in the box cache volume
+  cache: {node: [/home/node/.cache/yarn]}
+  # `intranet` is external in the compose file: create it when this repo is the box's primary
+  # (as a peer of aym, aym's prepare already made it; both checks are idempotent)
+  prepare: |
+    mkdir -p log temp && chown $UID:$GID log temp
+    docker network inspect intranet >/dev/null 2>&1 || docker network create --subnet 172.21.0.0/16 intranet
+egress: [registry.yarnpkg.com, registry.npmjs.org]
+commands:
+  # the node container runs `yarn install` on start; wait for it (10 min cap)
+  test: >-
+    i=0; until [ -x node_modules/.bin/vitest ] && ! pgrep -f "yarn[ ]install" >/dev/null;
+    do i=$((i+1)); [ $i -lt 300 ] || { echo "dependencies still installing after 10 min" >&2; exit 1; }; sleep 2; done;
+    yarn test
