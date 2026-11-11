@@ -439,7 +439,7 @@ pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode
     no_proxy_names: &[String]) -> String {
     if services.is_empty() { return "services: {}\n".into(); }
     let env = match network {
-        NetworkMode::Proxy => { let np = no_proxy(no_proxy_names); format!("    environment: {{NO_PROXY: \"{np}\", no_proxy: \"{np}\"}}\n") }
+        NetworkMode::Proxy => { let np = Value::from(no_proxy(no_proxy_names)).to_string(); format!("    environment: {{NO_PROXY: {np}, no_proxy: {np}}}\n") }
         NetworkMode::Open => String::new(),
     };
     let mut s = String::from("services:\n");
@@ -1245,15 +1245,15 @@ struct Swept {
 }
 
 /// The box paths a sweep covers: the worktree of every checkout, the peers' as `state.json`
-/// recorded them.
-fn sweep_roots(root: &Path, key: &str) -> Vec<String> {
-    let peers = read_state(&box_dir(root, key)).map(|s| s.peers).unwrap_or_default();
-    std::iter::once("/work".to_string()).chain(peers.iter().map(|p| format!("/peers/{}", p.repo))).collect()
+/// recorded them. An unreadable `state.json` is an error: its peers would go unswept.
+fn sweep_roots(root: &Path, key: &str) -> Result<Vec<String>> {
+    let peers = read_state(&box_dir(root, key))?.map(|s| s.peers).unwrap_or_default();
+    Ok(std::iter::once("/work".to_string()).chain(peers.iter().map(|p| format!("/peers/{}", p.repo))).collect())
 }
 
 async fn sweep(root: &Path, key: &str) -> Result<Swept> {
     let (uid, gid) = ids()?;
-    let roots = sweep_roots(root, key);
+    let roots = sweep_roots(root, key)?;
     let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
     let check = |script: String| async move {
         let (ok, out) = in_box(key, &script, Duration::from_secs(120)).await?;
@@ -1702,7 +1702,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     let is_running = String::from_utf8_lossy(&running.stdout).trim() == "true";
     let cs = checkouts(t)?;
     let stack = &cs[0].stack;
-    let state = read_state(&box_dir(&t.root, &t.key));
+    let state = read_state(&box_dir(&t.root, &t.key))?;
     let owner = state.as_ref().map(|s| s.wt.clone()).unwrap_or_default();
     let same_network = state.as_ref().is_some_and(|s| s.network() == stack.network);
     let same_peers = state.as_ref().is_some_and(|s| same_peers(s, &t.peers));
@@ -2147,13 +2147,26 @@ fn write_state(dir: &Path, s: &State) -> Result<()> {
     Ok(std::fs::write(dir.join("state.json"), v.to_string())?)
 }
 
-fn read_state(dir: &Path) -> Option<State> {
-    let v: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("state.json")).ok()?).ok()?;
+/// `Ok(None)`: no state.json. One that exists but can't be read is an error, never "no
+/// state": it is the only record of the box's worktrees and allowlist.
+fn read_state(dir: &Path) -> Result<Option<State>> {
+    let path = dir.join("state.json");
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
+    parse_state(&text).map(Some)
+        .with_context(|| format!("{} is unreadable; check the box's worktrees yourself, then fix or remove it", path.display()))
+}
+
+fn parse_state(text: &str) -> Option<State> {
+    let v: Value = serde_json::from_str(text).ok()?;
     Some(State {
         wt: v["wt"].as_str()?.to_string(),
         proxy_key: v["proxy_key"].as_str().filter(|k| !k.is_empty()).map(String::from),
         managed: v["managed"].as_bool().unwrap_or(false),
-        // A peer's name goes into sweep paths and file names: an unreadable one is no state.
+        // A peer's name goes into sweep paths and file names: a bad one makes the state unreadable.
         peers: match v.get("peers") {
             None => vec![],
             Some(ps) => ps.as_array()?.iter().map(|p| Some(StatePeer {
@@ -2201,12 +2214,13 @@ fn worktree_unknown(key: &str) -> String {
 /// Caller holds the key lock.
 async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
     let dir = box_dir(root, key);
+    // First: an unreadable state.json stops teardown before anything is removed.
+    let state = read_state(&dir).with_context(|| format!("teardown {key}"))?;
     let info = list()?.into_iter().find(|b| b.key == key);
     if info.is_none() && !dir.exists() {
         return box_net_down(key);
     }
     let (uid, gid) = ids()?;
-    let state = read_state(&dir);
     let mut wt = state.as_ref().map(|s| s.wt.clone()).unwrap_or_default();
     // `proxy` boxes (either version) have a key; `open` and egress-era boxes have none.
     let mut proxy_key = state.as_ref().and_then(|s| s.proxy_key.clone()).unwrap_or_default();
@@ -2231,7 +2245,7 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
                 Ok((false, out)) => eprintln!("teardown {key}: reset failed: {}", scrub(root, key, out.trim())),
                 Err(e) => eprintln!("teardown {key}: reset failed: {}", scrub(root, key, &format!("{e:#}"))),
             }
-            let roots = sweep_roots(root, key);
+            let roots = sweep_roots(root, key)?;
             let _ = in_box(key, &sweep_script(uid, gid, &roots.iter().map(String::as_str).collect::<Vec<_>>()), Duration::from_secs(300)).await;
         } else {
             eprintln!("teardown {key}: box could not be started, removing it without a sweep");
@@ -2339,7 +2353,11 @@ where F: Fn(String) -> Fut, Fut: std::future::Future<Output = Result<()>> {
         for e in entries.flatten() {
             let key = e.file_name().to_string_lossy().into_owned();
             if key.starts_with('.') || key.ends_with(".lock") || !e.path().is_dir() || boxes.iter().any(|b| b.key == key) { continue; }
-            if read_state(&e.path()).is_some_and(|s| s.managed) && !keep(&key) { candidates.push(key); }
+            match read_state(&e.path()) {
+                Ok(s) => if s.is_some_and(|s| s.managed) && !keep(&key) { candidates.push(key); },
+                // Kept: teardown would refuse it too.
+                Err(e) => eprintln!("reaper: leaving data/boxes/{key}: {e:#}"),
+            }
         }
     }
     for key in candidates {
@@ -2413,12 +2431,26 @@ fn orphan_keys(labelled: Vec<(String, RootMatch)>, boxes: &[BoxInfo], has_dir: i
 /// box's file is always claimed. Only this root's box dirs are read, so another root's files
 /// (one proxy dir, several roots) are left alone by their name.
 fn reap_allowlists(root: &Path) -> Result<()> {
+    reap_allowlists_with(root, list)
+}
+
+/// `reap_allowlists` with the live boxes from `boxes`. A box dir whose state.json can't be
+/// read may claim any file: then nothing is removed this round.
+fn reap_allowlists_with(root: &Path, boxes: impl FnOnce() -> Result<Vec<BoxInfo>>) -> Result<()> {
     let own = own_proxy_prefix(root)?;
     let Ok(entries) = std::fs::read_dir(root.join("data/proxy/allow")) else { return Ok(()) };
     let files: Vec<String> = entries.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
-    let mut live: Vec<String> = list()?.into_iter().map(|b| b.proxy_key).collect();
+    let mut live: Vec<String> = boxes()?.into_iter().map(|b| b.proxy_key).collect();
     if let Ok(dirs) = std::fs::read_dir(root.join("data/boxes")) {
-        live.extend(dirs.flatten().filter_map(|d| read_state(&d.path())?.proxy_key));
+        for d in dirs.flatten() {
+            match read_state(&d.path()) {
+                Ok(s) => live.extend(s.and_then(|s| s.proxy_key)),
+                Err(e) => {
+                    eprintln!("reaper: keeping every box allowlist: {e:#}");
+                    return Ok(());
+                }
+            }
+        }
     }
     for f in orphan_allowlists(&files, &live, &own) {
         let _ = std::fs::remove_file(allowlist_path(root, &f));
@@ -2709,7 +2741,7 @@ mod tests {
         assert_eq!(cs.len(), 1);
         assert_eq!((cs[0].repo.as_str(), cs[0].wt.as_path(), cs[0].mount.as_str(), cs[0].project.as_deref()),
             ("aym", Path::new("/wt/K-1"), "/work", None));
-        assert_eq!(sweep_roots(tmp.path(), "K-1"), ["/work"]);
+        assert_eq!(sweep_roots(tmp.path(), "K-1").unwrap(), ["/work"]);
         assert_eq!(box_files(&t, &cs).unwrap(), vec![Vec::<(PathBuf, String)>::new()]);
     }
 
@@ -2872,7 +2904,7 @@ mod tests {
         let s = State { wt: "/w".into(), proxy_key: None, managed: true,
             peers: vec![StatePeer { repo: "pr".into(), wt: "/r/data/worktrees/peers/pr/K".into(), sha: Some("abc".into()) }] };
         write_state(dir.path(), &s).unwrap();
-        assert_eq!(read_state(dir.path()), Some(s));
+        assert_eq!(read_state(dir.path()).unwrap(), Some(s));
         write_state(dir.path(), &State { wt: "/w".into(), proxy_key: None, managed: true, peers: vec![] }).unwrap();
         assert!(!std::fs::read_to_string(dir.path().join("state.json")).unwrap().contains("peers"));
         let root = tempfile::tempdir().unwrap();
@@ -2880,9 +2912,11 @@ mod tests {
         std::fs::create_dir_all(&bd).unwrap();
         write_state(&bd, &State { wt: "/w".into(), proxy_key: None, managed: true,
             peers: vec![StatePeer { repo: "pr".into(), wt: "/p".into(), sha: None }] }).unwrap();
-        assert_eq!(sweep_roots(root.path(), "K"), ["/work", "/peers/pr"]);
+        assert_eq!(sweep_roots(root.path(), "K").unwrap(), ["/work", "/peers/pr"]);
         std::fs::write(bd.join("state.json"), r#"{"wt":"/w","managed":true,"peers":[{"repo":"../x","wt":"/p"}]}"#).unwrap();
-        assert_eq!(read_state(&bd), None, "a peer name no sweep path may hold");
+        let e = format!("{:#}", read_state(&bd).unwrap_err());
+        assert!(e.contains("state.json is unreadable"), "a peer name no sweep path may hold is no state either: {e}");
+        assert!(sweep_roots(root.path(), "K").is_err(), "unreadable peers are not left unswept");
     }
 
     /// Spec §6.2: a peer's `files:` values are redacted like the primary's.
@@ -2942,6 +2976,44 @@ mod tests {
         verify_worktrees(root, "K", &dir, &wt.display().to_string(), &peers, uid, gid).await.unwrap();
         assert!(!wt.join(".env").exists() && !pwt.join(".env").exists(), "placeholders left behind");
         assert!(pwt.join("kept").exists(), "only listed placeholders go");
+    }
+
+    #[tokio::test]
+    async fn teardown_refuses_an_unreadable_state_and_keeps_the_box_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("data/boxes/K");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.json"), r#"{"wt":"/w","managed":true,"peers":[{"repo":"../x","wt":"/p"}]}"#).unwrap();
+        let e = format!("{:#}", teardown(tmp.path(), "K").await.unwrap_err());
+        assert!(e.starts_with("teardown K: ") && e.contains(&format!("{} is unreadable", dir.join("state.json").display())), "{e}");
+        assert!(dir.join("state.json").exists(), "the only record of the box's worktrees is kept");
+    }
+
+    #[test]
+    fn the_allowlist_reaper_keeps_allowlists_while_a_box_state_is_unreadable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let own = own_proxy_prefix(root).unwrap();
+        let allow = root.join("data/proxy/allow");
+        std::fs::create_dir_all(&allow).unwrap();
+        let file = allow.join(format!("{own}lost"));
+        std::fs::write(&file, "").unwrap();
+        let dir = root.join("data/boxes/K");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("state.json"), r#"{"wt":"/w","proxy_key":"x","peers":[{"repo":"Bad","wt":"/p"}]}"#).unwrap();
+        reap_allowlists_with(root, || Ok(vec![])).unwrap();
+        assert!(file.exists(), "removed an allowlist an unreadable state.json may claim");
+        std::fs::remove_file(dir.join("state.json")).unwrap();
+        reap_allowlists_with(root, || Ok(vec![])).unwrap();
+        assert!(!file.exists(), "with no state.json the orphan goes, as today");
+    }
+
+    #[test]
+    fn no_proxy_names_are_quoted_in_the_override() {
+        let names = vec!["a\"b".to_string(), "c}d".into()];
+        let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["w".into()], &[], NetworkMode::Proxy, &BTreeMap::new(), CACHE_DIR, &names)).unwrap();
+        assert_eq!(y["services"]["w"]["environment"]["NO_PROXY"], "localhost,127.0.0.1,a\"b,c}d");
+        assert_eq!(y["services"]["w"]["tmpfs"][0], "/sys/class/thermal", "nothing injected");
     }
 
     #[test]
@@ -3254,6 +3326,8 @@ mod tests {
             info("KEPT", "r", 1, "v4"), info("GOOD", "r", 1, "v5")];
         state_dir(root, "LEFTOVER", true); // container gone, dir left by a dirty teardown
         state_dir(root, "LEFT-UNMANAGED", false);
+        std::fs::create_dir_all(root.join("data/boxes/BROKEN")).unwrap();
+        std::fs::write(root.join("data/boxes/BROKEN/state.json"), "{").unwrap(); // kept: teardown would refuse it
         state_dir(root, "BACKOFF", true);
         note_failure(root, "BACKOFF", "dirty", 1000); // due at 1060
         let busy = lock_file(root, "BUSY").unwrap();
@@ -3521,20 +3595,24 @@ mod tests {
     #[test]
     fn state_json_round_trips() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(read_state(dir.path()), None);
+        assert_eq!(read_state(dir.path()).unwrap(), None, "no state.json: no state, as today");
         for proxy_key in [Some("box-abc".to_string()), None] {
             let s = State { wt: "/tmp/wt/STK-1".into(), proxy_key: proxy_key.clone(), managed: true, peers: vec![] };
             write_state(dir.path(), &s).unwrap();
-            assert_eq!(read_state(dir.path()), Some(s.clone()));
+            assert_eq!(read_state(dir.path()).unwrap(), Some(s.clone()));
             let raw = std::fs::read_to_string(dir.path().join("state.json")).unwrap();
             assert_eq!(raw.contains("proxy_key"), proxy_key.is_some(), "{raw}");
             assert_eq!(s.network(), if proxy_key.is_some() { NetworkMode::Proxy } else { NetworkMode::Open });
         }
         // Pre-egress boxes wrote a key, egress-era ones none: both read back.
         std::fs::write(dir.path().join("state.json"), r#"{"wt":"/w","proxy_key":"abc","managed":true}"#).unwrap();
-        assert_eq!(read_state(dir.path()).unwrap().proxy_key.as_deref(), Some("abc"));
+        assert_eq!(read_state(dir.path()).unwrap().unwrap().proxy_key.as_deref(), Some("abc"));
         std::fs::write(dir.path().join("state.json"), r#"{"wt":"/w","managed":false}"#).unwrap();
-        assert_eq!(read_state(dir.path()).unwrap().network(), NetworkMode::Open);
+        assert_eq!(read_state(dir.path()).unwrap().unwrap().network(), NetworkMode::Open);
+        for bad in ["", "{", r#"{"managed":true}"#, r#"{"wt":"/w","peers":{}}"#, r#"{"wt":"/w","peers":[{"repo":"pr"}]}"#] {
+            std::fs::write(dir.path().join("state.json"), bad).unwrap();
+            assert!(read_state(dir.path()).is_err(), "{bad:?} is unreadable, not missing");
+        }
     }
 
     fn box_tests_enabled() -> bool {
