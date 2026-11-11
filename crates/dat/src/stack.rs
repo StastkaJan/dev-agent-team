@@ -172,20 +172,63 @@ pub struct BoxSpec<'a> {
     pub repo_name: &'a str,
     pub stack: &'a Stack,
     pub memory: u64,
-    pub wt: &'a Path,
+    /// [0] the primary, then each peer (spec §6.1).
+    pub checkouts: &'a [Checkout],
     pub volume: &'a str,
     /// `proxy` mode: the box's dat-proxy username (its allowlist). `None` in `open` mode.
     pub proxy_key: Option<&'a str>,
     /// data/boxes/<key>: override.yml and (proxy mode) docker-config.json, mounted at /dat.
     pub box_dir: &'a Path,
-    /// (source file, path relative to the worktree)
-    pub files: &'a [(PathBuf, String)],
+    /// Per checkout (same order as `checkouts`): (source file, path relative to its worktree).
+    pub files: &'a [Vec<(PathBuf, String)>],
     /// Created by `serve` (reaped automatically) rather than `dat stack gate`.
     pub managed: bool,
     /// The host daemon's storage driver. The inner dockerd uses the same image store, so a
     /// preloaded image keeps its ID (classic overlay2 IDs are config digests, containerd's
     /// are manifest digests).
     pub storage_driver: Option<&'a str>,
+}
+
+/// One repository checkout in a run's box (spec §6.1): [0] the primary, then each peer.
+#[derive(Debug, Clone)]
+pub struct Checkout {
+    pub repo: String,
+    pub wt: PathBuf,
+    /// Where the worktree is mounted in the box: `/work`, or `/peers/<repo>`.
+    pub mount: String,
+    /// compose project name; `None` for the primary.
+    pub project: Option<String>,
+    pub stack: Stack,
+}
+
+impl Checkout {
+    pub fn primary(repo: &str, wt: &Path, stack: &Stack) -> Checkout {
+        Checkout { repo: repo.into(), wt: wt.into(), mount: "/work".into(), project: None, stack: stack.clone() }
+    }
+
+    #[allow(dead_code)] // used by Task 4
+    pub fn peer(repo: &str, wt: &Path, stack: &Stack) -> Checkout {
+        Checkout { repo: repo.into(), wt: wt.into(), mount: format!("/peers/{repo}"), project: Some(repo.into()), stack: stack.clone() }
+    }
+
+    pub fn is_primary(&self) -> bool {
+        self.project.is_none()
+    }
+
+    /// The compose override's file name under /dat.
+    pub fn override_file(&self) -> String {
+        if self.is_primary() { "override.yml".into() } else { format!("override-{}.yml", self.repo) }
+    }
+
+    pub fn override_path(&self) -> String {
+        format!("/dat/{}", self.override_file())
+    }
+
+    /// Where this checkout's `stack.cache` dirs live in the box.
+    #[allow(dead_code)] // used by a later peer task
+    pub fn cache_root(&self) -> String {
+        if self.is_primary() { CACHE_DIR.into() } else { format!("{CACHE_DIR}/{}", self.repo) }
+    }
 }
 
 /// `docker run` arguments for a box. Pure, so the access rules are testable.
@@ -211,10 +254,15 @@ pub fn box_run_args(s: &BoxSpec) -> Vec<String> {
         }
         a.extend(["-e".into(), format!("NO_PROXY={}", no_proxy(&[]))]);
     }
-    a.extend(["-v".into(), format!("{}:/work", s.wt.display())]);
-    a.extend(["-v".into(), format!("{}:/var/lib/docker", s.volume)]);
-    for (src, rel) in s.files {
-        a.extend(["-v".into(), format!("{}:/work/{rel}:ro", src.display())]);
+    // The primary's worktree, the cache volume and the primary's files, then each peer's.
+    for (i, c) in s.checkouts.iter().enumerate() {
+        a.extend(["-v".into(), format!("{}:{}", c.wt.display(), c.mount)]);
+        if i == 0 {
+            a.extend(["-v".into(), format!("{}:/var/lib/docker", s.volume)]);
+        }
+        for (src, rel) in s.files.get(i).into_iter().flatten() {
+            a.extend(["-v".into(), format!("{}:{}/{rel}:ro", src.display(), c.mount)]);
+        }
     }
     a.extend(["-v".into(), format!("{}:/dat:ro", s.box_dir.display())]);
     a.extend(["--entrypoint".into(), "dockerd".into(), BOX_IMAGE.into(), "--host=unix:///var/run/docker.sock".into()]);
@@ -224,18 +272,33 @@ pub fn box_run_args(s: &BoxSpec) -> Vec<String> {
     a
 }
 
-fn compose_in_box(key: &str, compose: &str) -> Vec<String> {
-    ["exec", "-w", "/work", &box_name(key), "docker", "compose", "-f", compose, "-f", "/dat/override.yml"].map(String::from).to_vec()
+fn compose_in_box(key: &str, c: &Checkout, compose: &str) -> Vec<String> {
+    let mut a: Vec<String> = ["exec", "-w", &c.mount, &box_name(key), "docker", "compose"].map(String::from).to_vec();
+    if let Some(p) = &c.project { a.extend(["-p".into(), p.clone()]); }
+    a.extend(["-f".into(), compose.into(), "-f".into(), c.override_path()]);
+    a
+}
+
+/// The shell form of `compose_in_box`, for commands run through `in_box`. `global`: options
+/// before `-f` (`--progress plain`), `sub`: the subcommand and its arguments.
+pub(crate) fn compose_sh(c: &Checkout, compose: &str, global: &str, with_override: bool, sub: &str) -> String {
+    let mut s = String::from("docker compose");
+    if let Some(p) = &c.project { s += &format!(" -p {}", sh_quote(p)); }
+    if !global.is_empty() { s += &format!(" {global}"); }
+    s += &format!(" -f {}", sh_quote(compose));
+    if with_override { s += &format!(" -f {}", c.override_path()); }
+    format!("{s} {sub}")
 }
 
 /// `docker exec` arguments that run one gate command in the stack. `gate` marks its processes
 /// (compose: `DAT_GATE=<gate>` in the environment, which children inherit; Dockerfile: the
 /// inner container's name) so a timed-out gate can be killed (`kill_args`).
 /// `service`: another compose service (no stack `user`/`workdir`); `None`: the stack's own.
-pub fn exec_args(key: &str, stack: &Stack, cmd: &str, gate: &str, service: Option<&str>) -> Vec<String> {
-    let mut a: Vec<String> = vec!["exec".into(), "-w".into(), "/work".into(), box_name(key)];
+pub fn exec_args(key: &str, c: &Checkout, cmd: &str, gate: &str, service: Option<&str>) -> Vec<String> {
+    let stack = &c.stack;
+    let mut a: Vec<String> = vec!["exec".into(), "-w".into(), c.mount.clone(), box_name(key)];
     if let Some(compose) = &stack.compose {
-        a = compose_in_box(key, compose);
+        a = compose_in_box(key, c, compose);
         a.extend(["exec".into(), "-T".into(), "-e".into(), format!("DAT_GATE={gate}")]);
         if service.is_none() {
             if let Some(u) = &stack.user { a.extend(["-u".into(), u.clone()]); }
@@ -244,8 +307,10 @@ pub fn exec_args(key: &str, stack: &Stack, cmd: &str, gate: &str, service: Optio
         a.push(service.map(String::from).or_else(|| stack.service.clone()).unwrap_or_default());
     } else {
         // The box's own network, like in-box builds (the inner default bridge has no DNS for dat-proxy).
-        a.extend(["docker", "run", "--rm", "--name", &gate_container(gate), "--network", "host", "-v", "/work:/work", "-w"].map(String::from));
-        a.push(stack.workdir.clone().unwrap_or_else(|| "/work".into()));
+        a.extend(["docker", "run", "--rm", "--name", &gate_container(gate), "--network", "host", "-v"].map(String::from));
+        a.push(format!("{m}:{m}", m = c.mount));
+        a.push("-w".into());
+        a.push(stack.workdir.clone().unwrap_or_else(|| c.mount.clone()));
         if let Some(u) = &stack.user { a.extend(["-u".into(), u.clone()]); }
         a.push(DOCKERFILE_TAG.into());
     }
@@ -333,12 +398,12 @@ pub fn stop_all_leftover_gates_with(docker: &str, root: &Path, unlabelled: bool,
 }
 
 /// `docker exec` arguments that stop a timed-out gate's processes in the box.
-pub fn kill_args(key: &str, stack: &Stack, gate: &str) -> Vec<String> {
-    match &stack.compose {
+pub fn kill_args(key: &str, c: &Checkout, gate: &str) -> Vec<String> {
+    match &c.stack.compose {
         Some(compose) => {
-            let mut a = compose_in_box(key, compose);
+            let mut a = compose_in_box(key, c, compose);
             a.extend(["exec", "-T", "-u", "0"].map(String::from));
-            a.extend([stack.service.clone().unwrap_or_default(), "sh".into(), "-c".into(), kill_script(gate)]);
+            a.extend([c.stack.service.clone().unwrap_or_default(), "sh".into(), "-c".into(), kill_script(gate)]);
             a
         }
         None => vec!["exec".into(), box_name(key), "docker".into(), "rm".into(), "-f".into(), gate_container(gate)],
@@ -346,9 +411,9 @@ pub fn kill_args(key: &str, stack: &Stack, gate: &str) -> Vec<String> {
 }
 
 /// Fallback when `kill_args` fails for a compose stack: restart the gate's service.
-pub fn restart_args(key: &str, stack: &Stack) -> Option<Vec<String>> {
-    let mut a = compose_in_box(key, stack.compose.as_deref()?);
-    a.extend(["restart".into(), stack.service.clone().unwrap_or_default()]);
+pub fn restart_args(key: &str, c: &Checkout) -> Option<Vec<String>> {
+    let mut a = compose_in_box(key, c, c.stack.compose.as_deref()?);
+    a.extend(["restart".into(), c.stack.service.clone().unwrap_or_default()]);
     Some(a)
 }
 
@@ -370,7 +435,7 @@ const CACHE_DIR: &str = "/var/lib/docker/dat-cache";
 /// mode also keeps in-stack HTTP off the proxy (`NO_PROXY`). `cache`: `stack.cache`, bind
 /// mounts from /var/lib/docker/dat-cache (the box cache volume; RESET_SCRIPT prunes only
 /// Docker volumes, so these dirs outlive the run).
-pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode, cache: &BTreeMap<String, Vec<String>>) -> String {
+pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode, cache: &BTreeMap<String, Vec<String>>, cache_root: &str) -> String {
     if services.is_empty() { return "services: {}\n".into(); }
     let env = match network {
         NetworkMode::Proxy => { let np = no_proxy(services); format!("    environment: {{NO_PROXY: \"{np}\", no_proxy: \"{np}\"}}\n") }
@@ -385,7 +450,7 @@ pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode
         if let Some(paths) = cache.get(svc) {
             let dir: String = svc.chars().map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' }).collect();
             let mounts: Vec<String> = paths.iter().enumerate()
-                .map(|(i, p)| Value::from(format!("{CACHE_DIR}/{dir}/{i}:{p}")).to_string()).collect();
+                .map(|(i, p)| Value::from(format!("{cache_root}/{dir}/{i}:{p}")).to_string()).collect();
             s += &format!("    volumes: [{}]\n", mounts.join(", "));
         }
     }
@@ -695,19 +760,38 @@ fn ignore_verdict(code: Option<i32>, stderr: &str, rel: &str) -> anyhow::Result<
     }
 }
 
+/// `docker inspect -f` template for the source of the mount at `mount`.
+fn mount_source_format(mount: &str) -> String {
+    format!("{{{{range .Mounts}}}}{{{{if eq .Destination \"{mount}\"}}}}{{{{.Source}}}}{{{{end}}}}{{{{end}}}}")
+}
+
+/// `docker run` arguments for the teardown fixer: a throwaway box that sweeps a worktree the host can't.
+fn fixer_args(key: &str, wt: &str, uid: u32, gid: u32) -> Vec<String> {
+    ["run", "--rm", "--name"].map(String::from).into_iter()
+        .chain([format!("dat-fix-{key}")])
+        .chain(["--runtime=sysbox-runc", "--network", "none", "-v"].map(String::from))
+        .chain([format!("{wt}:/work")])
+        .chain(["--entrypoint", "sh", BOX_IMAGE, "-c"].map(String::from))
+        .chain([sweep_script(uid, gid, &["/work"])]).collect()
+}
+
 /// Run in the box as box root: worktree files back to the host user, no setuid/setgid.
 /// `-xdev` skips the read-only `files:` mounts.
-pub fn sweep_script(uid: u32, gid: u32) -> String {
-    format!("find /work -xdev ! -user {uid} -exec chown -h {uid}:{gid} {{}} + ; find /work -xdev -perm /6000 -exec chmod u-s,g-s {{}} + ; true")
+pub fn sweep_script(uid: u32, gid: u32, roots: &[&str]) -> String {
+    let r = roots.join(" ");
+    format!("find {r} -xdev ! -user {uid} -exec chown -h {uid}:{gid} {{}} + ; find {r} -xdev -perm /6000 -exec chmod u-s,g-s {{}} + ; true")
 }
 
 /// Prints the first file not owned by the host user; empty = clean.
-pub fn owner_check_script(uid: u32) -> String {
-    format!("find /work -xdev ! -user {uid} -print -quit")
+pub fn owner_check_script(uid: u32, roots: &[&str]) -> String {
+    let r = roots.join(" ");
+    format!("find {r} -xdev ! -user {uid} -print -quit")
 }
 
 /// Prints the first setuid/setgid file; empty = clean.
-pub const SETUID_CHECK: &str = "find /work -xdev -perm /6000 -print -quit";
+pub fn setuid_check(roots: &[&str]) -> String {
+    format!("find {} -xdev -perm /6000 -print -quit", roots.join(" "))
+}
 
 /// Inner daemon back to images only: no containers, volumes or networks from a previous run.
 /// Chained with `&&` so the first failing step becomes the exit status.
@@ -826,11 +910,11 @@ async fn docker_timed(args: &[String], timeout: Duration) -> Result<(Option<bool
 
 /// Stops a timed-out gate inside the box: by marker, else (compose) by restarting its service.
 /// Docker's diagnostics are scrubbed (`scrub`): compose quotes the agent's compose file.
-async fn kill_gate(root: &Path, key: &str, stack: &Stack, gate: &str) -> String {
-    let (ok, out) = docker_async(&kill_args(key, stack, gate), Duration::from_secs(60)).await.unwrap_or_else(|e| (false, format!("{e:#}")));
+async fn kill_gate(root: &Path, key: &str, c: &Checkout, gate: &str) -> String {
+    let (ok, out) = docker_async(&kill_args(key, c, gate), Duration::from_secs(60)).await.unwrap_or_else(|e| (false, format!("{e:#}")));
     if ok { return "its processes were killed".into(); }
     let out = scrub(root, key, out.trim());
-    let Some(restart) = restart_args(key, stack) else { return format!("removing its container failed: {out}") };
+    let Some(restart) = restart_args(key, c) else { return format!("removing its container failed: {out}") };
     eprintln!("gate {gate} in {}: kill by marker failed ({out}); restarting the service", box_name(key));
     match docker_async(&restart, Duration::from_secs(300)).await {
         Ok((true, _)) => "its service was restarted".into(),
@@ -894,7 +978,20 @@ fn mounted_files(root: &Path, key: &str) -> Result<Vec<(PathBuf, String)>> {
 
 /// `docker exec <box> sh -c <script>` as box root, in /work.
 async fn in_box(key: &str, script: &str, timeout: Duration) -> Result<(bool, String)> {
-    docker_async(&["exec".into(), "-w".into(), "/work".into(), box_name(key), "sh".into(), "-c".into(), script.into()], timeout).await
+    in_box_at(key, "/work", &[], script, timeout).await
+}
+
+/// `docker exec` arguments for `sh -c <script>` in `dir`, with `env` set.
+fn in_box_args(key: &str, dir: &str, env: &[(String, String)], script: &str) -> Vec<String> {
+    let mut a = vec!["exec".to_string()];
+    for (k, v) in env { a.extend(["-e".into(), format!("{k}={v}")]); }
+    a.extend(["-w".into(), dir.into(), box_name(key), "sh".into(), "-c".into(), script.into()]);
+    a
+}
+
+/// `in_box` in another directory, with environment.
+async fn in_box_at(key: &str, dir: &str, env: &[(String, String)], script: &str, timeout: Duration) -> Result<(bool, String)> {
+    docker_async(&in_box_args(key, dir, env, script), timeout).await
 }
 
 pub fn list() -> Result<Vec<BoxInfo>> {
@@ -1115,14 +1212,14 @@ async fn sweep(key: &str) -> Result<Swept> {
         let left = out.trim();
         anyhow::Ok((!left.is_empty()).then(|| left.to_string()))
     };
-    in_box(key, &sweep_script(uid, gid), Duration::from_secs(300)).await?;
-    let mut owner = check(owner_check_script(uid)).await?;
+    in_box(key, &sweep_script(uid, gid, &["/work"]), Duration::from_secs(300)).await?;
+    let mut owner = check(owner_check_script(uid, &["/work"])).await?;
     if owner.is_some() {
         tokio::time::sleep(Duration::from_secs(2)).await; // a starting service may still be writing
-        in_box(key, &sweep_script(uid, gid), Duration::from_secs(300)).await?;
-        owner = check(owner_check_script(uid)).await?;
+        in_box(key, &sweep_script(uid, gid, &["/work"]), Duration::from_secs(300)).await?;
+        owner = check(owner_check_script(uid, &["/work"])).await?;
     }
-    Ok(Swept { setuid: check(SETUID_CHECK.into()).await?, owner })
+    Ok(Swept { setuid: check(setuid_check(&["/work"])).await?, owner })
 }
 
 /// Runs one gate command in the run's box, creating the box first if needed.
@@ -1137,11 +1234,12 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
         return Ok(failed);
     }
     let gate = crate::runner::random_key()?[..12].to_string();
-    let (ok, text) = match docker_timed(&exec_args(&t.key, stack, cmd, &gate, None), timeout).await? {
+    let c = Checkout::primary(&t.repo_name, &t.wt, stack);
+    let (ok, text) = match docker_timed(&exec_args(&t.key, &c, cmd, &gate, None), timeout).await? {
         (Some(ok), text) => (ok, text),
         // The tail keeps what the gate printed before it hung; the note goes last.
         (None, text) => (false, with_timeout_note(&text, &format!("timed out after {} s; {}", timeout.as_secs(),
-            kill_gate(&t.root, &t.key, stack, &gate).await))),
+            kill_gate(&t.root, &t.key, &c, &gate).await))),
     };
     settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
     // The gate ran: its verdict stands even when its output can't be scrubbed.
@@ -1168,17 +1266,17 @@ pub struct ShellResult {
 struct ShellGuard {
     lock: Option<std::fs::File>,
     /// Set while the command may still run.
-    armed: Option<(PathBuf, String, Stack, String, Sink)>,
+    armed: Option<(PathBuf, String, Checkout, String, Sink)>,
 }
 
 impl Drop for ShellGuard {
     fn drop(&mut self) {
-        let Some((root, key, stack, gate, sink)) = self.armed.take() else { return };
+        let Some((root, key, c, gate, sink)) = self.armed.take() else { return };
         let lock = self.lock.take();
         match tokio::runtime::Handle::try_current() {
             Ok(rt) => {
                 rt.spawn(async move {
-                    let note = kill_gate(&root, &key, &stack, &gate).await;
+                    let note = kill_gate(&root, &key, &c, &gate).await;
                     if note.contains("failed") { eprintln!("dropped shell call in {}: {note}", box_name(&key)); }
                     if let Err(e) = settle_sweep(&root, &key, sweep(&key).await, &sink) {
                         eprintln!("dropped shell call in {}: {e:#}", box_name(&key));
@@ -1187,7 +1285,7 @@ impl Drop for ShellGuard {
                 });
             }
             Err(_) => {
-                let args = kill_args(&key, &stack, &gate);
+                let args = kill_args(&key, &c, &gate);
                 let args: Vec<&str> = args.iter().map(String::as_str).collect();
                 crate::runner::docker_call_sync("docker", &args, Duration::from_secs(60));
                 drop(lock);
@@ -1206,12 +1304,13 @@ pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Durati
     if let Some(failed) = ensure(t).await? {
         bail!("{}", failed.output);
     }
-    let mut marked = stack.clone(); // kill_args/restart_args act on `stack.service`
-    if let Some(s) = service { marked.service = Some(s.into()); }
+    let c = Checkout::primary(&t.repo_name, &t.wt, stack);
+    let mut marked = c.clone(); // kill_args/restart_args act on `stack.service`
+    if let Some(s) = service { marked.stack.service = Some(s.into()); }
     let gate = crate::runner::random_key()?[..12].to_string();
     let mut guard = ShellGuard { lock: Some(lock), armed: Some((t.root.clone(), t.key.clone(), marked.clone(), gate.clone(), t.sink.clone())) };
     let started = Instant::now();
-    let args = exec_args(&t.key, stack, cmd, &gate, service);
+    let args = exec_args(&t.key, &c, cmd, &gate, service);
     let mut child = tokio::process::Command::new("docker").args(&args).kill_on_drop(true)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
     // Bounded: a command printing faster than the caller reads is slowed, not buffered.
@@ -1316,7 +1415,7 @@ async fn start_stopped(t: &Target, stack: &Stack) -> bool {
     let marker = stopped_marker(&t.root, &t.key);
     if !marker.exists() { return true; }
     let Some(compose) = &stack.compose else { return std::fs::remove_file(&marker).is_ok() };
-    match in_box(&t.key, &format!("docker compose -f {} -f /dat/override.yml up -d", sh_quote(compose)), Duration::from_secs(900)).await {
+    match in_box(&t.key, &compose_sh(&Checkout::primary(&t.repo_name, &t.wt, stack), compose, "", true, "up -d"), Duration::from_secs(900)).await {
         Ok((true, _)) => std::fs::remove_file(&marker).is_ok(),
         failed => {
             let why = match failed { Ok((_, out)) => out, Err(e) => format!("{e:#}") };
@@ -1559,8 +1658,9 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                 let secrets = crate::redact::secrets(&[files.clone(), mounted.clone()].concat())?;
                 let uplink = box_net_up(&t.root, &t.key, proxy_key.as_deref())?;
                 write_box_files(&t.root, &dir, &t.repo, proxy_key.as_deref(), &mounted)?;
-                let spec = BoxSpec { key: &t.key, repo_name: &t.repo_name, stack, memory, wt: &t.wt, volume: &volume,
-                    proxy_key: proxy_key.as_deref(), box_dir: &dir, files: &mounted, managed: t.managed,
+                let cs = [Checkout::primary(&t.repo_name, &t.wt, stack)];
+                let spec = BoxSpec { key: &t.key, repo_name: &t.repo_name, stack, memory, checkouts: &cs, volume: &volume,
+                    proxy_key: proxy_key.as_deref(), box_dir: &dir, files: std::slice::from_ref(&mounted), managed: t.managed,
                     storage_driver: driver.as_deref() };
                 let out = docker(&box_run_args(&spec).iter().map(String::as_str).collect::<Vec<_>>())?;
                 drop(lock);
@@ -1600,7 +1700,7 @@ fn setup_failed(sink: &Sink, phases: &[(String, f64)], gate: bool, e: &anyhow::E
 /// docker-config.json) plus, in `proxy` mode, the box's allowlist for dat-proxy.
 fn write_box_files(root: &Path, dir: &Path, repo: &Repo, proxy_key: Option<&str>, files: &[(PathBuf, String)]) -> Result<()> {
     let network = if proxy_key.is_some() { NetworkMode::Proxy } else { NetworkMode::Open };
-    std::fs::write(dir.join("override.yml"), override_yaml(&[], &[], network, &BTreeMap::new()))?;
+    std::fs::write(dir.join("override.yml"), override_yaml(&[], &[], network, &BTreeMap::new(), CACHE_DIR))?;
     std::fs::write(dir.join("placeholders.json"), serde_json::to_string(&files.iter().map(|(_, r)| r).collect::<Vec<_>>())?)?;
     if let Some(k) = proxy_key {
         std::fs::write(dir.join("docker-config.json"), docker_config(&proxy_url(k), &no_proxy(&[])))?;
@@ -1613,6 +1713,7 @@ fn write_box_files(root: &Path, dir: &Path, repo: &Repo, proxy_key: Option<&str>
 
 async fn setup_box(t: &Target, stack: &Stack, dir: &Path, uplink: &Uplink, phases: &mut Vec<(String, f64)>, images: &mut Vec<Value>) -> Result<(), SetupErr> {
     let key = &t.key;
+    let primary = Checkout::primary(&t.repo_name, &t.wt, stack);
     let mut phase = |name: &str, since: Instant| phases.push((name.into(), since.elapsed().as_secs_f64()));
     let step = |s: Step, (ok, out): (bool, String)| if ok { Ok(out) } else { Err(s.fail(anyhow::anyhow!("{} failed:\n{out}", s.label()))) };
 
@@ -1646,18 +1747,18 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, uplink: &Uplink, phase
         step(Step::InBoxBuild, in_box(key, &build_cmd(Some(df), DOCKERFILE_TAG, &BTreeMap::new(), "."), Duration::from_secs(3600)).await?)?;
     }
     if let Some(compose) = &stack.compose {
-        let config = step(Step::ComposeConfig, in_box(key, &format!("docker compose -f {} config --format json", sh_quote(compose)), Duration::from_secs(60)).await?)?;
+        let config = step(Step::ComposeConfig, in_box(key, &compose_sh(&primary, compose, "", false, "config --format json"), Duration::from_secs(60)).await?)?;
         let (services, built) = compose_services(&config).map_err(|e| Step::ComposeConfig.fail(e))?;
         if let Some(svc) = stack.cache.keys().find(|s| !services.contains(s)) {
             return Err(Step::ComposeConfig.fail(anyhow::anyhow!("`stack.cache`: the compose file has no service {svc:?}")));
         }
-        std::fs::write(dir.join("override.yml"), override_yaml(&services, &built, uplink.network(), &stack.cache))?;
+        std::fs::write(dir.join("override.yml"), override_yaml(&services, &built, uplink.network(), &stack.cache, CACHE_DIR))?;
         if let Uplink::Proxy(proxy) = uplink {
             // Service names bypass the proxy for inner containers too.
             std::fs::write(dir.join("docker-config.json"), docker_config(proxy, &no_proxy(&services)))?;
             step(Step::DockerConfig, in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
         }
-        step(Step::ComposeBuild, in_box(key, &format!("docker compose --progress plain -f {} -f /dat/override.yml build", sh_quote(compose)), Duration::from_secs(3600)).await?)?;
+        step(Step::ComposeBuild, in_box(key, &compose_sh(&primary, compose, "--progress plain", true, "build"), Duration::from_secs(3600)).await?)?;
     }
     phase("build", since);
 
@@ -1669,7 +1770,7 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, uplink: &Uplink, phase
 
     if let Some(compose) = &stack.compose {
         let since = Instant::now();
-        step(Step::ComposeUp, in_box(key, &format!("docker compose -f {} -f /dat/override.yml up -d", sh_quote(compose)), Duration::from_secs(900)).await?)?;
+        step(Step::ComposeUp, in_box(key, &compose_sh(&primary, compose, "", true, "up -d"), Duration::from_secs(900)).await?)?;
         phase("up", since);
     }
     let swept = sweep(key).await?;
@@ -1914,7 +2015,7 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
     let mut proxy_key = state.as_ref().and_then(|s| s.proxy_key.clone()).unwrap_or_default();
     if let Some(info) = &info {
         if wt.is_empty() {
-            wt = String::from_utf8_lossy(&docker(&["inspect", "-f", "{{range .Mounts}}{{if eq .Destination \"/work\"}}{{.Source}}{{end}}{{end}}", &box_name(key)])?.stdout).trim().to_string();
+            wt = String::from_utf8_lossy(&docker(&["inspect", "-f", &mount_source_format("/work"), &box_name(key)])?.stdout).trim().to_string();
         }
         if proxy_key.is_empty() {
             proxy_key = info.proxy_key.clone();
@@ -1933,7 +2034,7 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
                 Ok((false, out)) => eprintln!("teardown {key}: reset failed: {}", scrub(root, key, out.trim())),
                 Err(e) => eprintln!("teardown {key}: reset failed: {}", scrub(root, key, &format!("{e:#}"))),
             }
-            let _ = in_box(key, &sweep_script(uid, gid), Duration::from_secs(300)).await;
+            let _ = in_box(key, &sweep_script(uid, gid, &["/work"]), Duration::from_secs(300)).await;
         } else {
             eprintln!("teardown {key}: box could not be started, removing it without a sweep");
         }
@@ -1955,12 +2056,7 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
         if dirty.is_some() {
             let fixer = format!("dat-fix-{key}");
             let _ = docker(&["rm", "-f", &fixer]); // a fixer left by a killed teardown
-            let fix: Vec<String> = ["run", "--rm", "--name"].map(String::from).into_iter()
-                .chain([fixer.clone()])
-                .chain(["--runtime=sysbox-runc", "--network", "none", "-v"].map(String::from))
-                .chain([format!("{wt}:/work")])
-                .chain(["--entrypoint", "sh", BOX_IMAGE, "-c"].map(String::from))
-                .chain([sweep_script(uid, gid)]).collect();
+            let fix = fixer_args(key, &wt, uid, gid);
             let (ok, text) = docker_async(&fix, Duration::from_secs(600)).await?;
             if !ok {
                 eprintln!("teardown {key}: fixer failed: {}", scrub(root, key, text.trim()));
@@ -2190,8 +2286,9 @@ mod tests {
     fn box_run_args_are_locked_down() {
         let repo = compose_repo();
         let files = vec![(PathBuf::from("/src/.env"), ".env".to_string())];
+        let cs = [primary(&repo)];
         let open = BoxSpec { key: "AYM-1", repo_name: "aym", stack: repo.stack.as_ref().unwrap(), memory: 10 << 30,
-            wt: Path::new("/wt/AYM-1"), volume: "dat-boxcache-aym-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/AYM-1"), files: &files, managed: true,
+            checkouts: &cs, volume: "dat-boxcache-aym-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/AYM-1"), files: &[files], managed: true,
             storage_driver: Some("overlay2") };
         let proxied = BoxSpec { proxy_key: Some("box-k123"), ..open };
         for spec in [&open, &proxied] {
@@ -2228,14 +2325,62 @@ mod tests {
         assert!(args.windows(2).all(|w| !(w[0] == "--network" && w[1] == "host")) && !args.iter().any(|x| x == "--net=host" || x == "--network=host"), "{args:?}");
     }
 
+    fn primary(repo: &Repo) -> Checkout {
+        Checkout::primary("aym", Path::new("/wt/AYM-1"), repo.stack.as_ref().unwrap())
+    }
+
+    #[test]
+    fn one_checkout_gives_todays_compose_commands() {
+        let repo = compose_repo();
+        let c = primary(&repo);
+        assert_eq!((c.mount.as_str(), c.project.as_deref(), c.override_path().as_str(), c.cache_root().as_str()),
+            ("/work", None, "/dat/override.yml", "/var/lib/docker/dat-cache"));
+        assert!(c.is_primary());
+        assert_eq!(compose_sh(&c, "c.yml", "", false, "config --format json"), "docker compose -f 'c.yml' config --format json");
+        assert_eq!(compose_sh(&c, "c.yml", "--progress plain", true, "build"), "docker compose --progress plain -f 'c.yml' -f /dat/override.yml build");
+        assert_eq!(compose_sh(&c, "c.yml", "", true, "up -d"), "docker compose -f 'c.yml' -f /dat/override.yml up -d");
+        assert_eq!(in_box_args("K", "/work", &[], "true"), ["exec", "-w", "/work", "dat-box-K", "sh", "-c", "true"]);
+    }
+
+    #[test]
+    fn one_checkout_gives_todays_sweep_and_teardown_commands() {
+        assert_eq!(sweep_script(1000, 1001, &["/work"]),
+            "find /work -xdev ! -user 1000 -exec chown -h 1000:1001 {} + ; find /work -xdev -perm /6000 -exec chmod u-s,g-s {} + ; true");
+        assert_eq!(owner_check_script(1000, &["/work"]), "find /work -xdev ! -user 1000 -print -quit");
+        assert_eq!(setuid_check(&["/work"]), "find /work -xdev -perm /6000 -print -quit");
+        assert_eq!(mount_source_format("/work"), "{{range .Mounts}}{{if eq .Destination \"/work\"}}{{.Source}}{{end}}{{end}}");
+        assert_eq!(fixer_args("K-1", "/wt/K-1", 1000, 1001),
+            ["run", "--rm", "--name", "dat-fix-K-1", "--runtime=sysbox-runc", "--network", "none", "-v", "/wt/K-1:/work",
+             "--entrypoint", "sh", "dat/box", "-c", &sweep_script(1000, 1001, &["/work"])]);
+    }
+
+    #[test]
+    fn box_run_args_for_one_checkout_are_todays() {
+        let repo = compose_repo();
+        let cs = [primary(&repo)];
+        let files = vec![vec![(PathBuf::from("/src/.env"), ".env".to_string())]];
+        let spec = BoxSpec { key: "AYM-1", repo_name: "aym", stack: repo.stack.as_ref().unwrap(), memory: 10 << 30,
+            checkouts: &cs, volume: "dat-boxcache-aym-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/AYM-1"),
+            files: &files, managed: true, storage_driver: Some("overlay2") };
+        let mut want: Vec<String> = ["run", "-d", "--name", "dat-box-AYM-1", "--runtime=sysbox-runc", "--network", "dat-box-AYM-1",
+            "--label", "dat.box=AYM-1", "--label", "dat.repo=aym", "--label", "dat.memory=10737418240",
+            "--label", "dat.boxcache=dat-boxcache-aym-0", "--label", "dat.managed=true",
+            "--memory", "10737418240", "--cpus", "8", "--pids-limit", "8192"].map(String::from).to_vec();
+        want.extend(crate::runner::root_labels(Path::new("/root")));
+        want.extend(["-v", "/wt/AYM-1:/work", "-v", "dat-boxcache-aym-0:/var/lib/docker", "-v", "/src/.env:/work/.env:ro",
+            "-v", "/root/data/boxes/AYM-1:/dat:ro", "--entrypoint", "dockerd", "dat/box", "--host=unix:///var/run/docker.sock",
+            "--storage-driver=overlay2"].map(String::from));
+        assert_eq!(box_run_args(&spec), want);
+    }
+
     #[test]
     fn exec_args_for_compose_and_dockerfile() {
         let repo = compose_repo();
-        assert_eq!(exec_args("AYM-1", repo.stack.as_ref().unwrap(), "vendor/bin/codecept run", "g1", None),
+        assert_eq!(exec_args("AYM-1", &primary(&repo), "vendor/bin/codecept run", "g1", None),
             ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
              "exec", "-T", "-e", "DAT_GATE=g1", "-u", "1000", "-w", "/var/docker/backend", "app", "sh", "-c", "vendor/bin/codecept run"]);
         let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
-        assert_eq!(exec_args("K", df.stack.as_ref().unwrap(), "make test", "g2", None),
+        assert_eq!(exec_args("K", &Checkout::primary("k", Path::new("/wt/K"), df.stack.as_ref().unwrap()), "make test", "g2", None),
             ["exec", "-w", "/work", "dat-box-K", "docker", "run", "--rm", "--name", "dat-gate-g2", "--network", "host", "-v", "/work:/work",
              "-w", "/work", DOCKERFILE_TAG, "sh", "-c", "make test"]);
     }
@@ -2243,18 +2388,18 @@ mod tests {
     #[test]
     fn exec_args_for_another_service() {
         let repo = compose_repo();
-        let stack = repo.stack.as_ref().unwrap();
-        let a = exec_args("K", stack, "ls", "g1", Some("db"));
+        let c = primary(&repo);
+        let a = exec_args("K", &c, "ls", "g1", Some("db"));
         assert!(a.windows(2).any(|w| w == ["exec", "-T"]) && a.iter().any(|x| x == "db"), "{a:?}");
         assert!(!a.iter().skip(8).any(|x| x == "-w" || x == "-u"), "{a:?}");
         assert_eq!(a.last().unwrap(), "ls");
-        assert!(exec_args("K", stack, "ls", "g1", None).contains(&"-u".to_string()));
+        assert!(exec_args("K", &c, "ls", "g1", None).contains(&"-u".to_string()));
     }
 
     #[test]
     fn timed_out_gates_are_killed_by_marker() {
         let repo = compose_repo();
-        let s = repo.stack.as_ref().unwrap();
+        let s = &primary(&repo);
         let kill = kill_args("AYM-1", s, "g1");
         assert_eq!(kill[..16], ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
              "exec", "-T", "-u", "0", "app", "sh"]);
@@ -2263,7 +2408,7 @@ mod tests {
         assert_eq!(restart_args("AYM-1", s).unwrap(), ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml",
             "-f", "/dat/override.yml", "restart", "app"]);
         let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
-        let s = df.stack.as_ref().unwrap();
+        let s = &Checkout::primary("k", Path::new("/wt/K"), df.stack.as_ref().unwrap());
         assert_eq!(kill_args("K", s, "g2"), ["exec", "dat-box-K", "docker", "rm", "-f", "dat-gate-g2"]);
         assert!(restart_args("K", s).is_none());
     }
@@ -2279,14 +2424,14 @@ mod tests {
     fn override_masks_sysfs_for_every_service() {
         use NetworkMode::*;
         let none = BTreeMap::new();
-        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Open, &none),
+        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Open, &none, CACHE_DIR),
             "services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n");
         let env = "    environment: {NO_PROXY: \"localhost,127.0.0.1,app,ch-1\", no_proxy: \"localhost,127.0.0.1,app,ch-1\"}\n";
-        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Proxy, &none),
+        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Proxy, &none, CACHE_DIR),
             format!("services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}"));
         for mode in [Proxy, Open] {
-            assert_eq!(override_yaml(&[], &[], mode, &none), "services: {}\n");
-            let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()], mode, &none)).unwrap();
+            assert_eq!(override_yaml(&[], &[], mode, &none, CACHE_DIR), "services: {}\n");
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()], mode, &none, CACHE_DIR)).unwrap();
             // RUN steps use the box's network: on the inner default bridge they can't resolve dat-proxy.
             assert_eq!(parsed["services"]["app"]["build"]["network"], "host");
             assert!(parsed["services"]["db"].get("build").is_none());
@@ -2301,7 +2446,7 @@ mod tests {
     #[test]
     fn override_mounts_cache_dirs_from_the_cache_volume() {
         let cache = BTreeMap::from([("app".to_string(), vec!["/root/.cache/composer".to_string(), "/tmp/x".into()])]);
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &[], NetworkMode::Open, &cache)).unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &[], NetworkMode::Open, &cache, CACHE_DIR)).unwrap();
         assert_eq!(parsed["services"]["app"]["volumes"][0], "/var/lib/docker/dat-cache/app/0:/root/.cache/composer");
         assert_eq!(parsed["services"]["app"]["volumes"][1], "/var/lib/docker/dat-cache/app/1:/tmp/x");
         assert!(parsed["services"]["db"].get("volumes").is_none());
@@ -2866,13 +3011,13 @@ mod tests {
 
     #[test]
     fn sweep_script_fixes_owner_and_setuid_without_crossing_mounts() {
-        let s = sweep_script(1000, 1000);
+        let s = sweep_script(1000, 1000, &["/work"]);
         assert!(s.contains("find /work -xdev ! -user 1000 -exec chown -h 1000:1000 {} +"));
         assert!(s.contains("find /work -xdev -perm /6000 -exec chmod u-s,g-s {} +"));
         assert!(RESET_SCRIPT.contains("&& docker volume prune -af"));
         assert!(!RESET_SCRIPT.contains("; docker"));
-        assert_eq!(owner_check_script(1000), "find /work -xdev ! -user 1000 -print -quit");
-        assert_eq!(SETUID_CHECK, "find /work -xdev -perm /6000 -print -quit");
+        assert_eq!(owner_check_script(1000, &["/work"]), "find /work -xdev ! -user 1000 -print -quit");
+        assert_eq!(setuid_check(&["/work"]), "find /work -xdev -perm /6000 -print -quit");
     }
 
     #[test]
@@ -3412,7 +3557,7 @@ mod tests {
         let stack: Stack = serde_yaml::from_str("compose: c.yml\nservice: app").unwrap();
         let lock = lock_key(&root, "STK-G1").await.unwrap();
         let t0 = Instant::now();
-        drop(ShellGuard { lock: Some(lock), armed: Some((root.clone(), "STK-G1".into(), stack, "g".into(), noop_sink())) });
+        drop(ShellGuard { lock: Some(lock), armed: Some((root.clone(), "STK-G1".into(), Checkout::primary("k", Path::new("/wt/K"), &stack), "g".into(), noop_sink())) });
         assert!(t0.elapsed() < Duration::from_millis(200), "drop blocked for {:?}", t0.elapsed());
         assert!(try_lock_key(&root, "STK-G1").unwrap().is_none(), "lock released before the kill ran");
         tokio::time::timeout(Duration::from_secs(30), lock_key(&root, "STK-G1")).await.expect("lock not released").unwrap();
