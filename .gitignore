@@ -2,6 +2,7 @@ config/credentials.yaml
 data/
 secrets/  # pre-.env layout
 target/
+/bin/
 app/node_modules/
 app/package-lock.json
 app/dist/

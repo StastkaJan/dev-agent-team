@@ -17,6 +17,15 @@ fi
 new=$(git rev-parse HEAD)
 
 cargo build --release --locked
+scripts/install-bin.sh
+# Units from before bin/ run target/release/dat, which the next build overwrites under them.
+units=${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user
+if grep -qs target/release/dat "$units/dat-serve.service"; then
+    scripts/install-desktop.sh
+fi
+if grep -qs target/release/dat "$units/dat-remote.service"; then
+    echo "dat-remote.service still runs target/release/dat: rm $units/dat-remote.service && bin/dat remote serve --systemd"
+fi
 (cd app && pnpm install --frozen-lockfile && pnpm tauri build --no-bundle)
 
 changed() { [[ $old != "$new" ]] && ! git diff --quiet "$old" "$new" -- "$@"; }
@@ -48,7 +57,7 @@ if systemctl --user is-active --quiet dat-remote 2>/dev/null; then
     systemctl --user restart dat-remote
     echo "restarted dat-remote"
 elif pgrep -f "(^|/)dat remote serve( |$)" >/dev/null; then
-    echo "dat remote serve runs outside the service: restart it yourself (or: target/release/dat remote serve --systemd)"
+    echo "dat remote serve runs outside the service: restart it yourself (or: bin/dat remote serve --systemd)"
 fi
 
 if pkill -x dat-app; then
