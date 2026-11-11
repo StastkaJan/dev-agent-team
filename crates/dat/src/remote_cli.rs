@@ -188,12 +188,13 @@ pub fn install_unit(dat: &Path, root: &Path) -> Result<()> {
 }
 
 /// Opens a pairing. With a relay the code carries its URL and the room (never the secret);
-/// without a reachable address (and no `--addr`) the phone then goes through the relay only.
+/// the direct address is `--addr`, a specific `remote.listen` entry, or this machine's tailnet IP on a
+/// wildcard entry's port; without one the phone goes through the relay only.
 pub fn pair_code(root: &Path, remote: &crate::profile::Remote, addr: Option<String>) -> Result<dat_remote::pair::PairCode> {
     let relay = relay_of(remote)?;
     let explicit = addr.is_some();
-    let addr = match addr.or_else(|| remote.listen.first().cloned()) {
-        Some(a) if !unreachable_addr(&a) => a,
+    let addr = match addr.or_else(|| crate::tailscale::dialable(&remote.listen)) {
+        Some(a) if !crate::tailscale::wildcard(&a) => a,
         _ if !explicit && relay.is_some() => String::new(),
         _ => bail!("pass --addr <ip:port the phone can reach>"),
     };
@@ -239,12 +240,6 @@ pub fn pair_json(text: &str, exp: i64) -> serde_json::Value {
 pub fn qr_svg(s: &str) -> Option<String> {
     qrcode::QrCode::new(s).ok()
         .map(|c| c.render::<qrcode::render::svg::Color>().min_dimensions(240, 240).quiet_zone(true).build())
-}
-
-/// A wildcard host (or no host) is no address a phone can dial.
-fn unreachable_addr(a: &str) -> bool {
-    let host = a.rsplit_once(':').map_or(a, |(h, _)| h);
-    matches!(host.trim_matches(|c| c == '[' || c == ']'), "" | "0.0.0.0" | "::")
 }
 
 /// Local `YYYY-MM-DD HH:MM`, or the raw seconds when `date` is missing.
@@ -321,6 +316,17 @@ mod tests {
         assert!(pair(d.path(), &listening(&["[::]:7777"]), None, true).unwrap_err().to_string().contains("pass --addr"));
         pair(d.path(), &listening(&["100.64.0.2:7777"]), None, true).unwrap();
         assert!(dat_remote::server::store::pending_secret(&d.path().join("data/remote"), dat_api::now()).is_some());
+    }
+
+    #[test]
+    fn a_wildcard_listener_pairs_on_the_tailnet_ip() {
+        let d = tempfile::tempdir().unwrap();
+        crate::tailscale::FAKE.with(|f| *f.borrow_mut() = Some("100.74.0.9".into()));
+        let c = pair_code(d.path(), &listening(&["0.0.0.0:7777"]), None).unwrap();
+        assert_eq!(c.addr, "100.74.0.9:7777");
+        // `--addr` still wins.
+        let c = pair_code(d.path(), &listening(&["0.0.0.0:7777"]), Some("192.168.1.5:7777".into())).unwrap();
+        assert_eq!(c.addr, "192.168.1.5:7777");
     }
 
     #[test]

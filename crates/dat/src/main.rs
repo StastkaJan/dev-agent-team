@@ -25,6 +25,7 @@ mod redact;
 mod boxshell;
 mod runner;
 mod stack;
+mod tailscale;
 mod worker;
 
 use anyhow::{bail, Context, Result};
