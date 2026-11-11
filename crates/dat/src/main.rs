@@ -153,6 +153,12 @@ enum Cmd {
         /// Without it, the repo's or profile's `run_on` applies.
         #[arg(long)]
         on: Option<String>,
+        /// Bring another repo's stack up in this run's box (`<repo>` or `<repo>@<branch>`); repeatable. Overrides the refiner's choice.
+        #[arg(long = "peer")]
+        peer: Vec<String>,
+        /// No peers, whatever the refiner says.
+        #[arg(long, conflicts_with = "peer")]
+        no_peers: bool,
     },
     /// Hand a chat thread to the dev team as a ticket-less run; the conversation comes on stdin.
     StartChat {
@@ -1148,19 +1154,32 @@ async fn main() -> Result<()> {
             flow::move_run(&root, &profile::active_name(&root), &conn, &key, &on)?;
             println!("Move of {key} to {on} requested; `dat serve` applies it between steps");
         }
-        Cmd::Start { key, package, subagents, instructions, on } => {
+        Cmd::Start { key, package, subagents, instructions, on, peer, no_peers } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
             let choice = host::HostChoice::from_on(on.as_deref());
+            let peers = if no_peers { Some(vec![]) } else if peer.is_empty() { None }
+                else { Some(peer.iter().map(|s| peers::parse_arg(s)).collect::<Result<Vec<_>>>()?) };
+            if let Some(p) = &peers {
+                peers::check_known(&profile, p)?;
+                peers::check_host(&choice, p)?;
+            }
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
             let instructions = instructions.filter(|s| !s.trim().is_empty());
+            let peered = peers.as_ref().is_some_and(|p| !p.is_empty());
             flow::start_run(&root, &profile.name, &conn, &choice, |c| {
-                flow::enqueue_with_package(c, &issue, "manual", Some(selection), instructions, &choice)?;
+                flow::enqueue_with_package(c, &issue, "manual", Some(selection), instructions, &choice, peers)?;
                 Ok(issue.key.clone())
             })?;
             println!("{key} handed to the team{}; `dat serve` picks it up within seconds", placement(&choice));
+            if peered
+                && choice == host::HostChoice::Default
+                && host::default_for(&profile, None).0.worker().is_some()
+            {
+                println!("The profile default is a worker, but peers run on this machine: this run stays here.");
+            }
         }
         Cmd::StartChat { summary, package, subagents, instructions, on } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
@@ -1178,7 +1197,7 @@ async fn main() -> Result<()> {
             let choice = host::HostChoice::from_on(on.as_deref());
             let instructions = instructions.filter(|s| !s.trim().is_empty());
             flow::start_run(&root, &profile.name, &conn, &choice, |c| {
-                flow::enqueue_with_package(c, &issue, "chat", Some(selection), instructions, &choice)?;
+                flow::enqueue_with_package(c, &issue, "chat", Some(selection), instructions, &choice, None)?;
                 Ok(issue.key.clone())
             })?;
             println!("{}", issue.key);
@@ -1504,6 +1523,15 @@ fn placement(choice: &host::HostChoice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_takes_peers_or_no_peers() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr", "--peer", "aym@feat/x"]).unwrap();
+        let Cmd::Start { peer, no_peers, .. } = cli.cmd else { panic!() };
+        assert_eq!((peer, no_peers), (vec!["pr".to_string(), "aym@feat/x".into()], false));
+        assert!(Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr", "--no-peers"]).is_err());
+    }
 
     #[test]
     fn connector_commands_run_on_the_worker() {

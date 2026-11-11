@@ -202,7 +202,7 @@ mod tests {
         let c = db::open(&tmp.path().join("state.db")).unwrap();
         let issue: tracker::Issue = serde_json::from_str(r#"{"key":"PKG-1","summary":"test"}"#).unwrap();
         let choice = select(&root, "opus-light", Capability::Ticket, true).unwrap();
-        flow::enqueue_with_package(&c, &issue, "test", Some(choice), Some("focus on X".into()), &crate::host::HostChoice::Default).unwrap();
+        flow::enqueue_with_package(&c, &issue, "test", Some(choice), Some("focus on X".into()), &crate::host::HostChoice::Default, None).unwrap();
         assert!(flow::enqueue(&c, &issue, "test").is_err());
         let read = |key: &str| -> flow::Ctx {
             let raw: String = c.query_row("SELECT ctx FROM issues WHERE key=?1", [key], |r| r.get(0)).unwrap();

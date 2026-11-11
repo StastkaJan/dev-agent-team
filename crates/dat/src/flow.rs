@@ -412,11 +412,11 @@ fn route_findings<'a>(findings: &[Value], author: &'a str) -> Vec<(&'a str, Vec<
 /// Put an issue in front of the team: new → DETECTED; finished → fresh run.
 /// Active issues are left alone.
 pub fn enqueue(c: &Connection, issue: &Issue, via: &str) -> Result<()> {
-    enqueue_with_package(c, issue, via, None, None, &HostChoice::Default)
+    enqueue_with_package(c, issue, via, None, None, &HostChoice::Default, None)
 }
 
 pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: Option<crate::packages::Selection>,
-    instructions: Option<String>, choice: &HostChoice) -> Result<()> {
+    instructions: Option<String>, choice: &HostChoice, peers: Option<Vec<crate::peers::PeerArg>>) -> Result<()> {
     let state: Option<String> =
         c.query_row("SELECT state FROM issues WHERE key = ?1", [&issue.key], |r| r.get(0)).optional()?;
     match state.as_deref() {
@@ -424,6 +424,9 @@ pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: O
             c.execute("DELETE FROM stop_requests WHERE key=?1", [&issue.key])?;
             c.execute("DELETE FROM move_requests WHERE key=?1", [&issue.key])?;
             let mut ctx = Ctx { issue: Some(issue.clone()), package, instructions, ..Default::default() };
+            // None: the refiner chooses. Some(v): fixed by the starter (empty = --no-peers).
+            ctx.peers = peers.as_deref().map(crate::peers::from_args).unwrap_or_default();
+            ctx.peers_fixed = peers.is_some();
             crate::host::choose(&mut ctx, choice);
             c.execute(
                 "INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at)
@@ -1851,7 +1854,10 @@ impl App {
         if ctx.host.is_some() || ctx.worker.is_some() || ctx.repo.is_none() || op_worker(ctx).is_some() {
             return Ok(());
         }
-        let (host, reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref());
+        let (mut host, mut reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref());
+        if !ctx.peers.is_empty() && host.worker().is_some() {
+            (host, reason) = (Host::Local, "peers run on this machine");
+        }
         // A worker is placed under the settings lock (`workers_save` changes a root under it
         // once the worker has no unfinished runs), and only as this serve loaded it.
         let _lock = match host.worker() {
@@ -4006,7 +4012,7 @@ mod tests {
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
         let desk = HostChoice::Explicit(Host::Worker("desk".into()));
-        start_run(tmp.path(), "t", &conn, &desk, |c| { enqueue_with_package(c, &issue, "test", None, None, &desk)?; Ok("W-1".into()) }).unwrap();
+        start_run(tmp.path(), "t", &conn, &desk, |c| { enqueue_with_package(c, &issue, "test", None, None, &desk, None)?; Ok("W-1".into()) }).unwrap();
         let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         let (_, _, ctx) = app.load("W-1").unwrap();
         assert_eq!(ctx.worker.as_deref(), Some("desk"));
@@ -4021,6 +4027,36 @@ mod tests {
             assert_eq!(machine, "desk");
             Ok(())
         }).unwrap();
+    }
+
+    #[test]
+    fn a_start_with_peers_fixes_them_in_the_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let issue = Issue {
+            key: "P-1".into(), summary: "s".into(), description: String::new(), labels: vec![], comments: vec![],
+            url: String::new(), status: String::new(), priority: String::new(), priority_rank: None,
+            created: String::new(), updated: String::new(), due: String::new(),
+        };
+        enqueue_with_package(&conn, &issue, "manual", None, None, &HostChoice::Default, Some(vec![crate::peers::parse_arg("pr@x").unwrap()])).unwrap();
+        let ctx = ctx_of(&conn, "P-1");
+        assert!(ctx.peers_fixed);
+        assert_eq!(ctx.peers, vec![crate::peers::Peer { repo: "pr".into(), r#ref: "x".into(), sha: None }]);
+    }
+
+    #[test]
+    fn a_peered_run_whose_default_is_a_worker_stays_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "run_on: desk\nworkers:\n  desk: {root: /unused, command: ['true']}\n",
+            "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        app.db(|c| { c.execute("INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at) VALUES ('P-2','PLANNING','h','{}',0,0)", [])?; Ok(()) }).unwrap();
+        let mut ctx = Ctx { repo: Some("aym".into()), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], ..Default::default() };
+        app.resolve_host("P-2", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Local));
+        let reason: String = app.db(|c| Ok(c.query_row("SELECT json_extract(json,'$.reason') FROM events WHERE kind='placed'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(reason, "peers run on this machine");
     }
 
     fn ctx_of(c: &Connection, key: &str) -> Ctx {
@@ -4039,7 +4075,7 @@ mod tests {
     /// `dat start`: enqueue through `start_run` with `choice`, as main.rs does.
     fn start_ticket(root: &Path, c: &Connection, key: &str, choice: &crate::host::HostChoice) -> Result<String> {
         let issue: Issue = serde_json::from_value(json!({"key": key, "summary": "t"})).unwrap();
-        start_run(root, "t", c, choice, |c| { enqueue_with_package(c, &issue, "manual", Some(test_selection()), None, choice)?; Ok(key.to_string()) })
+        start_run(root, "t", c, choice, |c| { enqueue_with_package(c, &issue, "manual", Some(test_selection()), None, choice, None)?; Ok(key.to_string()) })
     }
 
     #[test]

@@ -19,7 +19,6 @@ pub struct PeerArg {
     pub r#ref: Option<String>,
 }
 
-#[allow(dead_code)] // used by Task 7, Task 8
 pub fn parse_arg(s: &str) -> Result<PeerArg> {
     let s = s.trim();
     let (repo, r#ref) = match s.split_once('@') {
@@ -36,7 +35,7 @@ pub fn parse_arg(s: &str) -> Result<PeerArg> {
 }
 
 /// `peers: none` / `peers: a, b@x`; `None` when the answer isn't a peers answer.
-#[allow(dead_code)] // used by Task 7, Task 8
+#[allow(dead_code)] // used by Task 8
 pub fn parse_answer(a: &str) -> Option<Result<Vec<PeerArg>>> {
     let a = a.trim();
     if !a.get(..6)?.eq_ignore_ascii_case("peers:") {
@@ -63,7 +62,6 @@ fn has_compose(profile: &crate::profile::Profile, repo: &str) -> bool {
 }
 
 /// Each peer is configured, has a compose stack, a valid project name, and appears once.
-#[allow(dead_code)] // used by Task 7, Task 8
 pub fn check_known(profile: &crate::profile::Profile, args: &[PeerArg]) -> Result<()> {
     let mut seen = std::collections::BTreeSet::new();
     for a in args {
@@ -83,7 +81,7 @@ pub fn check_known(profile: &crate::profile::Profile, args: &[PeerArg]) -> Resul
     Ok(())
 }
 
-#[allow(dead_code)] // used by Task 7, Task 8
+#[allow(dead_code)] // used by Task 8
 pub fn validate(profile: &crate::profile::Profile, primary: &str, args: &[PeerArg]) -> Result<()> {
     if args.is_empty() {
         return Ok(());
@@ -100,14 +98,23 @@ pub fn validate(profile: &crate::profile::Profile, primary: &str, args: &[PeerAr
 }
 
 /// Repos that could be peers: a compose stack and a valid project name.
-#[allow(dead_code)] // used by Task 7, Task 8
+#[allow(dead_code)] // used by Task 8
 pub fn candidates(profile: &crate::profile::Profile) -> Vec<String> {
     profile.repos.keys().filter(|r| has_compose(profile, r) && name_ok(r)).cloned().collect()
 }
 
-#[allow(dead_code)] // used by Task 7, Task 8
 pub fn from_args(args: &[PeerArg]) -> Vec<Peer> {
     args.iter().map(|a| Peer { repo: a.repo.clone(), r#ref: a.r#ref.clone().unwrap_or_default(), sha: None }).collect()
+}
+
+/// Peers run only on this machine: an explicit worker with peers is refused at start.
+pub fn check_host(choice: &crate::host::HostChoice, peers: &[PeerArg]) -> Result<()> {
+    if let crate::host::HostChoice::Explicit(h) = choice {
+        if let (Some(w), false) = (h.worker(), peers.is_empty()) {
+            bail!("peers run only on this machine (peer repos spec §3): drop --on {w}, or start with --no-peers");
+        }
+    }
+    Ok(())
 }
 
 pub fn worktree(root: &Path, repo: &str, key: &str) -> PathBuf {
@@ -212,6 +219,17 @@ pub fn peer_down(ps: &str, service: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peers_refuse_an_explicit_worker() {
+        use crate::host::{Host, HostChoice};
+        let pr = vec![parse_arg("pr").unwrap()];
+        let e = check_host(&HostChoice::Explicit(Host::Worker("desk".into())), &pr).unwrap_err().to_string();
+        assert!(e.contains("peers run only on this machine") && e.contains("--on desk"), "{e}");
+        assert!(check_host(&HostChoice::Explicit(Host::Local), &pr).is_ok());
+        assert!(check_host(&HostChoice::Default, &pr).is_ok());
+        assert!(check_host(&HostChoice::Explicit(Host::Worker("desk".into())), &[]).is_ok());
+    }
     use std::collections::BTreeMap;
 
     fn profile() -> crate::profile::Profile {
