@@ -49,7 +49,7 @@ pub fn parse_answer(a: &str) -> Option<Result<Vec<PeerArg>>> {
     Some(rest.split(',').map(parse_arg).collect())
 }
 
-fn name_ok(n: &str) -> bool {
+pub(crate) fn name_ok(n: &str) -> bool {
     let mut c = n.chars();
     matches!(c.next(), Some(f) if f.is_ascii_lowercase() || f.is_ascii_digit())
         && c.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_')
