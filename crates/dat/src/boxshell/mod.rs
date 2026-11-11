@@ -56,9 +56,9 @@ const MAX_COMPOSE: u64 = 1024 * 1024;
 /// Service names of the repo's compose file in `wt`; `None` when it can't be read. The file is
 /// the agent's to change: one that isn't a regular file (a fifo would block the read), is
 /// reached through a symlink or is over 1 MiB is skipped.
-pub fn compose_services(wt: &Path, repo: &crate::profile::Repo) -> Option<Vec<String>> {
-    let compose = repo.stack.as_ref()?.compose.as_ref()?;
-    let text = guard::read_regular(wt, Path::new(compose), MAX_COMPOSE).ok()??;
+pub fn compose_services(c: &crate::stack::Checkout) -> Option<Vec<String>> {
+    let compose = c.stack.compose.as_ref()?;
+    let text = guard::read_regular(&c.wt, Path::new(compose), MAX_COMPOSE).ok()??;
     let v: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
     Some(v.get("services")?.as_mapping()?.keys().filter_map(|k| k.as_str().map(String::from)).collect())
 }
@@ -509,7 +509,7 @@ async fn restore(ctx: &Arc<Ctx>) -> (Vec<String>, Option<anyhow::Error>) {
 async fn secrets_off_runtime(t: &Target) -> Result<Vec<String>> {
     if t.repo.stack.is_none() { return Ok(vec![]); }
     let t = t.clone();
-    tokio::task::spawn_blocking(move || stack::box_secrets(&t, t.repo.stack.as_ref().context("repository has no stack")?)).await?
+    tokio::task::spawn_blocking(move || stack::box_secrets(&t)).await?
 }
 
 /// Paths as the agent and the events see them: a file name may hold a mounted value.
@@ -1668,12 +1668,12 @@ mod tests {
         let wt = repo();
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app}").unwrap();
         std::fs::write(wt.path().join("c.yml"), "services:\n  app: {}\n  db: {}\n").unwrap();
-        assert_eq!(compose_services(wt.path(), &repo), Some(vec!["app".to_string(), "db".into()]));
+        assert_eq!(compose_services(&crate::stack::Checkout::primary("r", wt.path(), repo.stack.as_ref().unwrap())), Some(vec!["app".to_string(), "db".into()]));
         std::fs::remove_file(wt.path().join("c.yml")).unwrap();
         assert!(std::process::Command::new("mkfifo").arg(wt.path().join("c.yml")).status().unwrap().success());
         let (tx, rx) = std::sync::mpsc::channel();
-        let w = wt.path().to_path_buf();
-        std::thread::spawn(move || { let _ = tx.send(compose_services(&w, &repo)); });
+        let c = crate::stack::Checkout::primary("r", wt.path(), repo.stack.as_ref().unwrap());
+        std::thread::spawn(move || { let _ = tx.send(compose_services(&c)); });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("blocked on the fifo"), None);
     }
 

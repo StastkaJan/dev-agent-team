@@ -225,7 +225,6 @@ impl Checkout {
     }
 
     /// Where this checkout's `stack.cache` dirs live in the box.
-    #[allow(dead_code)] // used by a later peer task
     pub fn cache_root(&self) -> String {
         if self.is_primary() { CACHE_DIR.into() } else { format!("{CACHE_DIR}/{}", self.repo) }
     }
@@ -233,6 +232,7 @@ impl Checkout {
 
 /// `docker run` arguments for a box. Pure, so the access rules are testable.
 pub fn box_run_args(s: &BoxSpec) -> Vec<String> {
+    debug_assert!(!s.checkouts.is_empty() && s.files.len() <= s.checkouts.len());
     let mut a: Vec<String> = vec![
         "run".into(), "-d".into(), "--name".into(), box_name(s.key), "--runtime=sysbox-runc".into(),
         "--network".into(), box_network(s.key),
@@ -1204,22 +1204,29 @@ struct Swept {
     owner: Option<String>,
 }
 
-async fn sweep(key: &str) -> Result<Swept> {
+/// The box paths a sweep covers: the worktree of every checkout.
+fn sweep_roots(_root: &Path, _key: &str) -> Vec<String> {
+    vec!["/work".into()]
+}
+
+async fn sweep(root: &Path, key: &str) -> Result<Swept> {
     let (uid, gid) = ids()?;
+    let roots = sweep_roots(root, key);
+    let roots: Vec<&str> = roots.iter().map(String::as_str).collect();
     let check = |script: String| async move {
         let (ok, out) = in_box(key, &script, Duration::from_secs(120)).await?;
         anyhow::ensure!(ok, "sweep check could not run in {}: {}", box_name(key), out.trim());
         let left = out.trim();
         anyhow::Ok((!left.is_empty()).then(|| left.to_string()))
     };
-    in_box(key, &sweep_script(uid, gid, &["/work"]), Duration::from_secs(300)).await?;
-    let mut owner = check(owner_check_script(uid, &["/work"])).await?;
+    in_box(key, &sweep_script(uid, gid, &roots), Duration::from_secs(300)).await?;
+    let mut owner = check(owner_check_script(uid, &roots)).await?;
     if owner.is_some() {
         tokio::time::sleep(Duration::from_secs(2)).await; // a starting service may still be writing
-        in_box(key, &sweep_script(uid, gid, &["/work"]), Duration::from_secs(300)).await?;
-        owner = check(owner_check_script(uid, &["/work"])).await?;
+        in_box(key, &sweep_script(uid, gid, &roots), Duration::from_secs(300)).await?;
+        owner = check(owner_check_script(uid, &roots)).await?;
     }
-    Ok(Swept { setuid: check(setuid_check(&["/work"])).await?, owner })
+    Ok(Swept { setuid: check(setuid_check(&roots)).await?, owner })
 }
 
 /// Runs one gate command in the run's box, creating the box first if needed.
@@ -1228,22 +1235,21 @@ pub async fn exec(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
 }
 
 async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> Result<GateResult> {
-    let stack = t.repo.stack.as_ref().context("repository has no stack")?;
+    let c = checkouts(t)?.swap_remove(0);
     let _lock = lock_key(&t.root, &t.key).await?;
     if let Some(failed) = ensure(t).await? {
         return Ok(failed);
     }
     let gate = crate::runner::random_key()?[..12].to_string();
-    let c = Checkout::primary(&t.repo_name, &t.wt, stack);
     let (ok, text) = match docker_timed(&exec_args(&t.key, &c, cmd, &gate, None), timeout).await? {
         (Some(ok), text) => (ok, text),
         // The tail keeps what the gate printed before it hung; the note goes last.
         (None, text) => (false, with_timeout_note(&text, &format!("timed out after {} s; {}", timeout.as_secs(),
             kill_gate(&t.root, &t.key, &c, &gate).await))),
     };
-    settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
+    settle_sweep(&t.root, &t.key, sweep(&t.root, &t.key).await, &t.sink)?;
     // The gate ran: its verdict stands even when its output can't be scrubbed.
-    let found = { let (t, stack) = (t.clone(), stack.clone()); tokio::task::spawn_blocking(move || box_secrets(&t, &stack)).await? };
+    let found = { let t = t.clone(); tokio::task::spawn_blocking(move || box_secrets(&t)).await? };
     let output = match found {
         Ok(secrets) => finish_output(&text, &secrets),
         Err(e) => format!("[dat] the output is withheld: the mounted `files:` could not be read for redaction ({})",
@@ -1278,7 +1284,7 @@ impl Drop for ShellGuard {
                 rt.spawn(async move {
                     let note = kill_gate(&root, &key, &c, &gate).await;
                     if note.contains("failed") { eprintln!("dropped shell call in {}: {note}", box_name(&key)); }
-                    if let Err(e) = settle_sweep(&root, &key, sweep(&key).await, &sink) {
+                    if let Err(e) = settle_sweep(&root, &key, sweep(&root, &key).await, &sink) {
                         eprintln!("dropped shell call in {}: {e:#}", box_name(&key));
                     }
                     drop(lock);
@@ -1304,7 +1310,7 @@ pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Durati
     if let Some(failed) = ensure(t).await? {
         bail!("{}", failed.output);
     }
-    let c = Checkout::primary(&t.repo_name, &t.wt, stack);
+    let c = checkouts(t)?.swap_remove(0);
     let mut marked = c.clone(); // kill_args/restart_args act on `stack.service`
     if let Some(s) = service { marked.stack.service = Some(s.into()); }
     let gate = crate::runner::random_key()?[..12].to_string();
@@ -1347,7 +1353,7 @@ pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Durati
     }
     guard.armed = None;
     let secs = started.elapsed().as_secs_f64();
-    settle_sweep(&t.root, &t.key, sweep(&t.key).await, &t.sink)?;
+    settle_sweep(&t.root, &t.key, sweep(&t.root, &t.key).await, &t.sink)?;
     Ok(ShellResult { exit: status.and_then(|s| s.code()), timed_out, secs })
 }
 
@@ -1391,7 +1397,7 @@ pub async fn stop_box(root: &Path, key: &str, sink: &Sink) -> Result<()> {
         eprintln!("{}: stopping its containers failed ({}); removing the box", box_name(key), scrubbed(why.trim()));
         return teardown_locked(root, key).await.map_err(|e| anyhow::anyhow!("removing {}: {}", box_name(key), scrubbed(&format!("{e:#}"))));
     }
-    let swept = sweep(key).await;
+    let swept = sweep(root, key).await;
     if swept.is_err() && matches!(box_running(key), Ok(false)) {
         // The box died after the stop: nothing writes any more; teardown checks the worktree.
         let _ = std::fs::remove_file(box_dir(root, key).join("ready"));
@@ -1411,19 +1417,22 @@ fn reusable_manifest(root: &Path, key: &str) -> bool {
 
 /// A reused box `stop_box` stopped: its stack up again (`compose up -d`, as at setup). False
 /// when that failed: the box is rebuilt. Caller holds the key lock.
-async fn start_stopped(t: &Target, stack: &Stack) -> bool {
+async fn start_stopped(t: &Target, cs: &[Checkout]) -> bool {
     let marker = stopped_marker(&t.root, &t.key);
     if !marker.exists() { return true; }
-    let Some(compose) = &stack.compose else { return std::fs::remove_file(&marker).is_ok() };
-    match in_box(&t.key, &compose_sh(&Checkout::primary(&t.repo_name, &t.wt, stack), compose, "", true, "up -d"), Duration::from_secs(900)).await {
-        Ok((true, _)) => std::fs::remove_file(&marker).is_ok(),
-        failed => {
-            let why = match failed { Ok((_, out)) => out, Err(e) => format!("{e:#}") };
-            eprintln!("{}: starting its stopped stack failed ({}); rebuilding it", box_name(&t.key), scrub(&t.root, &t.key, why.trim()));
-            let _ = std::fs::remove_file(box_dir(&t.root, &t.key).join("ready"));
-            false
+    for c in cs {
+        let Some(compose) = &c.stack.compose else { continue };
+        match in_box_at(&t.key, &c.mount, &[], &compose_sh(c, compose, "", true, "up -d"), Duration::from_secs(900)).await {
+            Ok((true, _)) => {}
+            failed => {
+                let why = match failed { Ok((_, out)) => out, Err(e) => format!("{e:#}") };
+                eprintln!("{}: starting its stopped stack failed ({}); rebuilding it", box_name(&t.key), scrub(&t.root, &t.key, why.trim()));
+                let _ = std::fs::remove_file(box_dir(&t.root, &t.key).join("ready"));
+                return false;
+            }
         }
     }
+    std::fs::remove_file(&marker).is_ok()
 }
 
 /// A gate's output as the agent sees it: scrubbed first (so a secret cut by the tail leaves no fragment), then tailed.
@@ -1474,7 +1483,7 @@ pub async fn sweep_waiting(root: &Path, key: &str, sink: &Sink, wait: std::time:
 
 /// The sweep, with `key`'s lock held.
 async fn sweep_locked(root: &Path, key: &str, sink: &Sink) -> Result<()> {
-    let swept = sweep(key).await;
+    let swept = sweep(root, key).await;
     if tolerate_sweep_error(swept.is_ok(), box_running(key).unwrap_or(true)) {
         // The box died (crash, OOM) between the check and the sweep: nothing writes as root
         // any more, so let the caller's git run; teardown verifies the worktree from the host.
@@ -1530,20 +1539,28 @@ fn reuse_decision(running: bool, ready: bool, owner: &str, wt: &Path, same_netwo
     }
 }
 
+/// Every checkout the box serves: the run's own repository first.
+pub fn checkouts(t: &Target) -> Result<Vec<Checkout>> {
+    let stack = t.repo.stack.as_ref().context("repository has no stack")?;
+    Ok(vec![Checkout::primary(&t.repo_name, &t.wt, stack)])
+}
+
 /// The files a new box mounts, decided before admission: resolved from the source checkout
 /// here, or on a worker the staged ones the laptop shipped. Either way, the run's branch must
 /// still ignore each one.
-pub fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
-    match (&t.shipped, t.repo.source_path()) {
+pub fn box_files(t: &Target, cs: &[Checkout]) -> Result<Vec<Vec<(PathBuf, String)>>> {
+    let c = &cs[0];
+    let primary = match (&t.shipped, t.repo.source_path()) {
         (Some(sh), _) => {
             let staged = crate::worker::files::verify_staged(&sh.staged, &sh.files)?;
-            check_branch_ignores(&t.wt, &staged.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
-            Ok(staged)
+            check_branch_ignores(&c.wt, &staged.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>())?;
+            staged
         }
-        (None, Some(src)) => resolve_files(&src, &t.wt, stack),
-        (None, None) if stack.patterns().is_empty() => Ok(vec![]),
+        (None, Some(src)) => resolve_files(&src, &c.wt, &c.stack)?,
+        (None, None) if c.stack.patterns().is_empty() => vec![],
         (None, None) => bail!("`files:` needs the repository's `source` checkout"),
-    }
+    };
+    Ok(vec![primary])
 }
 
 /// Secret values to scrub from what the box prints: of the files a new box would mount and,
@@ -1553,11 +1570,11 @@ pub fn box_files(t: &Target, stack: &Stack) -> Result<Vec<(PathBuf, String)>> {
 /// When today's `files:` don't resolve (a moved checkout file, a branch that un-ignores one)
 /// but the box is up, the files it mounted are enough: they are what it can print. A mounted
 /// file that can't be read is an error.
-pub fn box_secrets(t: &Target, stack: &Stack) -> Result<Vec<String>> {
+pub fn box_secrets(t: &Target) -> Result<Vec<String>> {
     // No list (an older box): today's files, which a reuse rebuilds it with (`ensure`).
     let mounted = mounted_files(&t.root, &t.key).unwrap_or_default();
-    let files = match box_files(t, stack) {
-        Ok(f) => [f, mounted].concat(),
+    let files = match checkouts(t).and_then(|cs| box_files(t, &cs)) {
+        Ok(f) => [f.concat(), mounted].concat(),
         Err(e) if mounted_list(&t.root, &t.key).exists() => {
             eprintln!("{}: `files:` don't resolve ({}); redacting what the box mounted", box_name(&t.key), scrub(&t.root, &t.key, &format!("{e:#}")));
             mounted
@@ -1590,7 +1607,8 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     let running = docker(&["inspect", "-f", "{{.State.Running}}", &name])?;
     // Reuse only a box whose setup finished and whose last sweep was clean.
     let is_running = String::from_utf8_lossy(&running.stdout).trim() == "true";
-    let stack = t.repo.stack.as_ref().context("repository has no stack")?;
+    let cs = checkouts(t)?;
+    let stack = &cs[0].stack;
     let state = read_state(&box_dir(&t.root, &t.key));
     let owner = state.as_ref().map(|s| s.wt.clone()).unwrap_or_default();
     let same_network = state.as_ref().is_some_and(|s| s.network() == stack.network);
@@ -1601,7 +1619,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
             if let Uplink::Egress(ip) = box_net_up(&t.root, &t.key, proxy_key.as_deref())? {
                 route_box(&t.key, &ip).await?;
             }
-            if reusable_manifest(&t.root, &t.key) && start_stopped(t, stack).await {
+            if reusable_manifest(&t.root, &t.key) && start_stopped(t, &cs).await {
                 return Ok(None);
             }
         }
@@ -1612,9 +1630,14 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
         // Stopped, half-built, or a leftover dir from a failed teardown: verify and clean first.
         teardown_locked(&t.root, &t.key).await?;
     }
-    let worktrees = t.wt.parent().context("worktree parent")?;
-    anyhow::ensure!(mount_ok(worktrees)?, "{}", MOUNT_FIX.replace("<dir>", &worktrees.display().to_string()));
-    let files = box_files(t, stack)?;
+    let mut checked: Vec<&Path> = Vec::new();
+    for c in &cs {
+        let worktrees = c.wt.parent().context("worktree parent")?;
+        if checked.contains(&worktrees) { continue; }
+        anyhow::ensure!(mount_ok(worktrees)?, "{}", MOUNT_FIX.replace("<dir>", &worktrees.display().to_string()));
+        checked.push(worktrees);
+    }
+    let files = box_files(t, &cs)?;
     let memory = crate::profile::parse_bytes(&stack.memory)?;
     let limits = limits(&t.boxes)?;
     let dir = box_dir(&t.root, &t.key);
@@ -1651,16 +1674,18 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                         Some(sh) => Some(crate::worker::files::staging_lock(&sh.staged).await),
                         None => None,
                     };
-                    mount_files(t, &dir, &files)?
+                    // Worker staging is the primary's only; a peer's files are mounted where they are.
+                    let mut per: Vec<Vec<(PathBuf, String)>> = files.clone();
+                    per[0] = mount_files(t, &dir, &files[0])?;
+                    per
                 };
                 // Setup output may print them (`prepare`): scrubbed from every failure below.
-                std::fs::write(mounted_list(&t.root, &t.key), serde_json::to_vec(&mounted.iter().map(|(p, _)| p).collect::<Vec<_>>())?)?;
-                let secrets = crate::redact::secrets(&[files.clone(), mounted.clone()].concat())?;
+                std::fs::write(mounted_list(&t.root, &t.key), serde_json::to_vec(&mounted.iter().flatten().map(|(p, _)| p).collect::<Vec<_>>())?)?;
+                let secrets = crate::redact::secrets(&[files.concat(), mounted.concat()].concat())?;
                 let uplink = box_net_up(&t.root, &t.key, proxy_key.as_deref())?;
-                write_box_files(&t.root, &dir, &t.repo, proxy_key.as_deref(), &mounted)?;
-                let cs = [Checkout::primary(&t.repo_name, &t.wt, stack)];
+                write_box_files(&t.root, &dir, &t.repo, proxy_key.as_deref(), &cs, &mounted)?;
                 let spec = BoxSpec { key: &t.key, repo_name: &t.repo_name, stack, memory, checkouts: &cs, volume: &volume,
-                    proxy_key: proxy_key.as_deref(), box_dir: &dir, files: std::slice::from_ref(&mounted), managed: t.managed,
+                    proxy_key: proxy_key.as_deref(), box_dir: &dir, files: &mounted, managed: t.managed,
                     storage_driver: driver.as_deref() };
                 let out = docker(&box_run_args(&spec).iter().map(String::as_str).collect::<Vec<_>>())?;
                 drop(lock);
@@ -1672,7 +1697,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
     let waited_secs = started.elapsed().as_secs();
     let mut phases: Vec<(String, f64)> = Vec::new();
     let mut images: Vec<Value> = Vec::new();
-    let (gate, e) = match setup_box(t, stack, &dir, &uplink, &mut phases, &mut images).await {
+    let (gate, e) = match setup_box(t, &cs, &dir, &uplink, &mut phases, &mut images).await {
         Ok(()) => {
             (t.sink)("box_up", json!({"waited_secs": waited_secs, "phases": phases, "images": images}));
             return Ok(None);
@@ -1698,10 +1723,14 @@ fn setup_failed(sink: &Sink, phases: &[(String, f64)], gate: bool, e: &anyhow::E
 
 /// The files dat mounts at /dat (override.yml, placeholders.json, and in `proxy` mode
 /// docker-config.json) plus, in `proxy` mode, the box's allowlist for dat-proxy.
-fn write_box_files(root: &Path, dir: &Path, repo: &Repo, proxy_key: Option<&str>, files: &[(PathBuf, String)]) -> Result<()> {
+fn write_box_files(root: &Path, dir: &Path, repo: &Repo, proxy_key: Option<&str>, cs: &[Checkout], files: &[Vec<(PathBuf, String)>]) -> Result<()> {
     let network = if proxy_key.is_some() { NetworkMode::Proxy } else { NetworkMode::Open };
-    std::fs::write(dir.join("override.yml"), override_yaml(&[], &[], network, &BTreeMap::new(), CACHE_DIR))?;
-    std::fs::write(dir.join("placeholders.json"), serde_json::to_string(&files.iter().map(|(_, r)| r).collect::<Vec<_>>())?)?;
+    for (i, c) in cs.iter().enumerate() {
+        std::fs::write(dir.join(c.override_file()), override_yaml(&[], &[], network, &BTreeMap::new(), &c.cache_root()))?;
+        let rels = files.get(i).map(|f| f.iter().map(|(_, r)| r).collect::<Vec<_>>()).unwrap_or_default();
+        let name = if c.is_primary() { "placeholders.json".to_string() } else { format!("placeholders-{}.json", c.repo) };
+        std::fs::write(dir.join(name), serde_json::to_string(&rels)?)?;
+    }
     if let Some(k) = proxy_key {
         std::fs::write(dir.join("docker-config.json"), docker_config(&proxy_url(k), &no_proxy(&[])))?;
         let allow = allowlist_path(root, k);
@@ -1711,9 +1740,8 @@ fn write_box_files(root: &Path, dir: &Path, repo: &Repo, proxy_key: Option<&str>
     Ok(())
 }
 
-async fn setup_box(t: &Target, stack: &Stack, dir: &Path, uplink: &Uplink, phases: &mut Vec<(String, f64)>, images: &mut Vec<Value>) -> Result<(), SetupErr> {
+async fn setup_box(t: &Target, cs: &[Checkout], dir: &Path, uplink: &Uplink, phases: &mut Vec<(String, f64)>, images: &mut Vec<Value>) -> Result<(), SetupErr> {
     let key = &t.key;
-    let primary = Checkout::primary(&t.repo_name, &t.wt, stack);
     let mut phase = |name: &str, since: Instant| phases.push((name.into(), since.elapsed().as_secs_f64()));
     let step = |s: Step, (ok, out): (bool, String)| if ok { Ok(out) } else { Err(s.fail(anyhow::anyhow!("{} failed:\n{out}", s.label()))) };
 
@@ -1735,45 +1763,56 @@ async fn setup_box(t: &Target, stack: &Stack, dir: &Path, uplink: &Uplink, phase
     phase("dockerd", since);
 
     let since = Instant::now();
-    for entry in &stack.preload_images {
-        images.push(preload(t, entry).await?);
+    for c in cs {
+        for entry in &c.stack.preload_images {
+            images.push(preload(t, c, entry).await?);
+        }
     }
     step(Step::Prune, in_box(key, "docker image prune -f >/dev/null; docker builder prune -f --keep-storage 10GB >/dev/null", Duration::from_secs(600)).await?)?;
     phase("images", since);
 
     // From here on, failures may come from the branch (its Dockerfile, compose file, prepare).
     let since = Instant::now();
-    if let Some(df) = &stack.dockerfile {
-        step(Step::InBoxBuild, in_box(key, &build_cmd(Some(df), DOCKERFILE_TAG, &BTreeMap::new(), "."), Duration::from_secs(3600)).await?)?;
-    }
-    if let Some(compose) = &stack.compose {
-        let config = step(Step::ComposeConfig, in_box(key, &compose_sh(&primary, compose, "", false, "config --format json"), Duration::from_secs(60)).await?)?;
-        let (services, built) = compose_services(&config).map_err(|e| Step::ComposeConfig.fail(e))?;
-        if let Some(svc) = stack.cache.keys().find(|s| !services.contains(s)) {
-            return Err(Step::ComposeConfig.fail(anyhow::anyhow!("`stack.cache`: the compose file has no service {svc:?}")));
+    for c in cs {
+        let stack = &c.stack;
+        if let (true, Some(df)) = (c.is_primary(), &stack.dockerfile) {
+            step(Step::InBoxBuild, in_box_at(key, &c.mount, &[], &build_cmd(Some(df), DOCKERFILE_TAG, &BTreeMap::new(), "."), Duration::from_secs(3600)).await?)?;
         }
-        std::fs::write(dir.join("override.yml"), override_yaml(&services, &built, uplink.network(), &stack.cache, CACHE_DIR))?;
-        if let Uplink::Proxy(proxy) = uplink {
-            // Service names bypass the proxy for inner containers too.
-            std::fs::write(dir.join("docker-config.json"), docker_config(proxy, &no_proxy(&services)))?;
-            step(Step::DockerConfig, in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
+        if let Some(compose) = &stack.compose {
+            let config = step(Step::ComposeConfig, in_box_at(key, &c.mount, &[], &compose_sh(c, compose, "", false, "config --format json"), Duration::from_secs(60)).await?)?;
+            let (services, built) = compose_services(&config).map_err(|e| Step::ComposeConfig.fail(e))?;
+            if let Some(svc) = stack.cache.keys().find(|s| !services.contains(s)) {
+                return Err(Step::ComposeConfig.fail(anyhow::anyhow!("`stack.cache`: the compose file has no service {svc:?}")));
+            }
+            std::fs::write(dir.join(c.override_file()), override_yaml(&services, &built, uplink.network(), &stack.cache, &c.cache_root()))?;
+            if let (Uplink::Proxy(proxy), true) = (uplink, c.is_primary()) {
+                // Service names bypass the proxy for inner containers too.
+                std::fs::write(dir.join("docker-config.json"), docker_config(proxy, &no_proxy(&services)))?;
+                step(Step::DockerConfig, in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
+            }
+            step(Step::ComposeBuild, in_box_at(key, &c.mount, &[], &compose_sh(c, compose, "--progress plain", true, "build"), Duration::from_secs(3600)).await?)?;
         }
-        step(Step::ComposeBuild, in_box(key, &compose_sh(&primary, compose, "--progress plain", true, "build"), Duration::from_secs(3600)).await?)?;
     }
     phase("build", since);
 
     let since = Instant::now();
-    if let Some(prepare) = &stack.prepare {
-        step(Step::Prepare, in_box(key, prepare, Duration::from_secs(1800)).await?)?;
+    for c in cs {
+        if let Some(prepare) = &c.stack.prepare {
+            step(Step::Prepare, in_box_at(key, &c.mount, &[], prepare, Duration::from_secs(1800)).await?)?;
+        }
     }
     phase("prepare", since);
 
-    if let Some(compose) = &stack.compose {
-        let since = Instant::now();
-        step(Step::ComposeUp, in_box(key, &compose_sh(&primary, compose, "", true, "up -d"), Duration::from_secs(900)).await?)?;
-        phase("up", since);
+    let since = Instant::now();
+    let mut any_up = false;
+    for c in cs {
+        if let Some(compose) = &c.stack.compose {
+            step(Step::ComposeUp, in_box_at(key, &c.mount, &[], &compose_sh(c, compose, "", true, "up -d"), Duration::from_secs(900)).await?)?;
+            any_up = true;
+        }
     }
-    let swept = sweep(key).await?;
+    if any_up { phase("up", since); }
+    let swept = sweep(&t.root, key).await?;
     if let Some(left) = swept.setuid {
         return Err(Step::FinalSweep.fail(anyhow::anyhow!("sweep left setuid/setgid {left}")));
     }
@@ -1837,7 +1876,7 @@ fn worker_base_context(bare: &Path, wt: &Path, base: &str, context: &str) -> Res
 }
 
 /// One `preload_images` entry into the box, tagged `<image>:latest`; drops its other versions there.
-async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value, SetupErr> {
+async fn preload(t: &Target, c: &Checkout, entry: &PreloadImage) -> Result<Value, SetupErr> {
     let image = entry.image();
     let host = |e: anyhow::Error| Step::PreloadHost.fail(e);
     if t.shipped.is_some() {
@@ -1850,15 +1889,15 @@ async fn preload(t: &Target, entry: &PreloadImage) -> Result<Value, SetupErr> {
         // branch's work, and a context the branch changed is built in the box (spec §6.2).
         (PreloadImage::Built { context, .. }, Some(sh)) => {
             let base = t.base_sha.as_deref().context("a worker builds host images at the run's base commit, and the gate names none").map_err(host)?;
-            match worker_base_context(&sh.bare, &t.wt, base, context).map_err(host)? {
+            match worker_base_context(&sh.bare, &c.wt, base, context).map_err(host)? {
                 Some(tree) => (host_labelled(image, &tree).map_err(host)?, false),
                 None => (None, true),
             }
         }
         (PreloadImage::Built { context, .. }, None) => {
-            let dirty = crate::git::path_dirty(&t.wt, context).map_err(host)?;
-            let labelled = if dirty { None } else { host_labelled(image, &crate::git::tree_hash(&t.wt, context).map_err(host)?).map_err(host)? };
-            let changed = match &t.base_sha { Some(base) => crate::git::path_changed(&t.wt, base, context).map_err(host)?, None => false };
+            let dirty = crate::git::path_dirty(&c.wt, context).map_err(host)?;
+            let labelled = if dirty { None } else { host_labelled(image, &crate::git::tree_hash(&c.wt, context).map_err(host)?).map_err(host)? };
+            let changed = match if c.is_primary() { t.base_sha.as_deref() } else { None } { Some(base) => crate::git::path_changed(&c.wt, base, context).map_err(host)?, None => false };
             (labelled, changed)
         }
         (PreloadImage::Plain(_), _) => (None, false),
@@ -2034,7 +2073,8 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
                 Ok((false, out)) => eprintln!("teardown {key}: reset failed: {}", scrub(root, key, out.trim())),
                 Err(e) => eprintln!("teardown {key}: reset failed: {}", scrub(root, key, &format!("{e:#}"))),
             }
-            let _ = in_box(key, &sweep_script(uid, gid, &["/work"]), Duration::from_secs(300)).await;
+            let roots = sweep_roots(root, key);
+            let _ = in_box(key, &sweep_script(uid, gid, &roots.iter().map(String::as_str).collect::<Vec<_>>()), Duration::from_secs(300)).await;
         } else {
             eprintln!("teardown {key}: box could not be started, removing it without a sweep");
         }
@@ -2044,35 +2084,41 @@ async fn teardown_locked(root: &Path, key: &str) -> Result<()> {
     }
     box_net_down(key)?;
     anyhow::ensure!(!wt.is_empty(), "{}", worktree_unknown(key));
-    // Docker created empty root-owned mount points for `files:` in the worktree; drop them
-    // before the host check, which would flag them.
-    if let Ok(list) = std::fs::read_to_string(dir.join("placeholders.json")) {
-        let rels: Vec<String> = serde_json::from_str(&list).unwrap_or_default();
-        remove_placeholders(Path::new(&wt), &rels);
-    }
-    // A vanished worktree is clean; mounting it would make dockerd create a root-owned dir.
-    if Path::new(&wt).exists() {
-        let mut dirty = host_dirty(Path::new(&wt), uid)?;
-        if dirty.is_some() {
-            let fixer = format!("dat-fix-{key}");
-            let _ = docker(&["rm", "-f", &fixer]); // a fixer left by a killed teardown
-            let fix = fixer_args(key, &wt, uid, gid);
-            let (ok, text) = docker_async(&fix, Duration::from_secs(600)).await?;
-            if !ok {
-                eprintln!("teardown {key}: fixer failed: {}", scrub(root, key, text.trim()));
-                let _ = docker(&["rm", "-f", &fixer]);
-            }
-            dirty = host_dirty(Path::new(&wt), uid)?;
-        }
-        if let Some(bad) = dirty {
-            bail!("worktree {wt} still has root-owned or setuid files after teardown of {key}: {}", scrub(root, key, &bad));
-        }
-    }
+    verify_worktree(root, key, &wt, &dir.join("placeholders.json"), uid, gid).await?;
     // The key is a file name; dat-proxy itself only accepts these characters.
     if !proxy_key.is_empty() && proxy_key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
         let _ = std::fs::remove_file(allowlist_path(root, &proxy_key));
     }
     let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+/// The host's check of a worktree once nothing can write to it: Docker's empty root-owned
+/// `files:` mount points are dropped first (they would be flagged), then root-owned or setuid
+/// files are fixed by a one-shot container. Dirty after that is an error for the user.
+async fn verify_worktree(root: &Path, key: &str, wt: &str, placeholders: &Path, uid: u32, gid: u32) -> Result<()> {
+    if let Ok(list) = std::fs::read_to_string(placeholders) {
+        let rels: Vec<String> = serde_json::from_str(&list).unwrap_or_default();
+        remove_placeholders(Path::new(wt), &rels);
+    }
+    // A vanished worktree is clean; mounting it would make dockerd create a root-owned dir.
+    if Path::new(wt).exists() {
+        let mut dirty = host_dirty(Path::new(wt), uid)?;
+        if dirty.is_some() {
+            let fixer = format!("dat-fix-{key}");
+            let _ = docker(&["rm", "-f", &fixer]); // a fixer left by a killed teardown
+            let fix = fixer_args(key, wt, uid, gid);
+            let (ok, text) = docker_async(&fix, Duration::from_secs(600)).await?;
+            if !ok {
+                eprintln!("teardown {key}: fixer failed: {}", scrub(root, key, text.trim()));
+                let _ = docker(&["rm", "-f", &fixer]);
+            }
+            dirty = host_dirty(Path::new(wt), uid)?;
+        }
+        if let Some(bad) = dirty {
+            bail!("worktree {wt} still has root-owned or setuid files after teardown of {key}: {}", scrub(root, key, &bad));
+        }
+    }
     Ok(())
 }
 
@@ -2485,18 +2531,33 @@ mod tests {
     }
 
     #[test]
+    fn a_single_repo_target_has_one_checkout_at_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = Target { root: tmp.path().into(), key: "K-1".into(), repo_name: "aym".into(), repo: compose_repo(),
+            wt: PathBuf::from("/wt/K-1"), base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None };
+        let cs = checkouts(&t).unwrap();
+        assert_eq!(cs.len(), 1);
+        assert_eq!((cs[0].repo.as_str(), cs[0].wt.as_path(), cs[0].mount.as_str(), cs[0].project.as_deref()),
+            ("aym", Path::new("/wt/K-1"), "/work", None));
+        assert_eq!(sweep_roots(tmp.path(), "K-1"), ["/work"]);
+        assert_eq!(box_files(&t, &cs).unwrap(), vec![Vec::<(PathBuf, String)>::new()]);
+    }
+
+    #[test]
     fn box_files_and_allowlist_only_in_proxy_mode() {
         let tmp = tempfile::tempdir().unwrap();
         let (root, dir) = (tmp.path(), tmp.path().join("data/boxes/K-1"));
         std::fs::create_dir_all(&dir).unwrap();
         let files = vec![(PathBuf::from("/src/.env"), ".env".to_string())];
-        write_box_files(root, &dir, &compose_repo(), None, &files).unwrap();
+        let cs = [primary(&compose_repo())];
+        let files = vec![files];
+        write_box_files(root, &dir, &compose_repo(), None, &cs, &files).unwrap();
         assert_eq!(std::fs::read_to_string(dir.join("override.yml")).unwrap(), "services: {}\n");
         assert_eq!(std::fs::read_to_string(dir.join("placeholders.json")).unwrap(), "[\".env\"]");
         assert!(!dir.join("docker-config.json").exists(), "open mode wrote a proxy config");
         assert!(!root.join("data/proxy/allow").exists(), "open mode wrote an allowlist");
 
-        write_box_files(root, &dir, &compose_repo(), Some("box-k1"), &files).unwrap();
+        write_box_files(root, &dir, &compose_repo(), Some("box-k1"), &cs, &files).unwrap();
         let allow = std::fs::read_to_string(root.join("data/proxy/allow/box-k1")).unwrap();
         assert_eq!(allow, allowlist(&compose_repo()).join("\n"));
         assert!(allow.lines().any(|h| h == "repo.packagist.org"), "the repo's egress: is on the box allowlist");
@@ -3391,8 +3452,7 @@ mod tests {
             bare: root.join("data/repos/remote/aym.git") };
         let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: None,
             boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped) };
-        let stack = t.repo.stack.clone().unwrap();
-        let found = box_files(&t, &stack).unwrap();
+        let found = box_files(&t, &checkouts(&t).unwrap()).unwrap().remove(0);
         assert_eq!(found, [(root.join("data/worker/files/K-1/0"), ".env.local".to_string())]);
         let dir = root.join("data/boxes/K-1");
         std::fs::create_dir_all(&dir).unwrap();
@@ -3403,12 +3463,12 @@ mod tests {
         assert_eq!((mode(&dir.join("files")), mode(&dir.join("files/0"))), (0o700, 0o640), "the dir is private, the file keeps its mode");
         // A branch that stops ignoring the file gets no box.
         std::fs::write(wt.join(".gitignore"), "").unwrap();
-        assert!(box_files(&t, &stack).unwrap_err().to_string().contains("not ignored"));
+        assert!(box_files(&t, &checkouts(&t).unwrap()).unwrap_err().to_string().contains("not ignored"));
         // Neither does a gate whose manifest isn't what was staged.
         std::fs::write(wt.join(".gitignore"), ".env.local\n").unwrap();
         let mut other = t.clone();
         other.shipped.as_mut().unwrap().files[0].size = 7;
-        assert!(box_files(&other, &stack).unwrap_err().to_string().contains("not the ones this gate names"));
+        assert!(box_files(&other, &checkouts(&other).unwrap()).unwrap_err().to_string().contains("not the ones this gate names"));
         // On this machine nothing is copied: the source checkout's files are mounted.
         let here = Target { shipped: None, ..t.clone() };
         assert_eq!(mount_files(&here, &dir, &found).unwrap(), found);
@@ -3432,12 +3492,11 @@ mod tests {
             bare: root.join("data/repos/remote/aym.git") };
         let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: None,
             boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped.clone()) };
-        let stack = t.repo.stack.clone().unwrap();
         let dir = box_dir(root, "K-1");
         std::fs::create_dir_all(&dir).unwrap();
-        mount_files(&t, &dir, &box_files(&t, &stack).unwrap()).unwrap();
+        mount_files(&t, &dir, &box_files(&t, &checkouts(&t).unwrap()).unwrap().remove(0)).unwrap();
         crate::worker::files::stage(root, "K-1", &shipped.files, b"TOKEN=new-secret-654321").unwrap();
-        let got = box_secrets(&t, &stack).unwrap();
+        let got = box_secrets(&t).unwrap();
         assert!(got.contains(&"old-secret-123456".to_string()) && got.contains(&"new-secret-654321".to_string()), "{got:?}");
     }
 
@@ -3451,16 +3510,15 @@ mod tests {
         let root = tmp.path().join("root");
         let t = Target { root: root.clone(), key: "K-2".into(), repo_name: "r".into(), repo, wt: wt.clone(), base_sha: None,
             boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None };
-        let stack = t.repo.stack.clone().unwrap();
-        assert_eq!(box_secrets(&t, &stack).unwrap(), ["glpat-abcdefgh12345"]);
+        assert_eq!(box_secrets(&t).unwrap(), ["glpat-abcdefgh12345"]);
         std::fs::write(wt.join(".gitignore"), "").unwrap(); // the branch un-ignores it
-        assert!(box_secrets(&t, &stack).is_err(), "no box: nothing mounted to fall back to");
+        assert!(box_secrets(&t).is_err(), "no box: nothing mounted to fall back to");
         std::fs::create_dir_all(box_dir(&root, "K-2")).unwrap();
         std::fs::write(mounted_list(&root, "K-2"), serde_json::to_vec(&[src.join(".env.local")]).unwrap()).unwrap();
-        assert_eq!(box_secrets(&t, &stack).unwrap(), ["glpat-abcdefgh12345"]);
+        assert_eq!(box_secrets(&t).unwrap(), ["glpat-abcdefgh12345"]);
         assert_eq!(scrub(&root, "K-2", "x glpat-abcdefgh12345 y"), "x [redacted] y");
         std::fs::remove_file(src.join(".env.local")).unwrap();
-        assert!(box_secrets(&t, &stack).is_err(), "a mounted file that can't be read fails closed");
+        assert!(box_secrets(&t).is_err(), "a mounted file that can't be read fails closed");
         assert!(scrub(&root, "K-2", "glpat-abcdefgh12345").contains("withheld"));
     }
 

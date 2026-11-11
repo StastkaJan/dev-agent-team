@@ -2157,7 +2157,10 @@ impl App {
         };
         if shell.is_some() { agent.timeout_secs = agent.timeout_secs.max(2700); }
         let services_in = match remote { true => repo.source_path(), false => shell.as_ref().map(|s| s.gate.wt.clone()) };
-        let services = services_in.filter(|_| shell.is_some()).and_then(|wt| crate::boxshell::compose_services(&wt, repo));
+        let services = services_in.filter(|_| shell.is_some()).and_then(|wt| {
+            let stack = repo.stack.as_ref()?;
+            crate::boxshell::compose_services(&crate::stack::Checkout::primary(ctx.repo.as_deref().unwrap_or_default(), &wt, stack))
+        });
         let note = crate::boxshell::stack_note(repo, services.as_deref(), shell.is_some(), crate::config::is_codex(&agent.model));
         Ok((shell, note))
     }
