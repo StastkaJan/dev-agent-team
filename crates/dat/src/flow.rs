@@ -890,6 +890,7 @@ impl App {
             agent.mcp.clear();
             agent.prefetch = None;
         }
+        if !finalize { add_peer_context(&mut input, ctx); }
         if let (Ok(repo), Some(obj)) = (self.repo(ctx), input.as_object_mut()) {
             let c = &repo.commands;
             if (c.setup_host.is_some() || c.setup.is_some()) && agent.workspace.mode == "rw" && !finalize {
@@ -1543,7 +1544,7 @@ impl App {
         self.save_ctx(key, ctx)?;
         let results = self.run_gate(key, ctx, GateKind::Green).await?;
         for r in &results {
-            self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
+            self.gate_event(key, ctx, r)?;
             if !r.ok { ctx.feedback.push(format!("{} failed:\n{}", r.name, r.output)); }
         }
         if !ctx.feedback.is_empty() {
@@ -1948,7 +1949,7 @@ impl App {
         }
         self.ensure_peer_checkouts(key, ctx).await?;
         if let Some(r) = self.run_gate(key, ctx, GateKind::Setup).await?.into_iter().next() {
-            self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
+            self.gate_event(key, ctx, &r)?;
             // Before any work the environment itself is broken: a person must look. Once work has
             // started, the run's own changes broke it (e.g. a bad package.json); planning goes on
             // and the gates, which rerun setup, hand the failure to the agents who can fix it.
@@ -1959,7 +1960,7 @@ impl App {
         if ctx.baseline_ok.is_none() {
             let ok = self.run_gate(key, ctx, GateKind::Tests).await?.into_iter().next().is_none_or(|r| r.ok);
             ctx.baseline_ok = Some(ok);
-            self.event(key, "gate", json!({"name": "baseline", "ok": ok}))?;
+            self.event_gate(key, ctx, "baseline", ok)?;
             self.save_ctx(key, ctx)?;
         }
         Ok(())
@@ -2427,9 +2428,28 @@ impl App {
     }
 
     /// Runs a gate on the run's machine; box events go to the run's event log.
-    pub(crate) async fn run_gate(&self, key: &str, ctx: &Ctx, kind: GateKind) -> Result<Vec<GateResult>> {
+    pub(crate) async fn run_gate(&self, key: &str, ctx: &mut Ctx, kind: GateKind) -> Result<Vec<GateResult>> {
         let spec = self.gate_spec(key, ctx)?;
-        self.executor(ctx)?.gate(&spec, kind, self.box_sink(key)).await
+        let mut results = self.executor(ctx)?.gate(&spec, kind, self.box_sink(key)).await?;
+        if ctx.peers.is_empty() { return Ok(results); }
+        if kind == GateKind::Green && !results.is_empty() && results.iter().all(|r| r.ok) {
+            ctx.peers_green = peers::shas(&ctx.peers);
+        }
+        if let Some(n) = peers::moved_note(&ctx.peers, &ctx.peers_green) {
+            for r in results.iter_mut().filter(|r| !r.ok) { r.output = format!("{n}\n{}", r.output); }
+        }
+        Ok(results)
+    }
+
+    /// A `gate` event; with peers, the commits they ran at.
+    fn gate_event(&self, key: &str, ctx: &Ctx, r: &GateResult) -> Result<()> {
+        self.event_gate(key, ctx, &r.name, r.ok)
+    }
+
+    fn event_gate(&self, key: &str, ctx: &Ctx, name: &str, ok: bool) -> Result<()> {
+        let mut e = json!({"name": name, "ok": ok});
+        if !ctx.peers.is_empty() { e["peers"] = json!(peers::shas(&ctx.peers)); }
+        self.event(key, "gate", e)
     }
 
     fn box_sink(&self, key: &str) -> crate::stack::Sink {
@@ -2920,7 +2940,7 @@ impl App {
         for attempt in 0..=MAX_GATE_FIXES {
             let results = self.run_gate(key, ctx, GateKind::Green).await?;
             for r in &results {
-                self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
+                self.gate_event(key, ctx, r)?;
             }
             let Some(failed) = results.iter().find(|r| !r.ok) else { return Ok(()) };
             if attempt == MAX_GATE_FIXES {
@@ -3042,7 +3062,7 @@ impl App {
         let mut failed = false;
         self.refresh_peers(key, ctx).await?;
         for r in self.run_gate(key, ctx, GateKind::Green).await? {
-            self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
+            self.gate_event(key, ctx, &r)?;
             if !r.ok {
                 failed = true;
                 ctx.feedback.push(format!("After rebasing onto the newest {target}, {} failed:\n{}", r.name, r.output));
@@ -3563,6 +3583,18 @@ fn note_put_back(ctx: &mut Ctx, role: &str, back: usize, names: &[String]) -> bo
 /// Names a put-back note lists; the rest are counted.
 const PUT_BACK_NAMES: usize = 20;
 
+/// Where an agent reads each peer repo: every configured repo is at `/refs/<repo>` already.
+fn add_peer_context(input: &mut Value, ctx: &Ctx) {
+    let Some(obj) = input.as_object_mut() else { return };
+    let list: Vec<Value> = ctx.peers.iter().filter_map(|p| {
+        let sha = p.sha.as_deref()?;
+        Some(json!({"repo": p.repo, "ref": p.r#ref, "sha": sha, "read": format!("git -C /refs/{} show {sha}:<path>", p.repo)}))
+    }).collect();
+    if list.is_empty() { return; }
+    obj.insert("peers".into(), json!(list));
+    obj.insert("peers_note".into(), json!("Peer repos run in the same box beside /work; read their code with each peer's `read` command (no new mount). Their stacks are not yours to change."));
+}
+
 /// What a role whose last job changed read-only files is told in its next job's input: the
 /// count, and the names the guard gave. The guard put them back, not git, and dat (not the
 /// role) stages and commits: S2S-102's implementer took the reverts for a read-only git index.
@@ -3699,7 +3731,15 @@ mod tests {
             crate::worker::testing::FakeExecutor.resume_job(o, j, l, k)
         }
         fn cancel<'a>(&'a self, o: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.cancel(o) }
-        fn gate<'a>(&'a self, s: &'a GateSpec, g: GateKind, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, Vec<GateResult>> { crate::worker::testing::FakeExecutor.gate(s, g, k) }
+        fn gate<'a>(&'a self, s: &'a GateSpec, g: GateKind, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, Vec<GateResult>> {
+            let fail = self.0.lock().unwrap().first().is_some_and(|f| f == "fail gate");
+            let inner = crate::worker::testing::FakeExecutor.gate(s, g, k);
+            Box::pin(async move {
+                let mut r = inner.await?;
+                if fail { for x in &mut r { x.ok = false; x.output = "boom".into(); } }
+                Ok(r)
+            })
+        }
         fn git<'a>(&'a self, w: &'a Path, op: crate::executor::GitOp) -> crate::executor::BoxFut<'a, crate::executor::GitOut> {
             let fail = matches!(op, crate::executor::GitOp::PutBack { .. }) && self.0.lock().unwrap().first().is_some_and(|f| f == "fail put_back");
             self.0.lock().unwrap().push(format!("git {op:?}"));
@@ -4502,6 +4542,37 @@ mod tests {
     fn peered_ctx(root: &Path) -> Ctx {
         Ctx { repo: Some("aym".into()), worktree: Some(root.join("wt")), host: Some(Host::Local),
             peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], ..Default::default() }
+    }
+
+    #[tokio::test]
+    async fn gates_record_their_peers_and_a_failure_after_a_move_says_so() {
+        let (tmp, app, _pr, rec) = peered_app();
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        let green = app.run_gate("P-1", &mut ctx, GateKind::Green).await.unwrap();
+        for r in &green { app.gate_event("P-1", &ctx, r).unwrap(); }
+        let sha = ctx.peers[0].sha.clone().unwrap();
+        assert_eq!(ctx.peers_green.get("pr"), Some(&sha));
+        let ev: String = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='gate' ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&ev).unwrap()["peers"]["pr"], sha.as_str());
+        ctx.peers[0].sha = Some("f".repeat(40)); // the peer moved since
+        rec.0.lock().unwrap().insert(0, "fail gate".into());
+        let red = app.run_gate("P-1", &mut ctx, GateKind::Green).await.unwrap();
+        assert!(red[0].output.starts_with(&format!("pr moved {}→ffffffffffff since the last green gate\n", &sha[..12])), "{}", red[0].output);
+        assert_eq!(ctx.peers_green.get("pr"), Some(&sha), "a red gate keeps the last green shas");
+    }
+
+    #[test]
+    fn agents_are_told_where_to_read_each_peer() {
+        let sha = "c".repeat(40);
+        let ctx = Ctx { peers: vec![crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), sha: Some(sha.clone()) }], ..Default::default() };
+        let mut input = json!({"chunk": 1});
+        add_peer_context(&mut input, &ctx);
+        assert_eq!(input["peers"], json!([{"repo": "pr", "ref": "master", "sha": sha, "read": format!("git -C /refs/pr show {sha}:<path>")}]));
+        assert!(input["peers_note"].as_str().unwrap().contains("beside /work"));
+        let mut plain = json!({"chunk": 1});
+        add_peer_context(&mut plain, &Ctx::default());
+        assert_eq!(plain, json!({"chunk": 1}), "a run without peers gets nothing new");
     }
 
     fn refreshes(rec: &Recording) -> Vec<String> {

@@ -189,7 +189,6 @@ pub fn stale_worktrees(root: &Path, key: &str, keep: &[String]) -> Vec<PathBuf> 
     out
 }
 
-#[allow(dead_code)] // used by Task 10
 pub fn shas(peers: &[Peer]) -> BTreeMap<String, String> {
     peers.iter().filter_map(|p| p.sha.clone().map(|s| (p.repo.clone(), s))).collect()
 }
@@ -199,7 +198,6 @@ pub fn short(sha: &str) -> &str {
     sha.get(..12).unwrap_or(sha)
 }
 
-#[allow(dead_code)] // used by Task 10
 pub fn moved_note(peers: &[Peer], green: &BTreeMap<String, String>) -> Option<String> {
     let moved: Vec<String> = peers
         .iter()
