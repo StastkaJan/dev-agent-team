@@ -1324,38 +1324,51 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
     Ok(GateResult { name: name.into(), ok, output })
 }
 
-/// Before a gate (spec §8): each peer project's containers. A down service (restarting, or
-/// exited non-zero) gets one `up -d`; still down is an error that escalates, "peer <repo>:
-/// <service> is down". Caller holds the key lock; the box is up.
+/// Before a gate (spec §8): each peer project's containers. A down service (restarting,
+/// exited non-zero, or the stack's own service missing) gets one `up -d`; still down is an
+/// error that escalates, "peer <repo>: <service> is down", with why `up -d` failed if it did.
+/// Caller holds the key lock; the box is up.
 async fn check_peers(t: &Target) -> Result<()> {
     for c in checkouts(t)?.iter().filter(|c| !c.is_primary()) {
         let Some(compose) = &c.stack.compose else { continue };
         if peer_down(t, c, compose).await?.is_none() { continue; }
-        match in_box_at(&t.key, &c.mount, &[], &compose_sh(c, compose, "", true, "up -d"), Duration::from_secs(900)).await {
-            Ok((true, _)) => {}
-            Ok((false, out)) => eprintln!("{}: peer {}: up -d failed: {}", box_name(&t.key), c.repo, scrub(&t.root, &t.key, out.trim())),
-            Err(e) => eprintln!("{}: peer {}: up -d failed: {}", box_name(&t.key), c.repo, scrub(&t.root, &t.key, &format!("{e:#}"))),
-        }
+        let up = match in_box_at(&t.key, &c.mount, &[], &compose_sh(c, compose, "", true, "up -d"), Duration::from_secs(900)).await {
+            Ok((true, _)) => None,
+            Ok((false, out)) => Some(scrub(&t.root, &t.key, out.trim())),
+            Err(e) => Some(scrub(&t.root, &t.key, &format!("{e:#}"))),
+        };
         if let Some(svc) = peer_down(t, c, compose).await? {
-            bail!("peer {}: {svc} is down", c.repo);
+            match up {
+                Some(why) => bail!("peer {}: {svc} is down (up -d failed: {why})", c.repo),
+                None => bail!("peer {}: {svc} is down", c.repo),
+            }
         }
     }
     Ok(())
 }
 
-/// The first down service of peer `c`'s project, if any.
+/// The first down service of peer `c`'s project, if any (`peers::peer_down`).
 async fn peer_down(t: &Target, c: &Checkout, compose: &str) -> Result<Option<String>> {
     let failed = |out: &str| anyhow::anyhow!("peer {}: compose ps failed: {}", c.repo, scrub(&t.root, &t.key, out.trim()));
     let (ok, out) = in_box_at(&t.key, &c.mount, &[], &peer_ps(c, compose), Duration::from_secs(60)).await
         .map_err(|e| failed(&format!("{e:#}")))?;
     if !ok { return Err(failed(&out)); }
-    crate::peers::down_service(&ps_listing(&out)).map_err(|e| failed(&format!("{e:#}: {out}")))
+    let service = c.stack.service.as_deref().context("peer stack without `service`")?;
+    crate::peers::peer_down(&ps_listing(&out), service).map_err(|e| failed(&format!("{e:#}: {out}")))
+}
+
+/// Which in-box halves of a refresh run (stop and sweep, rebuild and recreate): a running box
+/// is always stopped and swept before the host checkout moves (its services write as root);
+/// only a `ready` one is rebuilt, since the next `ensure` rebuilds any other.
+#[allow(dead_code)] // used by Task 9 (through refresh_peer)
+fn refresh_phases(running: bool, ready: bool) -> (bool, bool) {
+    (running, running && ready)
 }
 
 /// Moves peer `repo` of run `t` to `sha` (the in-box half of spec §6.5): in a running box its
 /// project is stopped and its mount swept back to the host user; then the host checkout moves
-/// (forced, untracked files cleaned, ignored ones kept); then the project is rebuilt and
-/// recreated, and `state.json` records the commit. No running box: only the checkout moves.
+/// (forced, untracked files cleaned, ignored ones kept) and `state.json` records the commit;
+/// then a `ready` box rebuilds and recreates the project. No running box: only the checkout.
 /// Takes the key lock. Failures read "peer <repo>: <step> failed: …", scrubbed.
 #[allow(dead_code)] // used by Task 9
 pub async fn refresh_peer(t: &Target, repo: &str, sha: &str) -> Result<()> {
@@ -1377,9 +1390,15 @@ pub async fn refresh_peer(t: &Target, repo: &str, sha: &str) -> Result<()> {
         }
     };
     let dir = box_dir(&t.root, &t.key);
-    let live = box_running(&t.key).map_err(|e| failed("box check", &format!("{e:#}")))? && dir.join("ready").exists();
-    if live {
-        run(&c.mount, steps[0].clone(), "compose stop", Duration::from_secs(300)).await?;
+    let running = box_running(&t.key).map_err(|e| failed("box check", &format!("{e:#}")))?;
+    let ready = dir.join("ready").exists();
+    let (stop, rebuild) = refresh_phases(running, ready);
+    if stop {
+        // A half-built box may have no project to stop: best effort there, the sweep is not.
+        match run(&c.mount, steps[0].clone(), "compose stop", Duration::from_secs(300)).await {
+            Err(e) if !ready => eprintln!("{}: {e:#}", box_name(&t.key)),
+            r => r?,
+        }
         let (uid, gid) = ids()?;
         run("/", sweep_script(uid, gid, &[&c.mount]), "sweep", Duration::from_secs(300)).await?;
     }
@@ -1388,14 +1407,15 @@ pub async fn refresh_peer(t: &Target, repo: &str, sha: &str) -> Result<()> {
         crate::git::prepare_detached(&crate::git::common_dir(&source)?, &c.wt, sha)
     };
     checkout().map_err(|e| failed("checkout", &format!("{e:#}")))?;
-    if live {
-        run(&c.mount, steps[1].clone(), "compose build", Duration::from_secs(3600)).await?;
-        run(&c.mount, steps[2].clone(), "compose up", Duration::from_secs(900)).await?;
-    }
-    // The box's record of what it serves; a stopped box's too (a rebuild starts over).
+    // The worktree is at `sha` now, whatever happens next: so is the box's record of it (a
+    // stopped box's too; a rebuild starts over).
     if let Some(mut s) = read_state(&dir)? {
         for sp in s.peers.iter_mut().filter(|sp| sp.repo == repo) { sp.sha = Some(sha.into()); }
         write_state(&dir, &s)?;
+    }
+    if rebuild {
+        run(&c.mount, steps[1].clone(), "compose build", Duration::from_secs(3600)).await?;
+        run(&c.mount, steps[2].clone(), "compose up", Duration::from_secs(900)).await?;
     }
     Ok(())
 }
@@ -2893,6 +2913,14 @@ mod tests {
         assert_eq!(peer_ps(p, "dc.yml"), "docker compose -p 'pr' -f 'dc.yml' -f /dat/override-pr.yml ps -a --format json");
     }
 
+    #[test]
+    fn a_running_box_is_always_swept_before_a_refresh_and_only_a_ready_one_rebuilt() {
+        assert_eq!(refresh_phases(true, true), (true, true));
+        assert_eq!(refresh_phases(true, false), (true, false), "half-built: swept, rebuilt by the next ensure");
+        assert_eq!(refresh_phases(false, true), (false, false));
+        assert_eq!(refresh_phases(false, false), (false, false));
+    }
+
     #[tokio::test]
     async fn only_a_peer_of_the_run_is_refreshed_and_a_run_without_peers_has_none_to_check() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3837,6 +3865,13 @@ mod tests {
         assert_eq!(crate::peers::down_service(&ps_listing(&ps)).unwrap().as_deref(), Some("echo"), "{ps}");
         check_peers(&t).await.unwrap();
         gate("after the restart").await;
+
+        // A peer project with no containers at all is down too, and brought back the same way.
+        let down = compose_sh(&checkouts(&t).unwrap()[1], "dc.yml", "", true, "down");
+        let (ok, out) = in_box_at(key, "/peers/pr", &[], &down, Duration::from_secs(120)).await.unwrap();
+        assert!(ok, "{out}");
+        check_peers(&t).await.unwrap();
+        gate("after compose down").await;
 
         teardown(&root, key).await.unwrap();
         assert!(!root.join("data/boxes").join(key).exists());

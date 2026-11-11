@@ -723,15 +723,19 @@ impl Executor for LocalExecutor {
                 stack::teardown(&self.root, key).await?;
             }
             git::remove_worktree(&wt)?;
-            // Its peers' worktrees too: teardown verified them with the box.
+            // Its peers' worktrees too (teardown verified them with the box): each one tried,
+            // the first failure reported once the rest is done.
+            let mut failed = None;
             for peer in crate::peers::stale_worktrees(&self.root, key, &[]) {
-                git::remove_worktree(&peer)?;
+                if let Err(e) = git::remove_worktree(&peer) {
+                    failed.get_or_insert(e.context(format!("removing peer worktree {}", peer.display())));
+                }
             }
             let _ = std::fs::remove_file(gates::marker(&wt));
             // The worktree is gone: so is whatever its box shells left to do.
             let _ = std::fs::remove_file(crate::boxshell::shell_marker(&wt));
             let _ = std::fs::remove_file(crate::boxshell::taint_marker(&wt));
-            Ok(())
+            failed.map_or(Ok(()), Err)
         })
     }
 
@@ -1015,6 +1019,29 @@ mod tests {
         e.forget("K-1").await.unwrap();
         assert!(!wt.exists() && !mine.exists() && !git::pin_path(&mine).exists());
         assert!(other.exists(), "another run's peer worktree is kept");
+    }
+
+    /// A peer worktree that can't be removed doesn't stop the others or the marker cleanup;
+    /// its error comes back at the end.
+    #[tokio::test]
+    async fn forget_tries_every_peer_worktree_and_reports_the_first_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let e = LocalExecutor::new(tmp.path(), Boxes::default());
+        let wt = e.worktree("K-1");
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        std::fs::write(gates::marker(&wt), "x").unwrap();
+        let (stuck, pr) = (crate::peers::worktree(tmp.path(), "aym", "K-1"), crate::peers::worktree(tmp.path(), "pr", "K-1"));
+        std::fs::create_dir_all(stuck.join("d")).unwrap();
+        std::fs::create_dir_all(&pr).unwrap();
+        let locked = stuck.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = e.forget("K-1").await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = format!("{:#}", r.unwrap_err());
+        assert!(err.contains("removing peer worktree") && err.contains("aym"), "{err}");
+        assert!(!pr.exists(), "the next peer worktree is still removed");
+        assert!(!gates::marker(&wt).exists(), "the markers are still cleaned up");
     }
 
     /// A shell travels to a worker in the job's arguments; a job without one is sent as before

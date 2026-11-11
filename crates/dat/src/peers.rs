@@ -175,16 +175,7 @@ pub fn describe(peers: &[Peer]) -> String {
 /// The first service of a `compose ps -a --format json` listing that is restarting or exited
 /// non-zero; `None` when all are fine.
 pub fn down_service(ps: &str) -> Result<Option<String>> {
-    let ps = ps.trim();
-    if ps.is_empty() {
-        return Ok(None);
-    }
-    let items: Vec<Value> = if ps.starts_with('[') {
-        serde_json::from_str(ps)?
-    } else {
-        ps.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect::<Result<_, _>>()?
-    };
-    for v in items {
+    for v in ps_items(ps)? {
         let state = v["State"].as_str().unwrap_or("");
         // An exited entry whose code can't be read counts as down; `dead` is down too.
         let clean_exit = v["ExitCode"].as_i64() == Some(0);
@@ -194,6 +185,28 @@ pub fn down_service(ps: &str) -> Result<Option<String>> {
         }
     }
     Ok(None)
+}
+
+/// A `compose ps --format json` listing: one array, or one object per line.
+fn ps_items(ps: &str) -> Result<Vec<Value>> {
+    let ps = ps.trim();
+    Ok(if ps.is_empty() {
+        vec![]
+    } else if ps.starts_with('[') {
+        serde_json::from_str(ps)?
+    } else {
+        ps.lines().filter(|l| !l.trim().is_empty()).map(serde_json::from_str).collect::<Result<_, _>>()?
+    })
+}
+
+/// A peer project's down service (spec §8): `down_service`'s, else `service` (the stack's
+/// own) when the listing has no container of it, as when the project is gone (`down`, a reset,
+/// a failed recreate).
+pub fn peer_down(ps: &str, service: &str) -> Result<Option<String>> {
+    if let Some(svc) = down_service(ps)? {
+        return Ok(Some(svc));
+    }
+    Ok((!ps_items(ps)?.iter().any(|v| v["Service"].as_str() == Some(service))).then(|| service.to_string()))
 }
 
 #[cfg(test)]
@@ -274,6 +287,18 @@ mod tests {
         }
         assert_eq!(stale_worktrees(tmp.path(), "K-1", &["pr".into()]), vec![worktree(tmp.path(), "aym", "K-1")]);
         assert!(stale_worktrees(tmp.path(), "K-9", &[]).is_empty());
+    }
+
+    #[test]
+    fn a_missing_project_or_service_is_down() {
+        assert_eq!(peer_down("", "echo").unwrap().as_deref(), Some("echo"), "no containers at all");
+        assert_eq!(peer_down("[]", "echo").unwrap().as_deref(), Some("echo"));
+        let other = "{\"Service\":\"db\",\"State\":\"running\",\"ExitCode\":0}\n";
+        assert_eq!(peer_down(other, "echo").unwrap().as_deref(), Some("echo"), "the stack's service is missing");
+        let both = "{\"Service\":\"db\",\"State\":\"running\",\"ExitCode\":0}\n{\"Service\":\"echo\",\"State\":\"running\",\"ExitCode\":0}\n";
+        assert_eq!(peer_down(both, "echo").unwrap(), None);
+        let failed = "{\"Service\":\"db\",\"State\":\"exited\",\"ExitCode\":3}\n{\"Service\":\"echo\",\"State\":\"running\",\"ExitCode\":0}\n";
+        assert_eq!(peer_down(failed, "echo").unwrap().as_deref(), Some("db"), "a failed service is named first");
     }
 
     #[test]
