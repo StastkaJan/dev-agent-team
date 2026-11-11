@@ -228,7 +228,7 @@ export default function Tickets({ coding, issues, onOpenIssue }: { coding: boole
 function SendButton({ ticket, onSent }: { ticket: Ticket; onSent: () => void }) {
   if (ticket.team_state && ticket.team_state !== "DONE") return null;
   return <StartButton capability="ticket" label={ticket.team_state === "DONE" ? "Run again" : "Send to dev team"}
-    title={`${ticket.key}: ${ticket.summary}`}
+    title={`${ticket.key}: ${ticket.summary}`} withPeers
     onStart={async (selection) => { await invoke("start_ticket", { key: ticket.key, ...selection }); onSent(); }} />;
 }
 

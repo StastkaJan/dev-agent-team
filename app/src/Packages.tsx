@@ -17,8 +17,10 @@ export interface Package {
 }
 /** `claude` / `codex`: light review's reviewers. */
 export interface Selection { package: string; subagents: boolean; claude: boolean; codex: boolean; instructions?: string;
-  /** `""` is Default: no host is sent, the profile default applies. */ host?: string }
-const EMPTY: Selection = { package: "", subagents: false, claude: true, codex: false, instructions: "", host: "" };
+  /** `""` is Default: no host is sent, the profile default applies. */ host?: string;
+  /** Ticket start only: comma-separated `repo[@branch]`; `""` = the refiner decides. */ peers?: string;
+  /** Ticket start only: run without peers. */ noPeers?: boolean }
+const EMPTY: Selection = { package: "", subagents: false, claude: true, codex: false, instructions: "", host: "", peers: "", noPeers: false };
 
 export function usePackages() {
   const [packages, setPackages] = useState<Package[]>([]);
@@ -90,8 +92,8 @@ export function PackageSelect({ capability, value, onChange, disabled = false }:
 }
 
 /// Button that opens a dialog: pick the package and add instructions, then start.
-export function StartButton({ capability, label, title, repo, onStart }: {
-  capability: "ticket" | "review"; label: string; title: string; repo?: string;
+export function StartButton({ capability, label, title, repo, withPeers, onStart }: {
+  capability: "ticket" | "review"; label: string; title: string; repo?: string; withPeers?: boolean;
   onStart: (selection: Selection) => Promise<void>;
 }) {
   const dialog = useRef<HTMLDialogElement>(null);
@@ -118,6 +120,15 @@ export function StartButton({ capability, label, title, repo, onStart }: {
       <PackageSelect capability={capability} value={selection} onChange={setSelection} disabled={busy} />
       <HostSelect capability={capability} repo={repo} value={selection.host ?? ""} disabled={busy}
         onChange={(host) => setSelection({ ...selection, host })} />
+      {withPeers && <>
+        <label>Peer repos (repo or repo@branch, comma-separated; empty = the refiner decides)
+          <input type="text" value={selection.peers ?? ""} disabled={busy || !!selection.noPeers}
+            placeholder="e.g. aym, prebid@feat/x"
+            onChange={(e) => setSelection({ ...selection, peers: e.target.value })} />
+        </label>
+        <label><input type="checkbox" checked={!!selection.noPeers} disabled={busy}
+          onChange={(e) => setSelection({ ...selection, noPeers: e.target.checked })} /> No peers</label>
+      </>}
       <label>Instructions for the agents (optional)
         <textarea rows={5} value={selection.instructions} disabled={busy}
           placeholder="e.g. focus on security; skip naming nits; the migration is intentional"
