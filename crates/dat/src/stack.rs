@@ -206,7 +206,6 @@ impl Checkout {
         Checkout { repo: repo.into(), wt: wt.into(), mount: "/work".into(), project: None, stack: stack.clone() }
     }
 
-    #[allow(dead_code)] // used by Task 4
     pub fn peer(repo: &str, wt: &Path, stack: &Stack) -> Checkout {
         Checkout { repo: repo.into(), wt: wt.into(), mount: format!("/peers/{repo}"), project: Some(repo.into()), stack: stack.clone() }
     }
@@ -845,6 +844,18 @@ pub struct Target {
     pub sink: Sink,
     /// A worker's box inputs from the laptop; `None` on this machine.
     pub shipped: Option<Shipped>,
+    /// Other repositories' stacks in the same box, in setup order (peer repos spec §6). Only
+    /// on this machine: a worker refuses a gate that names any.
+    pub peers: Vec<PeerTarget>,
+}
+
+/// One peer of a run: a configured repository with a compose `stack:`, checked out at `wt`
+/// (`data/worktrees/peers/<repo>/<key>`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PeerTarget {
+    pub repo_name: String,
+    pub repo: Repo,
+    pub wt: PathBuf,
 }
 
 const EXEC_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -1539,16 +1550,48 @@ fn reuse_decision(running: bool, ready: bool, owner: &str, wt: &Path, same_netwo
     }
 }
 
-/// Every checkout the box serves: the run's own repository first.
+/// Every checkout the box serves: the run's own repository first, then each peer in order.
 pub fn checkouts(t: &Target) -> Result<Vec<Checkout>> {
     let stack = t.repo.stack.as_ref().context("repository has no stack")?;
-    Ok(vec![Checkout::primary(&t.repo_name, &t.wt, stack)])
+    let mut cs = vec![Checkout::primary(&t.repo_name, &t.wt, stack)];
+    for p in &t.peers {
+        let stack = p.repo.stack.as_ref().filter(|s| s.compose.is_some())
+            .with_context(|| format!("peer {}: has no compose `stack:`", p.repo_name))?;
+        cs.push(Checkout::peer(&p.repo_name, &p.wt, stack));
+    }
+    Ok(cs)
+}
+
+/// Every checkout preloads into one inner daemon as `<image>:latest`: two repos naming one
+/// image would overwrite each other's, unless both mean the same host image (plain entries).
+fn preload_clash(cs: &[Checkout]) -> Result<()> {
+    let label = |c: &Checkout| if c.is_primary() { c.repo.clone() } else { format!("peer {}", c.repo) };
+    for (i, a) in cs.iter().enumerate() {
+        for b in &cs[i + 1..] {
+            for ea in &a.stack.preload_images {
+                let image = ea.image();
+                let Some(eb) = b.stack.preload_images.iter().find(|e| e.image() == image) else { continue };
+                if matches!((ea, eb), (PreloadImage::Plain(_), PreloadImage::Plain(_))) { continue; }
+                bail!("preload image {image}: {} and {} both preload it, and the box holds one {image}:latest; rename one", label(a), label(b));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A peer's setup failure is never its branch's doing (the run changes only the primary):
+/// it escalates, named for the peer (spec §6.3). The primary's is unchanged.
+fn peer_setup_err(c: &Checkout, e: SetupErr) -> SetupErr {
+    if c.is_primary() { return e; }
+    let (SetupErr::Gate(inner) | SetupErr::Infra(inner)) = e;
+    SetupErr::Infra(anyhow::anyhow!("peer {}: {inner:#}", c.repo))
 }
 
 /// The files a new box mounts, decided before admission: resolved from the source checkout
 /// here, or on a worker the staged ones the laptop shipped. Either way, the run's branch must
 /// still ignore each one.
 pub fn box_files(t: &Target, cs: &[Checkout]) -> Result<Vec<Vec<(PathBuf, String)>>> {
+    debug_assert_eq!(cs.len(), t.peers.len() + 1, "checkouts(t): the primary, then each peer");
     let c = &cs[0];
     let primary = match (&t.shipped, t.repo.source_path()) {
         (Some(sh), _) => {
@@ -1560,7 +1603,17 @@ pub fn box_files(t: &Target, cs: &[Checkout]) -> Result<Vec<Vec<(PathBuf, String
         (None, None) if c.stack.patterns().is_empty() => vec![],
         (None, None) => bail!("`files:` needs the repository's `source` checkout"),
     };
-    Ok(vec![primary])
+    let mut all = vec![primary];
+    // A peer's files: from its own source checkout, still ignored in its worktree (spec §6.1).
+    for (c, p) in cs[1..].iter().zip(&t.peers) {
+        let files = match p.repo.source_path() {
+            Some(src) => resolve_files(&src, &c.wt, &c.stack).map_err(|e| anyhow::anyhow!("peer {}: {e:#}", c.repo))?,
+            None if c.stack.patterns().is_empty() => vec![],
+            None => bail!("peer {}: `files:` needs the repository's `source` checkout", c.repo),
+        };
+        all.push(files);
+    }
+    Ok(all)
 }
 
 /// Secret values to scrub from what the box prints: of the files a new box would mount and,
@@ -1630,6 +1683,7 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
         // Stopped, half-built, or a leftover dir from a failed teardown: verify and clean first.
         teardown_locked(&t.root, &t.key).await?;
     }
+    preload_clash(&cs)?;
     let mut checked: Vec<&Path> = Vec::new();
     for c in &cs {
         let worktrees = c.wt.parent().context("worktree parent")?;
@@ -1762,10 +1816,11 @@ async fn setup_box(t: &Target, cs: &[Checkout], dir: &Path, uplink: &Uplink, pha
     step(Step::Reset, in_box(key, RESET_SCRIPT, Duration::from_secs(300)).await?)?;
     phase("dockerd", since);
 
+    // Each phase over every checkout, the primary first, then each peer (spec §6.3).
     let since = Instant::now();
     for c in cs {
         for entry in &c.stack.preload_images {
-            images.push(preload(t, c, entry).await?);
+            images.push(preload(t, c, entry).await.map_err(|e| peer_setup_err(c, e))?);
         }
     }
     step(Step::Prune, in_box(key, "docker image prune -f >/dev/null; docker builder prune -f --keep-storage 10GB >/dev/null", Duration::from_secs(600)).await?)?;
@@ -1773,45 +1828,50 @@ async fn setup_box(t: &Target, cs: &[Checkout], dir: &Path, uplink: &Uplink, pha
 
     // From here on, failures may come from the branch (its Dockerfile, compose file, prepare).
     let since = Instant::now();
+    let primary = &cs[0];
+    if let Some(df) = &primary.stack.dockerfile {
+        checkout_step(key, primary, Step::InBoxBuild, &[], &build_cmd(Some(df), DOCKERFILE_TAG, &BTreeMap::new(), "."), Duration::from_secs(3600)).await?;
+    }
+    // Every compose file's config first, then every override, then every build.
+    let mut configs: Vec<(&Checkout, &str, Vec<String>, Vec<String>)> = Vec::new();
     for c in cs {
-        let stack = &c.stack;
-        if let (true, Some(df)) = (c.is_primary(), &stack.dockerfile) {
-            step(Step::InBoxBuild, in_box_at(key, &c.mount, &[], &build_cmd(Some(df), DOCKERFILE_TAG, &BTreeMap::new(), "."), Duration::from_secs(3600)).await?)?;
+        let Some(compose) = &c.stack.compose else { continue };
+        let config = checkout_step(key, c, Step::ComposeConfig, &[], &compose_sh(c, compose, "", false, "config --format json"), Duration::from_secs(60)).await?;
+        let (services, built) = compose_services(&config).map_err(|e| peer_setup_err(c, Step::ComposeConfig.fail(e)))?;
+        if let Some(svc) = c.stack.cache.keys().find(|s| !services.contains(s)) {
+            return Err(peer_setup_err(c, Step::ComposeConfig.fail(anyhow::anyhow!("`stack.cache`: the compose file has no service {svc:?}"))));
         }
-        if let Some(compose) = &stack.compose {
-            let config = step(Step::ComposeConfig, in_box_at(key, &c.mount, &[], &compose_sh(c, compose, "", false, "config --format json"), Duration::from_secs(60)).await?)?;
-            let (services, built) = compose_services(&config).map_err(|e| Step::ComposeConfig.fail(e))?;
-            if let Some(svc) = stack.cache.keys().find(|s| !services.contains(s)) {
-                return Err(Step::ComposeConfig.fail(anyhow::anyhow!("`stack.cache`: the compose file has no service {svc:?}")));
-            }
-            std::fs::write(dir.join(c.override_file()), override_yaml(&services, &built, uplink.network(), &stack.cache, &c.cache_root()))?;
-            if let (Uplink::Proxy(proxy), true) = (uplink, c.is_primary()) {
-                // Service names bypass the proxy for inner containers too.
-                std::fs::write(dir.join("docker-config.json"), docker_config(proxy, &no_proxy(&services)))?;
-                step(Step::DockerConfig, in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
-            }
-            step(Step::ComposeBuild, in_box_at(key, &c.mount, &[], &compose_sh(c, compose, "--progress plain", true, "build"), Duration::from_secs(3600)).await?)?;
-        }
+        configs.push((c, compose, services, built));
+    }
+    for (c, _, services, built) in &configs {
+        std::fs::write(dir.join(c.override_file()), override_yaml(services, built, uplink.network(), &c.stack.cache, &c.cache_root()))
+            .map_err(|e| peer_setup_err(c, e.into()))?;
+    }
+    if let (Uplink::Proxy(proxy), Some((_, _, services, _))) = (uplink, configs.first().filter(|(c, ..)| c.is_primary())) {
+        // Service names bypass the proxy for inner containers too.
+        std::fs::write(dir.join("docker-config.json"), docker_config(proxy, &no_proxy(services)))?;
+        step(Step::DockerConfig, in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
+    }
+    for (c, compose, ..) in &configs {
+        checkout_step(key, c, Step::ComposeBuild, &[], &compose_sh(c, compose, "--progress plain", true, "build"), Duration::from_secs(3600)).await?;
     }
     phase("build", since);
 
+    // All prepares before any up (spec §6.3): a network one repo's prepare creates is there
+    // for every repo's `up`, whichever is the primary.
     let since = Instant::now();
     for c in cs {
         if let Some(prepare) = &c.stack.prepare {
-            step(Step::Prepare, in_box_at(key, &c.mount, &[], prepare, Duration::from_secs(1800)).await?)?;
+            checkout_step(key, c, Step::Prepare, &[("DAT_CACHE".into(), c.cache_root())], prepare, Duration::from_secs(1800)).await?;
         }
     }
     phase("prepare", since);
 
     let since = Instant::now();
-    let mut any_up = false;
-    for c in cs {
-        if let Some(compose) = &c.stack.compose {
-            step(Step::ComposeUp, in_box_at(key, &c.mount, &[], &compose_sh(c, compose, "", true, "up -d"), Duration::from_secs(900)).await?)?;
-            any_up = true;
-        }
+    for (c, compose, ..) in &configs {
+        checkout_step(key, c, Step::ComposeUp, &[], &compose_sh(c, compose, "", true, "up -d"), Duration::from_secs(900)).await?;
     }
-    if any_up { phase("up", since); }
+    if !configs.is_empty() { phase("up", since); }
     let swept = sweep(&t.root, key).await?;
     if let Some(left) = swept.setuid {
         return Err(Step::FinalSweep.fail(anyhow::anyhow!("sweep left setuid/setgid {left}")));
@@ -1821,6 +1881,13 @@ async fn setup_box(t: &Target, cs: &[Checkout], dir: &Path, uplink: &Uplink, pha
     }
     std::fs::write(dir.join("ready"), "")?; // last step: only now may exec reuse this box
     Ok(())
+}
+
+/// One setup step of checkout `c`, run in its mount. A peer's failure is named for the peer
+/// and escalates (`peer_setup_err`).
+async fn checkout_step(key: &str, c: &Checkout, s: Step, env: &[(String, String)], script: &str, timeout: Duration) -> Result<String, SetupErr> {
+    let (ok, out) = in_box_at(key, &c.mount, env, script, timeout).await.map_err(|e| peer_setup_err(c, e.into()))?;
+    if ok { Ok(out) } else { Err(peer_setup_err(c, s.fail(anyhow::anyhow!("{} failed:\n{out}", s.label())))) }
 }
 
 /// In-box `docker build` on the box's network. Plain progress, not `-q`: a failed build must
@@ -2536,13 +2603,122 @@ mod tests {
     fn a_single_repo_target_has_one_checkout_at_work() {
         let tmp = tempfile::tempdir().unwrap();
         let t = Target { root: tmp.path().into(), key: "K-1".into(), repo_name: "aym".into(), repo: compose_repo(),
-            wt: PathBuf::from("/wt/K-1"), base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None };
+            wt: PathBuf::from("/wt/K-1"), base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None, peers: vec![] };
         let cs = checkouts(&t).unwrap();
         assert_eq!(cs.len(), 1);
         assert_eq!((cs[0].repo.as_str(), cs[0].wt.as_path(), cs[0].mount.as_str(), cs[0].project.as_deref()),
             ("aym", Path::new("/wt/K-1"), "/work", None));
         assert_eq!(sweep_roots(tmp.path(), "K-1"), ["/work"]);
         assert_eq!(box_files(&t, &cs).unwrap(), vec![Vec::<(PathBuf, String)>::new()]);
+    }
+
+    fn peered_target(root: &Path) -> Target {
+        let peer: Repo = serde_yaml::from_str("vcs: local\negress: [registry.npmjs.org]\nstack: {compose: dc.yml, service: worker, memory: 2g, cpus: 2, cache: {worker: [/root/.npm]}, prepare: 'mkdir -p \"$DAT_CACHE/x\"'}").unwrap();
+        Target { root: root.into(), key: "AYM-1".into(), repo_name: "aym".into(), repo: compose_repo(), wt: PathBuf::from("/wt/AYM-1"),
+            base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None,
+            peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: PathBuf::from("/r/data/worktrees/peers/pr/AYM-1") }] }
+    }
+
+    #[test]
+    fn a_peer_gets_its_own_mount_project_override_and_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cs = checkouts(&peered_target(tmp.path())).unwrap();
+        assert_eq!(cs.len(), 2);
+        let p = &cs[1];
+        assert_eq!((p.mount.as_str(), p.project.as_deref(), p.override_path().as_str(), p.cache_root().as_str()),
+            ("/peers/pr", Some("pr"), "/dat/override-pr.yml", "/var/lib/docker/dat-cache/pr"));
+        assert_eq!(compose_sh(p, "dc.yml", "--progress plain", true, "build"),
+            "docker compose -p 'pr' --progress plain -f 'dc.yml' -f /dat/override-pr.yml build");
+        assert_eq!(exec_args("AYM-1", p, "ls", "g", None)[..12],
+            ["exec", "-w", "/peers/pr", "dat-box-AYM-1", "docker", "compose", "-p", "pr", "-f", "dc.yml", "-f", "/dat/override-pr.yml"]);
+        assert_eq!(restart_args("AYM-1", p).unwrap().last().unwrap(), "worker");
+        let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["worker".into()], &[], NetworkMode::Open, &p.stack.cache, &p.cache_root())).unwrap();
+        assert_eq!(y["services"]["worker"]["volumes"][0], "/var/lib/docker/dat-cache/pr/worker/0:/root/.npm");
+        assert_eq!(in_box_args("AYM-1", "/peers/pr", &[("DAT_CACHE".into(), p.cache_root())], "true"),
+            ["exec", "-e", "DAT_CACHE=/var/lib/docker/dat-cache/pr", "-w", "/peers/pr", "dat-box-AYM-1", "sh", "-c", "true"]);
+        assert_eq!(sweep_script(1, 2, &["/work", "/peers/pr"]),
+            "find /work /peers/pr -xdev ! -user 1 -exec chown -h 1:2 {} + ; find /work /peers/pr -xdev -perm /6000 -exec chmod u-s,g-s {} + ; true");
+        // The primary keeps today's names; compose_in_box names only a peer's project.
+        assert_eq!((cs[0].mount.as_str(), cs[0].override_path().as_str(), cs[0].cache_root().as_str()),
+            ("/work", "/dat/override.yml", "/var/lib/docker/dat-cache"));
+        assert_eq!(compose_in_box("AYM-1", p, "dc.yml"),
+            ["exec", "-w", "/peers/pr", "dat-box-AYM-1", "docker", "compose", "-p", "pr", "-f", "dc.yml", "-f", "/dat/override-pr.yml"]);
+        assert_eq!(compose_in_box("AYM-1", &cs[0], "dc.yml"),
+            ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "dc.yml", "-f", "/dat/override.yml"]);
+    }
+
+    #[test]
+    fn a_peer_without_a_compose_stack_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = peered_target(tmp.path());
+        t.peers[0].repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
+        assert_eq!(checkouts(&t).unwrap_err().to_string(), "peer pr: has no compose `stack:`");
+        t.peers[0].repo = serde_yaml::from_str("vcs: local").unwrap();
+        assert_eq!(checkouts(&t).unwrap_err().to_string(), "peer pr: has no compose `stack:`");
+    }
+
+    #[test]
+    fn box_run_args_mount_each_peer_and_its_files_read_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = peered_target(tmp.path());
+        let cs = checkouts(&t).unwrap();
+        let files = vec![vec![(PathBuf::from("/src/.env"), ".env".to_string())], vec![(PathBuf::from("/psrc/.env"), ".env".to_string())]];
+        let spec = BoxSpec { key: "AYM-1", repo_name: "aym", stack: t.repo.stack.as_ref().unwrap(), memory: 1 << 30, checkouts: &cs,
+            volume: "dat-boxcache-aym-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/AYM-1"), files: &files, managed: true, storage_driver: None };
+        let a = box_run_args(&spec).join(" ");
+        let at = |s: &str| a.find(s).unwrap_or_else(|| panic!("missing {s:?} in {a}"));
+        assert!(at("-v /wt/AYM-1:/work ") < at("-v dat-boxcache-aym-0:/var/lib/docker ") && at("-v /src/.env:/work/.env:ro") < at("-v /r/data/worktrees/peers/pr/AYM-1:/peers/pr ")
+            && at("-v /r/data/worktrees/peers/pr/AYM-1:/peers/pr ") < at("-v /psrc/.env:/peers/pr/.env:ro") && at("-v /psrc/.env:/peers/pr/.env:ro") < at("-v /root/data/boxes/AYM-1:/dat:ro"), "{a}");
+    }
+
+    #[test]
+    fn a_failing_peer_step_is_a_box_failure_naming_the_peer() {
+        let c = Checkout::peer("pr", Path::new("/w"), compose_repo().stack.as_ref().unwrap());
+        let e = peer_setup_err(&c, Step::ComposeUp.fail(anyhow::anyhow!("compose up failed:\nport is already allocated")));
+        let SetupErr::Infra(e) = e else { panic!("a peer's failure escalates, never reaches the implementer") };
+        assert_eq!(format!("{e:#}"), "peer pr: compose up failed:\nport is already allocated");
+        let primary = Checkout::primary("aym", Path::new("/w"), compose_repo().stack.as_ref().unwrap());
+        assert!(matches!(peer_setup_err(&primary, Step::ComposeUp.fail(anyhow::anyhow!("x"))), SetupErr::Gate(_)), "the primary's stays branch-caused");
+        let SetupErr::Infra(e) = peer_setup_err(&c, Step::PreloadHost.fail(anyhow::anyhow!("x: preload host failed"))) else { panic!("Infra stays Infra") };
+        assert_eq!(format!("{e:#}"), "peer pr: x: preload host failed");
+    }
+
+    #[test]
+    fn a_peers_files_come_from_its_own_source_and_must_be_ignored_in_its_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = (tmp.path().join("src"), tmp.path().join("wt"));
+        for d in [&src, &wt] { std::fs::create_dir_all(d).unwrap(); }
+        std::fs::write(src.join(".env"), "P=1\n").unwrap();
+        git_in(&src, &["init", "-q"]);
+        std::fs::write(src.join(".gitignore"), ".env\n").unwrap();
+        git_in(&wt, &["init", "-q"]);
+        std::fs::write(wt.join(".gitignore"), ".env\n").unwrap();
+        let mut t = peered_target(tmp.path());
+        t.peers[0].wt = wt.clone();
+        t.peers[0].repo = serde_yaml::from_str(&format!("vcs: local\nsource: {}\nstack: {{compose: dc.yml, service: worker, files: [.env]}}", src.display())).unwrap();
+        let cs = checkouts(&t).unwrap();
+        assert_eq!(box_files(&t, &cs).unwrap(), vec![vec![], vec![(src.join(".env"), ".env".to_string())]]);
+        std::fs::write(wt.join(".gitignore"), "").unwrap();
+        let e = format!("{:#}", box_files(&t, &cs).unwrap_err());
+        assert!(e.starts_with("peer pr: ") && e.contains("not ignored"), "{e}");
+        t.peers[0].repo.source = None;
+        let e = box_files(&t, &checkouts(&t).unwrap()).unwrap_err().to_string();
+        assert_eq!(e, "peer pr: `files:` needs the repository's `source` checkout");
+    }
+
+    #[test]
+    fn two_repos_preloading_one_image_name_is_a_setup_error_naming_both() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = peered_target(tmp.path());
+        t.repo = serde_yaml::from_str("vcs: local\nstack: {compose: dc.yml, service: app, preload_images: [redis, {image: app-base, context: docker/base}]}").unwrap();
+        t.peers[0].repo = serde_yaml::from_str("vcs: local\nstack: {compose: dc.yml, service: worker, preload_images: [redis]}").unwrap();
+        // One host image under one name: preloaded twice, the same either way.
+        preload_clash(&checkouts(&t).unwrap()).unwrap();
+        t.peers[0].repo = serde_yaml::from_str("vcs: local\nstack: {compose: dc.yml, service: worker, preload_images: [{image: app-base, context: base}]}").unwrap();
+        assert_eq!(preload_clash(&checkouts(&t).unwrap()).unwrap_err().to_string(),
+            "preload image app-base: aym and peer pr both preload it, and the box holds one app-base:latest; rename one");
+        t.peers[0].repo = serde_yaml::from_str("vcs: local\nstack: {compose: dc.yml, service: worker, preload_images: [app-base]}").unwrap();
+        assert!(preload_clash(&checkouts(&t).unwrap()).is_err(), "a built image and a plain one of the same name clash too");
     }
 
     #[test]
@@ -3191,7 +3367,7 @@ mod tests {
         // A repo of its own per mode: the two tests never compete for cache volumes.
         let t = Target { root: root.clone(), key: key.into(), repo_name: format!("stk-{network}"), repo, wt: wt.clone(), base_sha: None,
             boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false,
-            sink: std::sync::Arc::new(move |kind, _| seen.lock().unwrap().push(kind.to_string())), shipped: None };
+            sink: std::sync::Arc::new(move |kind, _| seen.lock().unwrap().push(kind.to_string())), shipped: None, peers: vec![] };
         require_capacity(&t);
 
         let r = exec(&t, "test", "echo PING | nc -w 2 redis 6379 | grep -q PONG && echo reachable").await.unwrap();
@@ -3453,7 +3629,7 @@ mod tests {
         let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files: files.clone(),
             bare: root.join("data/repos/remote/aym.git") };
         let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: None,
-            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped) };
+            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped), peers: vec![] };
         let found = box_files(&t, &checkouts(&t).unwrap()).unwrap().remove(0);
         assert_eq!(found, [(root.join("data/worker/files/K-1/0"), ".env.local".to_string())]);
         let dir = root.join("data/boxes/K-1");
@@ -3493,7 +3669,7 @@ mod tests {
         let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files,
             bare: root.join("data/repos/remote/aym.git") };
         let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: None,
-            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped.clone()) };
+            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped.clone()), peers: vec![] };
         let dir = box_dir(root, "K-1");
         std::fs::create_dir_all(&dir).unwrap();
         mount_files(&t, &dir, &box_files(&t, &checkouts(&t).unwrap()).unwrap().remove(0)).unwrap();
@@ -3511,7 +3687,7 @@ mod tests {
         let repo: Repo = serde_yaml::from_str(&format!("vcs: local\nsource: {}\nstack: {{compose: c.yml, files: [.env.local]}}", src.display())).unwrap();
         let root = tmp.path().join("root");
         let t = Target { root: root.clone(), key: "K-2".into(), repo_name: "r".into(), repo, wt: wt.clone(), base_sha: None,
-            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None };
+            boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None, peers: vec![] };
         assert_eq!(box_secrets(&t).unwrap(), ["glpat-abcdefgh12345"]);
         std::fs::write(wt.join(".gitignore"), "").unwrap(); // the branch un-ignores it
         assert!(box_secrets(&t).is_err(), "no box: nothing mounted to fall back to");
@@ -3634,7 +3810,7 @@ mod tests {
         let repo: Repo = serde_yaml::from_str(&format!(
             "vcs: local\nstack: {{compose: docker-compose.yml, service: app, memory: {TEST_BOX_MEMORY}, cpus: 1, network: open}}")).unwrap();
         let t = Target { root, key: key.into(), repo_name: "stk-shell".into(), repo, wt, base_sha: None,
-            boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false, sink: noop_sink(), shipped: None };
+            boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false, sink: noop_sink(), shipped: None, peers: vec![] };
         require_capacity(&t);
         Some((t, tmp))
     }

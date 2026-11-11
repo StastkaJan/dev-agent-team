@@ -81,6 +81,9 @@ impl std::fmt::Debug for WorkerMcp {
     }
 }
 
+/// Why a worker refuses a gate or shell that names peers.
+pub const PEERS_HERE_ONLY: &str = "peers run only on this machine (peer repos spec §3)";
+
 /// A gate run's inputs; the executor adds its own root, box limits and event sink.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateSpec {
@@ -94,6 +97,9 @@ pub struct GateSpec {
     /// `RemoteExecutor::gate` ships the contents first. Empty for runs on this machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ShippedFile>,
+    /// Other repositories' stacks in the run's box (peer repos spec §6); runs here only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<crate::stack::PeerTarget>,
 }
 
 /// One `files:` match a worker's box gets (spec §6.1). Only its name, size and mode travel in
@@ -548,6 +554,7 @@ impl LocalExecutor {
     }
 
     fn target(&self, spec: &GateSpec, sink: stack::Sink) -> Result<stack::Target> {
+        anyhow::ensure!(!self.owned_only || spec.peers.is_empty(), "{PEERS_HERE_ONLY}");
         let shipped = match self.owned_only {
             true => Some(stack::Shipped {
                 staged: crate::worker::files::staged_dir(&self.root, &spec.key)?,
@@ -559,6 +566,7 @@ impl LocalExecutor {
         Ok(stack::Target {
             root: self.root.clone(), key: spec.key.clone(), repo_name: spec.repo_name.clone(), repo: spec.repo.clone(),
             wt: spec.wt.clone(), base_sha: spec.base_sha.clone(), boxes: self.boxes.clone(), managed: spec.managed, sink, shipped,
+            peers: spec.peers.clone(),
         })
     }
 
@@ -938,8 +946,18 @@ mod tests {
 
     fn shell_spec(wt: &Path) -> crate::boxshell::ShellSpec {
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, agent_shell: true}").unwrap();
-        let gate = GateSpec { key: "K-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None, managed: true, files: vec![] };
+        let gate = GateSpec { key: "K-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None, managed: true, files: vec![], peers: vec![] };
         crate::boxshell::ShellSpec { gate, readonly: vec!["tests".into()], whole_ro: false, writable: vec![] }
+    }
+
+    #[test]
+    fn gate_specs_without_peers_serialize_as_before() {
+        let v = serde_json::to_value(GateSpec { peers: vec![], ..shell_spec(Path::new("/wt/K-1")).gate }).unwrap();
+        assert!(v.get("peers").is_none(), "{v}");
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: serde_yaml::from_str("vcs: local").unwrap(), wt: "/r/data/worktrees/peers/pr/K-1".into() };
+        let v = serde_json::to_value(GateSpec { peers: vec![peer], ..shell_spec(Path::new("/wt/K-1")).gate }).unwrap();
+        let back: GateSpec = serde_json::from_value(v).unwrap();
+        assert_eq!((back.peers[0].repo_name.as_str(), back.peers[0].wt.as_path()), ("pr", Path::new("/r/data/worktrees/peers/pr/K-1")));
     }
 
     /// A shell travels to a worker in the job's arguments; a job without one is sent as before
@@ -1434,7 +1452,7 @@ mod tests {
         let repo: crate::profile::Repo = serde_yaml::from_str(
             "vcs: local\ncommands: {setup: 'true'}\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
         let files = vec![ShippedFile { rel: ".env.local".into(), size: 3, mode: 0o644, src: PathBuf::new() }];
-        let spec = GateSpec { key: key.clone(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true, files: files.clone() };
+        let spec = GateSpec { key: key.clone(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true, files: files.clone(), peers: vec![] };
         let gate = |owned_only| {
             let exec = LocalExecutor { root: tmp.path().to_path_buf(), boxes: Default::default(), owned_only };
             let spec = spec.clone();

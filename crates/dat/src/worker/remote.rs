@@ -1780,6 +1780,7 @@ impl Executor for RemoteExecutor {
     fn agent_job<'a>(&'a self, spec: JobSpec, op: &'a str, on_line: LineSink<'a>, sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         Box::pin(async move {
             runner::job_dir(&self.root, &spec.id, &spec.input)?;
+            ensure!(spec.shell.as_ref().is_none_or(|s| s.gate.peers.is_empty()), "{}", crate::executor::PEERS_HERE_ONLY);
             let mut spec = spec;
             // The box a shell call makes takes the `files:` staged by then: they go first, as
             // for a gate, and the shell's gate names the manifest of the bytes shipped.
@@ -1837,6 +1838,7 @@ impl Executor for RemoteExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
+            ensure!(spec.peers.is_empty(), "{}", crate::executor::PEERS_HERE_ONLY);
             // Read once: the manifest the gate names is that of the bytes shipped.
             let mut spec = spec.clone();
             if !spec.files.is_empty() {
@@ -2633,6 +2635,24 @@ mod tests {
         assert_eq!(one_line("a\nb\r\nc"), "a\\nb\\r\\nc");
     }
 
+    /// Peers are local-only (peer repos spec §3): a worker never gets a gate or a shell that names them.
+    #[tokio::test]
+    async fn a_worker_refuses_peers_before_sending() {
+        let (_laptop, worker, _d, r) = pair().await;
+        let wt = worker.path().join("data/worktrees/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: serde_yaml::from_str("vcs: local").unwrap(), wt: "/r/data/worktrees/peers/pr/K-1".into() };
+        let spec = GateSpec { key: "K-1".into(), repo_name: "calc".into(), repo: serde_yaml::from_str("vcs: local").unwrap(),
+            wt, base_sha: None, managed: true, files: vec![], peers: vec![peer] };
+        let exec: &dyn Executor = &r;
+        let e = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap_err().to_string();
+        assert_eq!(e, "peers run only on this machine (peer repos spec §3)");
+        let mut job = crate::worker::testing::fake_job(&["x"], 0);
+        job.shell = Some(crate::boxshell::ShellSpec { gate: spec, readonly: vec![], whole_ro: false, writable: vec![] });
+        let e = exec.agent_job(job, "j1", &mut |_, _| {}, crate::stack::noop_sink()).await.unwrap_err().to_string();
+        assert!(e.contains("peers run only on this machine"), "{e}");
+    }
+
     #[tokio::test]
     async fn gates_git_and_reap_go_through_the_worker() {
         let (_laptop, worker, _d, r) = pair().await;
@@ -2642,7 +2662,7 @@ mod tests {
         let wt = worker.path().join("data/worktrees/K-1");
         std::fs::create_dir_all(&wt).unwrap(); // the daemon only touches a real worktree dir
         let spec = GateSpec { key: "K-1".into(), repo_name: "calc".into(), repo: serde_yaml::from_str("vcs: local").unwrap(),
-            wt: wt.clone(), base_sha: None, managed: true, files: vec![] };
+            wt: wt.clone(), base_sha: None, managed: true, files: vec![], peers: vec![] };
         let exec: &dyn Executor = &r;
         let results = exec.gate(&spec, GateKind::Tests, sink).await.unwrap();
         assert_eq!(results, vec![GateResult { name: "tests".into(), ok: true, output: String::new() }]);
@@ -3037,7 +3057,7 @@ mod tests {
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local], \
             preload_images: [ssp-app, {image: ssp-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
         let mut spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some("a".repeat(40)), managed: true,
-            files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: laptop.path().join(".env.local") }] };
+            files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: laptop.path().join(".env.local") }], peers: vec![] };
         let exec: &dyn Executor = &r;
         let results = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap();
         assert!(results[0].ok);
@@ -3140,7 +3160,7 @@ exit 0
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\n\
             stack: {dockerfile: Dockerfile, network: open, files: [.env.local], preload_images: [ssp-app]}").unwrap();
         let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: Some(base), managed: true,
-            files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: src.join(".env.local") }] };
+            files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: src.join(".env.local") }], peers: vec![] };
         let events = Arc::new(Mutex::new(vec![]));
         let ev = events.clone();
         let sink: crate::stack::Sink = Arc::new(move |kind: &str, data: Value| ev.lock().unwrap().push((kind.to_string(), data)));

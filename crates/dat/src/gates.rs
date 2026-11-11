@@ -271,7 +271,7 @@ mod tests {
         let s = seen.clone();
         let sink: crate::stack::Sink = std::sync::Arc::new(move |k, d| s.lock().unwrap().push((k.to_string(), d)));
         let t = crate::stack::Target { root: tmp.path().into(), key: "KEY-1".into(), repo_name: "r".into(), repo, wt: tmp.path().into(),
-            base_sha: None, boxes: Default::default(), managed: false, sink, shipped: None };
+            base_sha: None, boxes: Default::default(), managed: false, sink, shipped: None, peers: vec![] };
         assert!(setup(&t).await.unwrap().unwrap().ok);
         assert_eq!(*seen.lock().unwrap(), [("gate_started".to_string(), serde_json::json!({"name": "setup_host"}))]);
     }
@@ -283,7 +283,7 @@ mod tests {
         std::fs::create_dir(&wt).unwrap();
         let repo: Repo = serde_yaml::from_str("vcs: local\ncommands: {setup_host: 'echo run >> ../count'}").unwrap();
         let mut t = crate::stack::Target { root: tmp.path().into(), key: "KEY-1".into(), repo_name: "r".into(), repo, wt: wt.clone(),
-            base_sha: None, boxes: Default::default(), managed: false, sink: crate::stack::noop_sink(), shipped: None };
+            base_sha: None, boxes: Default::default(), managed: false, sink: crate::stack::noop_sink(), shipped: None, peers: vec![] };
         let runs = || std::fs::read_to_string(tmp.path().join("count")).unwrap_or_default().lines().count();
         assert!(setup(&t).await.unwrap().unwrap().ok);
         assert!(setup(&t).await.unwrap().is_none());

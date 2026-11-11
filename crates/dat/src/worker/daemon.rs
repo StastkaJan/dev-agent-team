@@ -1814,6 +1814,7 @@ impl Daemon {
     /// worktree, no laptop checkout or `setup_host`, and only what this worker builds.
     async fn check_gate(&self, spec: &mut GateSpec, client: &str) -> Result<()> {
         crate::stack::check_key(&spec.key)?;
+        ensure!(spec.peers.is_empty(), "{}", crate::executor::PEERS_HERE_ONLY);
         super::files::check_manifest(&spec.files)?;
         self.own_worktree(&spec.wt, Some(&spec.key), client).await?;
         let repo = &mut spec.repo;
@@ -2923,6 +2924,9 @@ mod tests {
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {setup_host: npm ci}").unwrap();
         let gate = json!({"spec": {"key": "K-1", "repo_name": "web", "repo": repo, "wt": wt, "base_sha": null, "managed": true}, "kind": "setup"});
         assert!(err(c.run("b6", "gate", gate).await).contains("setup_host"));
+        let peer = json!({"repo_name": "pr", "repo": {"vcs": "local"}, "wt": "/etc"});
+        let gate = json!({"spec": {"key": "K-1", "repo_name": "web", "repo": {"vcs": "local"}, "wt": wt, "base_sha": null, "managed": true, "peers": [peer]}, "kind": "setup"});
+        assert!(err(c.run("b6p", "gate", gate).await).contains("peers run only on this machine"));
         let mut job = fake_job(&["x"], 0);
         job.refs = vec![("ui".into(), "/src/ui.git".into())];
         assert!(err(c.run("b7", "agent_job", serde_json::to_value(&job).unwrap()).await).contains("/refs"));

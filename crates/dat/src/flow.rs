@@ -2194,7 +2194,7 @@ impl App {
         }
         Ok(GateSpec {
             key: key.into(), repo_name: ctx.repo.clone().context("repository name")?, repo,
-            wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(), managed: true, files,
+            wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(), managed: true, files, peers: vec![],
         })
     }
 

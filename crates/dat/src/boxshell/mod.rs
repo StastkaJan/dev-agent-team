@@ -811,13 +811,13 @@ mod tests {
             "vcs: local\nsource: {}\nstack: {{compose: c.yml, service: app{stack_extra}}}", wt.display())).unwrap();
         // Key lock files go under .git, out of the worktree's listings.
         let t = Target { root: wt.join(".git"), key: "BS-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None,
-            boxes: Default::default(), managed: false, sink, shipped: None };
+            boxes: Default::default(), managed: false, sink, shipped: None, peers: vec![] };
         (t, events)
     }
 
     fn spec(t: &Target, ro: &[&str]) -> ShellSpec {
         let gate = crate::executor::GateSpec { key: t.key.clone(), repo_name: t.repo_name.clone(), repo: t.repo.clone(),
-            wt: t.wt.clone(), base_sha: None, managed: false, files: vec![] };
+            wt: t.wt.clone(), base_sha: None, managed: false, files: vec![], peers: vec![] };
         ShellSpec { gate, readonly: ro.iter().map(|s| s.to_string().into()).collect(), whole_ro: false, writable: vec![] }
     }
 

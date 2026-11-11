@@ -1079,7 +1079,7 @@ async fn main() -> Result<()> {
                         None => r.base_branch().ok().and_then(|b| git::merge_base(&wt, &b).ok()),
                     };
                     let t = stack::Target { root: root.clone(), key, repo_name: repo, repo: r, wt, base_sha: base,
-                        boxes: profile.boxes.clone(), managed: false, shipped: None,
+                        boxes: profile.boxes.clone(), managed: false, shipped: None, peers: vec![],
                         sink: std::sync::Arc::new(|kind, data| eprintln!("{kind} {data}")) };
                     let results = match gate.as_str() {
                         "setup" => gates::setup(&t).await?.into_iter().collect::<Vec<_>>(),
