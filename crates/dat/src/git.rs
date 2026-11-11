@@ -15,16 +15,21 @@ pub fn git_cmd(dir: &Path) -> Result<Command> {
     Ok(dat_core::git::cmd_in(dir, pinned_git_dir(dir)?.as_deref())?)
 }
 
-/// `data/worktrees/chat` holds the chat's worktrees (and their pins): no run may use it.
+/// `data/worktrees/chat` holds the chat's worktrees and `data/worktrees/peers` the peer
+/// worktrees (and their pins): no run may use either.
 fn check_run_worktree(wt: &Path) -> Result<()> {
-    let reserved = wt.parent().is_some_and(|p| p.ends_with("data/worktrees")) && wt.file_name().is_some_and(|n| n == "chat");
-    ensure!(!reserved, "the key `chat` is reserved for dat's chat worktrees");
+    if !wt.parent().is_some_and(|p| p.ends_with("data/worktrees")) { return Ok(()); }
+    for (key, what) in [("chat", "chat"), ("peers", "peer")] {
+        ensure!(wt.file_name().is_none_or(|n| n != key), "the key `{key}` is reserved for dat's {what} worktrees");
+    }
     Ok(())
 }
 
-/// A worktree dat creates: `data/worktrees/<key>` or `data/worktrees/chat/<repo>`.
+/// A worktree dat creates: `data/worktrees/<key>`, `data/worktrees/chat/<repo>` or
+/// `data/worktrees/peers/<repo>/<key>`.
 fn dat_worktree(dir: &Path) -> bool {
-    dir.parent().is_some_and(|p| p.ends_with("data/worktrees") || p.ends_with("data/worktrees/chat"))
+    dir.parent().is_some_and(|p| p.ends_with("data/worktrees") || p.ends_with("data/worktrees/chat")
+        || p.parent().is_some_and(|d| d.ends_with("data/worktrees/peers")))
 }
 
 /// The pinned git dir of `wt`; None for anything but a dat worktree.
@@ -1494,6 +1499,28 @@ mod tests {
         let master = git(&src, &["rev-parse", "master"]).unwrap();
         assert!(prepare_detached(&src, &chat, &master).unwrap_err().to_string().contains("reserved"));
         prepare(&src, &chat.join("repo"), "dat-chat", "master").unwrap();
+    }
+
+    /// `data/worktrees/peers` holds the peer worktrees (`peers/<repo>/<key>`): no run may use it.
+    #[test]
+    fn the_peers_key_is_reserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        let peers = wt.parent().unwrap().join("peers");
+        let e = prepare(&src, &peers, "dat-peers", "master").unwrap_err().to_string();
+        assert!(e.contains("`peers` is reserved"), "{e}");
+        let master = git(&src, &["rev-parse", "master"]).unwrap();
+        assert!(prepare_detached(&src, &peers, &master).unwrap_err().to_string().contains("reserved"));
+        // A peer worktree itself is made there, and pinned like any dat worktree.
+        let pr = peers.join("pr/K-1");
+        prepare_detached(&src, &pr, &master).unwrap();
+        assert!(pin_path(&pr).exists());
+    }
+
+    #[test]
+    fn peer_worktrees_are_dat_worktrees() {
+        assert!(dat_worktree(Path::new("/r/data/worktrees/peers/pr/K-1")));
+        assert!(!dat_worktree(Path::new("/r/data/elsewhere/pr/K-1")));
     }
 
     #[test]

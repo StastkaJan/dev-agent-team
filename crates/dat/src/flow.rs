@@ -3481,6 +3481,10 @@ mod tests {
         }
         fn teardown<'a>(&'a self, k: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.teardown(k) }
         fn reap<'a>(&'a self, k: Vec<String>) -> crate::executor::BoxFut<'a, crate::executor::Reaped> { crate::worker::testing::FakeExecutor.reap(k) }
+        fn refresh_peer<'a>(&'a self, _s: &'a GateSpec, repo: &'a str, sha: &'a str, _k: crate::stack::Sink) -> crate::executor::BoxFut<'a, ()> {
+            self.0.lock().unwrap().push(format!("refresh_peer {repo} {sha}"));
+            Box::pin(async { Ok(()) })
+        }
     }
 
     /// Grill round 4: a stack service may have left a root-owned file since the last gate,

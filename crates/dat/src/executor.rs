@@ -258,6 +258,12 @@ pub trait Executor: Send + Sync {
     fn teardown<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()>;
     /// Removes every box except those of `keep`.
     fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped>;
+    /// Moves peer `repo` of `spec`'s run to `sha`, in its box too (peer repos spec §6.5).
+    /// Peers run only on this machine: every other executor refuses.
+    #[allow(dead_code)] // used by Task 9
+    fn refresh_peer<'a>(&'a self, _spec: &'a GateSpec, _repo: &'a str, _sha: &'a str, _sink: stack::Sink) -> BoxFut<'a, ()> {
+        Box::pin(async { bail!("{PEERS_HERE_ONLY}") })
+    }
 }
 
 impl<'e> dyn Executor + 'e {
@@ -717,6 +723,10 @@ impl Executor for LocalExecutor {
                 stack::teardown(&self.root, key).await?;
             }
             git::remove_worktree(&wt)?;
+            // Its peers' worktrees too: teardown verified them with the box.
+            for peer in crate::peers::stale_worktrees(&self.root, key, &[]) {
+                git::remove_worktree(&peer)?;
+            }
             let _ = std::fs::remove_file(gates::marker(&wt));
             // The worktree is gone: so is whatever its box shells left to do.
             let _ = std::fs::remove_file(crate::boxshell::shell_marker(&wt));
@@ -767,6 +777,13 @@ impl Executor for LocalExecutor {
 
     fn teardown<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move { stack::teardown(&self.root, key).await })
+    }
+
+    fn refresh_peer<'a>(&'a self, spec: &'a GateSpec, repo: &'a str, sha: &'a str, sink: stack::Sink) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let t = self.target(spec, sink)?;
+            scrubbed(&self.root, &spec.key, stack::refresh_peer(&t, repo, sha).await)
+        })
     }
 
     fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> {
@@ -958,6 +975,46 @@ mod tests {
         let v = serde_json::to_value(GateSpec { peers: vec![peer], ..shell_spec(Path::new("/wt/K-1")).gate }).unwrap();
         let back: GateSpec = serde_json::from_value(v).unwrap();
         assert_eq!((back.peers[0].repo_name.as_str(), back.peers[0].wt.as_path()), ("pr", Path::new("/r/data/worktrees/peers/pr/K-1")));
+    }
+
+    /// The trait default (every executor but `LocalExecutor`, so every worker's) refuses.
+    #[tokio::test]
+    async fn the_trait_default_refuses_peer_refreshes() {
+        let spec = shell_spec(Path::new("/wt/K-1")).gate;
+        let e = crate::worker::testing::FakeExecutor.refresh_peer(&spec, "pr", "abc", crate::stack::noop_sink()).await.unwrap_err();
+        assert!(e.to_string().contains("peers run only on this machine"), "{e}");
+    }
+
+    /// A worker daemon's `LocalExecutor` refuses a peered spec before anything runs.
+    #[tokio::test]
+    async fn a_workers_local_executor_refuses_peer_refreshes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worker = LocalExecutor { owned_only: true, ..LocalExecutor::new(tmp.path(), Boxes::default()) };
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: serde_yaml::from_str("vcs: local").unwrap(), wt: tmp.path().join("data/worktrees/peers/pr/K-1") };
+        let spec = GateSpec { peers: vec![peer], ..shell_spec(&tmp.path().join("data/worktrees/K-1")).gate };
+        let e = worker.refresh_peer(&spec, "pr", "abc", crate::stack::noop_sink()).await.unwrap_err();
+        assert!(e.to_string().contains("peers run only on this machine"), "{e}");
+    }
+
+    /// `forget` removes the run's peer worktrees with its own, and no other run's.
+    #[tokio::test]
+    async fn forget_removes_the_runs_peer_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        git(tmp.path(), &["init", "-q", "-b", "main", src.to_str().unwrap()]);
+        std::fs::write(src.join("a"), "1").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        let sha = git(&src, &["rev-parse", "HEAD"]);
+        let e = LocalExecutor::new(tmp.path(), Boxes::default());
+        let wt = e.worktree("K-1");
+        git::prepare_detached(&src, &wt, &sha).unwrap();
+        let (mine, other) = (crate::peers::worktree(tmp.path(), "pr", "K-1"), crate::peers::worktree(tmp.path(), "pr", "K-2"));
+        git::prepare_detached(&src, &mine, &sha).unwrap();
+        git::prepare_detached(&src, &other, &sha).unwrap();
+        e.forget("K-1").await.unwrap();
+        assert!(!wt.exists() && !mine.exists() && !git::pin_path(&mine).exists());
+        assert!(other.exists(), "another run's peer worktree is kept");
     }
 
     /// A shell travels to a worker in the job's arguments; a job without one is sent as before

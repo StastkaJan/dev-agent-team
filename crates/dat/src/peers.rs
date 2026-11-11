@@ -110,9 +110,21 @@ pub fn from_args(args: &[PeerArg]) -> Vec<Peer> {
     args.iter().map(|a| Peer { repo: a.repo.clone(), r#ref: a.r#ref.clone().unwrap_or_default(), sha: None }).collect()
 }
 
-#[allow(dead_code)] // used by Task 6
 pub fn worktree(root: &Path, repo: &str, key: &str) -> PathBuf {
     root.join("data/worktrees/peers").join(repo).join(key)
+}
+
+/// Run `key`'s peer worktrees (`data/worktrees/peers/<repo>/<key>`) of repos not in `keep`, sorted.
+pub fn stale_worktrees(root: &Path, key: &str, keep: &[String]) -> Vec<PathBuf> {
+    if !crate::stack::valid_key(key) { return vec![]; }
+    let mut out: Vec<PathBuf> = std::fs::read_dir(root.join("data/worktrees/peers")).into_iter().flatten().flatten()
+        // Real directories only: never a symlink out of the collection.
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .filter_map(|e| e.file_name().to_str().filter(|repo| !keep.iter().any(|k| k == repo)).map(|repo| worktree(root, repo, key)))
+        .filter(|wt| std::fs::symlink_metadata(wt).is_ok_and(|m| m.is_dir()))
+        .collect();
+    out.sort();
+    out
 }
 
 #[allow(dead_code)] // used by Task 10
@@ -162,7 +174,6 @@ pub fn describe(peers: &[Peer]) -> String {
 
 /// The first service of a `compose ps -a --format json` listing that is restarting or exited
 /// non-zero; `None` when all are fine.
-#[allow(dead_code)] // used by Task 6
 pub fn down_service(ps: &str) -> Result<Option<String>> {
     let ps = ps.trim();
     if ps.is_empty() {
@@ -253,6 +264,16 @@ mod tests {
         let raw = serde_json::to_string(&crate::flow::Ctx::default()).unwrap();
         assert!(!raw.contains("peers"), "single-repo records don't change: {raw}");
         assert_eq!(serde_json::to_value(&peers[0]).unwrap()["ref"], "master");
+    }
+
+    #[test]
+    fn stale_peer_worktrees_are_the_ones_no_longer_wanted() {
+        let tmp = tempfile::tempdir().unwrap();
+        for (repo, key) in [("pr", "K-1"), ("aym", "K-1"), ("pr", "K-2")] {
+            std::fs::create_dir_all(worktree(tmp.path(), repo, key)).unwrap();
+        }
+        assert_eq!(stale_worktrees(tmp.path(), "K-1", &["pr".into()]), vec![worktree(tmp.path(), "aym", "K-1")]);
+        assert!(stale_worktrees(tmp.path(), "K-9", &[]).is_empty());
     }
 
     #[test]

@@ -510,6 +510,17 @@ mod tests {
         }
     }
 
+    /// Peer worktrees (`data/worktrees/peers/<repo>/<key>`) belong to a run's box, not to an
+    /// agent terminal: neither one nor the collection opens.
+    #[test]
+    fn a_peer_worktree_does_not_open() {
+        let l = layout();
+        std::fs::create_dir_all(l.root.join("data/worktrees/peers/pr/ABC-1/.git")).unwrap();
+        for cwd in ["dat/data/worktrees/peers/pr/ABC-1", "dat/data/worktrees/peers/pr", "dat/data/worktrees/peers"] {
+            assert!(err(&l, cwd, &[]).contains("inside dat's own folder"), "{cwd}");
+        }
+    }
+
     #[test]
     fn the_git_dir_is_mounted_for_a_dat_worktree_never_for_a_grant() {
         let l = layout();

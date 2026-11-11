@@ -290,6 +290,28 @@ pub(crate) fn compose_sh(c: &Checkout, compose: &str, global: &str, with_overrid
     format!("{s} {sub}")
 }
 
+/// A peer refresh's compose commands in its mount (spec §6.5): stop, then (after the sweep and
+/// the host checkout) build and recreate; source is bind-mounted, so plain `up -d` would keep
+/// the old containers.
+#[allow(dead_code)] // used by Task 9 (through refresh_peer)
+fn refresh_steps(c: &Checkout, compose: &str) -> [String; 3] {
+    [
+        compose_sh(c, compose, "", true, "stop"),
+        compose_sh(c, compose, "--progress plain", true, "build"),
+        compose_sh(c, compose, "", true, "up -d --force-recreate"),
+    ]
+}
+
+/// Every container of a peer's project, with its state and exit code (spec §8).
+fn peer_ps(c: &Checkout, compose: &str) -> String {
+    compose_sh(c, compose, "", true, "ps -a --format json")
+}
+
+/// The JSON of a `compose ps` run whose stderr came along (compose prints warnings there).
+fn ps_listing(out: &str) -> String {
+    out.lines().map(str::trim).filter(|l| l.starts_with('{') || l.starts_with('[')).collect::<Vec<_>>().join("\n")
+}
+
 /// `docker exec` arguments that run one gate command in the stack. `gate` marks its processes
 /// (compose: `DAT_GATE=<gate>` in the environment, which children inherit; Dockerfile: the
 /// inner container's name) so a timed-out gate can be killed (`kill_args`).
@@ -1282,6 +1304,8 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
     if let Some(failed) = ensure(t).await? {
         return Ok(failed);
     }
+    // A down peer is never the branch's doing: an error that escalates, not a gate result.
+    check_peers(t).await?;
     let gate = crate::runner::random_key()?[..12].to_string();
     let (ok, text) = match docker_timed(&exec_args(&t.key, &c, cmd, &gate, None), timeout).await? {
         (Some(ok), text) => (ok, text),
@@ -1298,6 +1322,82 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
             scrub(&t.root, &t.key, &format!("{e:#}"))),
     };
     Ok(GateResult { name: name.into(), ok, output })
+}
+
+/// Before a gate (spec §8): each peer project's containers. A down service (restarting, or
+/// exited non-zero) gets one `up -d`; still down is an error that escalates, "peer <repo>:
+/// <service> is down". Caller holds the key lock; the box is up.
+async fn check_peers(t: &Target) -> Result<()> {
+    for c in checkouts(t)?.iter().filter(|c| !c.is_primary()) {
+        let Some(compose) = &c.stack.compose else { continue };
+        if peer_down(t, c, compose).await?.is_none() { continue; }
+        match in_box_at(&t.key, &c.mount, &[], &compose_sh(c, compose, "", true, "up -d"), Duration::from_secs(900)).await {
+            Ok((true, _)) => {}
+            Ok((false, out)) => eprintln!("{}: peer {}: up -d failed: {}", box_name(&t.key), c.repo, scrub(&t.root, &t.key, out.trim())),
+            Err(e) => eprintln!("{}: peer {}: up -d failed: {}", box_name(&t.key), c.repo, scrub(&t.root, &t.key, &format!("{e:#}"))),
+        }
+        if let Some(svc) = peer_down(t, c, compose).await? {
+            bail!("peer {}: {svc} is down", c.repo);
+        }
+    }
+    Ok(())
+}
+
+/// The first down service of peer `c`'s project, if any.
+async fn peer_down(t: &Target, c: &Checkout, compose: &str) -> Result<Option<String>> {
+    let failed = |out: &str| anyhow::anyhow!("peer {}: compose ps failed: {}", c.repo, scrub(&t.root, &t.key, out.trim()));
+    let (ok, out) = in_box_at(&t.key, &c.mount, &[], &peer_ps(c, compose), Duration::from_secs(60)).await
+        .map_err(|e| failed(&format!("{e:#}")))?;
+    if !ok { return Err(failed(&out)); }
+    crate::peers::down_service(&ps_listing(&out)).map_err(|e| failed(&format!("{e:#}: {out}")))
+}
+
+/// Moves peer `repo` of run `t` to `sha` (the in-box half of spec §6.5): in a running box its
+/// project is stopped and its mount swept back to the host user; then the host checkout moves
+/// (forced, untracked files cleaned, ignored ones kept); then the project is rebuilt and
+/// recreated, and `state.json` records the commit. No running box: only the checkout moves.
+/// Takes the key lock. Failures read "peer <repo>: <step> failed: …", scrubbed.
+#[allow(dead_code)] // used by Task 9
+pub async fn refresh_peer(t: &Target, repo: &str, sha: &str) -> Result<()> {
+    let _lock = lock_key(&t.root, &t.key).await?;
+    let cs = checkouts(t)?;
+    let c = cs.iter().find(|c| !c.is_primary() && c.repo == repo).ok_or_else(|| anyhow::anyhow!("peer {repo}: not part of this run"))?;
+    let p = t.peers.iter().find(|p| p.repo_name == repo).context("peer target")?;
+    let compose = c.stack.compose.as_deref().context("peer without compose")?;
+    let steps = refresh_steps(c, compose);
+    let failed = |step: &str, out: &str| anyhow::anyhow!("peer {repo}: {step} failed: {}", scrub(&t.root, &t.key, out.trim()));
+    let run = |dir: &str, script: String, step: &'static str, timeout: Duration| {
+        let dir = dir.to_string();
+        async move {
+            match in_box_at(&t.key, &dir, &[], &script, timeout).await {
+                Ok((true, _)) => Ok(()),
+                Ok((false, out)) => Err(failed(step, &out)),
+                Err(e) => Err(failed(step, &format!("{e:#}"))),
+            }
+        }
+    };
+    let dir = box_dir(&t.root, &t.key);
+    let live = box_running(&t.key).map_err(|e| failed("box check", &format!("{e:#}")))? && dir.join("ready").exists();
+    if live {
+        run(&c.mount, steps[0].clone(), "compose stop", Duration::from_secs(300)).await?;
+        let (uid, gid) = ids()?;
+        run("/", sweep_script(uid, gid, &[&c.mount]), "sweep", Duration::from_secs(300)).await?;
+    }
+    let checkout = || -> Result<()> {
+        let source = p.repo.source_path().context("the repository has no `source` checkout")?;
+        crate::git::prepare_detached(&crate::git::common_dir(&source)?, &c.wt, sha)
+    };
+    checkout().map_err(|e| failed("checkout", &format!("{e:#}")))?;
+    if live {
+        run(&c.mount, steps[1].clone(), "compose build", Duration::from_secs(3600)).await?;
+        run(&c.mount, steps[2].clone(), "compose up", Duration::from_secs(900)).await?;
+    }
+    // The box's record of what it serves; a stopped box's too (a rebuild starts over).
+    if let Some(mut s) = read_state(&dir)? {
+        for sp in s.peers.iter_mut().filter(|sp| sp.repo == repo) { sp.sha = Some(sha.into()); }
+        write_state(&dir, &s)?;
+    }
+    Ok(())
 }
 
 /// What `shell` reports; the output went to the caller as it arrived.
@@ -2781,6 +2881,36 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_refresh_stops_sweeps_rebuilds_and_recreates() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cs = checkouts(&peered_target(tmp.path())).unwrap();
+        let p = &cs[1];
+        assert_eq!(refresh_steps(p, "dc.yml"), [
+            "docker compose -p 'pr' -f 'dc.yml' -f /dat/override-pr.yml stop".to_string(),
+            "docker compose -p 'pr' --progress plain -f 'dc.yml' -f /dat/override-pr.yml build".into(),
+            "docker compose -p 'pr' -f 'dc.yml' -f /dat/override-pr.yml up -d --force-recreate".into(),
+        ]);
+        assert_eq!(peer_ps(p, "dc.yml"), "docker compose -p 'pr' -f 'dc.yml' -f /dat/override-pr.yml ps -a --format json");
+    }
+
+    #[tokio::test]
+    async fn only_a_peer_of_the_run_is_refreshed_and_a_run_without_peers_has_none_to_check() {
+        let tmp = tempfile::tempdir().unwrap();
+        let e = refresh_peer(&peered_target(tmp.path()), "aym", "abc").await.unwrap_err();
+        assert_eq!(e.to_string(), "peer aym: not part of this run");
+        let t = Target { peers: vec![], ..peered_target(tmp.path()) };
+        check_peers(&t).await.unwrap();
+    }
+
+    #[test]
+    fn compose_warnings_around_a_ps_listing_are_not_json() {
+        let out = "time=\"x\" level=warning msg=\"version is obsolete\"\n{\"Service\":\"w\",\"State\":\"exited\",\"ExitCode\":2}\n";
+        assert_eq!(ps_listing(out), "{\"Service\":\"w\",\"State\":\"exited\",\"ExitCode\":2}");
+        assert_eq!(crate::peers::down_service(&ps_listing(out)).unwrap().as_deref(), Some("w"));
+        assert_eq!(ps_listing("[]"), "[]");
+    }
+
+    #[test]
     fn a_peer_without_a_compose_stack_is_refused() {
         let tmp = tempfile::tempdir().unwrap();
         let mut t = peered_target(tmp.path());
@@ -3630,6 +3760,88 @@ mod tests {
     #[tokio::test]
     async fn open_box_runs_compose_gates_isolated_and_cleans_up() {
         box_runs_compose_gates_isolated_and_cleans_up(NetworkMode::Open, "STK-O1").await;
+    }
+
+    /// Peer repos spec §6.3, §6.5, §6.6, §8 in a real box: the peer's `prepare` runs before
+    /// the primary's `up`, a stopped box brings both projects back, a refresh moves the peer,
+    /// a killed peer service is restarted once, and teardown leaves both worktrees clean.
+    #[tokio::test]
+    async fn peered_box_sets_up_in_order_refreshes_and_restarts() {
+        if !box_tests_enabled() { eprintln!("skipped: set DAT_BOX_TESTS=1 with sysbox and dat/box"); return; }
+        let key = "STK-PEER1";
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+        let tmp = tempfile::tempdir().unwrap(); // /tmp is nosuid,nodev on Fedora/Ubuntu
+        let git = |dir: &Path, args: &[&str]| {
+            let out = std::process::Command::new("git").arg("-C").arg(dir).args(["-c", "user.name=t", "-c", "user.email=t@t"]).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+        // The peer: an echo server on a network its `prepare` creates.
+        let src = tmp.path().join("pr-src");
+        std::fs::create_dir(&src).unwrap();
+        git(&src, &["init", "-q", "-b", "main"]);
+        std::fs::write(src.join("dc.yml"), "services:\n  echo:\n    image: busybox:1.36\n    \
+            command: sh -c 'while true; do echo pong | nc -l -p 7000; done'\n    \
+            networks:\n      default: {}\n      e2epeer: {aliases: [peer-echo]}\n\
+            networks:\n  e2epeer: {external: true}\n").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "peer"]);
+        let first = git(&src, &["rev-parse", "HEAD"]);
+        let peer_wt = crate::peers::worktree(tmp.path(), "pr", key);
+        crate::git::prepare_detached(&src, &peer_wt, &first).unwrap();
+        let peer: Repo = serde_yaml::from_str(&format!("vcs: local\nsource: {}\nstack: {{compose: dc.yml, service: echo, memory: 512m, cpus: 1, \
+            network: open, prepare: 'docker network create e2epeer >/dev/null 2>&1 || true'}}", src.display())).unwrap();
+        // The primary: no prepare, on the network only the peer's prepare makes.
+        let wt = tmp.path().join(key);
+        std::fs::create_dir(&wt).unwrap();
+        std::fs::write(wt.join("docker-compose.yml"), "services:\n  app:\n    image: busybox:1.36\n    command: sleep infinity\n    \
+            networks: [e2epeer]\nnetworks:\n  e2epeer: {external: true}\n").unwrap();
+        let repo: Repo = serde_yaml::from_str(&format!(
+            "vcs: local\nstack: {{compose: docker-compose.yml, service: app, memory: {TEST_BOX_MEMORY}, cpus: 1, network: open}}")).unwrap();
+        let t = Target { root: root.clone(), key: key.into(), repo_name: "stk-peered".into(), repo, wt: wt.clone(), base_sha: None,
+            boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false, sink: noop_sink(),
+            shipped: None, peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: peer_wt.clone() }] };
+        require_capacity(&t);
+        let ping = "nc peer-echo 7000 </dev/null | grep -q pong";
+        let gate = |what: &'static str| { let t = t.clone(); async move {
+            let r = exec(&t, "t", ping).await.unwrap();
+            assert!(r.ok, "{what}: {}", r.output);
+        } };
+
+        // The network exists only because the peer's prepare ran before the primary's up.
+        gate("first gate").await;
+        let state = read_state(&box_dir(&root, key)).unwrap().unwrap();
+        assert_eq!(state.peers.iter().map(|p| (p.repo.as_str(), p.wt.as_str())).collect::<Vec<_>>(), [("pr", peer_wt.to_str().unwrap())]);
+
+        // A stopped box (box shell close) brings both projects back.
+        let lock = lock_key(&root, key).await.unwrap();
+        stop_box(&root, key, &t.sink).await.unwrap();
+        drop(lock);
+        gate("after stop_box").await;
+
+        // A new peer commit: the worktree moves, the project is recreated from it.
+        std::fs::write(src.join("NEW"), "x").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "moved"]);
+        let moved = git(&src, &["rev-parse", "HEAD"]);
+        refresh_peer(&t, "pr", &moved).await.unwrap();
+        assert_eq!(git(&peer_wt, &["rev-parse", "HEAD"]), moved);
+        assert!(peer_wt.join("NEW").exists());
+        assert_eq!(read_state(&box_dir(&root, key)).unwrap().unwrap().peers[0].sha.as_deref(), Some(moved.as_str()));
+        gate("after refresh").await;
+
+        // A killed peer service is brought back once before the gate.
+        let (ok, out) = in_box(key, "docker kill $(docker ps -q --filter label=com.docker.compose.service=echo)", Duration::from_secs(60)).await.unwrap();
+        assert!(ok, "{out}");
+        let ps = in_box_at(key, "/peers/pr", &[], &peer_ps(&checkouts(&t).unwrap()[1], "dc.yml"), Duration::from_secs(60)).await.unwrap().1;
+        assert_eq!(crate::peers::down_service(&ps_listing(&ps)).unwrap().as_deref(), Some("echo"), "{ps}");
+        check_peers(&t).await.unwrap();
+        gate("after the restart").await;
+
+        teardown(&root, key).await.unwrap();
+        assert!(!root.join("data/boxes").join(key).exists());
+        assert_eq!(host_dirty(&wt, unsafe_uid()).unwrap(), None);
+        assert_eq!(host_dirty(&peer_wt, unsafe_uid()).unwrap(), None);
     }
 
     /// Test boxes: small, with a budget that leaves room for both modes' tests at once.
