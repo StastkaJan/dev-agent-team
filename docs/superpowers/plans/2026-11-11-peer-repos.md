@@ -7,7 +7,7 @@
 **Architecture:**
 - The box layer (`crates/dat/src/stack.rs`, `crates/dat/src/boxshell/`) stops hard-coding `/work` and the primary's compose file: everything takes a `Checkout` (`[0]` = primary at `/work`, project `None`; `[i]` = peer at `/peers/<repo>`, project `Some(<repo>)`). Tasks 1-2 do this with one checkout and change no argument (pinned by tests); peers start flowing through it in Task 4.
 - A new pure module `crates/dat/src/peers.rs` holds the run-level model (`Peer`, `PeerArg`), parsing, validation and rendering. `Ctx` gains `peers`, `peers_fixed`, `peers_green`.
-- Peers reach the box through `GateSpec.peers` → `Target.peers` (`PeerTarget`), so gates, the box shell and teardown all see them. Flow (`flow.rs`) owns choosing peers, making their detached worktrees (`data/peer-worktrees/<repo>/<key>`), and refreshing them at fixed points through a new `Executor::refresh_peer` op.
+- Peers reach the box through `GateSpec.peers` → `Target.peers` (`PeerTarget`), so gates, the box shell and teardown all see them. Flow (`flow.rs`) owns choosing peers, making their detached worktrees (`data/worktrees/peers/<repo>/<key>`), and refreshing them at fixed points through a new `Executor::refresh_peer` op.
 
 **Tech Stack:** Rust 2021 (crate `dat`, binary only), tokio, serde/serde_json/serde_yaml, clap; Node for `images/agent-base/dat-box`; React/TS for the app's start dialog.
 
@@ -36,7 +36,7 @@
 |---|---|---|
 | D1 | A run with peers still gets a box in PLANNING before PLAN_REVIEW: `ensure_worktree` runs the setup and baseline gates there (`flow.rs:1729-1740`; `needs_box` includes `Planning`, `flow.rs:362`). A peer change answered at plan review (`peers: …`) tears the box down, clears `baseline_ok`, and goes back to PLANNING (one more manager call), which re-runs the baseline with the new peers and stops in PLAN_REVIEW again. | Spec §4 says plan review happens "before any box exists"; the code makes a box earlier. Rebuilding on change keeps every gate honest about its peers. |
 | D2 | Refresh points (§6.5) map to code as: (a) the start of each chunk (`chunk()` when `chunk_step` is `""`, before its first gate, `flow.rs:2569`); (b) the start of each light-path round (`light_work`, after `ensure_worktree`, `flow.rs:1485`); (c) the start of `self_review` (`review.rs:262`); (d) `rebase()` just before its Green gate (`flow.rs:2743`), which is the run's pre-PR verification. VERIFY itself runs no gate (`flow.rs:1458`). | Spec names "before code review, before verify"; neither state runs a gate today. Code review agents can use the box shell, so (c) still matters. |
-| D3 | `data/peer-worktrees/<repo>/<key>` must pass `mount_ok`. On the owner's laptop only `data/worktrees` is a `nosuid,nodev` bind mount (checked with `findmnt` while writing this plan), so the owner needs a second bind mount. `ensure()` fails with `MOUNT_FIX` naming the peer dir; `dat doctor` warns (not fails) about it when two or more repos have a compose stack; the docs and the `dat-stack-setup` skill say so. | Spec §6.1 fixes the path and requires `mount_ok`. |
+| D3 | Peer worktrees live at `data/worktrees/peers/<repo>/<key>` (ruling 2026-11-11, owner approved): inside the existing `nosuid,nodev` `data/worktrees` mount, so no second bind mount is needed, following the precedent of `data/worktrees/chat/<repo>` (chat.rs `CHAT_WORK`). `ensure()` still checks `mount_ok` for every checkout's parent. Any code that lists `data/worktrees/*` as run keys (reaper/forget/stale cleanup, `agent_term` folder rules, worker status) must skip `peers` the way it skips or special-cases `chat`; Task 6 greps for these and adds a test each. `agent_term` keeps refusing terminals in `data/worktrees/peers/...` (like `junk`). The run key `peers` is reserved like `chat` (git.rs:20-21, Task 6). No doctor change. | Spec §6.1 requires `mount_ok`; the owner chose this location over a second mount. |
 | D4 | "Every gate result carries `peers`" (§8) is recorded in the flow's `gate` events (`{"name","ok","peers":{repo: sha}}`) and in `Ctx.peers_green` (shas at the last all-green Green gate), not as a field of `gates::GateResult` (`gates.rs:21`). | `GateResult` crosses the worker wire; peers are local-only. |
 | D5 | A continued PR (`ctx.existing_pr`) keeps its description untouched (`flow.rs:2786-2797`), so it gets no "Tested with" section; the tracker comment still carries it. | The run doesn't own that description. |
 | D6 | `ref` is stored empty until the first checkout, then resolved with `Repo::base_branch()` (`profile.rs:717`: `base`, else the clone's default branch), which needs the managed clone. | The default can't be known at triage without cloning. |
@@ -53,7 +53,7 @@
 
 ## Global Constraints
 
-- **Spec values, verbatim:** primary mount `/work`, project `None`; peer mount `/peers/<repo>`, project `Some("<repo>")`; peer override `/dat/override-<repo>.yml` (primary keeps `/dat/override.yml`); cache dirs primary `dat-cache/<svc>/<i>`, peers `dat-cache/<repo>/<svc>/<i>`; `DAT_CACHE=<that repo's cache root>`; peer worktree `data/peer-worktrees/<repo>/<key>`; peer `files:` mount `:ro` at `/peers/<repo>/<rel>`; refresh: `compose -p <repo> stop`, sweep `/peers/<repo>`, `git checkout --force --detach <sha>` + `git clean -fd`, `compose -p <repo> build`, `compose -p <repo> up -d --force-recreate`, event `peer_updated {repo, from, to}`; failure text `peer <repo>: <step> failed: …` and `peer <repo>: <service> is down`; moved note `<repo> moved <from>→<to> since the last green gate`; MR line `<repo> @ <ref> (<sha>)`.
+- **Spec values, verbatim:** primary mount `/work`, project `None`; peer mount `/peers/<repo>`, project `Some("<repo>")`; peer override `/dat/override-<repo>.yml` (primary keeps `/dat/override.yml`); cache dirs primary `dat-cache/<svc>/<i>`, peers `dat-cache/<repo>/<svc>/<i>`; `DAT_CACHE=<that repo's cache root>`; peer worktree `data/worktrees/peers/<repo>/<key>`; peer `files:` mount `:ro` at `/peers/<repo>/<rel>`; refresh: `compose -p <repo> stop`, sweep `/peers/<repo>`, `git checkout --force --detach <sha>` + `git clean -fd`, `compose -p <repo> build`, `compose -p <repo> up -d --force-recreate`, event `peer_updated {repo, from, to}`; failure text `peer <repo>: <step> failed: …` and `peer <repo>: <service> is down`; moved note `<repo> moved <from>→<to> since the last green gate`; MR line `<repo> @ <ref> (<sha>)`.
 - **Single-repo runs behave as today.** Every function changed in Tasks 1-2 returns exactly today's arguments for one checkout; tests pin the literal strings. Any test you change must keep asserting the old literal for the single-checkout case.
 - **Cargo:** run from the repo root with the default `target/` (do not set `CARGO_TARGET_DIR` under `/tmp`: `/tmp` has a per-user quota). If `~/.cargo` isn't writable in your sandbox, prefix `CARGO_HOME=/tmp/ch` (it exists and is shared). `dat` has no lib target: `cargo test -p dat --bin dat <filter>`.
 - **Box integration tests** (real Sysbox) only run with `DAT_BOX_TESTS=1` (`stack.rs` `box_tests_enabled`). Run them where a task says so if `docker info` lists `sysbox-runc` and `dat/box` exists; otherwise say in your report that they were skipped.
@@ -288,7 +288,7 @@ Spec §4, §8 (health rule), §9 (rendering). Pure functions only.
   pub fn validate(profile: &crate::profile::Profile, primary: &str, args: &[PeerArg]) -> anyhow::Result<()>; // check_known + != primary + primary has compose (when non-empty)
   pub fn candidates(profile: &crate::profile::Profile) -> Vec<String>;       // repos with a compose stack, sorted
   pub fn from_args(args: &[PeerArg]) -> Vec<Peer>;                           // ref = arg.ref or "", sha None
-  pub fn worktree(root: &Path, repo: &str, key: &str) -> PathBuf;            // root/data/peer-worktrees/<repo>/<key>
+  pub fn worktree(root: &Path, repo: &str, key: &str) -> PathBuf;            // root/data/worktrees/peers/<repo>/<key>
   pub fn shas(peers: &[Peer]) -> BTreeMap<String, String>;                   // only peers with a sha
   pub fn moved_note(peers: &[Peer], green: &BTreeMap<String, String>) -> Option<String>;
   pub fn tested_with(peers: &[Peer], green: &BTreeMap<String, String>) -> String; // "" when no peers
@@ -382,7 +382,7 @@ Spec §4, §8 (health rule), §9 (rendering). Pure functions only.
         assert_eq!(down_service("[{\"Service\":\"w\",\"State\":\"exited\",\"ExitCode\":137}]").unwrap().as_deref(), Some("w"), "array form");
         assert_eq!(down_service("").unwrap(), None);
         assert!(down_service("garbage").is_err());
-        assert_eq!(worktree(Path::new("/r"), "pr", "K-1"), PathBuf::from("/r/data/peer-worktrees/pr/K-1"));
+        assert_eq!(worktree(Path::new("/r"), "pr", "K-1"), PathBuf::from("/r/data/worktrees/peers/pr/K-1"));
     }
 ```
 
@@ -433,7 +433,7 @@ Spec §6.1 (peer mounts/`files:`/`check_branch_ignores`), §6.3 (order, per-chec
         let peer: Repo = serde_yaml::from_str("vcs: local\negress: [registry.npmjs.org]\nstack: {compose: dc.yml, service: worker, memory: 2g, cpus: 2, cache: {worker: [/root/.npm]}, prepare: 'mkdir -p \"$DAT_CACHE/x\"'}").unwrap();
         Target { root: root.into(), key: "AYM-1".into(), repo_name: "aym".into(), repo: compose_repo(), wt: PathBuf::from("/wt/AYM-1"),
             base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None,
-            peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: PathBuf::from("/r/data/peer-worktrees/pr/AYM-1") }] }
+            peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: PathBuf::from("/r/data/worktrees/peers/pr/AYM-1") }] }
     }
 
     #[test]
@@ -467,8 +467,8 @@ Spec §6.1 (peer mounts/`files:`/`check_branch_ignores`), §6.3 (order, per-chec
             volume: "dat-boxcache-aym-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/AYM-1"), files: &files, managed: true, storage_driver: None };
         let a = box_run_args(&spec).join(" ");
         let at = |s: &str| a.find(s).unwrap_or_else(|| panic!("missing {s:?} in {a}"));
-        assert!(at("-v /wt/AYM-1:/work ") < at("-v dat-boxcache-aym-0:/var/lib/docker ") && at("-v /src/.env:/work/.env:ro") < at("-v /r/data/peer-worktrees/pr/AYM-1:/peers/pr ")
-            && at("-v /r/data/peer-worktrees/pr/AYM-1:/peers/pr ") < at("-v /psrc/.env:/peers/pr/.env:ro") && at("-v /psrc/.env:/peers/pr/.env:ro") < at("-v /root/data/boxes/AYM-1:/dat:ro"), "{a}");
+        assert!(at("-v /wt/AYM-1:/work ") < at("-v dat-boxcache-aym-0:/var/lib/docker ") && at("-v /src/.env:/work/.env:ro") < at("-v /r/data/worktrees/peers/pr/AYM-1:/peers/pr ")
+            && at("-v /r/data/worktrees/peers/pr/AYM-1:/peers/pr ") < at("-v /psrc/.env:/peers/pr/.env:ro") && at("-v /psrc/.env:/peers/pr/.env:ro") < at("-v /root/data/boxes/AYM-1:/dat:ro"), "{a}");
     }
 
     #[test]
@@ -573,7 +573,7 @@ Spec §6.2, §6.4, §6.6.
     fn state_json_records_peers_only_when_there_are_any() {
         let dir = tempfile::tempdir().unwrap();
         let s = State { wt: "/w".into(), proxy_key: None, managed: true,
-            peers: vec![StatePeer { repo: "pr".into(), wt: "/r/data/peer-worktrees/pr/K".into(), sha: Some("abc".into()) }] };
+            peers: vec![StatePeer { repo: "pr".into(), wt: "/r/data/worktrees/peers/pr/K".into(), sha: Some("abc".into()) }] };
         write_state(dir.path(), &s).unwrap();
         assert_eq!(read_state(dir.path()), Some(s));
         write_state(dir.path(), &State { wt: "/w".into(), proxy_key: None, managed: true, peers: vec![] }).unwrap();
@@ -615,7 +615,7 @@ Update the existing tests that call `compose_services(json)`, `override_yaml(…
 Spec §6.1 (worktree location), §6.5 (the in-box half of a refresh), §8 (health check before each gate).
 
 **Files:**
-- Modify: `crates/dat/src/git.rs:25-28` (`dat_worktree`), `crates/dat/src/stack.rs` (`exec_timeout`, new `check_peers`, new `refresh_peer`), `crates/dat/src/executor.rs` (trait `Executor::refresh_peer`, `LocalExecutor` impl, `LocalExecutor::forget` removes peer worktrees), `crates/dat/src/settings.rs:1166-1172` (doctor), `crates/dat/src/flow.rs` (the `Recording` test executor gets `refresh_peer`)
+- Modify: `crates/dat/src/git.rs:25-28` (`dat_worktree`), `crates/dat/src/stack.rs` (`exec_timeout`, new `check_peers`, new `refresh_peer`), `crates/dat/src/executor.rs` (trait `Executor::refresh_peer`, `LocalExecutor` impl, `LocalExecutor::forget` removes peer worktrees), every place that lists `data/worktrees/*` as run keys (skip `peers`, see D3), `crates/dat/src/flow.rs` (the `Recording` test executor gets `refresh_peer`)
 
 **Interfaces:**
 - Produces:
@@ -628,7 +628,7 @@ Spec §6.1 (worktree location), §6.5 (the in-box half of a refresh), §8 (healt
       Box::pin(async { anyhow::bail!("peers run only on this machine (peer repos spec §3)") })
   }
   // crate::peers
-  pub fn stale_worktrees(root: &Path, key: &str, keep: &[String]) -> Vec<PathBuf>; // data/peer-worktrees/*/<key> whose repo isn't in keep
+  pub fn stale_worktrees(root: &Path, key: &str, keep: &[String]) -> Vec<PathBuf>; // data/worktrees/peers/*/<key> whose repo isn't in keep
   ```
 
 - [ ] **Step 1: Write failing tests**
@@ -637,7 +637,7 @@ Spec §6.1 (worktree location), §6.5 (the in-box half of a refresh), §8 (healt
 ```rust
     #[test]
     fn peer_worktrees_are_dat_worktrees() {
-        assert!(dat_worktree(Path::new("/r/data/peer-worktrees/pr/K-1")));
+        assert!(dat_worktree(Path::new("/r/data/worktrees/peers/pr/K-1")));
         assert!(!dat_worktree(Path::new("/r/data/elsewhere/pr/K-1")));
     }
 ```
@@ -684,15 +684,15 @@ Spec §6.1 (worktree location), §6.5 (the in-box half of a refresh), §8 (healt
 - [ ] **Step 2: Run** the four tests — compile errors.
 
 - [ ] **Step 3: Implement**
-- `git::dat_worktree`: also `p.parent().is_some_and(|r| r.parent().is_some_and(|d| d.ends_with("data/peer-worktrees")))` for `data/peer-worktrees/<repo>/<key>`.
-- `peers::stale_worktrees`: read `root/data/peer-worktrees/*`, keep dirs whose `<repo>/<key>` exists and `repo` not in `keep`; sorted.
+- `git::dat_worktree`: also `p.parent().is_some_and(|r| r.parent().is_some_and(|d| d.ends_with("data/worktrees/peers")))` for `data/worktrees/peers/<repo>/<key>`.
+- `peers::stale_worktrees`: read `root/data/worktrees/peers/*`, keep dirs whose `<repo>/<key>` exists and `repo` not in `keep`; sorted.
 - `stack::refresh_steps(c, compose) -> [String; 3]` and `peer_ps(c, compose) -> String` (pure, via `compose_sh`).
 - `check_peers(t)`: for each peer checkout: `in_box_at(key, &c.mount, &[], &peer_ps(c, compose), 60 s)`; `peers::down_service(out)`; if down → `compose_sh(c, compose, "", true, "up -d")` once, look again; still down → `bail!("peer {}: {} is down", c.repo, svc)`. Failures of `ps` itself: `bail!("peer {}: compose ps failed: {}", …)` (scrubbed). Call it in `exec_timeout` right after `ensure(t)` returned `None` (an `Err` here escalates; it never becomes a `GateResult`).
 - `refresh_peer(t, repo, sha)`: take the key lock; find the checkout (`bail!("peer {repo}: not part of this run")` if absent); if the box runs and is `ready`: run `refresh_steps[0]` (stop) in `/peers/<repo>`, then `in_box_at(key, "/", &[], &sweep_script(uid, gid, &[&c.mount]), …)`; then on the host `crate::git::prepare_detached(&source, &c.wt, sha)` (it does `checkout -q -f --detach` + `clean -qfd`, `git.rs:467`), where `source = git::common_dir(&p.repo.source_path()…)`; then, if the box runs, `refresh_steps[1]` and `[2]`, and update that peer's `sha` in `state.json` (`read_state` → modify → `write_state`). Every failure: `anyhow!("peer {repo}: {step} failed: {out}")`, scrubbed with `scrub(root, key, …)`. If the box doesn't run: only the host checkout.
 - `Executor::refresh_peer` default method as in Interfaces; `LocalExecutor` overrides: `stack::refresh_peer(&self.target(spec, sink)?, repo, sha)`. The flow-test `Recording` executor records `"refresh_peer {repo} {sha}"` and returns `Ok(())`.
 - `LocalExecutor::forget(key)`: after `git::remove_worktree(&wt)`, remove every `peers::stale_worktrees(&self.root, key, &[])` with `git::remove_worktree`.
 - `ensure` (`stack.rs`): the `mount_ok` loop already covers peer parents (Task 2); make the message use the failing dir.
-- Doctor (`settings.rs`): when two or more repos have a compose stack, check `root.join("data/peer-worktrees")` like the worktrees mount, but push `warn("Peer worktrees mount", MOUNT_FIX.replace(...) + " (needed for runs with peer repos)")` instead of `fail`.
+- Doctor (`settings.rs`): no change (peer worktrees share the `data/worktrees` mount). Instead: grep every place that lists `data/worktrees/*` entries as run keys (e.g. `rg -n 'data/worktrees|"worktrees"' crates/dat/src`) and make each skip `peers` like `chat`; one test per place; reserve the key `peers` next to `chat` (git.rs:20-21) with a test.
 
 - [ ] **Step 4: Real-box test (Sysbox-gated).** Add `peered_box_sets_up_in_order_refreshes_and_restarts` next to `proxy_box_runs_compose_gates_isolated_and_cleans_up` (`stack.rs:~2941`), gated the same way (`if !box_tests_enabled() { return; }`), built like it (temp root, `git init` repos, a key lock), with two compose repos in temp dirs:
   - peer `pr`: `prepare: docker network create e2epeer >/dev/null 2>&1 || true`; service `echo` (`image: busybox`, `command: sh -c 'while true; do echo pong | nc -l -p 7000; done'`, networks `default` and `e2epeer` with alias `peer-echo`; `e2epeer: {external: true}`);
@@ -708,7 +708,7 @@ Spec §6.1 (worktree location), §6.5 (the in-box half of a refresh), §8 (healt
 
 - [ ] **Step 6: Clippy diff.**  **Step 7: Commit** — `feat(stack): peer health before gates and in-box peer refresh`.
 
-**Done when:** `refresh_peer` and `check_peers` exist and are wired; worker executors refuse refreshes; `forget` removes peer worktrees; doctor warns about the peer-worktrees mount.
+**Done when:** `refresh_peer` and `check_peers` exist and are wired; worker executors refuse refreshes; `forget` removes peer worktrees; code listing `data/worktrees/*` as run keys skips `peers` (one test each).
 
 ---
 
@@ -1210,11 +1210,11 @@ Spec §6.3 (prebid-server's prepare), plus reference docs. Decision D12, D3.
 
 **Files:**
 - Modify (local, gitignored, **not committed**): `config/local/default/repos.yaml:78`
-- Modify: `docs/reference/03-stacks-and-boxes.md`; `.claude/skills/dat-stack-setup/SKILL.md` (peer-worktrees mount, `DAT_CACHE`, how a repo serves as a peer); `.claude/skills/dat-sandbox-e2e/SKILL.md` (Task 15 adds the runbook section; here only a pointer if needed)
+- Modify: `docs/reference/03-stacks-and-boxes.md`; `.claude/skills/dat-stack-setup/SKILL.md` (peer worktrees under `data/worktrees/peers`, `DAT_CACHE`, how a repo serves as a peer); `.claude/skills/dat-sandbox-e2e/SKILL.md` (Task 15 adds the runbook section; here only a pointer if needed)
 
 - [ ] **Step 1:** In `config/local/default/repos.yaml`, replace `d=/var/lib/docker/dat-cache/server/$i` with `d="${DAT_CACHE:-/var/lib/docker/dat-cache}/server/$i"`. Verify YAML still loads: `cargo run -q -p dat -- doctor 2>&1 | head -40` shows no repos.yaml parse error (or `DAT_PROFILE=default target/debug/dat doctor`).
 - [ ] **Step 2:** Use the `dat-docs-reference` skill to update `docs/reference/03-stacks-and-boxes.md`: concepts rows for `checkout`, `peer`, `peer worktree`, `DAT_CACHE`; a short "Peer repos" section (mounts `/peers/<repo>`, projects `-p <repo>`, overrides `/dat/override-<repo>.yml`, cache `dat-cache/<repo>/…`, setup order, health check, refresh steps, `state.json` peers); a mermaid L1/L2 diagram update if the page's diagrams list setup phases; file:line links to `Checkout`, `checkouts`, `setup_box`, `check_peers`, `refresh_peer`, `peers.rs`. Run the skill's mermaid/link validation.
-- [ ] **Step 3:** `dat-stack-setup` skill: a "Peer repos" subsection: the second bind mount (`sudo mount --bind -o nosuid,nodev <root>/data/peer-worktrees <root>/data/peer-worktrees` + fstab line), `prepare` must use `$DAT_CACHE`, peer names must be compose project names, a peer's `memory`/`cpus` add to the box, `--peer`/`peers:` answers.
+- [ ] **Step 3:** `dat-stack-setup` skill: a "Peer repos" subsection: peer worktrees live under `data/worktrees/peers` (same mount, nothing to set up), `prepare` must use `$DAT_CACHE`, peer names must be compose project names, a peer's `memory`/`cpus` add to the box, `--peer`/`peers:` answers.
 - [ ] **Step 4: Commit** the docs only — `docs: peer repos in the stacks reference and the stack setup skill`. Report that `config/local/default/repos.yaml` was edited locally.
 
 **Done when:** docs validated; prebid's prepare works as primary and as peer.
@@ -1223,7 +1223,7 @@ Spec §6.3 (prebid-server's prepare), plus reference docs. Decision D12, D3.
 
 ### Task 15: E2E — `dat stack gate --peer`, then the sandbox runs
 
-Spec §10 (E2E). Decision D16. Needs Sysbox, `dat/box`, both mounts (`data/worktrees`, `data/peer-worktrees`). Uses the `dat-sandbox-e2e` skill's conventions (profile `e2e`, `DAT_PROFILE=e2e`, stop the app's own `dat serve` during root-sharing runs).
+Spec §10 (E2E). Decision D16. Needs Sysbox, `dat/box`, the `data/worktrees` mount. Uses the `dat-sandbox-e2e` skill's conventions (profile `e2e`, `DAT_PROFILE=e2e`, stop the app's own `dat serve` during root-sharing runs).
 
 **Files:**
 - Modify: `crates/dat/src/main.rs:253-264` (`StackCmd::Gate`), `:1070-1090`; `profiles/e2e/repos.yaml` (two repos); `.claude/skills/dat-sandbox-e2e/SKILL.md` (new "Peer repos" section with the exact commands below)
@@ -1233,9 +1233,9 @@ Spec §10 (E2E). Decision D16. Needs Sysbox, `dat/box`, both mounts (`data/workt
     #[test]
     fn stack_gate_takes_peer_worktrees() {
         use clap::Parser;
-        let cli = Cli::try_parse_from(["dat", "stack", "gate", "calcstack", "test", "--worktree", "w", "--peer", "calcpeer=data/peer-worktrees/calcpeer/w"]).unwrap();
+        let cli = Cli::try_parse_from(["dat", "stack", "gate", "calcstack", "test", "--worktree", "w", "--peer", "calcpeer=data/worktrees/peers/calcpeer/w"]).unwrap();
         let Cmd::Stack { action: StackCmd::Gate { peer, .. } } = cli.cmd else { panic!() };
-        assert_eq!(peer, ["calcpeer=data/peer-worktrees/calcpeer/w"]);
+        assert_eq!(peer, ["calcpeer=data/worktrees/peers/calcpeer/w"]);
     }
 ```
 - [ ] **Step 2: Implement** `--peer <repo>=<worktree>` (repeatable): each split once on `=`, repo must be configured with a compose stack (`peers::check_known`), the worktree canonicalized; build `PeerTarget`s into the `Target`. Run `cargo test -p dat --bin dat tests::stack_gate_takes_peer_worktrees` — pass. Clippy diff. Commit — `feat(stack): dat stack gate --peer for box-only peer checks`.
@@ -1244,8 +1244,8 @@ Spec §10 (E2E). Decision D16. Needs Sysbox, `dat/box`, both mounts (`data/workt
   ```
   cargo build -q
   git -C data/sandbox/calcstack2 worktree add --detach $PWD/data/worktrees/peere2e-1
-  git -C data/sandbox/calcpeer worktree add --detach $PWD/data/peer-worktrees/calcpeer/peere2e-1
-  DAT_PROFILE=e2e target/debug/dat stack gate calcstack2 test --worktree data/worktrees/peere2e-1 --peer calcpeer=data/peer-worktrees/calcpeer/peere2e-1
+  git -C data/sandbox/calcpeer worktree add --detach $PWD/data/worktrees/peers/calcpeer/peere2e-1
+  DAT_PROFILE=e2e target/debug/dat stack gate calcstack2 test --worktree data/worktrees/peere2e-1 --peer calcpeer=data/worktrees/peers/calcpeer/peere2e-1
   ```
   Expect exit 0 and the `peer-echo` test passing. Then break the peer (`image: does-not-exist:1` in the peer worktree's compose) and rerun: expect a non-zero exit whose error starts `peer calcpeer:` and **no** gate `box` result for the primary. `DAT_PROFILE=e2e target/debug/dat stack down peere2e-1`; remove both worktrees and the cache volume `dat-boxcache-calcstack2-0`.
 - [ ] **Step 5: Full flow (costs money, Haiku):** a ticket `data/local/issues/PEER-1.yaml` for `calcstack2` (a small code change whose acceptance criteria say the existing tests stay green), `DAT_PROFILE=e2e target/debug/dat start PEER-1 --peer calcpeer`, serve with `--model haiku`. Expect events `peer_checked_out`, `box_up`, a PLAN_REVIEW card listing `calcpeer @ master`; answer `approve` (`dat answer <id> approve`); `gate` events with `peers.calcpeer`; MR record `data/local/prs/calcstack2/<id>.json` body containing "### Tested with". Then a second ticket with `--peer calcpeer@broken` where `broken` makes compose up fail: expect ESCALATED with "peer calcpeer: compose up failed" and no implementer job after the first box failure. Finally a single-repo ticket on `calcstack` (no peers): same events as before this work, no `peers` keys anywhere.

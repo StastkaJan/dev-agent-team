@@ -120,7 +120,7 @@ Everything that hard-codes `/work` or the primary's compose file takes a `Checko
 tests pin that.
 
 Peer worktree: a detached worktree of the peer's managed clone at
-`data/peer-worktrees/<repo>/<key>`. The leaf is the run key (the agent freeze finds the box
+`data/worktrees/peers/<repo>/<key>`. The leaf is the run key (the agent freeze finds the box
 from `wt.file_name()`, runner.rs:720) and the location must pass `mount_ok`; step 3 relies on
 both. It is box-writable and never committed or pushed; teardown removes it with the same
 checks as the main worktree.
