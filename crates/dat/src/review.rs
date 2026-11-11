@@ -263,6 +263,8 @@ impl App {
         if !self.profile.review.self_review {
             return self.before_pr(key, ctx);
         }
+        // Reviewers may use the box shell: on the peers' newest commits (spec §6.5).
+        self.refresh_peers(key, ctx).await?;
         let wt = Self::wt(ctx)?;
         // After a push, only what came since it, as in the Code review tab.
         let Some(base) = ctx.pushed_sha.clone().or(ctx.base_sha.clone()) else {

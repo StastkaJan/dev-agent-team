@@ -293,7 +293,6 @@ pub(crate) fn compose_sh(c: &Checkout, compose: &str, global: &str, with_overrid
 /// A peer refresh's compose commands in its mount (spec §6.5): stop, then (after the sweep and
 /// the host checkout) build and recreate; source is bind-mounted, so plain `up -d` would keep
 /// the old containers.
-#[allow(dead_code)] // used by Task 9 (through refresh_peer)
 fn refresh_steps(c: &Checkout, compose: &str) -> [String; 3] {
     [
         compose_sh(c, compose, "", true, "stop"),
@@ -1360,7 +1359,6 @@ async fn peer_down(t: &Target, c: &Checkout, compose: &str) -> Result<Option<Str
 /// Which in-box halves of a refresh run (stop and sweep, rebuild and recreate): a running box
 /// is always stopped and swept before the host checkout moves (its services write as root);
 /// only a `ready` one is rebuilt, since the next `ensure` rebuilds any other.
-#[allow(dead_code)] // used by Task 9 (through refresh_peer)
 fn refresh_phases(running: bool, ready: bool) -> (bool, bool) {
     (running, running && ready)
 }
@@ -1370,7 +1368,6 @@ fn refresh_phases(running: bool, ready: bool) -> (bool, bool) {
 /// (forced, untracked files cleaned, ignored ones kept) and `state.json` records the commit;
 /// then a `ready` box rebuilds and recreates the project. No running box: only the checkout.
 /// Takes the key lock. Failures read "peer <repo>: <step> failed: …", scrubbed.
-#[allow(dead_code)] // used by Task 9
 pub async fn refresh_peer(t: &Target, repo: &str, sha: &str) -> Result<()> {
     let _lock = lock_key(&t.root, &t.key).await?;
     let cs = checkouts(t)?;

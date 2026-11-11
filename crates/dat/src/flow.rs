@@ -1508,6 +1508,7 @@ impl App {
     async fn light_work(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         if ctx.planning_rounds >= MAX_PLANNING_ROUNDS { bail!("lead reached the {MAX_PLANNING_ROUNDS}-attempt limit; needs direction"); }
         self.ensure_worktree(key, ctx).await?;
+        self.refresh_peers(key, ctx).await?;
         let repo = self.repo(ctx)?.clone();
         // Save the attempt before the call so restarts cannot reset the retry cap.
         ctx.planning_rounds += 1;
@@ -1690,6 +1691,78 @@ impl App {
         self.resolve_host(key, ctx)
     }
 
+    /// Peer worktrees (peer repos spec §6.1): those of peers the run no longer has go; each
+    /// peer without a commit gets one, its `ref` (the repo's base branch when empty, D6)
+    /// resolved after a fetch. A new worktree is a detached checkout of the peer's clone; an
+    /// existing one moves through the executor's refresh, so a box using it is stopped first
+    /// (ruling F29). A branch that's gone asks for another one.
+    pub(crate) async fn ensure_peer_checkouts(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        let wanted: Vec<String> = ctx.peers.iter().map(|p| p.repo.clone()).collect();
+        for wt in peers::stale_worktrees(&self.root, key, &wanted) {
+            git::remove_worktree(&wt)?;
+        }
+        if ctx.peers.iter().all(|p| p.sha.is_some()) { return Ok(()); }
+        anyhow::ensure!(ctx.worker.is_none() && self.run_host(ctx) == Host::Local, "peers run only on this machine");
+        for i in 0..ctx.peers.len() {
+            if ctx.peers[i].sha.is_some() { continue; }
+            let name = ctx.peers[i].repo.clone();
+            let repo = self.profile.repos.get(&name).with_context(|| format!("peer {name}: no such repository"))?.clone();
+            let source = repo.ensure_source(&self.root, &name).await?;
+            if ctx.peers[i].r#ref.is_empty() {
+                ctx.peers[i].r#ref = repo.base_branch()?;
+            }
+            let r#ref = ctx.peers[i].r#ref.clone();
+            let sha = git::branch_start(&source, &r#ref)?.ok_or_else(|| anyhow::anyhow!(
+                "peer {name}: branch {ref} not found; answer `peers: {name}@<branch>` or `peers: none`"))?;
+            let wt = peers::worktree(&self.root, &name, key);
+            if std::fs::symlink_metadata(&wt).is_ok() {
+                let mut spec = self.gate_spec(key, ctx)?;
+                spec.peers.push(crate::stack::PeerTarget { repo_name: name.clone(), repo, wt });
+                self.executor(ctx)?.refresh_peer(&spec, &name, &sha, self.box_sink(key)).await?;
+            } else {
+                git::prepare_detached(&git::common_dir(&source)?, &wt, &sha)?;
+            }
+            ctx.peers[i].sha = Some(sha.clone());
+            self.event(key, "peer_checked_out", json!({"repo": name, "ref": r#ref, "sha": sha}))?;
+            self.save_ctx(key, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// A refresh point (peer repos spec §6.5, D2): each peer whose branch moved, or whose
+    /// worktree isn't clean, is moved to the branch's head, in the box too. A failed fetch
+    /// keeps the commit (logged). Never called within a chunk: its rounds see one commit.
+    pub(crate) async fn refresh_peers(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        if ctx.peers.is_empty() { return Ok(()); }
+        self.ensure_peer_checkouts(key, ctx).await?;
+        for i in 0..ctx.peers.len() {
+            let p = ctx.peers[i].clone();
+            let Some(from) = p.sha.clone() else { continue };
+            let repo = self.profile.repos.get(&p.repo).with_context(|| format!("peer {}: no such repository", p.repo))?;
+            let source = repo.ensure_source(&self.root, &p.repo).await?;
+            let to = match git::branch_start(&source, &p.r#ref) {
+                Ok(Some(sha)) => sha,
+                Ok(None) => {
+                    self.event(key, "peer_fetch_failed", json!({"repo": p.repo, "error": format!("branch {} not found", p.r#ref)}))?;
+                    from.clone()
+                }
+                Err(e) => {
+                    self.event(key, "peer_fetch_failed", json!({"repo": p.repo, "error": format!("{e:#}")}))?;
+                    from.clone()
+                }
+            };
+            // One git can't read (a service's root-owned file) is as good as dirty: the
+            // refresh sweeps the mount first.
+            let clean = git::is_clean(&peers::worktree(&self.root, &p.repo, key)).unwrap_or(false);
+            if to == from && clean { continue; }
+            self.executor(ctx)?.refresh_peer(&self.gate_spec(key, ctx)?, &p.repo, &to, self.box_sink(key)).await?;
+            ctx.peers[i].sha = Some(to.clone());
+            self.event(key, "peer_updated", json!({"repo": p.repo, "from": from, "to": to}))?;
+            self.save_ctx(key, ctx)?;
+        }
+        Ok(())
+    }
+
     /// Triage's peers (spec §4, D9): the refiner's pick, filtered (a `peers_dropped` event for
     /// each entry dropped), unless they're fixed. Returns a question for the requester when the
     /// run can't go on with them; the peers then stay as they were.
@@ -1852,6 +1925,7 @@ impl App {
             ctx.worktree_intent = None;
             self.save_ctx(key, ctx)?;
         }
+        self.ensure_peer_checkouts(key, ctx).await?;
         if let Some(r) = self.run_gate(key, ctx, GateKind::Setup).await?.into_iter().next() {
             self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
             // Before any work the environment itself is broken: a person must look. Once work has
@@ -2319,9 +2393,15 @@ impl App {
         if ctx.worker.is_some() {
             repo.source = None; // the worker drops it too; it means nothing there
         }
+        // Checked-out peers only (spec §6.1): one without a commit has no worktree yet.
+        let peers = ctx.peers.iter().filter(|p| p.sha.is_some()).map(|p| Ok(crate::stack::PeerTarget {
+            repo_name: p.repo.clone(),
+            repo: self.profile.repos.get(&p.repo).with_context(|| format!("peer {}: no such repository", p.repo))?.clone(),
+            wt: peers::worktree(&self.root, &p.repo, key),
+        })).collect::<Result<Vec<_>>>()?;
         Ok(GateSpec {
             key: key.into(), repo_name: ctx.repo.clone().context("repository name")?, repo,
-            wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(), managed: true, files, peers: vec![],
+            wt: Self::wt(ctx)?, base_sha: ctx.base_sha.clone(), managed: true, files, peers,
         })
     }
 
@@ -2731,6 +2811,8 @@ impl App {
         loop {
             match ctx.chunk_step.as_str() {
                 "" => {
+                    // A chunk's rounds all see the peers as they are now (spec §6.5).
+                    self.refresh_peers(key, ctx).await?;
                     ctx.chunk_base = Some(self.executor(ctx)?.head(&wt).await?);
                     ctx.chunk_step = if chunk["tests"] == false { "tests_approved" } else { "write_tests" }.into();
                 }
@@ -2937,6 +3019,7 @@ impl App {
         self.event(key, "rebased", json!({"onto": onto, "branch": target}))?;
         self.save_ctx(key, ctx)?;
         let mut failed = false;
+        self.refresh_peers(key, ctx).await?;
         for r in self.run_gate(key, ctx, GateKind::Green).await? {
             self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
             if !r.ok {
@@ -4375,6 +4458,112 @@ mod tests {
         let alone = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         let card = alone.plan_review_card(&single, &big).unwrap();
         assert_eq!(card["how"], "answer `approve`, or give corrections", "no other repo can be a peer: as before");
+    }
+
+    /// A root with primary `aym` and peer `pr` (both local VCS with commits and compose stacks);
+    /// this machine's executor is the recording fake.
+    fn peered_app() -> (tempfile::TempDir, App, PathBuf, Arc<Recording>) {
+        let tmp = tempfile::tempdir().unwrap();
+        let (aym, pr) = (tmp.path().join("aym"), tmp.path().join("pr"));
+        crate::worker::testing::repo_with_commits(&aym, 2);
+        crate::worker::testing::repo_with_commits(&pr, 2);
+        profile::test_bundle(tmp.path(), "{}\n", &format!(
+            "aym: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n\
+             pr: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n", aym.display(), pr.display()));
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let mut app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let rec = Arc::new(Recording(Mutex::new(vec![])));
+        app.local = Some(rec.clone());
+        (tmp, app, pr, rec)
+    }
+
+    /// A ctx of an `aym` run with `pr` as its (not yet checked out) peer.
+    fn peered_ctx(root: &Path) -> Ctx {
+        Ctx { repo: Some("aym".into()), worktree: Some(root.join("wt")), host: Some(Host::Local),
+            peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], ..Default::default() }
+    }
+
+    fn refreshes(rec: &Recording) -> Vec<String> {
+        rec.0.lock().unwrap().iter().filter(|c| c.starts_with("refresh_peer")).cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn the_first_checkout_resolves_the_ref_and_makes_a_detached_peer_worktree() {
+        let (tmp, app, pr, _rec) = peered_app();
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        let head = crate::worker::testing::git(&pr, &["rev-parse", "master"]);
+        assert_eq!((ctx.peers[0].r#ref.as_str(), ctx.peers[0].sha.as_deref()), ("master", Some(head.as_str())));
+        let wt = crate::peers::worktree(tmp.path(), "pr", "P-1");
+        assert_eq!(crate::git::head(&wt).unwrap(), head);
+        assert_eq!(app.gate_spec("P-1", &ctx).unwrap().peers[0].wt, wt);
+        let mut gone = peered_ctx(tmp.path());
+        gone.peers[0].r#ref = "nope".into();
+        let e = app.ensure_peer_checkouts("P-2", &mut gone).await.unwrap_err().to_string();
+        assert!(e.contains("peer pr: branch nope not found") && e.contains("peers: pr@<branch>"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_moved_or_dirty_peer_is_refreshed_and_a_still_one_is_not() {
+        let (tmp, app, pr, rec) = peered_app();
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        app.refresh_peers("P-1", &mut ctx).await.unwrap();
+        assert!(refreshes(&rec).is_empty(), "nothing moved and the worktree is clean");
+        // The branch moves: refreshed to the new head.
+        std::fs::write(pr.join("moved.txt"), "x").unwrap();
+        sh_git(&pr, &["add", "moved.txt"]);
+        sh_git(&pr, &["commit", "-qm", "move"]);
+        let new = crate::worker::testing::git(&pr, &["rev-parse", "master"]);
+        app.refresh_peers("P-1", &mut ctx).await.unwrap();
+        assert_eq!(ctx.peers[0].sha.as_deref(), Some(new.as_str()));
+        assert_eq!(refreshes(&rec), [format!("refresh_peer pr {new}")]);
+        let ev: i64 = app.db(|c| Ok(c.query_row("SELECT count(*) FROM events WHERE kind='peer_updated'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(ev, 1);
+        // Same sha, but something in the box changed the worktree: refreshed too.
+        std::fs::write(crate::peers::worktree(tmp.path(), "pr", "P-1").join("left-by-a-service"), "x").unwrap();
+        app.refresh_peers("P-1", &mut ctx).await.unwrap();
+        assert_eq!(refreshes(&rec).len(), 2);
+    }
+
+    /// F29: a sha-less peer whose worktree already exists (its branch changed) is moved through
+    /// the executor's refresh, never under a running box by a bare checkout.
+    #[tokio::test]
+    async fn an_existing_peer_worktree_without_a_sha_goes_through_the_refresh() {
+        let (tmp, app, pr, rec) = peered_app();
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        sh_git(&pr, &["checkout", "-qb", "feat"]);
+        std::fs::write(pr.join("feat.txt"), "x").unwrap();
+        sh_git(&pr, &["add", "feat.txt"]);
+        sh_git(&pr, &["commit", "-qm", "feat"]);
+        let feat = crate::worker::testing::git(&pr, &["rev-parse", "feat"]);
+        ctx.peers[0] = crate::peers::Peer { repo: "pr".into(), r#ref: "feat".into(), sha: None };
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        assert_eq!(ctx.peers[0].sha.as_deref(), Some(feat.as_str()));
+        assert_eq!(refreshes(&rec), [format!("refresh_peer pr {feat}")]);
+    }
+
+    /// Peers are removed from the run: their worktrees go; a worker run has none to check out.
+    #[tokio::test]
+    async fn dropped_peers_lose_their_worktrees() {
+        let (tmp, app, _pr, _rec) = peered_app();
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        let wt = crate::peers::worktree(tmp.path(), "pr", "P-1");
+        assert!(wt.is_dir());
+        ctx.peers.clear();
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        assert!(!wt.exists());
+        app.refresh_peers("P-1", &mut ctx).await.unwrap();
+        assert!(app.gate_spec("P-1", &ctx).unwrap().peers.is_empty());
+    }
+
+    #[test]
+    fn peers_refresh_only_at_the_refresh_points() {
+        let src = [include_str!("flow.rs"), include_str!("review.rs")].concat();
+        let needle = concat!("self.refresh_", "peers(key, ctx).await?");
+        assert_eq!(src.matches(needle).count(), 4, "chunk start, light round, self review, rebase");
     }
 
     fn ctx_of(c: &Connection, key: &str) -> Ctx {

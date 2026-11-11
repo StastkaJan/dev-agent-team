@@ -260,7 +260,6 @@ pub trait Executor: Send + Sync {
     fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped>;
     /// Moves peer `repo` of `spec`'s run to `sha`, in its box too (peer repos spec §6.5).
     /// Peers run only on this machine: every other executor refuses.
-    #[allow(dead_code)] // used by Task 9
     fn refresh_peer<'a>(&'a self, _spec: &'a GateSpec, _repo: &'a str, _sha: &'a str, _sink: stack::Sink) -> BoxFut<'a, ()> {
         Box::pin(async { bail!("{PEERS_HERE_ONLY}") })
     }

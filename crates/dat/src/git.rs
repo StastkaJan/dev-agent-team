@@ -651,6 +651,26 @@ pub fn fresh_start(source: &Path, base: &str) -> Result<String> {
     git(source, &["rev-parse", "--verify", "-q", &format!("{start}^{{commit}}")])
 }
 
+/// `fresh_start` for a peer's branch: `None` when `base` names no commit after the fetch. A
+/// failed fetch is an error, as there (peer repos ruling F20).
+pub fn branch_start(source: &Path, base: &str) -> Result<Option<String>> {
+    check_branch(base)?;
+    let start = fetch_start(source, base)?;
+    let out = git_cmd(source)?.args(["rev-parse", "--verify", "-q", &format!("{start}^{{commit}}")]).output()?;
+    if out.status.success() {
+        return Ok(Some(String::from_utf8(out.stdout)?.trim().to_string()));
+    }
+    // `-q`: a name that doesn't resolve fails silently; anything else says why.
+    ensure!(out.stderr.is_empty(), "git rev-parse {start}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(None)
+}
+
+/// Nothing to show in `git status --porcelain` (ignored files don't count). Bounded: box
+/// services may have written anything there.
+pub fn is_clean(wt: &Path) -> Result<bool> {
+    Ok(git_within(wt, &["status", "--porcelain"])?.is_empty())
+}
+
 /// Pushes a laptop ref (a worker run's `refs/dat/run/<key>`) to origin's `remote` branch.
 pub fn push_ref(source: &Path, local_ref: &str, remote: &str, expected: Option<&str>) -> Result<String> {
     check_own_ref(local_ref)?;
@@ -1515,6 +1535,19 @@ mod tests {
         let pr = peers.join("pr/K-1");
         prepare_detached(&src, &pr, &master).unwrap();
         assert!(pin_path(&pr).exists());
+    }
+
+    /// Ruling F20: only a name that resolves to nothing is "not found"; a failed fetch is an error.
+    #[test]
+    fn a_peer_branch_is_found_missing_or_unfetchable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let head = crate::worker::testing::repo_with_commits(&src, 1);
+        assert_eq!(branch_start(&src, "master").unwrap(), Some(head));
+        assert_eq!(branch_start(&src, "nope").unwrap(), None);
+        crate::worker::testing::git(&src, &["remote", "add", "origin", &tmp.path().join("gone").display().to_string()]);
+        let e = branch_start(&src, "master").unwrap_err().to_string();
+        assert!(e.starts_with("git fetch origin"), "{e}");
     }
 
     #[test]
