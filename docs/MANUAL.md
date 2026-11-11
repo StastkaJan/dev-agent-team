@@ -150,8 +150,9 @@ this folder on their own when started from it (or from `target/release/`). Set
 
 On Linux, `scripts/install-desktop.sh` does this for you: an app menu entry for
 `dat-app` and a systemd user service for `dat serve` that starts at login and
-restarts on failure. Logs: `journalctl --user -u dat-serve -f`. Restart after a
-rebuild: `systemctl --user restart dat-serve`. Remove both with `--uninstall`.
+restarts on failure. The service runs a copy in `bin/`, so a rebuild can't crash it:
+after one, run `scripts/install-bin.sh` and `systemctl --user restart dat-serve`
+(`scripts/update.sh` does both). Logs: `journalctl --user -u dat-serve -f`. Remove both with `--uninstall`.
 
 To update, run `scripts/update.sh`. It pulls, rebuilds `dat` and the app,
 rebuilds the Docker images whose sources changed, waits until no job is running,
