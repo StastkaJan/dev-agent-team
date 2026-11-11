@@ -665,6 +665,14 @@ pub fn branch_start(source: &Path, base: &str) -> Result<Option<String>> {
     Ok(None)
 }
 
+/// Origin answers that it has no branch `name` (`ls-remote --exit-code` exits 2); `false` for
+/// one that has it, or that couldn't be asked. Locale-independent, unlike a fetch's message.
+pub fn origin_lacks_branch(source: &Path, name: &str) -> Result<bool> {
+    check_branch(name)?;
+    let out = git_cmd(source)?.args(["ls-remote", "--exit-code", "origin", &format!("refs/heads/{name}")]).output()?;
+    Ok(out.status.code() == Some(2))
+}
+
 /// Nothing to show in `git status --porcelain` (ignored files don't count). Bounded: box
 /// services may have written anything there.
 pub fn is_clean(wt: &Path) -> Result<bool> {

@@ -1656,7 +1656,7 @@ impl App {
     /// machine (`keep_peers_here`). Applied to `ctx` only once accepted: a refusal changes nothing.
     async fn set_peers(&self, key: &str, ctx: &mut Ctx, want: Vec<peers::Peer>) -> Result<()> {
         let want: Vec<peers::Peer> = want.into_iter()
-            .map(|p| ctx.peers.iter().find(|c| c.repo == p.repo && c.r#ref == p.r#ref).cloned().unwrap_or(p))
+            .map(|p| ctx.peers.iter().find(|c| c.repo == p.repo && self.same_ref(c, &p.r#ref)).cloned().unwrap_or(p))
             .collect();
         let mut next = ctx.clone();
         let changed = next.peers != want;
@@ -1671,6 +1671,13 @@ impl App {
         }
         *ctx = next;
         Ok(())
+    }
+
+    /// `want` names `have`'s branch. No branch means the repo's base branch, which the first
+    /// checkout writes into `ref` (D6): it matches a stored ref equal to that base.
+    fn same_ref(&self, have: &peers::Peer, want: &str) -> bool {
+        have.r#ref == want || want.is_empty()
+            && self.profile.repos.get(&have.repo).and_then(|r| r.base_branch().ok()).is_some_and(|b| b == have.r#ref)
     }
 
     /// Peered runs run on this machine (peer repos spec §3). After its peers change, a run
@@ -1712,8 +1719,16 @@ impl App {
                 ctx.peers[i].r#ref = repo.base_branch()?;
             }
             let r#ref = ctx.peers[i].r#ref.clone();
-            let sha = git::branch_start(&source, &r#ref)?.ok_or_else(|| anyhow::anyhow!(
-                "peer {name}: branch {ref} not found; answer `peers: {name}@<branch>` or `peers: none`"))?;
+            let not_found = || anyhow::anyhow!("peer {name}: branch {ref} not found; answer `peers: {name}@<branch>` or `peers: none`");
+            let sha = match git::branch_start(&source, &r#ref) {
+                Ok(sha) => sha.ok_or_else(not_found)?,
+                // With an origin a gone branch fails the fetch: ask origin whether that's why.
+                // Any other fetch error is reported as it is (F20).
+                Err(e) => match git::origin_lacks_branch(&source, &r#ref) {
+                    Ok(true) => return Err(not_found()),
+                    _ => return Err(e),
+                },
+            };
             let wt = peers::worktree(&self.root, &name, key);
             if std::fs::symlink_metadata(&wt).is_ok() {
                 let mut spec = self.gate_spec(key, ctx)?;
@@ -1753,7 +1768,13 @@ impl App {
             };
             // One git can't read (a service's root-owned file) is as good as dirty: the
             // refresh sweeps the mount first.
-            let clean = git::is_clean(&peers::worktree(&self.root, &p.repo, key)).unwrap_or(false);
+            let clean = match git::is_clean(&peers::worktree(&self.root, &p.repo, key)) {
+                Ok(clean) => clean,
+                Err(e) => {
+                    self.event(key, "peer_status_failed", json!({"repo": p.repo, "error": format!("{e:#}")}))?;
+                    false
+                }
+            };
             if to == from && clean { continue; }
             self.executor(ctx)?.refresh_peer(&self.gate_spec(key, ctx)?, &p.repo, &to, self.box_sink(key)).await?;
             ctx.peers[i].sha = Some(to.clone());
@@ -4542,6 +4563,59 @@ mod tests {
         app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
         assert_eq!(ctx.peers[0].sha.as_deref(), Some(feat.as_str()));
         assert_eq!(refreshes(&rec), [format!("refresh_peer pr {feat}")]);
+    }
+
+    /// With an origin, a gone branch fails the fetch: at the first checkout that still asks for
+    /// another branch; an origin that can't be reached is the fetch's own error (F20).
+    #[tokio::test]
+    async fn a_branch_gone_from_origin_asks_for_another_and_an_unreachable_origin_says_why() {
+        let (tmp, app, pr, _rec) = peered_app();
+        let clone = tmp.path().join("pr-clone");
+        sh_git(tmp.path(), &["clone", "-q", &pr.display().to_string(), &clone.display().to_string()]);
+        std::fs::write(tmp.path().join("profiles/t/repos.yaml"), format!(
+            "aym: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n\
+             pr: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n",
+            tmp.path().join("aym").display(), clone.display())).unwrap();
+        let mut app = app;
+        app.profile = profile::load(tmp.path(), "t").unwrap();
+        let mut gone = peered_ctx(tmp.path());
+        gone.peers[0].r#ref = "nope".into();
+        let e = app.ensure_peer_checkouts("P-1", &mut gone).await.unwrap_err().to_string();
+        assert!(e.contains("peer pr: branch nope not found") && e.contains("peers: pr@<branch>"), "{e}");
+        sh_git(&clone, &["remote", "set-url", "origin", &tmp.path().join("unreachable").display().to_string()]);
+        let mut ctx = peered_ctx(tmp.path());
+        let e = app.ensure_peer_checkouts("P-2", &mut ctx).await.unwrap_err().to_string();
+        assert!(e.starts_with("git fetch origin") && !e.contains("not found;"), "{e}");
+    }
+
+    /// D6 filled the ref with the base branch: naming the peer again without a ref is no change.
+    #[tokio::test]
+    async fn restating_a_peer_without_a_ref_changes_nothing() {
+        let (tmp, app, _pr, rec) = peered_app();
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        let before = ctx.peers.clone();
+        ctx.baseline_ok = Some(true);
+        app.set_peers("P-1", &mut ctx, vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }]).await.unwrap();
+        assert_eq!(ctx.peers, before);
+        assert_eq!(ctx.baseline_ok, Some(true));
+        assert!(!rec.0.lock().unwrap().iter().any(|c| c.starts_with("teardown")));
+        // Another branch is a change.
+        app.set_peers("P-1", &mut ctx, vec![crate::peers::Peer { repo: "pr".into(), r#ref: "feat".into(), sha: None }]).await.unwrap();
+        assert_eq!(ctx.peers[0].sha, None);
+    }
+
+    /// A peer worktree git can't read is refreshed, and why is logged.
+    #[tokio::test]
+    async fn an_unreadable_peer_worktree_is_logged_and_refreshed() {
+        let (tmp, app, _pr, rec) = peered_app();
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        std::fs::remove_dir_all(crate::peers::worktree(tmp.path(), "pr", "P-1")).unwrap();
+        app.refresh_peers("P-1", &mut ctx).await.unwrap();
+        assert_eq!(refreshes(&rec).len(), 1);
+        let ev: String = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='peer_status_failed'", [], |r| r.get(0))?)).unwrap();
+        assert!(ev.contains("\"repo\":\"pr\"") && ev.contains("error"), "{ev}");
     }
 
     /// Peers are removed from the run: their worktrees go; a worker run has none to check out.
