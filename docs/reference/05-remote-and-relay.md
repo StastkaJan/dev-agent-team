@@ -295,8 +295,8 @@ tmux-backed terminals.
 - `term_roots` ([remote_cli.rs:72](../../crates/dat/src/remote_cli.rs#L72)): HOME, repo sources, `remote.agent_terminal_dirs`, `data/worktrees`; drops `/`, and folders that are HOME's ancestors.
 - `serve` ([remote_cli.rs:103](../../crates/dat/src/remote_cli.rs#L103)): builds the `Server` from profile `remote` (listen, max_terminals, agent dirs, relay), the local socket, tmux socket `dat`, agent launcher `<dat> --root <root> agent-term`.
 - `systemd_unit` / `install_unit` ([remote_cli.rs:148](../../crates/dat/src/remote_cli.rs#L148), [remote_cli.rs:166](../../crates/dat/src/remote_cli.rs#L166)): `~/.config/systemd/user/dat-remote.service`, `KillMode=process` so tmux sessions survive a restart.
-- `pair_code` / `pair` / `pair_json` ([remote_cli.rs:192](../../crates/dat/src/remote_cli.rs#L192)-[remote_cli.rs:230](../../crates/dat/src/remote_cli.rs#L230)): address from `--addr` or the first `remote.listen`; a wildcard address is no address; relay-only codes have an empty `addr`. QR as unicode text or SVG.
-- `devices` ([remote_cli.rs:262](../../crates/dat/src/remote_cli.rs#L262)): list or `rm <name>`.
+- `pair_code` / `pair` / `pair_json` ([remote_cli.rs:193](../../crates/dat/src/remote_cli.rs#L193)-[remote_cli.rs:231](../../crates/dat/src/remote_cli.rs#L231)): address from `--addr`, the first non-wildcard `remote.listen`, or the tailnet IP on a wildcard entry's port ([tailscale.rs](../../crates/dat/src/tailscale.rs), `tailscale ip -4`, 2 s limit); a wildcard address is no address; relay-only codes have an empty `addr`. QR as unicode text or SVG.
+- `devices` ([remote_cli.rs:257](../../crates/dat/src/remote_cli.rs#L257)): list or `rm <name>`.
 
 ### app/src-tauri/src/phone_core.rs
 
@@ -510,7 +510,7 @@ If the host does not dial in within `splice_timeout` the phone gets 4408 ([relay
 
 ### LAN discovery vs relay fallback
 
-There is no discovery protocol: the direct address is whatever the pairing code carried (`--addr` or the first `remote.listen`).
+There is no discovery protocol: the direct address is whatever the pairing code carried (`--addr`, the first non-wildcard `remote.listen`, or the tailnet IP when the listener is a wildcard).
 
 ```mermaid
 flowchart TB
@@ -637,7 +637,7 @@ The relay keeps all state in memory.
 ## Limits and failure modes
 
 - A phone's clock running behind the stored stamp is refused as "replayed handshake" until it catches up.
-- `pair` without `--addr` fails when `remote.listen` is empty or a wildcard and no relay is set ("pass --addr ...").
+- `pair` without `--addr` fails when `remote.listen` is empty, or a wildcard with Tailscale down, and no relay is set ("pass --addr ...").
 - A pairing code is invalid after 300 s or one use; opening a new code replaces the old one.
 - Changing the relay (`relay init --force`) changes the room: every phone must re-pair. Existing codes and saved hosts keep the old relay/room.
 - New `agent_terminal_dirs` outside HOME need a serve restart (read at start). tmux missing or < 2.9 turns terminals off ("terminals are not enabled on this host" or "tmux is not installed on the host").

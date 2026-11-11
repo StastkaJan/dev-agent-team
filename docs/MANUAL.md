@@ -659,7 +659,7 @@ worker's own root, so each names it: `dat --root /home/owner/dat-worker worker â
 | `dat --root <worker root> worker connector --systemd` | installs and starts `dat-worker-connector.service` (and `dat-worker.service` if missing); reports linger. On a worker running a release that `setup --local` installed it changes nothing: that command manages the units |
 | `dat --root <worker root> worker connector serve` | runs the connector (what the unit runs) |
 | `dat --root <worker root> worker connector rekey [--keep-ops] [--yes]` | a new worker key; removes every controller and cancels their ops (`--keep-ops` leaves them to end) |
-| `dat --root <worker root> worker pair [--replace] [--endpoints] [--direct <ip:port>] [--json]` | a 5-minute code, then waits for the owner's `y`. `--replace` pairs another laptop and revokes the current one; `--endpoints` prints a code with no secret, for `--update-endpoints`; `--direct` sets the direct address in the code (default: the first non-wildcard `connector.listen` entry) |
+| `dat --root <worker root> worker pair [--replace] [--endpoints] [--direct <ip:port>] [--json]` | a 5-minute code, then waits for the owner's `y`. `--replace` pairs another laptop and revokes the current one; `--endpoints` prints a code with no secret, for `--update-endpoints`; `--direct` sets the direct address in the code (default: the first non-wildcard `connector.listen` entry, else this machine's Tailscale IP on a wildcard entry's port when `tailscale ip -4` answers) |
 | `dat --root <worker root> worker controllers [rm <name> [--keep-ops]]` | lists the paired laptops, or revokes one and cancels its ops |
 | `dat --root <worker root> worker update [--to <version>] [--allow-downgrade] [--yes] [--now]` | self-update: to the release a laptop last asked for, or `--to`. Images are built first and jobs keep running; it then waits for an idle moment (`--now`: refuses new jobs at once and waits for the running ones to end). No running job is ever killed. An older release needs `--allow-downgrade`, and `--yes` when the installed release forbids going back. Refused while the update settings are invalid (the cancel, `--to` the installed version, still works) and on a worker that needs a manual repair: run `setup --local` from a release tarball there |
 | `dat --root <worker root> worker update status [--json]` | the current and previous release, the update in progress, failed releases, the `dat-worker-update` unit and linger; reads `update/state.json` only (`--json` prints it). An apply's log: `journalctl --user -u dat-worker-update` |
@@ -849,8 +849,9 @@ remote:
 | `dat remote devices [--json]` | paired phones: name, key fingerprint, paired and last seen |
 | `dat remote devices rm <name>` | revokes a phone |
 
-`pair` uses the first `remote.listen` address unless you pass `--addr`; a wildcard address
-needs `--addr` with the IP the phone really uses. The pairing code holds a one-time secret:
+`pair` uses the first non-wildcard `remote.listen` address unless you pass `--addr`. With only a
+wildcard address it uses this machine's Tailscale IP on that port when Tailscale is up (a tailnet IP
+stays the same wherever the machine is); otherwise pass `--addr` with the IP the phone really uses. The pairing code holds a one-time secret:
 don't paste it anywhere you don't trust.
 
 A paired phone gets a shell on this machine.

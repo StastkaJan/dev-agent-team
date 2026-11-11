@@ -438,7 +438,8 @@ pub struct PairOpts {
     pub replace: bool,
     /// Only the worker's endpoints (spec §5.4): no secret, nothing changes on the worker.
     pub endpoints_only: bool,
-    /// The direct address in the code; else the first `connector.listen` entry a laptop can dial.
+    /// The direct address in the code; else the first `connector.listen` entry a laptop can dial,
+    /// or this machine's tailnet IP on a wildcard entry's port.
     pub direct: Option<String>,
     pub json: bool,
 }
@@ -469,12 +470,6 @@ pub fn code_name(host: &str) -> String {
     }
 }
 
-/// A wildcard host (or no host) is no address a laptop can dial.
-fn wildcard(a: &str) -> bool {
-    let host = a.rsplit_once(':').map_or(a, |(h, _)| h);
-    matches!(host.trim_matches(|c| c == '[' || c == ']'), "" | "0.0.0.0" | "::")
-}
-
 /// The code `dat worker pair` prints, its pending pairing written when it's a pairing code.
 pub fn make_code(root: &Path, o: &PairOpts, now: i64) -> Result<WorkerCode> {
     let dir = files::dir(root);
@@ -486,11 +481,11 @@ pub fn make_code(root: &Path, o: &PairOpts, now: i64) -> Result<WorkerCode> {
     };
     let direct = match &o.direct {
         Some(d) => Some(d.clone()),
-        None => files::listen(root)?.into_iter().find(|a| !wildcard(a)),
+        None => crate::tailscale::dialable(&files::listen(root)?),
     };
     if relay.is_none() && direct.is_none() {
         bail!("no way to reach this worker: run `dat worker connector relay init <url>`, or pass --direct <ip:port> \
-               (or set connector.listen in config/local/worker/profile.yaml to an address laptops can dial)");
+               (or bring Tailscale up for a 0.0.0.0 listener, or set connector.listen in config/local/worker/profile.yaml to an address laptops can dial)");
     }
     let mut code = WorkerCode { worker_pubkey: B64.encode(&key.public), secret: None, exp: None, relay, room, direct, name: code_name(&crate::worker::hostname()) };
     if !o.endpoints_only {
@@ -720,6 +715,20 @@ pub async fn cancel_principal(root: &Path, principal: &str) -> Result<Option<u64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_wildcard_listener_pairs_on_the_tailnet_ip_when_tailscale_is_up() {
+        let d = tempfile::tempdir().unwrap();
+        let p = d.path().join("config/local/worker/profile.yaml");
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(&p, "connector:\n  listen: [\"0.0.0.0:7790\"]\n").unwrap();
+        let o = |direct: Option<&str>| PairOpts { replace: false, endpoints_only: true, direct: direct.map(Into::into), json: true };
+        // No Tailscale, no relay: nothing to put in the code.
+        assert!(make_code(d.path(), &o(None), 0).unwrap_err().to_string().contains("no way to reach this worker"));
+        crate::tailscale::FAKE.with(|f| *f.borrow_mut() = Some("100.74.0.9".into()));
+        assert_eq!(make_code(d.path(), &o(None), 0).unwrap().direct.as_deref(), Some("100.74.0.9:7790"));
+        assert_eq!(make_code(d.path(), &o(Some("192.168.1.5:7790")), 0).unwrap().direct.as_deref(), Some("192.168.1.5:7790"));
+    }
 
     #[test]
     fn write_units_checks_everything_before_writing() {
