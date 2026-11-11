@@ -1884,11 +1884,13 @@ async fn preload(t: &Target, c: &Checkout, entry: &PreloadImage) -> Result<Value
         crate::worker::images::check_entry(entry).map_err(host)?;
     }
     let latest = host_id(&format!("{image}:latest")).map_err(host)?;
+    // The run's base commit is the primary's: a peer has none, so its worker builds fail closed.
+    let base = if c.is_primary() { t.base_sha.as_deref() } else { None };
     let (labelled, changed) = match (entry, &t.shipped) {
         // A worker labels by the context at the run's base: its bare repo has none of the
         // branch's work, and a context the branch changed is built in the box (spec §6.2).
         (PreloadImage::Built { context, .. }, Some(sh)) => {
-            let base = t.base_sha.as_deref().context("a worker builds host images at the run's base commit, and the gate names none").map_err(host)?;
+            let base = base.context("a worker builds host images at the run's base commit, and the gate names none").map_err(host)?;
             match worker_base_context(&sh.bare, &c.wt, base, context).map_err(host)? {
                 Some(tree) => (host_labelled(image, &tree).map_err(host)?, false),
                 None => (None, true),
@@ -1897,7 +1899,7 @@ async fn preload(t: &Target, c: &Checkout, entry: &PreloadImage) -> Result<Value
         (PreloadImage::Built { context, .. }, None) => {
             let dirty = crate::git::path_dirty(&c.wt, context).map_err(host)?;
             let labelled = if dirty { None } else { host_labelled(image, &crate::git::tree_hash(&c.wt, context).map_err(host)?).map_err(host)? };
-            let changed = match if c.is_primary() { t.base_sha.as_deref() } else { None } { Some(base) => crate::git::path_changed(&c.wt, base, context).map_err(host)?, None => false };
+            let changed = match base { Some(base) => crate::git::path_changed(&c.wt, base, context).map_err(host)?, None => false };
             (labelled, changed)
         }
         (PreloadImage::Plain(_), _) => (None, false),
@@ -1908,7 +1910,7 @@ async fn preload(t: &Target, c: &Checkout, entry: &PreloadImage) -> Result<Value
     let (source, built) = match resolve_source(entry, labelled, latest, changed, t.shipped.is_some()).map_err(host)? {
         ImageSource::HostBuild { context, build_args } => {
             let sh = t.shipped.as_ref().context("only a worker builds host images").map_err(host)?;
-            let base = t.base_sha.as_deref().context("no base commit to build at").map_err(host)?;
+            let base = base.context("no base commit to build at").map_err(host)?;
             // The box's own verified copies (`mount_files`), not the staging: a later shipment
             // or a reap can't change what this build reads.
             let files = crate::worker::files::staged_pairs(&box_dir(&t.root, key).join("files"), &sh.files);
@@ -1933,7 +1935,7 @@ async fn preload(t: &Target, c: &Checkout, entry: &PreloadImage) -> Result<Value
             Ok(json!({"image": image, "source": if built { "worker-build" } else { "host" }, "id": id, "copied": !present}))
         }
         ImageSource::Build { context, build_args } => {
-            let (ok, out) = in_box(key, &build_cmd(None, &tag, &build_args, &context), Duration::from_secs(3600)).await?;
+            let (ok, out) = in_box_at(key, &c.mount, &[], &build_cmd(None, &tag, &build_args, &context), Duration::from_secs(3600)).await?;
             if !ok { return Err(fail(Step::PreloadBuild, out)); } // the branch changed the context
             Ok(json!({"image": image, "source": "build", "context": context}))
         }
