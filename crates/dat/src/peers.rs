@@ -19,11 +19,11 @@ pub struct PeerArg {
     pub r#ref: Option<String>,
 }
 
-#[allow(dead_code)] // used by Task 9
+#[allow(dead_code)] // used by Task 7, Task 8
 pub fn parse_arg(s: &str) -> Result<PeerArg> {
     let s = s.trim();
     let (repo, r#ref) = match s.split_once('@') {
-        Some((r, b)) => (r, Some(b)),
+        Some((r, b)) => (r.trim(), Some(b.trim())),
         None => (s, None),
     };
     if repo.is_empty() {
@@ -36,7 +36,7 @@ pub fn parse_arg(s: &str) -> Result<PeerArg> {
 }
 
 /// `peers: none` / `peers: a, b@x`; `None` when the answer isn't a peers answer.
-#[allow(dead_code)] // used by Task 9
+#[allow(dead_code)] // used by Task 7, Task 8
 pub fn parse_answer(a: &str) -> Option<Result<Vec<PeerArg>>> {
     let a = a.trim();
     if !a.get(..6)?.eq_ignore_ascii_case("peers:") {
@@ -63,7 +63,7 @@ fn has_compose(profile: &crate::profile::Profile, repo: &str) -> bool {
 }
 
 /// Each peer is configured, has a compose stack, a valid project name, and appears once.
-#[allow(dead_code)] // used by Task 9
+#[allow(dead_code)] // used by Task 7, Task 8
 pub fn check_known(profile: &crate::profile::Profile, args: &[PeerArg]) -> Result<()> {
     let mut seen = std::collections::BTreeSet::new();
     for a in args {
@@ -83,7 +83,7 @@ pub fn check_known(profile: &crate::profile::Profile, args: &[PeerArg]) -> Resul
     Ok(())
 }
 
-#[allow(dead_code)] // used by Task 9
+#[allow(dead_code)] // used by Task 7, Task 8
 pub fn validate(profile: &crate::profile::Profile, primary: &str, args: &[PeerArg]) -> Result<()> {
     if args.is_empty() {
         return Ok(());
@@ -100,12 +100,12 @@ pub fn validate(profile: &crate::profile::Profile, primary: &str, args: &[PeerAr
 }
 
 /// Repos that could be peers: a compose stack and a valid project name.
-#[allow(dead_code)] // used by Task 9
+#[allow(dead_code)] // used by Task 7, Task 8
 pub fn candidates(profile: &crate::profile::Profile) -> Vec<String> {
     profile.repos.keys().filter(|r| has_compose(profile, r) && name_ok(r)).cloned().collect()
 }
 
-#[allow(dead_code)] // used by Task 9
+#[allow(dead_code)] // used by Task 7, Task 8
 pub fn from_args(args: &[PeerArg]) -> Vec<Peer> {
     args.iter().map(|a| Peer { repo: a.repo.clone(), r#ref: a.r#ref.clone().unwrap_or_default(), sha: None }).collect()
 }
@@ -137,7 +137,7 @@ pub fn moved_note(peers: &[Peer], green: &BTreeMap<String, String>) -> Option<St
     (!moved.is_empty()).then(|| moved.join("; "))
 }
 
-#[allow(dead_code)] // used by Task 10
+#[allow(dead_code)] // used by Task 11
 pub fn tested_with(peers: &[Peer], green: &BTreeMap<String, String>) -> String {
     if peers.is_empty() {
         return String::new();
@@ -145,12 +145,13 @@ pub fn tested_with(peers: &[Peer], green: &BTreeMap<String, String>) -> String {
     let mut out = String::from("### Tested with\n\n");
     for p in peers {
         let sha = green.get(&p.repo).or(p.sha.as_ref()).map_or("not checked out", |s| short(s));
-        out.push_str(&format!("- {} @ {} ({sha})\n", p.repo, p.r#ref));
+        let r = if p.r#ref.is_empty() { "default branch" } else { &p.r#ref };
+        out.push_str(&format!("- {} @ {r} ({sha})\n", p.repo));
     }
     out
 }
 
-#[allow(dead_code)] // used by Task 9
+#[allow(dead_code)] // used by Task 8
 pub fn describe(peers: &[Peer]) -> String {
     peers
         .iter()
@@ -161,7 +162,7 @@ pub fn describe(peers: &[Peer]) -> String {
 
 /// The first service of a `compose ps -a --format json` listing that is restarting or exited
 /// non-zero; `None` when all are fine.
-#[allow(dead_code)] // used by Task 8
+#[allow(dead_code)] // used by Task 6
 pub fn down_service(ps: &str) -> Result<Option<String>> {
     let ps = ps.trim();
     if ps.is_empty() {
@@ -174,8 +175,9 @@ pub fn down_service(ps: &str) -> Result<Option<String>> {
     };
     for v in items {
         let state = v["State"].as_str().unwrap_or("");
-        let code = v["ExitCode"].as_i64().unwrap_or(0);
-        if state == "restarting" || (state == "exited" && code != 0) {
+        // An exited entry whose code can't be read counts as down; `dead` is down too.
+        let clean_exit = v["ExitCode"].as_i64() == Some(0);
+        if matches!(state, "restarting" | "dead") || (state == "exited" && !clean_exit) {
             let svc = v["Service"].as_str().ok_or_else(|| anyhow!("compose ps entry without a Service"))?;
             return Ok(Some(svc.to_string()));
         }
@@ -202,6 +204,7 @@ mod tests {
     #[test]
     fn args_and_answers_parse() {
         assert_eq!(parse_arg("pr").unwrap(), PeerArg { repo: "pr".into(), r#ref: None });
+        assert_eq!(parse_arg(" pr @ x ").unwrap(), PeerArg { repo: "pr".into(), r#ref: Some("x".into()) });
         assert_eq!(parse_arg("pr@feat/x").unwrap(), PeerArg { repo: "pr".into(), r#ref: Some("feat/x".into()) });
         for bad in ["", "@x", "pr@", "pr@-x", "pr@a b"] { assert!(parse_arg(bad).is_err(), "{bad:?}"); }
         assert!(parse_answer("approve").is_none());
@@ -242,6 +245,8 @@ mod tests {
         assert_eq!(tested_with(&peers, &green), "### Tested with\n\n- pr @ master (aaaaaaaaaaaa)\n");
         assert_eq!(tested_with(&peers, &BTreeMap::new()), "### Tested with\n\n- pr @ master (bbbbbbbbbbbb)\n", "no green gate: current sha");
         assert_eq!(tested_with(&[], &green), "");
+        let unset = vec![Peer { repo: "aym".into(), sha: Some("cccccccccccccccc".into()), ..Default::default() }];
+        assert_eq!(tested_with(&unset, &BTreeMap::new()), "### Tested with\n\n- aym @ default branch (cccccccccccc)\n");
         assert_eq!(describe(&[Peer { repo: "aym".into(), ..Default::default() }]), "aym @ default branch");
         let old: crate::flow::Ctx = serde_json::from_str(r#"{"repo":"aym"}"#).unwrap();
         assert!(old.peers.is_empty() && !old.peers_fixed && old.peers_green.is_empty(), "old records load as single-repo");
@@ -258,6 +263,9 @@ mod tests {
         assert_eq!(down_service("[{\"Service\":\"w\",\"State\":\"exited\",\"ExitCode\":137}]").unwrap().as_deref(), Some("w"), "array form");
         assert_eq!(down_service("").unwrap(), None);
         assert!(down_service("garbage").is_err());
+        assert_eq!(down_service("{\"Service\":\"w\",\"State\":\"exited\"}").unwrap().as_deref(), Some("w"), "no exit code: down");
+        assert_eq!(down_service("{\"Service\":\"w\",\"State\":\"exited\",\"ExitCode\":\"x\"}").unwrap().as_deref(), Some("w"));
+        assert_eq!(down_service("{\"Service\":\"w\",\"State\":\"dead\",\"ExitCode\":0}").unwrap().as_deref(), Some("w"));
         assert_eq!(worktree(Path::new("/r"), "pr", "K-1"), PathBuf::from("/r/data/worktrees/peers/pr/K-1"));
     }
 }
