@@ -30,6 +30,7 @@ stack:
   # (as a peer of aym, aym's prepare already made it; both checks are idempotent)
   prepare: |
     mkdir -p log temp && chown $UID:$GID log temp
+    d="${DAT_CACHE:-/var/lib/docker/dat-cache}/node/0"; mkdir -p "$d" && chown $UID:$GID "$d"
     docker network inspect intranet >/dev/null 2>&1 || docker network create --subnet 172.21.0.0/16 intranet
 egress: [registry.yarnpkg.com, registry.npmjs.org]
 commands:

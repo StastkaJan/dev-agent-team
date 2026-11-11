@@ -451,8 +451,8 @@ pub fn no_proxy(services: &[String]) -> String {
 const CACHE_DIR: &str = "/var/lib/docker/dat-cache";
 
 /// dat-owned compose override; the project's compose file stays as the agent left it.
-/// `built`: services with a `build:` section; their RUN steps use the box's network, like
-/// the preload builds (on the inner default bridge they can't resolve `dat-proxy`). `proxy`
+/// `built`: services with a `build:` section; in `proxy` mode their RUN steps use the box's
+/// network, like the preload builds (on the inner default bridge they can't resolve `dat-proxy`). `proxy`
 /// mode also keeps in-stack HTTP off the proxy (`NO_PROXY`). `cache`: `stack.cache`, bind
 /// mounts from /var/lib/docker/dat-cache (the box cache volume; RESET_SCRIPT prunes only
 /// Docker volumes, so these dirs outlive the run).
@@ -466,7 +466,9 @@ pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode
     let mut s = String::from("services:\n");
     for svc in services {
         s += &format!("  {svc}:\n    tmpfs: [{}]\n{env}", MASKED.join(", "));
-        if built.contains(svc) {
+        // Only proxy mode needs it; open boxes build on the default bridge, since compose's
+        // bake refuses `network: host` without an entitlement a compose file can't grant.
+        if network == NetworkMode::Proxy && built.contains(svc) {
             s += "    build: {network: host}\n";
         }
         if let Some(paths) = cache.get(svc) {
@@ -491,7 +493,10 @@ pub struct ComposeInfo {
     pub names: Vec<String>,
 }
 
-pub fn compose_services(json: &str) -> anyhow::Result<ComposeInfo> {
+/// `out`: `docker compose config --format json` as the box exec returns it, stderr included, so
+/// warning lines (an obsolete `version:`) may come before the JSON.
+pub fn compose_services(out: &str) -> anyhow::Result<ComposeInfo> {
+    let json = out.find("\n{").map_or(out, |i| &out[i + 1..]);
     let v: Value = serde_json::from_str(json).context("compose config is not JSON")?;
     let services = v["services"].as_object().context("compose config has no services")?;
     let built = services.iter().filter(|(_, s)| s.get("build").is_some()).map(|(n, _)| n.clone()).collect();
@@ -2816,6 +2821,16 @@ mod tests {
         assert!(compose_services("not json").is_err());
     }
 
+    /// The box's exec output carries compose's stderr too: a warning line (an obsolete
+    /// `version:`, as puppeteer-runner's file has) comes before the JSON.
+    #[test]
+    fn compose_warnings_before_the_json_are_skipped() {
+        let out = "time=\"2026-11-11T21:39:28+01:00\" level=warning msg=\"docker-compose.yml: the attribute `version` is obsolete\"\n\
+            {\"name\":\"x\",\"services\":{\"node\":{\"image\":\"n\"}}}\n";
+        assert_eq!(compose_services(out).unwrap().services, ["node"]);
+        assert!(compose_services("level=warning msg=x\nstill not json").is_err());
+    }
+
     #[test]
     fn override_masks_sysfs_for_every_service() {
         use NetworkMode::*;
@@ -2828,13 +2843,20 @@ mod tests {
         for mode in [Proxy, Open] {
             assert_eq!(override_yaml(&[], &[], mode, &none, CACHE_DIR, &[]), "services: {}\n");
             let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()], mode, &none, CACHE_DIR, &["app".into(), "db".into()])).unwrap();
-            // RUN steps use the box's network: on the inner default bridge they can't resolve dat-proxy.
-            assert_eq!(parsed["services"]["app"]["build"]["network"], "host");
             assert!(parsed["services"]["db"].get("build").is_none());
             let np = &parsed["services"]["app"]["environment"]["no_proxy"];
             match mode {
-                Proxy => assert_eq!(np, "localhost,127.0.0.1,app,db"),
-                Open => assert!(parsed["services"]["app"].get("environment").is_none(), "{parsed:?}"),
+                // RUN steps use the box's network: on the inner default bridge they can't resolve dat-proxy.
+                Proxy => {
+                    assert_eq!(parsed["services"]["app"]["build"]["network"], "host");
+                    assert_eq!(np, "localhost,127.0.0.1,app,db");
+                }
+                // The default bridge reaches the internet; compose's bake refuses `network: host`
+                // without an entitlement compose files can't grant.
+                Open => {
+                    assert!(parsed["services"]["app"].get("build").is_none(), "{parsed:?}");
+                    assert!(parsed["services"]["app"].get("environment").is_none(), "{parsed:?}");
+                }
             }
         }
     }
