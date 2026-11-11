@@ -2573,6 +2573,8 @@ fn reap_allowlists_with(root: &Path, boxes: impl FnOnce() -> Result<Vec<BoxInfo>
     let mut live: Vec<String> = boxes()?.into_iter().map(|b| b.proxy_key).collect();
     if let Ok(dirs) = std::fs::read_dir(root.join("data/boxes")) {
         for d in dirs.flatten() {
+            // Flock files (`K.lock`, `.admit.lock`) sit beside the box dirs; only dirs are boxes.
+            if !d.file_type().is_ok_and(|t| t.is_dir()) { continue; }
             match read_state(&d.path()) {
                 Ok(s) => live.extend(s.and_then(|s| s.proxy_key)),
                 Err(e) => {
@@ -3185,6 +3187,12 @@ mod tests {
         std::fs::remove_file(dir.join("state.json")).unwrap();
         reap_allowlists_with(root, || Ok(vec![])).unwrap();
         assert!(!file.exists(), "with no state.json the orphan goes, as today");
+        // Real roots keep flock files next to the box dirs; they are not boxes.
+        std::fs::write(file.as_path(), "").unwrap();
+        std::fs::write(root.join("data/boxes/K.lock"), "").unwrap();
+        std::fs::write(root.join("data/boxes/.admit.lock"), "").unwrap();
+        reap_allowlists_with(root, || Ok(vec![])).unwrap();
+        assert!(!file.exists(), "lock files in data/boxes must not stop the reaper");
     }
 
     #[test]
