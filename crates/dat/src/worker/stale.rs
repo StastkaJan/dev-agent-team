@@ -34,7 +34,7 @@ fn prebuilt_record(root: &Path, name: &str, image: &str) -> PathBuf {
 
 /// The context digest setup and serve judge worker `name`'s prebuilt `image` by: the root's
 /// own binary when there is one, else the digest setup last built that worker's from (it may
-/// run another dat binary than serve does), else the binary beside this dat.
+/// run another dat binary than serve does), else `setup::prebuilt_binary` (glibc-checked).
 pub fn prebuilt_digest(root: &Path, name: &str, image: &str) -> Option<String> {
     let ctx = |bin: &Path| super::setup::context_for(root, image, bin).ok().map(|c| c.digest);
     let own = match image {

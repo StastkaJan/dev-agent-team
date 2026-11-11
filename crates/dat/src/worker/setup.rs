@@ -52,26 +52,64 @@ pub fn ustar(files: &[(&str, u32, &[u8])]) -> Vec<u8> {
     out
 }
 
-/// This laptop's dat-proxy binary: beside the Dockerfile of a deb/rpm install, else beside dat.
+/// The glibc of the prebuilt images' runtime: Debian bookworm, the `FROM debian:bookworm-slim` of
+/// images/mcp/prebuilt.Dockerfile and images/proxy/prebuilt.Dockerfile (keep them in step).
+pub const PREBUILT_GLIBC: super::elf::Glibc = super::elf::Glibc::new(2, 36);
+
+/// The newest of `candidates` that is a file (by mtime; on a tie the first).
+fn newest(candidates: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for p in candidates {
+        let Some(t) = std::fs::metadata(&p).ok().filter(|m| m.is_file()).and_then(|m| m.modified().ok()) else { continue };
+        if best.as_ref().is_none_or(|(b, _)| t > *b) {
+            best = Some((t, p));
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+/// This laptop's `bin` for setup image dir `images/<dir>`: beside the Dockerfile of a deb/rpm
+/// install; else the newer of the static build (`scripts/build-static.sh`, target/static) and
+/// the one beside dat, so neither a stale static build nor a stale one beside dat wins.
+fn laptop_binary(root: &Path, dir: &str, bin: &str) -> Result<PathBuf> {
+    let own = root.join("images").join(dir).join(bin);
+    if own.is_file() {
+        return Ok(own);
+    }
+    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(bin)));
+    newest([Some(root.join("target/static").join(bin)), beside].into_iter().flatten()).with_context(|| {
+        format!("no {bin} binary in images/{dir}, target/static or beside dat: build static ones with `scripts/build-static.sh`")
+    })
+}
+
+/// This laptop's dat-proxy binary (`laptop_binary`).
 pub fn proxy_binary(root: &Path) -> Result<PathBuf> {
-    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("dat-proxy")));
-    [Some(root.join("images/proxy/dat-proxy")), beside].into_iter().flatten().find(|p| p.is_file())
-        .context("no dat-proxy binary in images/proxy or beside dat: `cargo build -p dat-proxy`")
+    laptop_binary(root, "proxy", "dat-proxy")
 }
 
-/// This laptop's dat-mcp binary: beside the Dockerfile of a deb/rpm install, else beside dat.
+/// This laptop's dat-mcp binary (`laptop_binary`).
 pub fn mcp_binary(root: &Path) -> Result<PathBuf> {
-    let beside = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("dat-mcp")));
-    [Some(root.join("images/mcp/dat-mcp")), beside].into_iter().flatten().find(|p| p.is_file())
-        .context("no dat-mcp binary in images/mcp or beside dat: `cargo build -p dat-mcp`")
+    laptop_binary(root, "mcp", "dat-mcp")
 }
 
-/// The binary a prebuilt image's context carries.
+/// The binary a prebuilt image's context carries, refused when it needs a newer glibc than
+/// the image has (`PREBUILT_GLIBC`): it wouldn't start there. One that isn't an ELF this can
+/// read is left to the build.
 pub fn prebuilt_binary(root: &Path, image: &str) -> Result<PathBuf> {
-    match image {
+    let bin = match image {
         "dat/mcp" => mcp_binary(root),
         _ => proxy_binary(root),
+    }?;
+    check_glibc(&bin, image)?;
+    Ok(bin)
+}
+
+fn check_glibc(bin: &Path, image: &str) -> Result<()> {
+    if let Ok(Some(need)) = super::elf::glibc_needed(bin) {
+        ensure!(need <= PREBUILT_GLIBC, "{} needs glibc {need}, but the {image} image runs Debian bookworm (glibc {PREBUILT_GLIBC}): \
+            build static binaries with `scripts/build-static.sh`", bin.display());
     }
+    Ok(())
 }
 
 /// The build context of setup image `image` from this checkout's `images/`. The prebuilt
@@ -825,6 +863,51 @@ mod tests {
         let proxy = context_for(&root, "dat/proxy", bin.path()).unwrap();
         assert!(proxy.tar.windows(9).any(|w| w == b"dat-proxy"));
         assert!(context_for(&root, "ssp-app", bin.path()).is_err());
+    }
+
+    #[test]
+    fn the_newest_candidate_binary_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let (stat, beside, gone) = (dir.path().join("static"), dir.path().join("beside"), dir.path().join("gone"));
+        let at = |p: &Path, secs: u64| {
+            std::fs::write(p, b"bin").unwrap();
+            std::fs::File::options().write(true).open(p).unwrap()
+                .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(secs)).unwrap();
+        };
+        at(&stat, 1_000);
+        at(&beside, 2_000);
+        assert_eq!(newest([stat.clone(), beside.clone(), gone.clone()]), Some(beside.clone()), "the fresher build beside dat");
+        at(&stat, 3_000);
+        assert_eq!(newest([stat.clone(), beside.clone()]), Some(stat.clone()), "a fresh static build");
+        at(&beside, 3_000);
+        assert_eq!(newest([stat.clone(), beside.clone()]), Some(stat.clone()), "a tie: the first");
+        assert_eq!(newest([gone.clone(), dir.path().to_path_buf()]), None, "neither missing files nor directories");
+    }
+
+    #[test]
+    fn a_binary_needing_a_newer_glibc_than_the_image_is_refused() {
+        let root = tempfile::tempdir().unwrap();
+        crate::worker::testing::laptop_with_images(root.path());
+        let mcp = root.path().join("images/mcp/dat-mcp");
+        std::fs::write(&mcp, crate::worker::elf::fixture(&[("libc.so.6", &["GLIBC_2.2.5", "GLIBC_2.38"])])).unwrap();
+        let e = format!("{:#}", prebuilt_binary(root.path(), "dat/mcp").unwrap_err());
+        assert_eq!(e, format!("{} needs glibc 2.38, but the dat/mcp image runs Debian bookworm (glibc 2.36): \
+            build static binaries with `scripts/build-static.sh`", mcp.display()));
+        std::fs::write(&mcp, crate::worker::elf::fixture(&[("libc.so.6", &["GLIBC_2.36"])])).unwrap();
+        assert_eq!(prebuilt_binary(root.path(), "dat/mcp").unwrap(), mcp, "bookworm's own glibc");
+        std::fs::write(&mcp, crate::worker::elf::fixture(&[])).unwrap();
+        assert_eq!(prebuilt_binary(root.path(), "dat/mcp").unwrap(), mcp, "a static binary");
+        assert_eq!(prebuilt_binary(root.path(), "dat/proxy").unwrap(), root.path().join("images/proxy/dat-proxy"), "not an ELF: left to the build");
+    }
+
+    #[test]
+    fn the_prebuilt_glibc_is_the_prebuilt_dockerfiles_debian() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        assert_eq!(PREBUILT_GLIBC.to_string(), "2.36", "bookworm's glibc");
+        for f in ["images/mcp/prebuilt.Dockerfile", "images/proxy/prebuilt.Dockerfile"] {
+            let d = std::fs::read_to_string(root.join(f)).unwrap();
+            assert!(d.lines().any(|l| l.trim() == "FROM debian:bookworm-slim"), "{f}: a new base needs PREBUILT_GLIBC changed");
+        }
     }
 
     #[test]
