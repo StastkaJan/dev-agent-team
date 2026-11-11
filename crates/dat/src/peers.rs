@@ -209,7 +209,6 @@ pub fn moved_note(peers: &[Peer], green: &BTreeMap<String, String>) -> Option<St
     (!moved.is_empty()).then(|| moved.join("; "))
 }
 
-#[allow(dead_code)] // used by Task 11
 pub fn tested_with(peers: &[Peer], green: &BTreeMap<String, String>) -> String {
     if peers.is_empty() {
         return String::new();

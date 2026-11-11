@@ -38,6 +38,14 @@ const PROBE_EVERY: i64 = 60;
 const OFFLINE_RETRY_SECS: i64 = 1800;
 
 /// DNS, refused, reset or timed-out request: the network, not the run, is at fault.
+/// Appends the "Tested with" section when the run has peers; single-repo text is unchanged.
+fn with_tested_with(text: &str, peers: &[peers::Peer], green: &BTreeMap<String, String>) -> String {
+    if peers.is_empty() {
+        return text.to_string();
+    }
+    format!("{text}\n\n{}", peers::tested_with(peers, green))
+}
+
 fn offline(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout()))
 }
@@ -3096,6 +3104,8 @@ impl App {
             let content = p["sections"][section].as_str().unwrap_or("").trim().to_string();
             body.push_str(&format!("\n\n{section}\n{content}\n"));
         }
+        // Only new or own PRs use this body; a continued PR keeps its description.
+        let body = with_tested_with(&body, &ctx.peers, &ctx.peers_green);
         // Commits already pushed to the PR stay as they are: this round's work goes on top.
         exec.squash(&wt, ctx.pushed_sha.as_ref().unwrap_or(&base), &text("title")).await?;
         self.publish(key, ctx, &repo, &*exec).await?;
@@ -3213,6 +3223,7 @@ impl App {
             let text = profile::render(&self.profile.template(&self.root, "jira_comment.md")?, &[
                 ("pr_url", &pr.url), ("summary", ctx.plan.as_ref().and_then(|p| p["approach"].as_str()).unwrap_or("")),
             ]);
+            let text = with_tested_with(&text, &ctx.peers, &ctx.peers_green);
             self.tracker.comment(key, &text).await?;
             ctx.pr_commented = true;
             self.save_ctx(key, ctx)?;
@@ -3681,6 +3692,14 @@ mod tests {
         assert_eq!(ids, ["\"old\"", "\"c1\"", "\"c2\""]);
         ctx.chunk_idx = 0; // plan-review corrections: nothing built yet
         assert_eq!(super::done_chunks(&ctx).len(), 1);
+    }
+
+    #[test]
+    fn the_pr_body_and_comment_name_the_peers_tested_with() {
+        let peers = vec![crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), sha: Some("b".repeat(40)) }];
+        let green = std::collections::BTreeMap::from([("pr".to_string(), "a".repeat(40))]);
+        assert_eq!(with_tested_with("Body", &peers, &green), format!("Body\n\n### Tested with\n\n- pr @ master ({})\n", "a".repeat(12)));
+        assert_eq!(with_tested_with("Body", &[], &green), "Body");
     }
 
     #[test]
