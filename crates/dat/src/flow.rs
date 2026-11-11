@@ -1635,17 +1635,8 @@ impl App {
             Some(primary) => peers::validate(&self.profile, primary, &args)?,
             None => peers::check_known(&self.profile, &args)?,
         }
-        // Applied to `ctx` only once the run can take them: a refused answer changes nothing.
-        let mut next = ctx.clone();
-        next.peers = peers::from_args(&args);
-        next.peers_fixed = true;
-        next.peers_green.clear();
-        next.baseline_ok = None;
-        self.keep_peers_here(key, &mut next)?;
-        if next.worktree.is_some() {
-            self.executor(&next)?.teardown(key).await?;
-        }
-        *ctx = next;
+        self.set_peers(key, ctx, peers::from_args(&args)).await?;
+        ctx.peers_fixed = true;
         self.event(key, "peers", json!({"list": peers::describe(&ctx.peers), "via": "answer"}))?;
         Ok(match state {
             PlanReview => {
@@ -1656,6 +1647,29 @@ impl App {
             Escalated if ctx.repo.is_some() => Planning,
             _ => Triage,
         })
+    }
+
+    /// Every writer of `ctx.peers` after the run started (a `peers:` answer, the refiner's pick)
+    /// goes through here. A peer kept on the same branch keeps its checkout. A changed set takes
+    /// down the box with the old peers and runs the baseline again (D1); the run stays on this
+    /// machine (`keep_peers_here`). Applied to `ctx` only once accepted: a refusal changes nothing.
+    async fn set_peers(&self, key: &str, ctx: &mut Ctx, want: Vec<peers::Peer>) -> Result<()> {
+        let want: Vec<peers::Peer> = want.into_iter()
+            .map(|p| ctx.peers.iter().find(|c| c.repo == p.repo && c.r#ref == p.r#ref).cloned().unwrap_or(p))
+            .collect();
+        let mut next = ctx.clone();
+        let changed = next.peers != want;
+        next.peers = want;
+        self.keep_peers_here(key, &mut next)?;
+        if changed {
+            if next.worktree.is_some() {
+                self.executor(&next)?.teardown(key).await?;
+            }
+            next.baseline_ok = None;
+            next.peers_green.clear();
+        }
+        *ctx = next;
+        Ok(())
     }
 
     /// Peered runs run on this machine (peer repos spec §3). After its peers change, a run
@@ -1678,18 +1692,18 @@ impl App {
 
     /// Triage's peers (spec §4, D9): the refiner's pick, filtered (a `peers_dropped` event for
     /// each entry dropped), unless they're fixed. Returns a question for the requester when the
-    /// run can't go on with them.
-    fn refiner_peers(&self, key: &str, ctx: &mut Ctx, pick: &Value) -> Result<Option<String>> {
+    /// run can't go on with them; the peers then stay as they were.
+    async fn refiner_peers(&self, key: &str, ctx: &mut Ctx, pick: &Value) -> Result<Option<String>> {
         let Some(primary) = ctx.repo.clone() else { return Ok(None) };
         let ch = peers::from_refiner(&self.profile, &primary, pick, &ctx.peers, ctx.peers_fixed, &ctx.host_choice);
         for (repo, why) in &ch.dropped {
             self.event(key, "peers_dropped", json!({"repo": repo, "why": why}))?;
         }
-        ctx.peers = ch.peers;
+        // A question leaves the peers as they are: the requester's answer sets them.
         if ch.question.is_some() {
             return Ok(ch.question);
         }
-        self.keep_peers_here(key, ctx)?;
+        self.set_peers(key, ctx, ch.peers).await?;
         if !ctx.peers.is_empty() {
             self.event(key, "peers", json!({"list": peers::describe(&ctx.peers)}))?;
         }
@@ -1716,7 +1730,7 @@ impl App {
             ctx.synced_sha = None;
         }
         Self::switch_repo(ctx, new_repo);
-        let peers_question = self.refiner_peers(key, ctx, &p["peers"])?;
+        let peers_question = self.refiner_peers(key, ctx, &p["peers"]).await?;
         ctx.acceptance = serde_json::from_value(p["acceptance_criteria"].clone()).unwrap_or_default();
         ctx.fields.extend(serde_json::from_value::<BTreeMap<String, String>>(p["fields"].clone()).unwrap_or_default());
         if let (Some(id), Some(name), None, true) = (p["existing_pr"].as_u64(), ctx.repo.clone(), &ctx.existing_pr, Self::untouched(ctx)) {
@@ -1900,8 +1914,13 @@ impl App {
         if !(plan["size"] == "big" || chunks > pr.max_chunks || labelled || !ctx.peers.is_empty()) {
             return None;
         }
-        let mut card = json!({"plan": plan,
-            "how": "answer `approve`, give corrections, or `peers: <repo>[@<branch>], …` / `peers: none` to change the peers"});
+        // The peers clause only where another repo could be a peer.
+        let how = if peers::candidates(&self.profile).iter().any(|c| Some(c) != ctx.repo.as_ref()) {
+            "answer `approve`, give corrections, or `peers: <repo>[@<branch>], …` / `peers: none` to change the peers"
+        } else {
+            "answer `approve`, or give corrections"
+        };
+        let mut card = json!({"plan": plan, "how": how});
         if !ctx.peers.is_empty() {
             card["peers"] = json!(peers::describe(&ctx.peers));
         }
@@ -4282,8 +4301,8 @@ mod tests {
         assert!(ctx.peers.is_empty() && ctx.host == Some(desk));
     }
 
-    #[test]
-    fn the_refiners_peers_keep_the_run_on_this_machine() {
+    #[tokio::test]
+    async fn the_refiners_peers_keep_the_run_on_this_machine() {
         let (tmp, app, _) = desk_default_app();
         let desk = Host::Worker("desk".into());
         let pick = json!([{"repo": "pr"}, {"repo": "aym"}]);
@@ -4294,7 +4313,7 @@ mod tests {
         };
         // Placed on the default worker before the pick, nothing there yet: re-placed here.
         let mut ctx = on_desk(HostChoice::Default);
-        assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).unwrap(), None);
+        assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap(), None);
         assert_eq!(ctx.peers, vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }]);
         assert_eq!(ctx.host, Some(Host::Local));
         let dropped: Vec<String> = app.db(|c| Ok(c.prepare("SELECT json_extract(json,'$.repo') FROM events WHERE kind='peers_dropped'")?
@@ -4304,20 +4323,36 @@ mod tests {
         assert_eq!(list, "pr @ default branch");
         // Started with `--on desk`: a question (D9), the run stays.
         let mut ctx = on_desk(HostChoice::Explicit(desk.clone()));
-        let q = app.refiner_peers("P-4", &mut ctx, &pick).unwrap().unwrap();
+        let q = app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap().unwrap();
         assert!(q.contains("peers run only on this machine") && q.contains("desk"), "{q}");
+        assert!(ctx.peers.is_empty(), "the picks wait for the answer, not on the worker");
         assert_eq!(ctx.host, Some(desk.clone()));
         // Work on the default worker already: escalates.
         let mut ctx = Ctx { worktree: Some(tmp.path().join("wt")), ..on_desk(HostChoice::Default) };
-        let e = app.refiner_peers("P-4", &mut ctx, &pick).unwrap_err().to_string();
+        let e = app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap_err().to_string();
         assert!(e.contains("already has work on desk"), "{e}");
+        assert!(ctx.peers.is_empty() && ctx.host == Some(desk.clone()), "a refused pick changes nothing: {:?}", ctx.peers);
         // No peers: nothing moves; a fixed set ignores the pick.
         let mut ctx = on_desk(HostChoice::Default);
-        assert_eq!(app.refiner_peers("P-4", &mut ctx, &json!([])).unwrap(), None);
+        assert_eq!(app.refiner_peers("P-4", &mut ctx, &json!([])).await.unwrap(), None);
         assert_eq!(ctx.host, Some(desk.clone()));
         let mut ctx = Ctx { peers_fixed: true, ..on_desk(HostChoice::Default) };
-        assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).unwrap(), None);
+        assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap(), None);
         assert!(ctx.peers.is_empty() && ctx.host == Some(desk));
+    }
+
+    #[tokio::test]
+    async fn a_changed_refiner_pick_rebuilds_the_box() {
+        let (tmp, app, rec) = desk_default_app();
+        let pr = crate::peers::Peer { repo: "pr".into(), r#ref: "x".into(), sha: Some("a".repeat(40)) };
+        let mut ctx = Ctx { repo: Some("aym".into()), host: Some(Host::Local), worktree: Some(tmp.path().join("wt")), baseline_ok: Some(true),
+            peers: vec![pr.clone()], peers_green: BTreeMap::from([("pr".to_string(), "a".repeat(40))]), ..Default::default() };
+        assert_eq!(app.refiner_peers("P-4", &mut ctx, &json!([{"repo": "pr", "ref": "x"}])).await.unwrap(), None);
+        assert_eq!((ctx.peers.clone(), ctx.baseline_ok, ctx.peers_green.len()), (vec![pr.clone()], Some(true), 1), "the same set: nothing changes");
+        assert!(!rec.0.lock().unwrap().iter().any(|c| c.starts_with("teardown")));
+        assert_eq!(app.refiner_peers("P-4", &mut ctx, &json!([])).await.unwrap(), None);
+        assert!(ctx.peers.is_empty() && ctx.baseline_ok.is_none() && ctx.peers_green.is_empty());
+        assert!(rec.0.lock().unwrap().iter().any(|c| c == "teardown P-4"), "the box with the old peers goes (D1)");
     }
 
     #[test]
@@ -4330,6 +4365,16 @@ mod tests {
         let card = app.plan_review_card(&peered, &plan).unwrap();
         assert_eq!(card["peers"], "pr @ x");
         assert!(card["how"].as_str().unwrap().contains("`peers: none`"), "{card}");
+        // The peers clause only where another repo could be a peer.
+        let big = json!({"size": "big", "chunks": [{"title": "c"}]});
+        let single = Ctx { repo: Some("aym".into()), ..Default::default() };
+        assert!(app.plan_review_card(&single, &big).unwrap()["how"].as_str().unwrap().contains("`peers: none`"));
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "aym: {vcs: local, stack: {compose: c.yml, service: app}}\nplain: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let alone = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let card = alone.plan_review_card(&single, &big).unwrap();
+        assert_eq!(card["how"], "answer `approve`, or give corrections", "no other repo can be a peer: as before");
     }
 
     fn ctx_of(c: &Connection, key: &str) -> Ctx {
