@@ -268,6 +268,9 @@ enum StackCmd {
         /// Base commit for image resolution; default: merge-base with the repo's base branch.
         #[arg(long)]
         base: Option<String>,
+        /// A peer repo's worktree to bring up in the box too: `<repo>=<worktree>` (repeatable).
+        #[arg(long)]
+        peer: Vec<String>,
     },
     /// Boxes on this machine.
     Ls,
@@ -1075,7 +1078,7 @@ async fn main() -> Result<()> {
         Cmd::Stack { action } => {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             match action {
-                StackCmd::Gate { repo, gate, worktree, key, base } => {
+                StackCmd::Gate { repo, gate, worktree, key, base, peer } => {
                     let r = profile.repos.get(&repo).with_context(|| format!("unknown repository {repo}"))?.clone();
                     anyhow::ensure!(r.stack.is_some(), "{repo} has no `stack:`");
                     let wt = std::fs::canonicalize(&worktree).with_context(|| format!("worktree {}", worktree.display()))?;
@@ -1085,8 +1088,9 @@ async fn main() -> Result<()> {
                         Some(b) => Some(b),
                         None => r.base_branch().ok().and_then(|b| git::merge_base(&wt, &b).ok()),
                     };
+                    let peers = gate_peers(&profile, &repo, &peer)?;
                     let t = stack::Target { root: root.clone(), key, repo_name: repo, repo: r, wt, base_sha: base,
-                        boxes: profile.boxes.clone(), managed: false, shipped: None, peers: vec![],
+                        boxes: profile.boxes.clone(), managed: false, shipped: None, peers,
                         sink: std::sync::Arc::new(|kind, data| eprintln!("{kind} {data}")) };
                     let results = match gate.as_str() {
                         "setup" => gates::setup(&t).await?.into_iter().collect::<Vec<_>>(),
@@ -1510,6 +1514,19 @@ async fn main() -> Result<()> {
 /// What `--on` did, for the line printed after a start.
 /// `dat start`'s peers: `None` = the refiner chooses, `Some(v)` = fixed (empty = `--no-peers`).
 /// An invalid, unknown or repeated `--peer`, or one with `--on <worker>`, is a start error.
+/// `dat stack gate --peer <repo>=<worktree>`: configured compose repos, canonical worktrees.
+fn gate_peers(profile: &profile::Profile, primary: &str, peer: &[String]) -> Result<Vec<stack::PeerTarget>> {
+    let mut args = Vec::new();
+    let mut wts = Vec::new();
+    for p in peer {
+        let (name, wt) = p.split_once('=').with_context(|| format!("invalid --peer {p:?}: expected `<repo>=<worktree>`"))?;
+        args.push(peers::PeerArg { repo: name.trim().to_string(), r#ref: None });
+        wts.push(std::fs::canonicalize(wt).with_context(|| format!("peer {name}: worktree {wt}"))?);
+    }
+    peers::validate(profile, primary, &args)?;
+    Ok(args.into_iter().zip(wts).map(|(a, wt)| stack::PeerTarget { repo: profile.repos[&a.repo].clone(), repo_name: a.repo, wt }).collect())
+}
+
 fn start_peers(profile: &profile::Profile, peer: &[String], no_peers: bool, choice: &host::HostChoice) -> Result<Option<Vec<peers::PeerArg>>> {
     let peers = if no_peers { Some(vec![]) } else if peer.is_empty() { None }
         else { Some(peer.iter().map(|s| peers::parse_arg(s)).collect::<Result<Vec<_>>>()?) };
@@ -1531,6 +1548,14 @@ fn placement(choice: &host::HostChoice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_gate_takes_peer_worktrees() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["dat", "stack", "gate", "calcstack", "test", "--worktree", "w", "--peer", "calcpeer=data/worktrees/peers/calcpeer/w"]).unwrap();
+        let Cmd::Stack { action: StackCmd::Gate { peer, .. } } = cli.cmd else { panic!() };
+        assert_eq!(peer, ["calcpeer=data/worktrees/peers/calcpeer/w"]);
+    }
 
     #[test]
     fn start_peers_are_validated_at_start() {
