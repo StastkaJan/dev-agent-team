@@ -451,13 +451,14 @@ pub fn no_proxy(services: &[String]) -> String {
 const CACHE_DIR: &str = "/var/lib/docker/dat-cache";
 
 /// dat-owned compose override; the project's compose file stays as the agent left it.
-/// `built`: services with a `build:` section; in `proxy` mode their RUN steps use the box's
-/// network, like the preload builds (on the inner default bridge they can't resolve `dat-proxy`). `proxy`
+/// `built`: services with a `build:` section. Their RUN steps run on the inner default bridge
+/// (compose's bake refuses `network: host`), which has no DNS for `dat-proxy`: in `proxy` mode
+/// they get `proxy_ip`, dat-proxy's address as the box resolves it, as a host entry. `proxy`
 /// mode also keeps in-stack HTTP off the proxy (`NO_PROXY`). `cache`: `stack.cache`, bind
 /// mounts from /var/lib/docker/dat-cache (the box cache volume; RESET_SCRIPT prunes only
 /// Docker volumes, so these dirs outlive the run).
 pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode, cache: &BTreeMap<String, Vec<String>>, cache_root: &str,
-    no_proxy_names: &[String]) -> String {
+    no_proxy_names: &[String], proxy_ip: Option<&str>) -> String {
     if services.is_empty() { return "services: {}\n".into(); }
     let env = match network {
         NetworkMode::Proxy => { let np = Value::from(no_proxy(no_proxy_names)).to_string(); format!("    environment: {{NO_PROXY: {np}, no_proxy: {np}}}\n") }
@@ -466,10 +467,8 @@ pub fn override_yaml(services: &[String], built: &[String], network: NetworkMode
     let mut s = String::from("services:\n");
     for svc in services {
         s += &format!("  {svc}:\n    tmpfs: [{}]\n{env}", MASKED.join(", "));
-        // Only proxy mode needs it; open boxes build on the default bridge, since compose's
-        // bake refuses `network: host` without an entitlement a compose file can't grant.
-        if network == NetworkMode::Proxy && built.contains(svc) {
-            s += "    build: {network: host}\n";
+        if let (NetworkMode::Proxy, Some(ip), true) = (network, proxy_ip, built.contains(svc)) {
+            s += &format!("    build: {{extra_hosts: [{}]}}\n", Value::from(format!("dat-proxy:{ip}")));
         }
         if let Some(paths) = cache.get(svc) {
             let dir: String = svc.chars().map(|c| if c.is_ascii_alphanumeric() || "_.-".contains(c) { c } else { '-' }).collect();
@@ -855,6 +854,17 @@ pub const RESET_SCRIPT: &str = "c=$(docker ps -aq) && { [ -z \"$c\" ] || docker 
 /// it, and an inner resolver with ndots set never forwards single-label names, so `dat-proxy`
 /// would not resolve there. Rewritten in place: it is a bind mount.
 pub const RESOLV_FIX: &str = "r=$(sed 's/ ndots:0//' /etc/resolv.conf) && printf '%s\\n' \"$r\" > /etc/resolv.conf";
+
+/// `proxy` boxes: dat-proxy's address on the box's network, for in-box builds (their RUN steps
+/// run on the inner default bridge, which can't resolve `dat-proxy`).
+fn proxy_address(key: &str) -> Result<String> {
+    let format = format!("{{{{(index .NetworkSettings.Networks \"{}\").IPAddress}}}}", box_network(key));
+    let out = docker(&["inspect", "-f", &format, crate::runner::PROXY])?;
+    let ip = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    anyhow::ensure!(out.status.success() && ip.parse::<std::net::IpAddr>().is_ok(),
+        "{} has no address on {}: {}", crate::runner::PROXY, box_network(key), String::from_utf8_lossy(&out.stderr).trim());
+    Ok(ip)
+}
 
 /// `proxy` boxes: the Docker CLI config dat wrote to /dat, installed for box root.
 const COPY_CONFIG: &str = "mkdir -p /root/.docker && cp /dat/docker-config.json /root/.docker/config.json";
@@ -1983,7 +1993,7 @@ fn setup_failed(sink: &Sink, phases: &[(String, f64)], gate: bool, e: &anyhow::E
 fn write_box_files(root: &Path, dir: &Path, repos: &[&Repo], proxy_key: Option<&str>, cs: &[Checkout], files: &[Vec<(PathBuf, String)>]) -> Result<()> {
     let network = if proxy_key.is_some() { NetworkMode::Proxy } else { NetworkMode::Open };
     for (i, c) in cs.iter().enumerate() {
-        std::fs::write(dir.join(c.override_file()), override_yaml(&[], &[], network, &BTreeMap::new(), &c.cache_root(), &[]))?;
+        std::fs::write(dir.join(c.override_file()), override_yaml(&[], &[], network, &BTreeMap::new(), &c.cache_root(), &[], None))?;
         let rels = files.get(i).map(|f| f.iter().map(|(_, r)| r).collect::<Vec<_>>()).unwrap_or_default();
         let name = if c.is_primary() { "placeholders.json".to_string() } else { format!("placeholders-{}.json", c.repo) };
         std::fs::write(dir.join(name), serde_json::to_string(&rels)?)?;
@@ -2009,10 +2019,12 @@ async fn setup_box(t: &Target, cs: &[Checkout], dir: &Path, uplink: &Uplink, pha
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     if !ready { return Err(Step::Dockerd.fail(anyhow::anyhow!("inner dockerd did not start in 30 s"))); }
+    let mut proxy_ip = None;
     match uplink {
         Uplink::Proxy(_) => {
             step(Step::DockerConfig, in_box(key, COPY_CONFIG, Duration::from_secs(30)).await?)?;
             step(Step::ResolvConf, in_box(key, RESOLV_FIX, Duration::from_secs(30)).await?)?;
+            proxy_ip = Some(proxy_address(key).map_err(|e| Step::ResolvConf.fail(e))?);
         }
         Uplink::Egress(ip) => route_box(key, ip).await?,
     }
@@ -2052,7 +2064,7 @@ async fn setup_box(t: &Target, cs: &[Checkout], dir: &Path, uplink: &Uplink, pha
         if !names.contains(name) { names.push(name.clone()); }
     }
     for (c, _, i) in &configs {
-        std::fs::write(dir.join(c.override_file()), override_yaml(&i.services, &i.built, uplink.network(), &c.stack.cache, &c.cache_root(), &names))
+        std::fs::write(dir.join(c.override_file()), override_yaml(&i.services, &i.built, uplink.network(), &c.stack.cache, &c.cache_root(), &names, proxy_ip.as_deref()))
             .map_err(|e| peer_setup_err(c, e.into()))?;
     }
     if let (Uplink::Proxy(proxy), false) = (uplink, configs.is_empty()) {
@@ -2835,24 +2847,27 @@ mod tests {
     fn override_masks_sysfs_for_every_service() {
         use NetworkMode::*;
         let none = BTreeMap::new();
-        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Open, &none, CACHE_DIR, &["app".into(), "ch-1".into()]),
+        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Open, &none, CACHE_DIR, &["app".into(), "ch-1".into()], None),
             "services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n");
         let env = "    environment: {NO_PROXY: \"localhost,127.0.0.1,app,ch-1\", no_proxy: \"localhost,127.0.0.1,app,ch-1\"}\n";
-        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Proxy, &none, CACHE_DIR, &["app".into(), "ch-1".into()]),
+        assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Proxy, &none, CACHE_DIR, &["app".into(), "ch-1".into()], None),
             format!("services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}"));
         for mode in [Proxy, Open] {
-            assert_eq!(override_yaml(&[], &[], mode, &none, CACHE_DIR, &[]), "services: {}\n");
-            let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()], mode, &none, CACHE_DIR, &["app".into(), "db".into()])).unwrap();
+            assert_eq!(override_yaml(&[], &[], mode, &none, CACHE_DIR, &[], None), "services: {}\n");
+            let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()], mode, &none, CACHE_DIR,
+                &["app".into(), "db".into()], Some("10.9.0.2"))).unwrap();
             assert!(parsed["services"]["db"].get("build").is_none());
+            // Never `network: host`: compose's bake refuses it without an entitlement a compose
+            // file can't grant. RUN steps stay on the inner default bridge.
+            assert!(parsed["services"]["app"]["build"].get("network").is_none(), "{parsed:?}");
             let np = &parsed["services"]["app"]["environment"]["no_proxy"];
             match mode {
-                // RUN steps use the box's network: on the inner default bridge they can't resolve dat-proxy.
+                // That bridge has no DNS for dat-proxy: the build gets its address as a host entry.
                 Proxy => {
-                    assert_eq!(parsed["services"]["app"]["build"]["network"], "host");
+                    assert_eq!(parsed["services"]["app"]["build"]["extra_hosts"], serde_yaml::from_str::<serde_yaml::Value>("[dat-proxy:10.9.0.2]").unwrap());
                     assert_eq!(np, "localhost,127.0.0.1,app,db");
                 }
-                // The default bridge reaches the internet; compose's bake refuses `network: host`
-                // without an entitlement compose files can't grant.
+                // The default bridge reaches the internet directly.
                 Open => {
                     assert!(parsed["services"]["app"].get("build").is_none(), "{parsed:?}");
                     assert!(parsed["services"]["app"].get("environment").is_none(), "{parsed:?}");
@@ -2864,7 +2879,7 @@ mod tests {
     #[test]
     fn override_mounts_cache_dirs_from_the_cache_volume() {
         let cache = BTreeMap::from([("app".to_string(), vec!["/root/.cache/composer".to_string(), "/tmp/x".into()])]);
-        let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &[], NetworkMode::Open, &cache, CACHE_DIR, &["app".into(), "db".into()])).unwrap();
+        let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &[], NetworkMode::Open, &cache, CACHE_DIR, &["app".into(), "db".into()], None)).unwrap();
         assert_eq!(parsed["services"]["app"]["volumes"][0], "/var/lib/docker/dat-cache/app/0:/root/.cache/composer");
         assert_eq!(parsed["services"]["app"]["volumes"][1], "/var/lib/docker/dat-cache/app/1:/tmp/x");
         assert!(parsed["services"]["db"].get("volumes").is_none());
@@ -2935,7 +2950,7 @@ mod tests {
         assert_eq!(exec_args("AYM-1", p, "ls", "g", None)[..12],
             ["exec", "-w", "/peers/pr", "dat-box-AYM-1", "docker", "compose", "-p", "pr", "-f", "dc.yml", "-f", "/dat/override-pr.yml"]);
         assert_eq!(restart_args("AYM-1", p).unwrap().last().unwrap(), "worker");
-        let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["worker".into()], &[], NetworkMode::Open, &p.stack.cache, &p.cache_root(), &["worker".into()])).unwrap();
+        let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["worker".into()], &[], NetworkMode::Open, &p.stack.cache, &p.cache_root(), &["worker".into()], None)).unwrap();
         assert_eq!(y["services"]["worker"]["volumes"][0], "/var/lib/docker/dat-cache/pr/worker/0:/root/.npm");
         assert_eq!(in_box_args("AYM-1", "/peers/pr", &[("DAT_CACHE".into(), p.cache_root())], "true"),
             ["exec", "-e", "DAT_CACHE=/var/lib/docker/dat-cache/pr", "-w", "/peers/pr", "dat-box-AYM-1", "sh", "-c", "true"]);
@@ -3102,7 +3117,7 @@ mod tests {
         assert_eq!(i.built, ["app"]);
         assert_eq!(i.names, ["app", "rabbit", "aym-rabbit", "mq"]);
         let names = vec!["app".to_string(), "rabbit".into(), "aym-rabbit".into(), "worker".into()];
-        let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["worker".into()], &[], NetworkMode::Proxy, &BTreeMap::new(), CACHE_DIR, &names)).unwrap();
+        let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["worker".into()], &[], NetworkMode::Proxy, &BTreeMap::new(), CACHE_DIR, &names, None)).unwrap();
         assert_eq!(y["services"]["worker"]["environment"]["NO_PROXY"], "localhost,127.0.0.1,app,rabbit,aym-rabbit,worker");
         let a = allowlist(&[&compose_repo(), &peered_target(Path::new("/r")).peers[0].repo]);
         assert!(a.iter().any(|h| h == "repo.packagist.org") && a.iter().any(|h| h == "registry.npmjs.org"));
@@ -3266,7 +3281,7 @@ mod tests {
     #[test]
     fn no_proxy_names_are_quoted_in_the_override() {
         let names = vec!["a\"b".to_string(), "c}d".into()];
-        let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["w".into()], &[], NetworkMode::Proxy, &BTreeMap::new(), CACHE_DIR, &names)).unwrap();
+        let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["w".into()], &[], NetworkMode::Proxy, &BTreeMap::new(), CACHE_DIR, &names, None)).unwrap();
         assert_eq!(y["services"]["w"]["environment"]["NO_PROXY"], "localhost,127.0.0.1,a\"b,c}d");
         assert_eq!(y["services"]["w"]["tmpfs"][0], "/sys/class/thermal", "nothing injected");
     }
@@ -4028,6 +4043,11 @@ mod tests {
 
         match mode {
             NetworkMode::Proxy => {
+                // An in-box build (the fixture's `built`) reached dat-proxy from its RUN step.
+                let marked = in_box(key, "docker run --rm $(docker images -q --filter reference='*-built' | head -1) test -f /reached-proxy",
+                    Duration::from_secs(60)).await.unwrap();
+                assert!(marked.0, "the in-box build didn't reach dat-proxy: {}", marked.1);
+
                 let r = exec(&t, "egress", "nc -w 5 1.1.1.1 443 </dev/null").await.unwrap();
                 assert!(!r.ok, "inner container reached the internet directly: {}", r.output);
 
@@ -4037,8 +4057,9 @@ mod tests {
                 assert!(r.output.lines().any(|l| l.starts_with("NO_PROXY=") && l.split(',').any(|h| h == "redis")), "{}", r.output);
 
                 // An inner container reaches an allowed host through dat-proxy (busybox wget can't
-                // CONNECT, so speak it by hand); a host off the allowlist is refused.
-                let connect = |host: &str| format!("a=$(printf %s \"${{HTTPS_PROXY#http://}}\" | cut -d@ -f1 | base64) && \
+                // CONNECT, so speak it by hand); a host off the allowlist is refused. busybox base64
+                // wraps at 76 columns and a box key's credentials encode longer: unwrap them.
+                let connect = |host: &str| format!("a=$(printf %s \"${{HTTPS_PROXY#http://}}\" | cut -d@ -f1 | base64 | tr -d '\\n') && \
                     printf 'CONNECT {host}:443 HTTP/1.1\\r\\nHost: {host}:443\\r\\nProxy-Authorization: Basic %s\\r\\n\\r\\n' \"$a\" | nc -w 5 dat-proxy 3128 | head -1");
                 let r = exec(&t, "allowed", &connect("registry-1.docker.io")).await.unwrap();
                 assert!(r.output.contains("200 Connection Established"), "allowed fetch failed: {}", r.output);
