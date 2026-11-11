@@ -1030,6 +1030,7 @@ async fn main() -> Result<()> {
                 cleaning: Default::default(),
                 cleanup_turns: Default::default(),
                 gateway: std::sync::Arc::new(mcp::Docker),
+                local: None,
                 root: root.clone(),
                 profile,
                 agents,

@@ -7,7 +7,7 @@ use crate::tracker::{Issue, Tracker};
 use crate::vcs::{Ci, Pr, Vcs};
 use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, ShippedFile, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH, REFS_DEPTH};
 use crate::gates::GateResult;
-use crate::{db, git, pool, profile, runner};
+use crate::{db, git, peers, pool, profile, runner};
 use crate::boxshell::ShellSpec;
 use crate::host::{Host, HostChoice};
 use anyhow::{bail, Context, Result};
@@ -270,6 +270,8 @@ pub struct App {
     pub cleanup_turns: CleanupTurns,
     /// The MCP gateway (`mcp::Docker`); tests swap in a fake.
     pub gateway: Arc<dyn crate::mcp::Gateway>,
+    /// This machine's executor; tests swap in a fake. `None`: `LocalExecutor`.
+    pub local: Option<Arc<dyn Executor>>,
 }
 
 pub type CleanupTurns = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
@@ -703,7 +705,7 @@ impl App {
         for row in rows {
             let on = |name: &str| -> Result<Arc<dyn Executor>> {
                 Ok(match Host::parse(name) {
-                    Host::Local => Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone())),
+                    Host::Local => self.local_executor(),
                     Host::Worker(w) => self.remote(&w)?,
                 })
             };
@@ -1473,7 +1475,7 @@ impl App {
             Detected if ctx.review.is_some() => ReviewContext,
             Detected => Triage,
             Triage => self.triage(key, ctx).await?,
-            NeedsInfo | PlanReview | LocalReview | Escalated => self.waiting_for_me(key, state, ctx)?,
+            NeedsInfo | PlanReview | LocalReview | Escalated => self.waiting_for_me(key, state, ctx).await?,
             Planning if self.is_light(ctx)? => self.light_work(key, ctx).await?,
             Planning => self.planning(key, ctx).await?,
             Chunks => self.chunks(key, ctx).await?,
@@ -1568,13 +1570,18 @@ impl App {
         Ok(pool::select(&self.creds, None, &states, &running, None, db::now()).is_some())
     }
 
-    fn waiting_for_me(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
+    async fn waiting_for_me(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
         use IssueState::*;
         let Some(answer) = ctx.inbox.as_deref().map(|id| self.inbox_answer(id)).transpose()?.flatten() else {
             return Ok(state);
         };
         ctx.inbox = None;
         let a = answer.trim();
+        if matches!(state, NeedsInfo | PlanReview | Escalated) && ctx.review.is_none() {
+            if let Some(parsed) = peers::parse_answer(a) {
+                return self.answer_peers(key, state, ctx, parsed?).await;
+            }
+        }
         if state == Escalated {
             // An explicit retry/direction grants another bounded attempt: a fresh budget for a
             // lead, one more replan for the team (its rounds also catch replan loops). A run
@@ -1618,11 +1625,83 @@ impl App {
         })
     }
 
+    /// A `peers:` answer (D8): the run's peers become `args`, fixed from now on. A box with the
+    /// old peers goes, and the baseline runs again with the new ones (D1). NEEDS_INFO re-triages,
+    /// PLAN_REVIEW re-plans, ESCALATED re-plans once the repo is known. An invalid list fails the
+    /// step with the reason.
+    async fn answer_peers(&self, key: &str, state: IssueState, ctx: &mut Ctx, args: Vec<peers::PeerArg>) -> Result<IssueState> {
+        use IssueState::*;
+        match ctx.repo.as_deref() {
+            Some(primary) => peers::validate(&self.profile, primary, &args)?,
+            None => peers::check_known(&self.profile, &args)?,
+        }
+        // Applied to `ctx` only once the run can take them: a refused answer changes nothing.
+        let mut next = ctx.clone();
+        next.peers = peers::from_args(&args);
+        next.peers_fixed = true;
+        next.peers_green.clear();
+        next.baseline_ok = None;
+        self.keep_peers_here(key, &mut next)?;
+        if next.worktree.is_some() {
+            self.executor(&next)?.teardown(key).await?;
+        }
+        *ctx = next;
+        self.event(key, "peers", json!({"list": peers::describe(&ctx.peers), "via": "answer"}))?;
+        Ok(match state {
+            PlanReview => {
+                let list = Some(peers::describe(&ctx.peers)).filter(|l| !l.is_empty()).unwrap_or_else(|| "none".into());
+                ctx.feedback.push(format!("Requester changed the peers to: {list}. Keep the plan unless the change affects it."));
+                Planning
+            }
+            Escalated if ctx.repo.is_some() => Planning,
+            _ => Triage,
+        })
+    }
+
+    /// Peered runs run on this machine (peer repos spec §3). After its peers change, a run
+    /// placed on a worker by default with nothing there yet is placed here again; one started
+    /// with `--on <worker>`, or with work on its worker, is refused.
+    fn keep_peers_here(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        let on = ctx.host.clone().or_else(|| ctx.worker.clone().map(Host::Worker));
+        let (Some(Host::Worker(w)), false) = (on, ctx.peers.is_empty()) else { return Ok(()) };
+        if has_work(ctx).is_some() {
+            bail!("peers run only on this machine (peer repos spec §3): {key} already has work on {w}; \
+                answer `peers: none` to go on there without them");
+        }
+        if let HostChoice::Explicit(_) = ctx.host_choice {
+            bail!("peers run only on this machine (peer repos spec §3): {key} was started with `--on {w}`; \
+                answer `peers: none` to run there without them, or stop and restart with `--on local`");
+        }
+        crate::host::unset_host(ctx);
+        self.resolve_host(key, ctx)
+    }
+
+    /// Triage's peers (spec §4, D9): the refiner's pick, filtered (a `peers_dropped` event for
+    /// each entry dropped), unless they're fixed. Returns a question for the requester when the
+    /// run can't go on with them.
+    fn refiner_peers(&self, key: &str, ctx: &mut Ctx, pick: &Value) -> Result<Option<String>> {
+        let Some(primary) = ctx.repo.clone() else { return Ok(None) };
+        let ch = peers::from_refiner(&self.profile, &primary, pick, &ctx.peers, ctx.peers_fixed, &ctx.host_choice);
+        for (repo, why) in &ch.dropped {
+            self.event(key, "peers_dropped", json!({"repo": repo, "why": why}))?;
+        }
+        ctx.peers = ch.peers;
+        if ch.question.is_some() {
+            return Ok(ch.question);
+        }
+        self.keep_peers_here(key, ctx)?;
+        if !ctx.peers.is_empty() {
+            self.event(key, "peers", json!({"list": peers::describe(&ctx.peers)}))?;
+        }
+        Ok(None)
+    }
+
     async fn triage(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         let repos: Vec<&String> = self.profile.repos.keys().collect();
         let mut input = Self::issue_json(ctx);
         input["repos"] = json!(repos);
         input["required_fields"] = json!(self.profile.pr.required_fields);
+        input["peer_repos"] = json!(peers::candidates(&self.profile));
         let out = self.agent(key, ctx, "refiner", input).await?;
         let p = &out["payload"];
         let new_repo = p["repo"].as_str().filter(|r| self.profile.repos.contains_key(*r)).map(String::from);
@@ -1637,6 +1716,7 @@ impl App {
             ctx.synced_sha = None;
         }
         Self::switch_repo(ctx, new_repo);
+        let peers_question = self.refiner_peers(key, ctx, &p["peers"])?;
         ctx.acceptance = serde_json::from_value(p["acceptance_criteria"].clone()).unwrap_or_default();
         ctx.fields.extend(serde_json::from_value::<BTreeMap<String, String>>(p["fields"].clone()).unwrap_or_default());
         if let (Some(id), Some(name), None, true) = (p["existing_pr"].as_u64(), ctx.repo.clone(), &ctx.existing_pr, Self::untouched(ctx)) {
@@ -1647,10 +1727,11 @@ impl App {
         let missing: Vec<&String> = self.profile.pr.required_fields.iter()
             .filter(|f| !ctx.fields.contains_key(*f) && uat.and_then(|u| u.get(f.as_str())).is_none())
             .collect();
-        if p["ready"] == true && ctx.repo.is_some() && missing.is_empty() {
+        if p["ready"] == true && ctx.repo.is_some() && missing.is_empty() && peers_question.is_none() {
             return Ok(IssueState::Planning);
         }
         let mut questions: Vec<String> = serde_json::from_value(p["questions"].clone()).unwrap_or_default();
+        questions.extend(peers_question);
         questions.extend(missing.iter().map(|f| format!("Please provide `{f}`.")));
         if ctx.repo.is_none() {
             questions.push(format!("Which repo? One of: {}", self.profile.repos.keys().cloned().collect::<Vec<_>>().join(", ")));
@@ -1803,14 +1884,28 @@ impl App {
         ctx.feedback.clear();
         ctx.chunk_idx = 0;
         ctx.chunk_step.clear();
-        let pr = &self.profile.plan_review;
-        let labelled = ctx.issue.as_ref().is_some_and(|i| i.labels.contains(&pr.label));
-        if plan["size"] == "big" || chunks > pr.max_chunks || labelled {
-            ctx.inbox = Some(self.inbox_add(key, "plan_review", &format!("{key}: plan ready for review"),
-                json!({"plan": plan, "how": "answer `approve`, or give corrections"}))?);
+        if let Some(card) = self.plan_review_card(ctx, &plan) {
+            ctx.inbox = Some(self.inbox_add(key, "plan_review", &format!("{key}: plan ready for review"), card)?);
             return Ok(IssueState::PlanReview);
         }
         Ok(IssueState::Chunks)
+    }
+
+    /// The plan review card when the plan waits for the requester: a big plan, many chunks, the
+    /// review label, or a run with peers (spec §4: a big ticket, which shows its peers).
+    fn plan_review_card(&self, ctx: &Ctx, plan: &Value) -> Option<Value> {
+        let chunks = plan["chunks"].as_array().map_or(0, Vec::len);
+        let pr = &self.profile.plan_review;
+        let labelled = ctx.issue.as_ref().is_some_and(|i| i.labels.contains(&pr.label));
+        if !(plan["size"] == "big" || chunks > pr.max_chunks || labelled || !ctx.peers.is_empty()) {
+            return None;
+        }
+        let mut card = json!({"plan": plan,
+            "how": "answer `approve`, give corrections, or `peers: <repo>[@<branch>], …` / `peers: none` to change the peers"});
+        if !ctx.peers.is_empty() {
+            card["peers"] = json!(peers::describe(&ctx.peers));
+        }
+        Some(card)
     }
 
     // ---------- chunks ----------
@@ -2137,9 +2232,13 @@ impl App {
     /// The machine that owns this run (spec §3.1).
     pub(crate) fn executor(&self, ctx: &Ctx) -> Result<Arc<dyn Executor>> {
         match self.run_host(ctx) {
-            Host::Local => Ok(Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone()))),
+            Host::Local => Ok(self.local_executor()),
             Host::Worker(name) => Ok(self.remote(&name)?),
         }
+    }
+
+    fn local_executor(&self) -> Arc<dyn Executor> {
+        self.local.clone().unwrap_or_else(|| Arc::new(LocalExecutor::new(&self.root, self.profile.boxes.clone())))
     }
 
     pub(crate) fn remote(&self, name: &str) -> Result<Arc<crate::worker::remote::RemoteExecutor>> {
@@ -3488,7 +3587,10 @@ mod tests {
             self.0.lock().unwrap().push(format!("sweep {k}"));
             crate::worker::testing::FakeExecutor.sweep(k, s)
         }
-        fn teardown<'a>(&'a self, k: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.teardown(k) }
+        fn teardown<'a>(&'a self, k: &'a str) -> crate::executor::BoxFut<'a, ()> {
+            self.0.lock().unwrap().push(format!("teardown {k}"));
+            crate::worker::testing::FakeExecutor.teardown(k)
+        }
         fn reap<'a>(&'a self, k: Vec<String>) -> crate::executor::BoxFut<'a, crate::executor::Reaped> { crate::worker::testing::FakeExecutor.reap(k) }
         fn refresh_peer<'a>(&'a self, _s: &'a GateSpec, repo: &'a str, sha: &'a str, _k: crate::stack::Sink) -> crate::executor::BoxFut<'a, ()> {
             self.0.lock().unwrap().push(format!("refresh_peer {repo} {sha}"));
@@ -3785,7 +3887,7 @@ mod tests {
             profile, tracker: Tracker::Local { dir: root.into() }, creds: vec![], agents: Default::default(),
             model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
             active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), root: root.into(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, root: root.into(),
         }
     }
 
@@ -4080,6 +4182,156 @@ mod tests {
         assert!(!e.contains("peers"), "{e}");
     }
 
+    #[tokio::test]
+    async fn a_peers_answer_at_plan_review_replans_with_the_new_peers() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n",
+            "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let mut app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let rec = Arc::new(Recording(Mutex::new(vec![])));
+        app.local = Some(rec.clone());
+        let card = app.inbox_add("P-3", "plan_review", "plan", json!({})).unwrap();
+        app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='peers: none' WHERE id=?1", [&card])?; Ok(()) }).unwrap();
+        let mut ctx = Ctx { repo: Some("aym".into()), worktree: Some(tmp.path().join("wt")), baseline_ok: Some(true), inbox: Some(card),
+            host: Some(Host::Local), peers: vec![crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), sha: Some("a".repeat(40)) }],
+            ..Default::default() };
+        let next = app.waiting_for_me("P-3", IssueState::PlanReview, &mut ctx).await.unwrap();
+        assert_eq!(next, IssueState::Planning);
+        assert!(ctx.peers.is_empty() && ctx.peers_fixed && ctx.baseline_ok.is_none() && ctx.peers_green.is_empty());
+        assert!(ctx.feedback.last().unwrap().contains("Requester changed the peers to: none"), "{:?}", ctx.feedback);
+        assert!(rec.0.lock().unwrap().iter().any(|c| c == "teardown P-3"), "the old box (with the old peers) goes");
+
+        let card = app.inbox_add("P-3", "plan_review", "plan", json!({})).unwrap();
+        app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='peers: aym' WHERE id=?1", [&card])?; Ok(()) }).unwrap();
+        ctx.inbox = Some(card);
+        let e = app.waiting_for_me("P-3", IssueState::PlanReview, &mut ctx).await.unwrap_err().to_string();
+        assert!(e.contains("aym is the run's own repository"), "{e}");
+    }
+
+    /// A root whose default machine is worker `desk`; repos `aym` and `pr` have compose stacks.
+    /// The run `P-4` exists in TRIAGE; this machine's executor is the recording fake.
+    fn desk_default_app() -> (tempfile::TempDir, App, Arc<Recording>) {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "run_on: desk\nworkers:\n  desk: {root: /unused, command: ['true']}\n",
+            "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let mut app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        app.db(|c| { c.execute("INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at) VALUES ('P-4','TRIAGE','h','{}',0,0)", [])?; Ok(()) }).unwrap();
+        let rec = Arc::new(Recording(Mutex::new(vec![])));
+        app.local = Some(rec.clone());
+        (tmp, app, rec)
+    }
+
+    fn answered(app: &App, key: &str, kind: &str, answer: &str) -> String {
+        let card = app.inbox_add(key, kind, "q", json!({})).unwrap();
+        app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json=?2 WHERE id=?1", params![card, answer])?; Ok(()) }).unwrap();
+        card
+    }
+
+    #[tokio::test]
+    async fn peers_answers_work_in_every_waiting_state() {
+        let (_tmp, app, _) = desk_default_app();
+        let local = |repo: Option<&str>, card: String| Ctx { repo: repo.map(String::from), host: Some(Host::Local), inbox: Some(card), ..Default::default() };
+        let mut ctx = local(Some("aym"), answered(&app, "P-4", "needs_info", "peers: pr@feat/x"));
+        assert_eq!(app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap(), IssueState::Triage);
+        assert_eq!(ctx.peers, vec![crate::peers::Peer { repo: "pr".into(), r#ref: "feat/x".into(), sha: None }]);
+        assert!(ctx.peers_fixed && ctx.answers.is_empty(), "a peers answer is no answer to the refiner's questions");
+        let mut ctx = local(Some("aym"), answered(&app, "P-4", "escalation", "Peers: pr"));
+        assert_eq!(app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap(), IssueState::Planning);
+        let mut ctx = local(None, answered(&app, "P-4", "escalation", "peers: pr"));
+        assert_eq!(app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap(), IssueState::Triage, "repo unknown: re-triage");
+        let mut ctx = local(None, answered(&app, "P-4", "escalation", "peers: nope"));
+        let e = app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap_err().to_string();
+        assert!(e.contains("nope is not a configured repository"), "{e}");
+        // Other answers are as before; LOCAL_REVIEW takes no peers answer.
+        let mut ctx = local(Some("aym"), answered(&app, "P-4", "plan_review", "approve"));
+        assert_eq!(app.waiting_for_me("P-4", IssueState::PlanReview, &mut ctx).await.unwrap(), IssueState::Chunks);
+        let mut ctx = local(Some("aym"), answered(&app, "P-4", "local_review", "peers: pr"));
+        assert_eq!(app.waiting_for_me("P-4", IssueState::LocalReview, &mut ctx).await.unwrap(), IssueState::Planning);
+        assert!(ctx.peers.is_empty() && ctx.feedback[0].contains("changes requested: peers: pr"));
+    }
+
+    #[tokio::test]
+    async fn a_peers_answer_keeps_the_run_on_this_machine() {
+        let (tmp, app, _) = desk_default_app();
+        let desk = Host::Worker("desk".into());
+        let on_desk = |choice: HostChoice, card: String| {
+            let mut c = Ctx { repo: Some("aym".into()), host_choice: choice, inbox: Some(card), ..Default::default() };
+            crate::host::set_host(&mut c, desk.clone());
+            c
+        };
+        // Placed on the default worker, nothing there yet: re-placed here.
+        let mut ctx = on_desk(HostChoice::Default, answered(&app, "P-4", "needs_info", "peers: pr"));
+        assert_eq!(app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap(), IssueState::Triage);
+        assert_eq!((ctx.host.clone(), ctx.worker.clone()), (Some(Host::Local), None));
+        assert_eq!(app.db(|c| Ok(placed(c, "P-4"))).unwrap(), [("local".to_string(), "peers run on this machine".to_string())]);
+        // Started with `--on desk`: refused (F11); `peers: none` still goes.
+        let mut ctx = on_desk(HostChoice::Explicit(desk.clone()), answered(&app, "P-4", "needs_info", "peers: pr"));
+        let e = app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap_err().to_string();
+        assert!(e.contains("peers run only on this machine") && e.contains("--on desk") && e.contains("peers: none"), "{e}");
+        assert!(ctx.peers.is_empty() && ctx.host == Some(desk.clone()));
+        let mut ctx = on_desk(HostChoice::Explicit(desk.clone()), answered(&app, "P-4", "needs_info", "peers: none"));
+        assert_eq!(app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap(), IssueState::Triage);
+        assert_eq!(ctx.host, Some(desk.clone()));
+        // Work on the default worker already: refused, the run stays.
+        let mut ctx = on_desk(HostChoice::Default, answered(&app, "P-4", "escalation", "peers: pr"));
+        ctx.worktree = Some(tmp.path().join("wt"));
+        let e = app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap_err().to_string();
+        assert!(e.contains("peers run only on this machine") && e.contains("already has work on desk"), "{e}");
+        assert!(ctx.peers.is_empty() && ctx.host == Some(desk));
+    }
+
+    #[test]
+    fn the_refiners_peers_keep_the_run_on_this_machine() {
+        let (tmp, app, _) = desk_default_app();
+        let desk = Host::Worker("desk".into());
+        let pick = json!([{"repo": "pr"}, {"repo": "aym"}]);
+        let on_desk = |choice: HostChoice| {
+            let mut c = Ctx { repo: Some("aym".into()), host_choice: choice, ..Default::default() };
+            crate::host::set_host(&mut c, desk.clone());
+            c
+        };
+        // Placed on the default worker before the pick, nothing there yet: re-placed here.
+        let mut ctx = on_desk(HostChoice::Default);
+        assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).unwrap(), None);
+        assert_eq!(ctx.peers, vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }]);
+        assert_eq!(ctx.host, Some(Host::Local));
+        let dropped: Vec<String> = app.db(|c| Ok(c.prepare("SELECT json_extract(json,'$.repo') FROM events WHERE kind='peers_dropped'")?
+            .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)).unwrap();
+        assert_eq!(dropped, ["aym"]);
+        let list: String = app.db(|c| Ok(c.query_row("SELECT json_extract(json,'$.list') FROM events WHERE kind='peers'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(list, "pr @ default branch");
+        // Started with `--on desk`: a question (D9), the run stays.
+        let mut ctx = on_desk(HostChoice::Explicit(desk.clone()));
+        let q = app.refiner_peers("P-4", &mut ctx, &pick).unwrap().unwrap();
+        assert!(q.contains("peers run only on this machine") && q.contains("desk"), "{q}");
+        assert_eq!(ctx.host, Some(desk.clone()));
+        // Work on the default worker already: escalates.
+        let mut ctx = Ctx { worktree: Some(tmp.path().join("wt")), ..on_desk(HostChoice::Default) };
+        let e = app.refiner_peers("P-4", &mut ctx, &pick).unwrap_err().to_string();
+        assert!(e.contains("already has work on desk"), "{e}");
+        // No peers: nothing moves; a fixed set ignores the pick.
+        let mut ctx = on_desk(HostChoice::Default);
+        assert_eq!(app.refiner_peers("P-4", &mut ctx, &json!([])).unwrap(), None);
+        assert_eq!(ctx.host, Some(desk.clone()));
+        let mut ctx = Ctx { peers_fixed: true, ..on_desk(HostChoice::Default) };
+        assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).unwrap(), None);
+        assert!(ctx.peers.is_empty() && ctx.host == Some(desk));
+    }
+
+    #[test]
+    fn a_peered_plan_always_waits_for_review_and_shows_its_peers() {
+        let (_tmp, app, _) = desk_default_app();
+        let plan = json!({"size": "small", "chunks": [{"title": "c"}]});
+        let single = Ctx { repo: Some("aym".into()), ..Default::default() };
+        assert_eq!(app.plan_review_card(&single, &plan), None, "a small single-repo plan goes on");
+        let peered = Ctx { peers: vec![crate::peers::Peer { repo: "pr".into(), r#ref: "x".into(), sha: None }], ..single };
+        let card = app.plan_review_card(&peered, &plan).unwrap();
+        assert_eq!(card["peers"], "pr @ x");
+        assert!(card["how"].as_str().unwrap().contains("`peers: none`"), "{card}");
+    }
+
     fn ctx_of(c: &Connection, key: &str) -> Ctx {
         serde_json::from_str(&c.query_row("SELECT ctx FROM issues WHERE key = ?1", [key], |r| r.get::<_, String>(0)).unwrap()).unwrap()
     }
@@ -4207,7 +4459,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: std::sync::Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), root,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, root,
         };
         for key in ["PKG-1", review.as_str()] {
             let before = serde_json::to_value(app.load(key).unwrap().2).unwrap();
@@ -4231,7 +4483,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker),
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None,
             root: tmp.path().into(),
         };
         let open = |key: &str| app.db(|c| Ok(c.query_row(
@@ -4668,7 +4920,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker),
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None,
             root: tmp.path().into(),
         };
         let dir = tmp.path().join("data/local/prs/calc");
@@ -4746,7 +4998,7 @@ mod tests {
             creds: vec![], model_override: None, conn: Mutex::new(conn),
             running: Default::default(), sem: tokio::sync::Semaphore::new(0),
             active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), root,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, root,
         };
         let stop = async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

@@ -3,7 +3,8 @@
 Decide whether the issue is ready to implement. Input: `issue` (key, summary,
 description, labels, comments), `answers` (requester answers to earlier
 questions), `repos` (names you may choose from), `required_fields` (e.g.
-testing_url).
+testing_url), `peer_repos` (repos with a compose stack that can run beside the
+chosen repo).
 
 There is no repository checkout yet at this stage (/work is empty); decide from
 the issue text and the repo names.
@@ -28,6 +29,10 @@ Output:
 - `existing_pr`: PR number, only when the issue says to continue an existing
   open PR in the chosen repo (e.g. a link to `.../pull-requests/273`). The work
   then builds on that PR's branch and updates it instead of opening a new PR.
+- `peers`: other repos from `peer_repos` whose running stack the work needs to be
+  tested against (e.g. a consumer of the queue this change writes to), each
+  `{repo, ref?}` (`ref` only when the issue names a branch). Empty when the
+  ticket needs no other repo running. Never the chosen `repo`.
 
 Not ready (missing field, open question) is still status `done` with
 `ready: false` and `questions`, never `blocked`: questions go to the requester,
