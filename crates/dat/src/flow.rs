@@ -2123,6 +2123,9 @@ impl App {
         if let Some(h) = has_work(ctx) {
             bail!("{key} already has work on {h}");
         }
+        if let (Some(w), false) = (to.worker(), ctx.peers.is_empty()) {
+            bail!("peers run only on this machine (peer repos spec §3): {key} can't move to {w}");
+        }
         if let Some(w) = to.worker() {
             check_worker(&self.profile, w)?;
             check_run_key(key, w)?;
@@ -4057,6 +4060,24 @@ mod tests {
         assert_eq!(ctx.host, Some(Host::Local));
         let reason: String = app.db(|c| Ok(c.query_row("SELECT json_extract(json,'$.reason') FROM events WHERE kind='placed'", [], |r| r.get(0))?)).unwrap();
         assert_eq!(reason, "peers run on this machine");
+    }
+
+    #[test]
+    fn a_peered_run_moves_only_to_this_machine() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {root: /unused, command: ['true']}\n", "aym: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let desk = Host::Worker("desk".into());
+        let peered = Ctx { host: Some(Host::Local), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], ..Default::default() };
+        let e = app.check_move("P-3", IssueState::Planning, &peered, &desk).unwrap_err().to_string();
+        assert!(e.contains("peers run only on this machine") && e.contains("desk"), "{e}");
+        let on_desk = Ctx { host: Some(desk.clone()), ..peered.clone() };
+        assert!(app.check_move("P-3", IssueState::Planning, &on_desk, &Host::Local).is_ok());
+        // A single-repo run still moves to a worker as before (the worker checks apply).
+        let single = Ctx { host: Some(Host::Local), ..Default::default() };
+        let e = app.check_move("P-3", IssueState::Planning, &single, &desk).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!e.contains("peers"), "{e}");
     }
 
     fn ctx_of(c: &Connection, key: &str) -> Ctx {

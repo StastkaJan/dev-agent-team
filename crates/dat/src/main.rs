@@ -1159,12 +1159,7 @@ async fn main() -> Result<()> {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
             let choice = host::HostChoice::from_on(on.as_deref());
-            let peers = if no_peers { Some(vec![]) } else if peer.is_empty() { None }
-                else { Some(peer.iter().map(|s| peers::parse_arg(s)).collect::<Result<Vec<_>>>()?) };
-            if let Some(p) = &peers {
-                peers::check_known(&profile, p)?;
-                peers::check_host(&choice, p)?;
-            }
+            let peers = start_peers(&profile, &peer, no_peers, &choice)?;
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
             let instructions = instructions.filter(|s| !s.trim().is_empty());
@@ -1512,6 +1507,18 @@ async fn main() -> Result<()> {
 }
 
 /// What `--on` did, for the line printed after a start.
+/// `dat start`'s peers: `None` = the refiner chooses, `Some(v)` = fixed (empty = `--no-peers`).
+/// An invalid, unknown or repeated `--peer`, or one with `--on <worker>`, is a start error.
+fn start_peers(profile: &profile::Profile, peer: &[String], no_peers: bool, choice: &host::HostChoice) -> Result<Option<Vec<peers::PeerArg>>> {
+    let peers = if no_peers { Some(vec![]) } else if peer.is_empty() { None }
+        else { Some(peer.iter().map(|s| peers::parse_arg(s)).collect::<Result<Vec<_>>>()?) };
+    if let Some(p) = &peers {
+        peers::check_known(profile, p)?;
+        peers::check_host(choice, p)?;
+    }
+    Ok(peers)
+}
+
 fn placement(choice: &host::HostChoice) -> String {
     match choice {
         host::HostChoice::Default => String::new(),
@@ -1523,6 +1530,22 @@ fn placement(choice: &host::HostChoice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_peers_are_validated_at_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        let p = profile::load(tmp.path(), "t").unwrap();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let d = host::HostChoice::Default;
+        let err = |v: &[&str]| start_peers(&p, &s(v), false, &d).unwrap_err().to_string();
+        assert!(err(&["nope"]).contains("not a configured repository"));
+        assert!(err(&["pr", "pr@x"]).contains("listed twice"));
+        assert!(err(&["@x"]).contains("invalid peer"));
+        assert_eq!(start_peers(&p, &s(&["pr"]), false, &d).unwrap().unwrap().len(), 1);
+        assert_eq!(start_peers(&p, &[], true, &d).unwrap(), Some(vec![]));
+        assert_eq!(start_peers(&p, &[], false, &d).unwrap(), None);
+    }
 
     #[test]
     fn start_takes_peers_or_no_peers() {
