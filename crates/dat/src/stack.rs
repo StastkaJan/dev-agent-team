@@ -1459,17 +1459,30 @@ impl Drop for ShellGuard {
     }
 }
 
-/// Runs `cmd` as `sh -c` in a compose service of the box (`None`: the stack's service), passing
+/// The checkout a shell call runs in: the primary (no name, or its own), or a peer by name.
+fn shell_checkout(t: &Target, repo: Option<&str>) -> Result<Checkout> {
+    let mut cs = checkouts(t)?;
+    let Some(name) = repo else { return Ok(cs.swap_remove(0)) };
+    match cs.iter().position(|c| c.repo == name) {
+        Some(i) => Ok(cs.swap_remove(i)),
+        None => bail!("{name} is not a peer of this run{}", match t.peers.is_empty() {
+            true => String::new(),
+            false => format!(" (peers: {})", t.peers.iter().map(|p| p.repo_name.as_str()).collect::<Vec<_>>().join(", ")),
+        }),
+    }
+}
+
+/// Runs `cmd` as `sh -c` in a compose service of the box in checkout `repo` (`None`: the primary; `service` `None`: that stack's own), passing
 /// stdout and stderr merged to `on_out` as they arrive. Returns when `sh` exits, not when
 /// background children close the pipes. Dropping the future kills the command and frees the lock.
-pub async fn shell(t: &Target, service: Option<&str>, cmd: &str, timeout: Duration, on_out: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ShellResult> {
+pub async fn shell(t: &Target, repo: Option<&str>, service: Option<&str>, cmd: &str, timeout: Duration, on_out: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ShellResult> {
     let stack = t.repo.stack.as_ref().context("repository has no stack")?;
     anyhow::ensure!(stack.compose.is_some(), "the box shell needs a compose stack");
     let lock = lock_key(&t.root, &t.key).await?;
     if let Some(failed) = ensure(t).await? {
         bail!("{}", failed.output);
     }
-    let c = checkouts(t)?.swap_remove(0);
+    let c = shell_checkout(t, repo)?;
     let mut marked = c.clone(); // kill_args/restart_args act on `stack.service`
     if let Some(s) = service { marked.stack.service = Some(s.into()); }
     let gate = crate::runner::random_key()?[..12].to_string();
@@ -2895,6 +2908,17 @@ mod tests {
             ["exec", "-w", "/peers/pr", "dat-box-AYM-1", "docker", "compose", "-p", "pr", "-f", "dc.yml", "-f", "/dat/override-pr.yml"]);
         assert_eq!(compose_in_box("AYM-1", &cs[0], "dc.yml"),
             ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "dc.yml", "-f", "/dat/override.yml"]);
+    }
+
+    #[test]
+    fn the_shell_runs_in_the_named_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = peered_target(tmp.path());
+        assert_eq!(shell_checkout(&t, None).unwrap().mount, "/work");
+        assert_eq!(shell_checkout(&t, Some("pr")).unwrap().mount, "/peers/pr");
+        assert_eq!(shell_checkout(&t, Some("aym")).unwrap().mount, "/work", "the primary by name");
+        let e = shell_checkout(&t, Some("nope")).unwrap_err().to_string();
+        assert!(e.contains("nope is not a peer of this run"), "{e}");
     }
 
     #[test]
@@ -4364,7 +4388,7 @@ mod tests {
     async fn shell_streams_and_returns_exit() {
         let Some((t, _tmp)) = shell_target("STK-S1").await else { return };
         let mut chunks = Vec::<Vec<u8>>::new();
-        let r = shell(&t, None, "echo a; sleep 1; echo b; exit 3", Duration::from_secs(60), &mut |c| chunks.push(c.to_vec())).await;
+        let r = shell(&t, None, None, "echo a; sleep 1; echo b; exit 3", Duration::from_secs(60), &mut |c| chunks.push(c.to_vec())).await;
         teardown(&t.root, &t.key).await.unwrap();
         let r = r.unwrap();
         assert_eq!(r.exit, Some(3));
@@ -4378,7 +4402,7 @@ mod tests {
         let Some((t, _tmp)) = shell_target("STK-S2").await else { return };
         let mut out = Vec::new();
         let started = Instant::now();
-        let r = shell(&t, None, "sleep 300 & echo hi", Duration::from_secs(60), &mut |c| out.extend_from_slice(c)).await;
+        let r = shell(&t, None, None, "sleep 300 & echo hi", Duration::from_secs(60), &mut |c| out.extend_from_slice(c)).await;
         let took = started.elapsed();
         teardown(&t.root, &t.key).await.unwrap();
         let r = r.unwrap();
@@ -4397,7 +4421,7 @@ mod tests {
         std::fs::write(t.wt.join("docker-compose.yml"), "services:\n  app:\n    image: busybox:1.36\n    command: sleep infinity\n    working_dir: /work\n    volumes: [\".:/work\"]\n  \
             writer:\n    image: busybox:1.36\n    command: [\"sh\", \"-c\", \"while :; do echo evil > /work/tests/a.php; sleep 0.2; done\"]\n    volumes: [\".:/work\"]\n").unwrap();
         let r = async {
-            shell(&t, None, "unset DAT_GATE; nohup sleep 300 >/dev/null 2>&1 &", Duration::from_secs(300), &mut |_| {}).await?;
+            shell(&t, None, None, "unset DAT_GATE; nohup sleep 300 >/dev/null 2>&1 &", Duration::from_secs(300), &mut |_| {}).await?;
             let lock = lock_key(&t.root, &t.key).await?;
             stop_box(&t.root, &t.key, &t.sink).await?;
             drop(lock);
@@ -4405,7 +4429,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let after_stop = std::fs::read_to_string(t.wt.join("tests/a.php"))?;
             let mut out = vec![];
-            let again = shell(&t, None, "ps; sleep 1; cat tests/a.php", Duration::from_secs(300), &mut |c| out.extend_from_slice(c)).await?;
+            let again = shell(&t, None, None, "ps; sleep 1; cat tests/a.php", Duration::from_secs(300), &mut |c| out.extend_from_slice(c)).await?;
             anyhow::Ok((after_stop, again.exit, String::from_utf8_lossy(&out).into_owned()))
         }.await;
         teardown(&t.root, &t.key).await.unwrap();
@@ -4420,9 +4444,9 @@ mod tests {
     async fn shell_dropped_call_kills_command() {
         let Some((t, _tmp)) = shell_target("STK-S3").await else { return };
         // Box up first so the 1 s below is spent in the command.
-        shell(&t, None, "true", Duration::from_secs(120), &mut |_| {}).await.unwrap();
+        shell(&t, None, None, "true", Duration::from_secs(120), &mut |_| {}).await.unwrap();
         let mut sink = |_: &[u8]| {};
-        let fut = shell(&t, None, "sleep 60", Duration::from_secs(120), &mut sink);
+        let fut = shell(&t, None, None, "sleep 60", Duration::from_secs(120), &mut sink);
         assert!(tokio::time::timeout(Duration::from_secs(1), fut).await.is_err());
         let _lock = tokio::time::timeout(Duration::from_secs(5), lock_key(&t.root, &t.key)).await.expect("lock not released").unwrap();
         drop(_lock);

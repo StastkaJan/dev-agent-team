@@ -66,7 +66,7 @@ pub fn compose_services(c: &crate::stack::Checkout) -> Option<Vec<String>> {
 /// System-prompt instructions for a stack shell or plain repository check gateway. `shell`:
 /// the job has a box shell socket. `codex`: a Codex agent, whose commands are cut at 600 s
 /// (`DAT_BOX_CAP`), so `dat-box` calls are too, and which has no Bash tool timeout to set.
-pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shell: bool, codex: bool) -> String {
+pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shell: bool, codex: bool, peers: &[String]) -> String {
     let Some(st) = &repo.stack else {
         if !shell || crate::gates::check_commands(repo).next().is_none() { return String::new(); }
         let checks: Vec<String> = crate::gates::check_commands(repo)
@@ -102,7 +102,10 @@ pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shel
         "`--timeout` defaults to 480 s, at most 1680 s. Calls run one at a time, and a cold box can take minutes to start \
         on the first call: for `--timeout N`, set your Bash tool timeout to at least (N+120)*1000 ms (at most 1800000). "
     });
-    note.push_str("Files you may not edit are put back after each call.");
+    if !peers.is_empty() {
+        note.push_str(&format!(" `dat-box --repo <peer> …` runs in a peer's stack (its default service unless `--service`): {}.", peers.join(", ")));
+    }
+    note.push_str(" Files you may not edit are put back after each call.");
     let c = &repo.commands;
     let checks: Vec<String> = [&c.test, &c.lint, &c.typecheck, &c.build].into_iter().flatten().map(|cmd| format!("`dat-box -- '{cmd}'`")).collect();
     if !checks.is_empty() {
@@ -114,6 +117,8 @@ pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shel
 /// One call as the runner gets it; `target.sink` also feeds the client's progress lines.
 pub struct ShellCall {
     pub target: Target,
+    /// A peer repo (or the primary by name); `None`: the primary.
+    pub repo: Option<String>,
     pub service: Option<String>,
     pub command: String,
     pub timeout: Duration,
@@ -127,6 +132,8 @@ pub type Runner = Arc<dyn Fn(ShellCall) -> RunFut + Send + Sync>;
 #[derive(Deserialize)]
 struct Request {
     command: String,
+    #[serde(default)]
+    repo: Option<String>,
     #[serde(default)]
     service: Option<String>,
     #[serde(default)]
@@ -269,9 +276,9 @@ impl Gateway {
         let run: Runner = Arc::new(|c: ShellCall| Box::pin(async move {
             let mut on_out = c.on_out;
             if c.target.repo.stack.is_some() {
-                stack::shell(&c.target, c.service.as_deref(), &c.command, c.timeout, &mut *on_out).await
+                stack::shell(&c.target, c.repo.as_deref(), c.service.as_deref(), &c.command, c.timeout, &mut *on_out).await
             } else {
-                anyhow::ensure!(c.service.is_none(), "plain repository checks do not accept --service");
+                anyhow::ensure!(c.service.is_none() && c.repo.is_none(), "plain repository checks do not accept --service or --repo");
                 crate::gates::check(&c.target, &c.command, c.timeout, &mut *on_out).await
             }
         }));
@@ -667,13 +674,17 @@ async fn send(wr: &mut tokio::net::unix::OwnedWriteHalf, b: &[u8]) -> bool {
     matches!(tokio::time::timeout(CALL_GRACE, wr.write_all(b)).await, Ok(Ok(())))
 }
 
+/// A service or repo name that can't pass for a flag or a path.
+fn name_ok(s: &str) -> bool {
+    s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// The service a call runs in: `None` for the stack's own (named or not), so its `user` and
 /// `workdir` apply; else the name, checked so it can't pass for a `docker compose` flag.
 fn call_service(asked: Option<&str>, default: Option<&str>) -> std::result::Result<Option<String>, String> {
     let Some(s) = asked else { return Ok(None) };
-    let ok = s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-    if !ok { return Err(format!("bad service name {s:?}: letters, digits, `_`, `.` and `-` only")); }
+    if !name_ok(s) { return Err(format!("bad service name {s:?}: letters, digits, `_`, `.` and `-` only")); }
     Ok((Some(s) != default).then(|| s.to_string()))
 }
 
@@ -685,11 +696,22 @@ fn add_error(d: &mut Done, e: String) {
 async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemaphorePermit) {
     let (rd, mut wr) = conn.into_split();
     let mut rd = BufReader::new(rd);
-    let default = ctx.target.repo.stack.as_ref().and_then(|s| s.service.clone());
     let read = tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut rd)).await
         .unwrap_or_else(|_| Err(format!("no request within {} s", REQUEST_TIMEOUT.as_secs())));
-    let (req, service) = match read.and_then(|r| Ok((call_service(r.service.as_deref(), default.as_deref())?, r))) {
-        Ok((service, r)) => (r, service),
+    // The default service is the named repo's own; an unknown repo is `stack::shell`'s to refuse.
+    let parsed = read.and_then(|r| {
+        if let Some(n) = r.repo.as_deref() {
+            if !name_ok(n) { return Err(format!("bad repo name {n:?}: letters, digits, `_`, `.` and `-` only")); }
+        }
+        let stack = match r.repo.as_deref() {
+            Some(n) if n != ctx.target.repo_name => ctx.target.peers.iter().find(|p| p.repo_name == n).and_then(|p| p.repo.stack.as_ref()),
+            _ => ctx.target.repo.stack.as_ref(),
+        };
+        let default = stack.and_then(|s| s.service.clone());
+        Ok((call_service(r.service.as_deref(), default.as_deref())?, default, r))
+    });
+    let (req, service, default) = match parsed {
+        Ok((service, default, r)) => (r, service, default),
         Err(e) => { send(&mut wr, Done { error: Some(e), ..Done::default() }.line().as_bytes()).await; return; }
     };
     ctx.called.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -712,6 +734,7 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemapho
             let o = out.clone();
             let call = ShellCall {
                 target: Target { sink: progress_sink(t.sink.clone(), tx.clone(), secrets_.clone()), ..t.clone() },
+                repo: req.repo.clone(),
                 service: service.clone(),
                 command: req.command.clone(),
                 timeout: Duration::from_secs(req.timeout.map_or(DEFAULT_TIMEOUT.as_secs(), |s| s.clamp(1, MAX_TIMEOUT.as_secs()))),
@@ -751,7 +774,7 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemapho
     if d.secs == 0.0 { d.secs = started.elapsed().as_secs_f64(); }
     d.error = d.error.map(|e| redact(&e, &secrets_));
     (t.sink)("box_exec", json!({
-        "job_id": ctx.job_id, "service": svc_name.map(|s| redact(&s, &secrets_)),
+        "job_id": ctx.job_id, "repo": req.repo, "service": svc_name.map(|s| redact(&s, &secrets_)),
         "command": redact(&req.command, &secrets_).chars().take(MAX_EVENT_COMMAND).collect::<String>(),
         "exit": d.exit, "timed_out": d.timed_out, "secs": d.secs, "output_bytes": output_bytes, "reverted": d.reverted,
     }));
@@ -894,25 +917,25 @@ mod tests {
     #[test]
     fn note_with_and_without_shell() {
         let services = ["app".to_string(), "db".into()];
-        let on = stack_note(&aym(true), Some(&services), true, false);
+        let on = stack_note(&aym(true), Some(&services), true, false, &[]);
         for want in ["dat-box", "codecept", "`app`", "/var/www/backend", "db", "--service", "--timeout",
             "ONE quoted argument", "`dat-box -- 'composer install && vendor/bin/phpunit'`", "`dat-box -- 'vendor/bin/codecept run unit'`",
             "cold box can take minutes to start", "(N+120)*1000", "1800000", "480 s", "1680 s"] {
             assert!(on.contains(want), "{want}: {on}");
         }
         assert!(!on.contains("600 s") && !on.contains("at most 1800 s"), "{on}");
-        let off = stack_note(&aym(false), None, false, false);
+        let off = stack_note(&aym(false), None, false, false, &[]);
         assert!(off.contains("gate_failure") && !off.contains("dat-box"), "{off}");
         assert!(off.contains("blocked"), "{off}");
         let plain: crate::profile::Repo = serde_yaml::from_str("vcs: local").unwrap();
-        assert_eq!(stack_note(&plain, None, false, false), "");
-        assert_eq!(stack_note(&plain, None, true, false), "");
+        assert_eq!(stack_note(&plain, None, false, false, &[]), "");
+        assert_eq!(stack_note(&plain, None, true, false, &[]), "");
         let checks: crate::profile::Repo = serde_yaml::from_str("vcs: local\nimage: node:20\ncommands: {typecheck: yarn ts-check}").unwrap();
-        let note = stack_note(&checks, None, true, false);
+        let note = stack_note(&checks, None, true, false, &[]);
         assert!(note.contains("node:20") && note.contains("dat-box -- 'typecheck'") && note.contains("yarn ts-check"), "{note}");
         assert!(note.contains("local overrides") && note.contains("not shell commands"), "{note}");
         // Grill C-M7: a Codex job's calls end at 480 s, and it has no Bash timeout to set.
-        let codex = stack_note(&aym(true), Some(&services), true, true);
+        let codex = stack_note(&aym(true), Some(&services), true, true, &[]);
         assert!(codex.contains("480 s") && !codex.contains("1680") && !codex.contains("1800000") && !codex.contains("Bash"), "{codex}");
     }
 
@@ -1406,6 +1429,32 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [None, None, Some("db".to_string()), Some("my_db.2-x".to_string())]);
         let named: Vec<Value> = box_exec(&events).iter().map(|e| e["service"].clone()).collect();
         assert_eq!(named, [json!("app"), json!("app"), json!("db"), json!("my_db.2-x")]);
+    }
+
+    #[tokio::test]
+    async fn a_call_can_name_a_peer_repo() {
+        let wt = repo();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        let run = runner(move |c| { s.lock().unwrap().push(c.repo.clone()); Box::pin(async { ok(0) }) });
+        let (_gw, sock, events, _d) = start(wt.path(), "", &[], run).await;
+        for bad in ["-x", "a b", "", "a/b"] {
+            let lines = call(&sock, json!({"command": "id", "repo": bad})).await;
+            assert!(lines[0]["error"].as_str().unwrap().contains("bad repo name"), "{bad}: {lines:?}");
+        }
+        call(&sock, json!({"command": "id"})).await;
+        call(&sock, json!({"command": "id", "repo": "pr"})).await;
+        assert_eq!(*seen.lock().unwrap(), [None, Some("pr".to_string())]);
+        assert_eq!(box_exec(&events).last().unwrap()["repo"], "pr");
+    }
+
+    #[test]
+    fn the_note_names_the_peers() {
+        let peers = ["pr".to_string(), "lib".into()];
+        let on = stack_note(&aym(true), None, true, false, &peers);
+        assert!(on.contains("dat-box --repo <peer>") && on.contains("pr, lib"), "{on}");
+        let one = stack_note(&aym(true), None, true, false, &[]);
+        assert!(!one.contains("--repo"), "{one}");
     }
 
     /// Final review M4: a gateway dropped outside a runtime restores only once it holds the

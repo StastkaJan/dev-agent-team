@@ -2401,7 +2401,8 @@ impl App {
             let stack = repo.stack.as_ref()?;
             crate::boxshell::compose_services(&crate::stack::Checkout::primary(ctx.repo.as_deref().unwrap_or_default(), &wt, stack))
         });
-        let note = crate::boxshell::stack_note(repo, services.as_deref(), shell.is_some(), crate::config::is_codex(&agent.model));
+        let peers: Vec<String> = shell.as_ref().map(|s| s.gate.peers.iter().map(|p| p.repo_name.clone()).collect()).unwrap_or_default();
+        let note = crate::boxshell::stack_note(repo, services.as_deref(), shell.is_some(), crate::config::is_codex(&agent.model), &peers);
         Ok((shell, note))
     }
 

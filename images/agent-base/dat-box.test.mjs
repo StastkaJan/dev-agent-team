@@ -59,14 +59,14 @@ test('sends service, timeout and command', async () => {
   const r = await run(['--service', 'db', '--timeout', '5', '--', 'echo', 'hi'], { DAT_BOX_SOCK: s.sock });
   s.close();
   assert.equal(r.code, 0);
-  assert.deepEqual(s.seen.req, { command: 'echo hi', service: 'db', timeout: 5 });
+  assert.deepEqual(s.seen.req, { command: 'echo hi', repo: null, service: 'db', timeout: 5 });
 });
 
 test('defaults to the stack service and 480 s', async () => {
   const s = await server([final({})]);
   await run(['--', 'true'], { DAT_BOX_SOCK: s.sock });
   s.close();
-  assert.deepEqual(s.seen.req, { command: 'true', service: null, timeout: 480 });
+  assert.deepEqual(s.seen.req, { command: 'true', repo: null, service: null, timeout: 480 });
 });
 
 // Bash's own limit (1800 s at most) also covers the lock wait and a cold box start: leave 120 s for them.
@@ -129,6 +129,19 @@ test('reverted, timed_out and error', async () => {
   assert.match(r.err, /box failed/);
 });
 
+test('--repo goes into the request', async () => {
+  const s = await server([final({ exit: 0 })]);
+  const r = await run(['--repo', 'pr', '--service', 'worker', '--', 'ls'], { DAT_BOX_SOCK: s.sock });
+  s.close();
+  assert.equal(r.code, 0);
+  assert.equal(s.seen.req.repo, 'pr');
+  assert.equal(s.seen.req.service, 'worker');
+  const s2 = await server([final({ exit: 0 })]);
+  await run(['--', 'ls'], { DAT_BOX_SOCK: s2.sock });
+  s2.close();
+  assert.equal(s2.seen.req.repo, null);
+});
+
 test('missing socket, bad args, help', async () => {
   let r = await run(['--', 'true'], { DAT_BOX_SOCK: '/nonexistent/box.sock' });
   assert.equal(r.code, 2);
@@ -136,6 +149,7 @@ test('missing socket, bad args, help', async () => {
   r = await run(['--timeout', 'x', '--', 'true']);
   assert.equal(r.code, 2);
   for (const args of [['--service', '--timeout', '5', '--', 'true'], ['--service', '-x', '--', 'true'], ['--service'],
+    ['--repo', '--', 'true'], ['--repo', '-x', '--', 'true'], ['--repo'],
     ['--timeout', '-5', '--', 'true'], ['--timeout', '--', 'true'], ['--timeout']]) {
     r = await run(args, { DAT_BOX_SOCK: '/nonexistent/box.sock' });
     assert.equal(r.code, 2, JSON.stringify(args));
@@ -147,7 +161,7 @@ test('missing socket, bad args, help', async () => {
   assert.equal(r.code, 2);
   r = await run(['--help']);
   assert.equal(r.code, 0);
-  assert.match(r.out, /dat-box \[--service <svc>\] \[--timeout <secs>\] -- '<shell command>'/);
+  assert.match(r.out, /dat-box \[--repo <peer>\] \[--service <svc>\] \[--timeout <secs>\] -- '<shell command>'/);
   assert.match(r.out, /one quoted argument/);
   assert.match(r.out, /Default timeout 480 s, at most 1680 s/);
 });
