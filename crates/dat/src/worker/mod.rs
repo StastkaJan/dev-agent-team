@@ -10,6 +10,7 @@ pub mod paircode;
 pub mod client;
 pub mod daemon;
 pub mod e2e;
+pub mod elf;
 pub mod files;
 pub mod images;
 #[allow(dead_code)] // the laptop side (open_client, pair_client, unpair_client, client_pump): R1c uses it

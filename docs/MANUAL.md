@@ -1082,10 +1082,12 @@ since their grants go to its own `data/mcp/grants`. Run MCP roles from one check
 same way, so run it only from the checkout that owns the gateway.
 
 **Known limits**: loki-mcp v0.6.0 cannot run metric queries, so prefetch is capped
-raw log lines. A prebuilt (deb/rpm) image runs the shipped binary on Debian
-bookworm (glibc 2.36): CI release builds (ubuntu-22.04, glibc 2.35) are fine, but a
-binary built locally on a newer host must be built in `rust:1-bookworm` (see
-`images/mcp/prebuilt.Dockerfile`). Fixture data ages; re-seed with
+raw log lines. A prebuilt image (deb/rpm installs, and what `dat worker setup`
+builds on a worker) runs this laptop's binary on Debian bookworm (glibc 2.36). Release
+builds ship static (musl) dat-mcp and dat-proxy. In a checkout, `scripts/build-static.sh`
+builds them into `target/static/` (in `rust:1-alpine`, needs Docker); setup takes the newer
+of those and the ones beside dat, and refuses a binary that needs a newer glibc than 2.36
+(one built on the host of a current distro). Fixture data ages; re-seed with
 `scripts/loki-fixture.sh seed`. Testing: `scripts/loki-fixture.sh`,
 `scripts/mcp-gateway-probe.sh`, `scripts/mcp-e2e.sh`, and the manual checklist
 `scripts/mcp-acceptance.md`.

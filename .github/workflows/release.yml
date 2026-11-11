@@ -44,9 +44,15 @@ jobs:
           # dat's release (update::version::this), compiled in by option_env!: no leading v.
           printf 'DAT_RELEASE=%s\n' "$ver" >> "$GITHUB_ENV"
       # The packages ship dat as a Tauri sidecar (binaries/dat-<target>) next to dat-app.
+      # dat-mcp and dat-proxy go into images on Debian bookworm (prebuilt.Dockerfile, and what
+      # `dat worker setup` builds on workers): static musl builds replace the glibc ones in
+      # target/release, where the tarball and tauri.packages.conf.json take them from. The
+      # tauri build only builds the dat-app crate, so it doesn't relink them.
       - name: Build
         run: |
           cargo build --release --locked
+          scripts/build-static.sh
+          cp target/static/dat-mcp target/static/dat-proxy target/release/
           mkdir -p app/src-tauri/binaries
           cp target/release/dat "app/src-tauri/binaries/dat-$(rustc -vV | sed -n 's/host: //p')"
           cd app && pnpm install --frozen-lockfile
@@ -78,8 +84,11 @@ jobs:
         run: |
           home=$RUNNER_TEMP/home && mkdir -p "$home/bin"
           tar -xzf "$ASSET" -C "$home"
-          test -x "$home/dev-agent-team/target/release/dat-proxy"
-          test -x "$home/dev-agent-team/target/release/dat-mcp"
+          for b in dat-proxy dat-mcp; do
+            f=$home/dev-agent-team/target/release/$b
+            test -x "$f"
+            file "$f" | grep -q 'static' || { echo "::error::$b is not statically linked: $(file "$f")"; exit 1; }
+          done
           dat="$home/dev-agent-team/target/release/dat"
           # This job holds no secret, so running the build is fine. The sign job only reads
           # release-info.json. It must name this tag, trust a release key, and not be a test build

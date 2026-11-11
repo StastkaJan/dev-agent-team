@@ -1,5 +1,6 @@
 # Build from repo root: docker build -f images/proxy/Dockerfile -t dat/proxy .
-FROM rust:1 AS build
+# bookworm, like the runtime: a newer build glibc makes a binary that won't start there.
+FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release -p dat-proxy
