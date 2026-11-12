@@ -10,6 +10,15 @@ pub struct Peer {
     pub repo: String,
     pub r#ref: String,
     pub sha: Option<String>,
+    /// `--peer <repo>:rw`: asked to be writable; `state` is set at the switch.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rw: bool,
+    /// `readonly: <repo>` at plan review.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub readonly: bool,
+    /// Set once the peer is writable: its own branch, worktree and MR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<crate::flow::RepoState>,
 }
 
 /// A peer as asked for (`--peer repo[@branch]`, a `peers:` answer, a refiner pick).
@@ -159,7 +168,7 @@ pub fn from_refiner(profile: &crate::profile::Profile, primary: &str, payload_pe
 }
 
 pub fn from_args(args: &[PeerArg]) -> Vec<Peer> {
-    args.iter().map(|a| Peer { repo: a.repo.clone(), r#ref: a.r#ref.clone().unwrap_or_default(), sha: None }).collect()
+    args.iter().map(|a| Peer { repo: a.repo.clone(), r#ref: a.r#ref.clone().unwrap_or_default(), sha: None, ..Default::default() }).collect()
 }
 
 /// Peers run only on this machine: an explicit worker with peers is refused at start.
@@ -272,6 +281,14 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_piece_2_peer_loads_read_only_and_saves_unchanged() {
+        let old = serde_json::json!({"repo": "pr", "ref": "master", "sha": "a"});
+        let p: Peer = serde_json::from_value(old.clone()).unwrap();
+        assert!(!p.rw && !p.readonly && p.state.is_none());
+        assert_eq!(serde_json::to_value(&p).unwrap(), old);
+    }
+
+    #[test]
     fn peers_refuse_an_explicit_worker() {
         use crate::host::{Host, HostChoice};
         let pr = vec![parse_arg("pr").unwrap()];
@@ -300,7 +317,7 @@ mod tests {
         let p = profile();
         let pick = serde_json::json!([{"repo": "pr", "ref": "feat/x"}, {"repo": "plain"}, {"repo": "aym"}]);
         let c = from_refiner(&p, "aym", &pick, &[], false, &HostChoice::Default);
-        assert_eq!(c.peers, vec![Peer { repo: "pr".into(), r#ref: "feat/x".into(), sha: None }]);
+        assert_eq!(c.peers, vec![Peer { repo: "pr".into(), r#ref: "feat/x".into(), sha: None, ..Default::default() }]);
         assert_eq!(c.dropped.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["plain", "aym"]);
         assert!(c.question.is_none());
         let fixed = vec![Peer { repo: "pr".into(), ..Default::default() }];
@@ -317,7 +334,7 @@ mod tests {
     fn a_refiner_pick_keeps_a_checked_out_peer_and_drops_junk() {
         use crate::host::HostChoice;
         let p = profile();
-        let current = vec![Peer { repo: "pr".into(), r#ref: "x".into(), sha: Some("a".repeat(40)) }];
+        let current = vec![Peer { repo: "pr".into(), r#ref: "x".into(), sha: Some("a".repeat(40)), ..Default::default() }];
         let pick = serde_json::json!([{"repo": "pr", "ref": "x"}, {"repo": "pr"}, "pr", {"repo": "nope"}, {"repo": "aym", "ref": "-bad"}]);
         let c = from_refiner(&p, "aym", &pick, &current, false, &HostChoice::Default);
         assert_eq!(c.peers, current, "the same peer and branch keeps its checkout");
@@ -364,7 +381,7 @@ mod tests {
 
     #[test]
     fn notes_and_sections() {
-        let peers = vec![Peer { repo: "pr".into(), r#ref: "master".into(), sha: Some("bbbbbbbbbbbbbbbbbbbb".into()) }];
+        let peers = vec![Peer { repo: "pr".into(), r#ref: "master".into(), sha: Some("bbbbbbbbbbbbbbbbbbbb".into()), ..Default::default() }];
         let green = BTreeMap::from([("pr".to_string(), "aaaaaaaaaaaaaaaaaaaa".to_string())]);
         assert_eq!(moved_note(&peers, &green).unwrap(), "pr moved aaaaaaaaaaaa→bbbbbbbbbbbb since the last green gate");
         assert_eq!(moved_note(&peers, &shas(&peers)), None);

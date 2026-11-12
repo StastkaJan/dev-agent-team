@@ -267,7 +267,7 @@ impl App {
         self.refresh_peers(key, ctx).await?;
         let wt = Self::wt(ctx)?;
         // After a push, only what came since it, as in the Code review tab.
-        let Some(base) = ctx.pushed_sha.clone().or(ctx.base_sha.clone()) else {
+        let Some(base) = ctx.main.pushed_sha.clone().or(ctx.main.base_sha.clone()) else {
             return self.before_pr(key, ctx);
         };
         // Every read first, on the machine that has the worktree: a failed RPC loses no state.
@@ -284,8 +284,8 @@ impl App {
             return self.after_self_review(key, ctx);
         }
         let title = ctx.issue.as_ref().map_or(key, |i| i.summary.as_str());
-        let pr = json!({"title": title, "description": ctx.pr_body.clone().unwrap_or_default(),
-            "author": "dev team", "branch": ctx.branch, "dest": null, "url": null});
+        let pr = json!({"title": title, "description": ctx.main.pr_body.clone().unwrap_or_default(),
+            "author": "dev team", "branch": ctx.main.branch, "dest": null, "url": null});
         let ticket = ctx.issue.as_ref().map_or(Value::Null, |t| json!({"key": t.key, "summary": t.summary,
             "description": t.description, "url": t.url}));
 
@@ -295,7 +295,7 @@ impl App {
         }
         for (i, (lens, focus)) in jobs.iter().enumerate().skip(sr.job_idx) {
             let input = json!({"lens": lens, "focus": focus, "pr": pr, "ticket": ticket, "ci": "gates green",
-                "diff": diff, "changed_files": changed, "incremental": ctx.pushed_sha.is_some(),
+                "diff": diff, "changed_files": changed, "incremental": ctx.main.pushed_sha.is_some(),
                 "previous": [], "known": [], "rejected": [], "unread_files": []});
             ctx.self_review = Some(sr.clone());
             let out = self.agent(key, ctx, "code_reviewer", input).await?;
@@ -410,7 +410,7 @@ impl App {
     /// This pass's diffs, from this machine (spec §5.3).
     pub(crate) fn snapshot(ctx: &Ctx) -> Result<crate::review_snapshot::Snapshot> {
         let r = ctx.review.as_ref().context("not a review")?;
-        let repo = ctx.source.clone().or_else(|| ctx.worktree.clone()).context("no checkout of this review on this machine")?;
+        let repo = ctx.main.source.clone().or_else(|| ctx.main.worktree.clone()).context("no checkout of this review on this machine")?;
         crate::review_snapshot::take(&repo, &r.head, &r.merge_base, r.since.as_deref())
     }
 
@@ -443,7 +443,7 @@ impl App {
                 let r = Self::rv(ctx)?;
                 r.gen = gen;
                 r.pending = Some(p.clone());
-                ctx.source = Some(source.clone());
+                ctx.main.source = Some(source.clone());
                 self.save_ctx(key, ctx)?;
                 p
             }
@@ -504,9 +504,9 @@ impl App {
         r.unread.clear();
         let r = r.clone();
         ctx.lead_output = None;
-        ctx.base_sha = Some(pass.merge_base.clone());
-        ctx.pr = Some(Pr { id: r.info.id, url: r.info.url.clone() });
-        ctx.pr_body = Some(r.info.description.clone());
+        ctx.main.base_sha = Some(pass.merge_base.clone());
+        ctx.main.pr = Some(Pr { id: r.info.id, url: r.info.url.clone() });
+        ctx.main.pr_body = Some(r.info.description.clone());
         // Logged with the save of the activated pass: a retry before it doesn't log it twice.
         ctx.save_events.push(("review_pass", json!({"head": r.head, "gen": pass.gen, "incremental": r.since.is_some(), "ci": r.ci})));
         // Older generations are no longer read: `since` is pinned under this one.

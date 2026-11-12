@@ -1,0 +1,77 @@
+{
+ "package": null,
+ "instructions": null,
+ "lead_output": null,
+ "issue": {
+  "key": "A-1",
+  "summary": "S",
+  "description": "D",
+  "labels": [],
+  "comments": [],
+  "url": "",
+  "status": "open",
+  "created": "",
+  "due": "",
+  "priority": "",
+  "priority_rank": null,
+  "updated": ""
+ },
+ "repo": "aym",
+ "acceptance": [
+  "it works"
+ ],
+ "fields": {},
+ "answers": [],
+ "brief": null,
+ "plan": null,
+ "done_chunks": [],
+ "feedback": [],
+ "chunk_idx": 1,
+ "chunk_step": "review",
+ "chunk_base": "cccccccccccccccccccccccccccccccccccccccc",
+ "worktree": "/data/worktrees/A-1",
+ "source": "/data/repos/aym.git",
+ "branch": "feat/A-1",
+ "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+ "baseline_ok": true,
+ "pr": {
+  "id": 7,
+  "url": "https://example.test/pr/7"
+ },
+ "pr_body": "Body",
+ "existing_pr": {
+  "id": 3,
+  "branch": "feat/A-1"
+ },
+ "pr_commented": true,
+ "pr_seen": [
+  "c1",
+  "c2"
+ ],
+ "planning_rounds": 2,
+ "next_check": 1700000000,
+ "ci_since": 1700000100,
+ "ci_seen": true,
+ "ci_fix": [
+  "abc",
+  "run-1"
+ ],
+ "inbox": null,
+ "sticky": null,
+ "note": null,
+ "review": null,
+ "self_review": null,
+ "worker": "lap",
+ "host": {
+  "worker": "lap"
+ },
+ "host_choice": "default",
+ "host_wait": null,
+ "worktree_intent": null,
+ "remote_op": null,
+ "synced_sha": "1111111111111111111111111111111111111111",
+ "pushed_sha": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+ "remote_tip": "2222222222222222222222222222222222222222",
+ "offline_since": null,
+ "publishing": "3333333333333333333333333333333333333333"
+}
