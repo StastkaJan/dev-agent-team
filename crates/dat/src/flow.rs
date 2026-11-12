@@ -129,6 +129,10 @@ pub struct Ctx {
     pub feedback: Vec<String>,
     pub chunk_idx: usize,
     pub chunk_step: String,
+    /// The repo the current chunk changes (P2): set by `chunk()`, cleared when CHUNKS ends and
+    /// on entering PLANNING. `None`: the primary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_repo: Option<String>,
     /// Open PR the issue continues (from triage): id, url, branch, title, description, comments.
     /// Work starts from and pushes to its branch; its description is kept.
     pub existing_pr: Option<Value>,
@@ -243,7 +247,6 @@ impl Ctx {
         self.repos().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s)
     }
 
-    #[allow(dead_code)] // used by Task 3
     pub fn repo_state_mut(&mut self, name: &str) -> Option<&mut RepoState> {
         if self.repo.as_deref().unwrap_or("") == name { return Some(&mut self.main); }
         self.peers.iter_mut().find(|p| p.repo == name).and_then(|p| p.state.as_mut())
@@ -326,6 +329,8 @@ pub struct App {
     pub gateway: Arc<dyn crate::mcp::Gateway>,
     /// This machine's executor; tests swap in a fake. `None`: `LocalExecutor`.
     pub local: Option<Arc<dyn Executor>>,
+    /// Plan chunks may target a peer (P13); until every writable-peer step exists, off.
+    pub writable_peers: bool,
 }
 
 pub type CleanupTurns = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
@@ -923,6 +928,26 @@ impl App {
         self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))
     }
 
+    /// The work repo's (`work_repo`) name, configuration and worktree. Errs for a repo without
+    /// `RepoState` (read-only in this run).
+    fn work(&self, ctx: &Ctx) -> Result<(String, profile::Repo, PathBuf)> {
+        let name = work_repo(ctx);
+        let state = ctx.repo_state(&name).with_context(|| format!("{name} is read-only in this run"))?;
+        let repo = self.profile.repos.get(&name).with_context(|| format!("repo {name} not in profile"))?.clone();
+        let wt = state.worktree.clone().with_context(|| format!("{name}: no worktree"))?;
+        Ok((name, repo, wt))
+    }
+
+    /// The work repo's configuration and its worktree, if any: `work` in a peer chunk, else the
+    /// primary's as far as it is known (a job before triage has neither).
+    fn work_opt(&self, ctx: &Ctx) -> Result<(Option<profile::Repo>, Option<PathBuf>)> {
+        if ctx.chunk_repo.is_some() {
+            let (_, repo, wt) = self.work(ctx)?;
+            return Ok((Some(repo), Some(wt)));
+        }
+        Ok((self.repo(ctx).ok().cloned(), ctx.main.worktree.clone()))
+    }
+
     // ---------- agent jobs ----------
 
     /// Run one agent job with credential selection, quota bookkeeping,
@@ -954,8 +979,14 @@ impl App {
             agent.mcp.clear();
             agent.prefetch = None;
         }
+        // The chunk's repo (spec §5.1): its worktree, layout, workspace and commands.
+        let (work_cfg, wt) = self.work_opt(ctx)?;
+        if let (false, false, Some(obj)) = (finalize, ctx.peers.is_empty(), input.as_object_mut()) {
+            obj.insert("repo".into(), json!(work_repo(ctx)));
+            obj.insert("repos".into(), self.repos_json(ctx));
+        }
         if !finalize { add_peer_context(&mut input, ctx); }
-        if let (Ok(repo), Some(obj)) = (self.repo(ctx), input.as_object_mut()) {
+        if let (Some(repo), Some(obj)) = (&work_cfg, input.as_object_mut()) {
             let c = &repo.commands;
             if (c.setup_host.is_some() || c.setup.is_some()) && agent.workspace.mode == "rw" && !finalize {
                 obj.insert("dependencies".into(), json!("Your sandbox has no network, so you cannot install packages. \
@@ -965,7 +996,7 @@ impl App {
                     round with the new packages installed. Code against the new API as far as you can read it (e.g. from /refs)."));
             }
         }
-        if let Ok(repo) = self.repo(ctx) {
+        if let Some(repo) = &work_cfg {
             agent.workspace = repo.workspace(&agent.workspace).with_context(|| format!("role {role}: workspace"))?;
             // Every round of a glob role says which files are whose, not only the first.
             if let (true, Some(obj)) = (agent.workspace.has_glob(), input.as_object_mut()) {
@@ -981,7 +1012,6 @@ impl App {
         let exec = self.executor(ctx)?;
         let remote = exec.worker().is_some();
         let (shell, stack_note) = self.box_shell(key, ctx, &mut agent, remote)?;
-        let wt = ctx.main.worktree.clone();
         // A worker gets /refs as its own shallow copies, synced here and named; this machine's
         // paths mean nothing there, and the daemon refuses them (spec §11a).
         let (refs, ref_names) = match (agent.workspace.mode == "none", remote) {
@@ -2103,6 +2133,8 @@ impl App {
         if ctx.planning_rounds > MAX_PLANNING_ROUNDS {
             bail!("planning re-entered {MAX_PLANNING_ROUNDS} times; something keeps failing");
         }
+        // The manager and the scout work in the primary (P2).
+        ctx.chunk_repo = None;
         self.ensure_worktree(key, ctx).await?;
         if ctx.brief.is_none() {
             let out = self.agent(key, ctx, "scout", Self::issue_json(ctx)).await?;
@@ -2115,18 +2147,7 @@ impl App {
         let done = done_chunks(ctx);
         input["done_chunks"] = json!(done);
         if !ctx.peers.is_empty() {
-            let base = self.repo(ctx).and_then(|r| r.base_branch()).unwrap_or_default();
-            // A frozen repo (its MR merged or closed) says so in its role.
-            let role = |repo: &str, role: &str| match ctx.repo_state(repo) {
-                Some(s) if s.merged => format!("{role}, merged"),
-                Some(s) if s.closed => format!("{role}, closed"),
-                _ => role.to_string(),
-            };
-            let primary = ctx.repo.as_deref().unwrap_or_default();
-            let mut repos = vec![json!({"repo": ctx.repo, "role": role(primary, "primary"), "ref": base})];
-            repos.extend(ctx.peers.iter().map(|p| json!({"repo": p.repo, "ref": p.r#ref,
-                "role": role(&p.repo, if peers::is_writable(p) { "peer (writable)" } else { "peer (read-only)" })})));
-            input["repos"] = json!(repos);
+            input["repos"] = self.repos_json(ctx);
         }
         // A plan naming a repo the run doesn't have goes back to the manager once, with why.
         let mut asked_again = false;
@@ -2137,7 +2158,11 @@ impl App {
             if plan["chunks"].as_array().map_or(0, Vec::len) == 0 {
                 bail!("manager produced no chunks: {}", out["summary"]);
             }
-            let Err(err) = check_plan_repos(ctx, &plan).and_then(|()| reject_peer_chunks(ctx, &plan)) else { break plan };
+            let checked = check_plan_repos(ctx, &plan).and_then(|()| match self.writable_peers {
+                true => Ok(()),
+                false => reject_peer_chunks(ctx, &plan),
+            });
+            let Err(err) = checked else { break plan };
             if asked_again {
                 bail!("manager's plan was rejected twice: {err}");
             }
@@ -2155,6 +2180,22 @@ impl App {
             return Ok(IssueState::PlanReview);
         }
         Ok(IssueState::Chunks)
+    }
+
+    /// The run's repos with their role and ref, as the manager and every job of a peered run see them.
+    fn repos_json(&self, ctx: &Ctx) -> Value {
+        let base = self.repo(ctx).and_then(|r| r.base_branch()).unwrap_or_default();
+        // A frozen repo (its MR merged or closed) says so in its role.
+        let role = |repo: &str, role: &str| match ctx.repo_state(repo) {
+            Some(s) if s.merged => format!("{role}, merged"),
+            Some(s) if s.closed => format!("{role}, closed"),
+            _ => role.to_string(),
+        };
+        let primary = ctx.repo.as_deref().unwrap_or_default();
+        let mut repos = vec![json!({"repo": ctx.repo, "role": role(primary, "primary"), "ref": base})];
+        repos.extend(ctx.peers.iter().map(|p| json!({"repo": p.repo, "ref": p.r#ref,
+            "role": role(&p.repo, if peers::is_writable(p) { "peer (writable)" } else { "peer (read-only)" })})));
+        json!(repos)
     }
 
     /// The plan review card when the plan waits for the requester: a big plan, many chunks, the
@@ -2190,6 +2231,7 @@ impl App {
             ctx.chunk_step.clear();
             self.save_ctx(key, ctx)?;
         }
+        ctx.chunk_repo = None;
         Ok(IssueState::CodeReview)
     }
 
@@ -2539,13 +2581,14 @@ impl App {
     /// runs inside its first call. A worker job's shell runs on the worker (`remote`), whose
     /// compose services are read from the laptop's checkout.
     pub(crate) fn box_shell(&self, key: &str, ctx: &Ctx, agent: &mut Agent, remote: bool) -> Result<(Option<ShellSpec>, String)> {
-        let Ok(repo) = self.repo(ctx) else { return Ok((None, String::new())) };
+        let (Some(repo), _) = self.work_opt(ctx)? else { return Ok((None, String::new())) };
+        let (repo, name) = (&repo, work_repo(ctx));
         if repo.stack.is_none() && !crate::boxshell::enabled(repo) || agent.workspace.mode == "none" { return Ok((None, String::new())); }
         let state = self.db(|c| Ok(c.query_row("SELECT state FROM issues WHERE key = ?1", [key], |r| r.get::<_, String>(0)).optional()?))?;
         let allowed = state.is_some_and(|s| parse_state(&s).is_ok_and(|s| crate::boxshell::shell_allowed(repo, agent, s)));
         let shell = match allowed {
             true => Some(ShellSpec {
-                gate: self.gate_spec(key, ctx)?,
+                gate: self.gate_spec_for(key, ctx, &name)?,
                 readonly: agent.workspace.readonly.clone(),
                 whole_ro: agent.workspace.mode == "ro",
                 writable: agent.workspace.writable.clone(),
@@ -2553,12 +2596,14 @@ impl App {
             false => None,
         };
         if shell.is_some() { agent.timeout_secs = agent.timeout_secs.max(2700); }
-        let services_in = match remote { true => repo.source_path(), false => shell.as_ref().map(|s| s.gate.wt.clone()) };
+        let services_in = match remote { true => repo.source_path(), false => shell.as_ref().and_then(|s| s.gate.job_wt().ok()) };
         let services = services_in.filter(|_| shell.is_some()).and_then(|wt| {
             let stack = repo.stack.as_ref()?;
-            crate::boxshell::compose_services(&crate::stack::Checkout::primary(ctx.repo.as_deref().unwrap_or_default(), &wt, stack))
+            crate::boxshell::compose_services(&crate::stack::Checkout::primary(&name, &wt, stack))
         });
-        let peers: Vec<String> = shell.as_ref().map(|s| s.gate.peers.iter().map(|p| p.repo_name.clone()).collect()).unwrap_or_default();
+        // `dat-box --repo` reaches every other checkout: the primary too, from a peer chunk.
+        let peers: Vec<String> = shell.as_ref().map(|s| std::iter::once(&s.gate.repo_name).chain(s.gate.peers.iter().map(|p| &p.repo_name))
+            .filter(|n| **n != name).cloned().collect()).unwrap_or_default();
         let note = crate::boxshell::stack_note(repo, services.as_deref(), shell.is_some(), crate::config::is_codex(&agent.model), &peers);
         Ok((shell, note))
     }
@@ -2637,7 +2682,6 @@ impl App {
     }
 
     /// A `gate` event for `repo`'s gate.
-    #[allow(dead_code)] // used by Task 9
     fn gate_event_in(&self, key: &str, ctx: &Ctx, repo: &str, r: &GateResult) -> Result<()> {
         self.event_gate_in(key, ctx, repo, &r.name, r.ok)
     }
@@ -2667,7 +2711,7 @@ impl App {
     /// wrote) and must reach the commit. The box is swept first: `add -A` can't read a
     /// root-owned file a stack service left since the last gate.
     async fn readonly_base(&self, key: &str, ctx: &Ctx, exec: &dyn Executor, wt: &Path, sha: &str, ws: &crate::config::Workspace) -> Result<Option<String>> {
-        let shell = self.repo(ctx).is_ok_and(|r| r.stack.as_ref().is_some_and(|s| s.agent_shell));
+        let shell = self.profile.repos.get(&work_repo(ctx)).is_some_and(|r| r.stack.as_ref().is_some_and(|s| s.agent_shell));
         if !(shell || ws.has_glob()) || readonly_specs(ws).is_empty() { return Ok(None); }
         Ok(Some(match ws.mode.as_str() {
             "ro" => {
@@ -2717,7 +2761,7 @@ impl App {
     /// Box repos: a running stack may have created root-owned files since the last gate, which
     /// would break host git (`add -A`, `clean`). Sweep before git touches the worktree.
     async fn sweep_box(&self, key: &str, ctx: &Ctx) -> Result<()> {
-        if self.repo(ctx).is_ok_and(|r| r.stack.is_some()) {
+        if self.profile.repos.get(&work_repo(ctx)).is_some_and(|r| r.stack.is_some()) {
             self.executor(ctx)?.sweep(key, self.box_sink(key)).await?;
         }
         Ok(())
@@ -2737,10 +2781,10 @@ impl App {
         }
     }
 
-    /// Drops uncommitted work in the run's worktree (a lost or stale job's), as `recover` does
-    /// for runs on this machine.
+    /// Drops uncommitted work in the work repo's worktree (a lost or stale job's), as `recover`
+    /// does for runs on this machine.
     async fn discard_work(&self, key: &str, ctx: &Ctx, exec: &dyn Executor) -> Result<()> {
-        if let Some(w) = ctx.main.worktree.clone() {
+        if let (_, Some(w)) = self.work_opt(ctx)? {
             self.sweep_box(key, ctx).await?;
             let head = exec.head(&w).await?;
             exec.reset_to(&w, &head).await?;
@@ -3074,8 +3118,10 @@ impl App {
     }
 
     async fn chunk(&self, key: &str, ctx: &mut Ctx, chunk: &Value) -> Result<()> {
-        let repo = self.repo(ctx)?.clone();
-        let wt = Self::wt(ctx)?;
+        if ctx.chunk_step.is_empty() {
+            enter_chunk_repo(ctx, chunk);
+        }
+        let (name, repo, wt) = self.work(ctx)?;
         let layout = layout_json(&repo);
         let base = |ctx: &Ctx| json!({"chunk": chunk, "layout": layout, "brief": ctx.brief});
         loop {
@@ -3083,7 +3129,8 @@ impl App {
                 "" => {
                     // A chunk's rounds all see the peers as they are now (spec §6.5).
                     self.refresh_peers(key, ctx).await?;
-                    ctx.main.chunk_base = Some(self.executor(ctx)?.head(&wt).await?);
+                    let head = self.executor(ctx)?.head(&wt).await?;
+                    ctx.repo_state_mut(&name).context("work repo state")?.chunk_base = Some(head);
                     ctx.chunk_step = if chunk["tests"] == false { "tests_approved" } else { "write_tests" }.into();
                 }
                 "write_tests" => {
@@ -3092,7 +3139,7 @@ impl App {
                         let mut input = base(ctx);
                         input["findings"] = findings;
                         self.agent(key, ctx, "test_author", input).await?;
-                        let run = self.run_gate(key, ctx, GateKind::Tests).await?.into_iter().next();
+                        let run = self.run_gate_in(key, ctx, &name, GateKind::Tests).await?.into_iter().next();
                         let passes = run.as_ref().is_none_or(|r| r.ok);
                         // Refactors: guard tests pin current behaviour, so they pass now.
                         // Behaviour changes: new tests must fail first (only meaningful
@@ -3100,7 +3147,8 @@ impl App {
                         let refactor = chunk["refactor"] == true;
                         // No test gate (repo without `commands.test`): nothing can run red, so the
                         // reviewers judge the tests alone.
-                        let ok = run.is_none() || if refactor { passes } else { !(ctx.main.baseline_ok == Some(true) && passes) };
+                        let baseline_ok = ctx.repo_state(&name).and_then(|s| s.baseline_ok);
+                        let ok = run.is_none() || if refactor { passes } else { !(baseline_ok == Some(true) && passes) };
                         if ok {
                             break;
                         }
@@ -3139,7 +3187,7 @@ impl App {
     }
 
     async fn implement(&self, key: &str, ctx: &mut Ctx, chunk: &Value, repo: &profile::Repo) -> Result<()> {
-        let failing = self.run_gate(key, ctx, GateKind::Tests).await?.into_iter().next().map(|r| r.output).unwrap_or_default();
+        let failing = self.run_gate_in(key, ctx, &work_repo(ctx), GateKind::Tests).await?.into_iter().next().map(|r| r.output).unwrap_or_default();
         let mut input = json!({"chunk": chunk, "brief": ctx.brief, "failing": failing});
         // Each dispute ends with a ruling (and maybe fixed tests); the implementer always gets
         // another attempt after it, so only a dispute on the last attempt escalates.
@@ -3166,10 +3214,11 @@ impl App {
     }
 
     async fn green_fix(&self, key: &str, ctx: &mut Ctx, chunk: &Value, repo: &profile::Repo) -> Result<()> {
+        let name = work_repo(ctx);
         for attempt in 0..=MAX_GATE_FIXES {
-            let results = self.run_gate(key, ctx, GateKind::Green).await?;
+            let results = self.run_gate_in(key, ctx, &name, GateKind::Green).await?;
             for r in &results {
-                self.gate_event(key, ctx, r)?;
+                self.gate_event_in(key, ctx, &name, r)?;
             }
             let Some(failed) = results.iter().find(|r| !r.ok) else { return Ok(()) };
             if attempt == MAX_GATE_FIXES {
@@ -3205,10 +3254,9 @@ impl App {
 
     /// Reviewer ↔ author rounds, capped; unresolved → manager tiebreak (§3.3).
     async fn review_loop(&self, key: &str, ctx: &mut Ctx, chunk: &Value, reviewer: &str, author: &str, green: bool) -> Result<()> {
-        let wt = Self::wt(ctx)?;
+        let (name, repo, wt) = self.work(ctx)?;
         let exec = self.executor(ctx)?;
-        let repo = self.repo(ctx)?.clone();
-        let since = ctx.main.chunk_base.clone().context("chunk_base")?;
+        let since = ctx.repo_state(&name).and_then(|s| s.chunk_base.clone()).context("chunk_base")?;
         let mut responses = Value::Null;
         let mut open: Vec<Value> = vec![];
         for _ in 0..=MAX_DEBATE_ROUNDS {
@@ -3586,9 +3634,11 @@ impl App {
         for (key, ctx) in rows {
             let Ok(ctx) = serde_json::from_str::<Ctx>(&ctx) else { continue };
             // A worker's: its daemon does this when it restarts.
-            let (None, Some(wt)) = (&ctx.worker, &ctx.main.worktree) else { continue };
-            if let Err(e) = crate::boxshell::stop_after_crash(&self.root, &key, wt).await {
-                eprintln!("stopping the box a crashed box shell of {key} left: {e:#}");
+            if ctx.worker.is_some() { continue }
+            for wt in writable_worktrees(&ctx) {
+                if let Err(e) = crate::boxshell::stop_after_crash(&self.root, &key, &wt).await {
+                    eprintln!("stopping the box a crashed box shell of {key} left: {e:#}");
+                }
             }
         }
     }
@@ -3620,7 +3670,7 @@ impl App {
             if ctx.worker.is_some() {
                 continue; // the worker's worktree: settled on the run's first step (`settle_remote`)
             }
-            if let Some(wt) = ctx.main.worktree.filter(|w| w.exists()) {
+            for wt in writable_worktrees(&ctx).into_iter().filter(|w| w.exists()) {
                 git::reset_to(&wt, &git::head(&wt)?)?;
             }
         }
@@ -3815,20 +3865,48 @@ fn note_put_back(ctx: &mut Ctx, role: &str, back: usize, names: &[String]) -> bo
 /// Names a put-back note lists; the rest are counted.
 const PUT_BACK_NAMES: usize = 20;
 
-/// Where an agent reads each peer repo: every configured repo is at `/refs/<repo>` already.
+/// Where an agent reads each other repo of the run: every configured repo is at `/refs/<repo>`
+/// already. A peer chunk's `/work` is its peer; the primary is listed then, at its run branch, so
+/// the job reads the primary's changes so far.
 fn add_peer_context(input: &mut Value, ctx: &Ctx) {
     let Some(obj) = input.as_object_mut() else { return };
-    let list: Vec<Value> = ctx.peers.iter().filter_map(|p| {
+    let work = work_repo(ctx);
+    let primary = match (ctx.chunk_repo.is_some(), &ctx.repo, &ctx.main.branch) {
+        (true, Some(repo), Some(branch)) => Some(json!({"repo": repo, "branch": branch, "read": format!("git -C /refs/{repo} show {branch}:<path>")})),
+        _ => None,
+    };
+    let list: Vec<Value> = primary.into_iter().chain(ctx.peers.iter().filter(|p| p.repo != work).filter_map(|p| {
         // A writable peer moves with the run's commits: read it at its branch, not a pinned sha.
         if let Some(branch) = p.state.as_ref().and_then(|s| s.branch.as_deref()) {
             return Some(json!({"repo": p.repo, "ref": p.r#ref, "sha": p.sha, "read": format!("git -C /refs/{} show {branch}:<path>", p.repo)}));
         }
         let sha = p.sha.as_deref()?;
         Some(json!({"repo": p.repo, "ref": p.r#ref, "sha": sha, "read": format!("git -C /refs/{} show {sha}:<path>", p.repo)}))
-    }).collect();
+    })).collect();
     if list.is_empty() { return; }
     obj.insert("peers".into(), json!(list));
     obj.insert("peers_note".into(), json!("Peer repos run in the same box beside /work; read their code with each peer's `read` command (no new mount). Their stacks are not yours to change."));
+}
+
+/// A chunk's jobs and gates work in its repo from its start (P2): `ctx.chunk_repo`, `None` for
+/// the primary. A put-back note about another repo's files means nothing there: it goes.
+fn enter_chunk_repo(ctx: &mut Ctx, chunk: &Value) {
+    let repo = Some(chunk_repo_of(ctx, chunk)).filter(|r| Some(r) != ctx.repo.as_ref());
+    if repo != ctx.chunk_repo {
+        ctx.put_back.clear();
+        ctx.put_back_paths.clear();
+        ctx.chunk_repo = repo;
+    }
+}
+
+/// Every worktree the run commits in: the primary's, then each writable peer's.
+fn writable_worktrees(ctx: &Ctx) -> Vec<PathBuf> {
+    ctx.repos().into_iter().filter_map(|(_, s)| s.worktree.clone()).collect()
+}
+
+/// The repo jobs and chunk gates work in now: `ctx.chunk_repo`, else the primary.
+pub(crate) fn work_repo(ctx: &Ctx) -> String {
+    ctx.chunk_repo.clone().unwrap_or_else(|| ctx.repo.clone().unwrap_or_default())
 }
 
 /// The chunk's repo: `chunk["repo"]`, else the primary (`ctx.repo`).
@@ -3989,12 +4067,13 @@ mod tests {
     fn ctx_and_repo_state_keys_do_not_overlap() {
         // A later Ctx field named like a RepoState field would shadow it in the flattened record.
         let own = ["package", "instructions", "lead_output", "issue", "repo", "acceptance", "fields", "answers", "brief", "plan",
-            "feedback", "chunk_idx", "chunk_step", "existing_pr", "planning_rounds", "next_check", "inbox", "sticky", "note",
+            "feedback", "chunk_idx", "chunk_step", "chunk_repo", "existing_pr", "planning_rounds", "next_check", "inbox", "sticky", "note",
             "review", "self_review", "worker", "host", "host_choice", "host_wait", "worktree_intent", "remote_op", "stopped_op",
             "put_back", "put_back_paths", "offline_since", "peers", "peers_fixed", "peers_green", "done_chunks"];
         let repo = ["worktree", "source", "branch", "base_sha", "baseline_ok", "chunk_base", "synced_sha", "pushed_sha", "remote_tip",
             "publishing", "pr", "pr_body", "pr_commented", "pr_seen", "ci_since", "ci_seen", "ci_fix", "linked", "merged", "closed"];
         let ctx = Ctx {
+            chunk_repo: Some("pr".into()),
             stopped_op: Some(StoppedOp::default()),
             put_back: BTreeMap::from([("r".to_string(), 1)]),
             put_back_paths: BTreeMap::from([("r".to_string(), vec!["f".to_string()])]),
@@ -4106,6 +4185,14 @@ mod tests {
                     return Box::pin(async { Ok(crate::runner::Outcome { output: Some(out), ..Default::default() }) });
                 }
             }
+            // Any other role: its worktree is logged, and with no scripted `output` it is done and approves.
+            let mut s = s;
+            if s.agent.role != "manager" {
+                self.0.lock().unwrap().push(format!("job {} in {}", s.agent.role, s.worktree.as_deref().unwrap_or(Path::new("-")).display()));
+                if s.input["output"].is_null() {
+                    s.input["output"] = json!({"status": "done", "summary": "s", "payload": {"verdict": "approve", "findings": []}});
+                }
+            }
             crate::worker::testing::FakeExecutor.agent_job(s, o, l, k)
         }
         fn resume_job<'a>(&'a self, o: &'a str, j: &'a str, l: crate::executor::LineSink<'a>, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, crate::runner::Outcome> {
@@ -4114,6 +4201,7 @@ mod tests {
         fn cancel<'a>(&'a self, o: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.cancel(o) }
         fn gate<'a>(&'a self, s: &'a GateSpec, g: GateKind, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, Vec<GateResult>> {
             let fail = self.0.lock().unwrap().first().is_some_and(|f| f == "fail gate");
+            self.0.lock().unwrap().push(format!("gate {g:?} target={}", s.target.as_deref().unwrap_or("-")));
             let inner = crate::worker::testing::FakeExecutor.gate(s, g, k);
             Box::pin(async move {
                 let mut r = inner.await?;
@@ -4123,7 +4211,12 @@ mod tests {
         }
         fn git<'a>(&'a self, w: &'a Path, op: crate::executor::GitOp) -> crate::executor::BoxFut<'a, crate::executor::GitOut> {
             let fail = matches!(op, crate::executor::GitOp::PutBack { .. }) && self.0.lock().unwrap().first().is_some_and(|f| f == "fail put_back");
-            self.0.lock().unwrap().push(format!("git {op:?}"));
+            // Where a write lands, for the ops that write.
+            let at = match op {
+                crate::executor::GitOp::CommitAll { .. } | crate::executor::GitOp::ResetTo { .. } | crate::executor::GitOp::PutBack { .. } => format!(" in {}", w.display()),
+                _ => String::new(),
+            };
+            self.0.lock().unwrap().push(format!("git {op:?}{at}"));
             if fail { return Box::pin(async { anyhow::bail!("git checkout of 1 read-only paths failed") }); }
             // The peer worktrees of these tests are real directories: ask git, as a laptop would.
             if matches!(op, crate::executor::GitOp::IsClean) && !self.as_worker() {
@@ -4437,7 +4530,7 @@ mod tests {
             profile, tracker: Tracker::Local { dir: root.into() }, creds: vec![], agents: Default::default(),
             model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
             active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, root: root.into(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, writable_peers: false, root: root.into(),
         }
     }
 
@@ -5129,7 +5222,13 @@ mod tests {
 
     /// A planning run on `aym` whose manager answers with `outputs` in turn.
     async fn plan_with(peers: Vec<crate::peers::Peer>, outputs: Vec<Value>) -> (Result<IssueState>, Ctx, Arc<Recording>, tempfile::TempDir) {
+        plan_with_flag(peers, outputs, false).await
+    }
+
+    /// `plan_with`, with `App.writable_peers` as given (P13).
+    async fn plan_with_flag(peers: Vec<crate::peers::Peer>, outputs: Vec<Value>, writable_peers: bool) -> (Result<IssueState>, Ctx, Arc<Recording>, tempfile::TempDir) {
         let (tmp, mut app, _pr, rec) = peered_app();
+        app.writable_peers = writable_peers;
         let mut manager = crate::worker::testing::agent();
         manager.role = "manager".into();
         let top = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -5175,6 +5274,132 @@ mod tests {
         let (r, _, rec, _t) = plan_with(vec![pr.clone()], vec![plan_of(json!([chunk("1", Some("pr"))])), plan_of(json!([chunk("1", None)]))]).await;
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(manager_inputs(&rec)[1]["feedback"], json!(["Plan rejected: chunk 1 targets peer pr; peers are read-only in this version"]));
+    }
+
+    #[tokio::test]
+    async fn with_writable_peers_on_a_peer_chunk_is_planned() {
+        let pr = crate::peers::Peer { repo: "pr".into(), ..Default::default() };
+        let (r, ctx, rec, _t) = plan_with_flag(vec![pr], vec![plan_of(json!([chunk("1", Some("pr"))]))], true).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(manager_inputs(&rec).len(), 1);
+        assert_eq!(ctx.plan.unwrap()["chunks"][0]["repo"], "pr");
+    }
+
+    /// `peered_app` with the chunk roles (the implementer writes, `tests` read-only) and a
+    /// credential, `pr` writable on `feat/P-1` with an `agent_shell` stack (its put-back runs).
+    async fn peer_chunk_app() -> (tempfile::TempDir, App, Arc<Recording>, Ctx) {
+        let (tmp, mut app, _pr, rec) = peered_app();
+        let top = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for role in ["test_author", "test_reviewer", "implementer", "chunk_reviewer", "manager_tiebreak"] {
+            let mut a = crate::worker::testing::agent();
+            a.role = role.into();
+            (a.prompt, a.output_schema) = (top.join(format!("prompts/{role}.md")), top.join(format!("schemas/{role}.json")));
+            if role == "implementer" {
+                a.workspace = crate::config::Workspace { mode: "rw".into(), readonly: vec!["tests".into()], writable: vec![] };
+            }
+            app.agents.insert(role.into(), a);
+        }
+        app.creds = vec![Credential { id: "c1".into(), kind: "subscription".into(), max_concurrent: 2, reserve_for_human: false, enabled: true, codex: false }];
+        std::fs::write(tmp.path().join(".env"), "CLAUDE_TOKEN_C1=tok-test\n").unwrap();
+        app.profile.repos.get_mut("pr").unwrap().stack.as_mut().unwrap().agent_shell = true;
+        let mut ctx = writable_peered(tmp.path(), &app).await;
+        ctx.main.branch = Some("feat/P-1".into());
+        ctx.brief = Some(json!("b"));
+        (tmp, app, rec, ctx)
+    }
+
+    fn writes(rec: &Recording) -> Vec<String> {
+        rec.0.lock().unwrap().iter().filter(|e| e.starts_with("git ") && e.contains(" in ")).cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn a_peer_chunk_runs_its_jobs_in_the_peer_worktree() {
+        let (tmp, app, rec, mut ctx) = peer_chunk_app().await;
+        let peer_wt = crate::peers::worktree(tmp.path(), "pr", "P-1");
+        let mut c = chunk("1", Some("pr"));
+        c["tests"] = json!(false);
+        app.chunk("P-1", &mut ctx, &c).await.unwrap();
+        assert_eq!(ctx.chunk_repo.as_deref(), Some("pr"));
+        let log = rec.0.lock().unwrap().clone();
+        let jobs: Vec<&String> = log.iter().filter(|e| e.starts_with("job ")).collect();
+        assert_eq!(jobs, [&format!("job implementer in {}", peer_wt.display()), &format!("job chunk_reviewer in {}", peer_wt.display())]);
+        let gates: Vec<&String> = log.iter().filter(|e| e.starts_with("gate ")).collect();
+        assert_eq!(gates, ["gate Tests target=pr", "gate Green target=pr"]);
+        assert!(writes(&rec).iter().any(|w| w.starts_with("git CommitAll") && w.ends_with(&format!(" in {}", peer_wt.display()))), "{log:?}");
+        assert_eq!(ctx.peers[0].state.as_ref().unwrap().chunk_base.as_deref(), Some("f00d"));
+        assert_eq!(ctx.main.chunk_base, None, "the primary's chunk base is the primary's");
+        // The job is told which repo it changes, and the run's repos.
+        let input: Value = serde_json::from_slice(&std::fs::read(std::fs::read_dir(tmp.path().join("data/jobs")).unwrap()
+            .flatten().map(|e| e.path()).find(|p| p.to_string_lossy().contains("implementer")).unwrap().join("input.json")).unwrap()).unwrap();
+        assert_eq!(input["repo"], "pr");
+        assert_eq!(input["repos"].as_array().unwrap().iter().map(|r| r["repo"].as_str().unwrap()).collect::<Vec<_>>(), ["aym", "pr"]);
+        let gate: String = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='gate' ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&gate).unwrap()["repo"], "pr");
+        // CHUNKS ends: the work repo is the primary again.
+        ctx.plan = Some(json!({"chunks": [c]}));
+        ctx.chunk_idx = 1;
+        assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::CodeReview);
+        assert_eq!(ctx.chunk_repo, None);
+    }
+
+    #[test]
+    fn put_back_is_cleared_when_the_chunk_repo_changes() {
+        let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+        let noted = |ctx: &mut Ctx| {
+            ctx.put_back = BTreeMap::from([("implementer".to_string(), 2)]);
+            ctx.put_back_paths = BTreeMap::from([("implementer".to_string(), vec!["tests/a".to_string()])]);
+        };
+        noted(&mut ctx);
+        enter_chunk_repo(&mut ctx, &chunk("1", None));
+        assert_eq!((ctx.chunk_repo.clone(), ctx.put_back.len(), ctx.put_back_paths.len()), (None, 1, 1), "the same repo keeps its note");
+        enter_chunk_repo(&mut ctx, &chunk("2", Some("pr")));
+        assert_eq!((ctx.chunk_repo.as_deref(), ctx.put_back.len(), ctx.put_back_paths.len()), (Some("pr"), 0, 0));
+        noted(&mut ctx);
+        enter_chunk_repo(&mut ctx, &chunk("3", Some("pr")));
+        assert_eq!(ctx.put_back.len(), 1);
+        enter_chunk_repo(&mut ctx, &chunk("4", Some("aym")));
+        assert_eq!((ctx.chunk_repo.clone(), ctx.put_back.len()), (None, 0), "the primary by name is the primary");
+    }
+
+    #[tokio::test]
+    async fn a_peer_chunks_guard_touches_only_the_peer_worktree() {
+        let (tmp, app, rec, mut ctx) = peer_chunk_app().await;
+        let peer_wt = crate::peers::worktree(tmp.path(), "pr", "P-1");
+        let mut c = chunk("1", Some("pr"));
+        c["tests"] = json!(false);
+        app.chunk("P-1", &mut ctx, &c).await.unwrap();
+        app.discard_work("P-1", &ctx, &*rec).await.unwrap();
+        let w = writes(&rec);
+        assert!(w.iter().any(|e| e.starts_with("git PutBack")), "the implementer's read-only paths go back: {w:?}");
+        assert!(w.iter().any(|e| e.starts_with("git ResetTo")), "{w:?}");
+        assert!(w.iter().all(|e| e.ends_with(&format!(" in {}", peer_wt.display()))), "the primary's worktree is untouched: {w:?}");
+    }
+
+    #[test]
+    fn a_peer_chunk_can_read_the_primarys_branch() {
+        let writable = |repo: &str| crate::peers::Peer { repo: repo.into(), r#ref: "master".into(), sha: Some("c".repeat(40)),
+            state: Some(RepoState { branch: Some("feat/P-1".into()), ..Default::default() }), ..Default::default() };
+        let mut ctx = Ctx { repo: Some("aym".into()), peers: vec![writable("pr"), writable("lib")], chunk_repo: Some("pr".into()), ..Default::default() };
+        ctx.main.branch = Some("feat/P-1".into());
+        let mut input = json!({"chunk": 1});
+        add_peer_context(&mut input, &ctx);
+        let read: Vec<(&str, &str)> = input["peers"].as_array().unwrap().iter().map(|p| (p["repo"].as_str().unwrap(), p["read"].as_str().unwrap())).collect();
+        assert_eq!(read, [("aym", "git -C /refs/aym show feat/P-1:<path>"), ("lib", "git -C /refs/lib show feat/P-1:<path>")],
+            "the primary and the other writable repo at their run branch; the chunk's own repo is /work");
+        // In a primary chunk: the peers, as before.
+        ctx.chunk_repo = None;
+        let mut input = json!({"chunk": 1});
+        add_peer_context(&mut input, &ctx);
+        assert_eq!(input["peers"].as_array().unwrap().iter().map(|p| p["repo"].as_str().unwrap()).collect::<Vec<_>>(), ["pr", "lib"]);
+    }
+
+    #[test]
+    fn crashed_shells_are_stopped_in_every_writable_worktree() {
+        let mut ctx = Ctx { repo: Some("aym".into()), peers: vec![
+            crate::peers::Peer { repo: "pr".into(), state: Some(RepoState { worktree: Some("/d/peers/pr/K-1".into()), ..Default::default() }), ..Default::default() },
+            crate::peers::Peer { repo: "ro".into(), ..Default::default() }], ..Default::default() };
+        ctx.main.worktree = Some("/d/K-1".into());
+        assert_eq!(writable_worktrees(&ctx), [PathBuf::from("/d/K-1"), PathBuf::from("/d/peers/pr/K-1")], "a read-only peer's is the box's own");
     }
 
     #[tokio::test]
@@ -5606,7 +5831,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: std::sync::Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, root,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, writable_peers: false, root,
         };
         for key in ["PKG-1", review.as_str()] {
             let before = serde_json::to_value(app.load(key).unwrap().2).unwrap();
@@ -5630,7 +5855,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, writable_peers: false,
             root: tmp.path().into(),
         };
         let open = |key: &str| app.db(|c| Ok(c.query_row(
@@ -6067,7 +6292,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, writable_peers: false,
             root: tmp.path().into(),
         };
         let dir = tmp.path().join("data/local/prs/calc");
@@ -6145,7 +6370,7 @@ mod tests {
             creds: vec![], model_override: None, conn: Mutex::new(conn),
             running: Default::default(), sem: tokio::sync::Semaphore::new(0),
             active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, root,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, writable_peers: false, root,
         };
         let stop = async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;

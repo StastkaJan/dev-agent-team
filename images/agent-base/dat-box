@@ -64,7 +64,8 @@ c.on('error', (e) => {
     end(2);
   }
 });
-c.on('connect', () => c.write(JSON.stringify({ command: cmd, repo, service, timeout }) + '\n'));
+// cwd: the gateway runs the call from the same folder of the checkout (under /work).
+c.on('connect', () => c.write(JSON.stringify({ command: cmd, repo, service, timeout, cwd: process.cwd() }) + '\n'));
 
 c.setEncoding('utf8');
 c.on('data', (d) => {

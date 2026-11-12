@@ -117,9 +117,11 @@ pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shel
 /// One call as the runner gets it; `target.sink` also feeds the client's progress lines.
 pub struct ShellCall {
     pub target: Target,
-    /// A peer repo (or the primary by name); `None`: the primary.
+    /// A peer repo (or the primary by name); `None`: the target's (`Target::target_checkout`).
     pub repo: Option<String>,
     pub service: Option<String>,
+    /// The box folder the call runs from (`work_dir`); `None`: its checkout's mount.
+    pub workdir: Option<String>,
     pub command: String,
     pub timeout: Duration,
     pub on_out: Box<dyn FnMut(&[u8]) + Send>,
@@ -138,6 +140,20 @@ struct Request {
     service: Option<String>,
     #[serde(default)]
     timeout: Option<u64>,
+    /// The client's folder (`/work…`); missing from an old `dat-box`.
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// The box folder for a call from `cwd` (P11): `/work` or `/work/<rel>` is `<mount>/<rel>` of
+/// the call's checkout; anything else is refused. No `cwd` (an old `dat-box`): the mount.
+fn work_dir(cwd: Option<&str>, mount: &str) -> std::result::Result<String, String> {
+    let Some(cwd) = cwd else { return Ok(mount.into()) };
+    let refused = || "run it under /work".to_string();
+    let rel = Path::new(cwd).strip_prefix("/work").map_err(|_| refused())?;
+    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) { return Err(refused()); }
+    let rel = rel.to_str().ok_or_else(refused)?;
+    Ok(if rel.is_empty() { mount.into() } else { format!("{mount}/{rel}") })
 }
 
 /// Stops everything in the box that can write the worktree, then sweeps the worktree
@@ -278,7 +294,7 @@ impl Gateway {
         let run: Runner = Arc::new(|c: ShellCall| Box::pin(async move {
             let mut on_out = c.on_out;
             if c.target.repo.stack.is_some() {
-                stack::shell(&c.target, c.repo.as_deref(), c.service.as_deref(), &c.command, c.timeout, &mut *on_out).await
+                stack::shell(&c.target, c.repo.as_deref(), c.service.as_deref(), c.workdir.as_deref(), &c.command, c.timeout, &mut *on_out).await
             } else {
                 anyhow::ensure!(c.service.is_none() && c.repo.is_none(), "plain repository checks do not accept --service or --repo");
                 crate::gates::check(&c.target, &c.command, c.timeout, &mut *on_out).await
@@ -706,15 +722,18 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemapho
         if let Some(n) = r.repo.as_deref() {
             if !name_ok(n) { return Err(format!("bad repo name {n:?}: letters, digits, `_`, `.` and `-` only")); }
         }
-        let stack = match r.repo.as_deref() {
-            Some(n) if n != ctx.target.repo_name => ctx.target.peers.iter().find(|p| p.repo_name == n).and_then(|p| p.repo.stack.as_ref()),
-            _ => ctx.target.repo.stack.as_ref(),
+        // No `--repo`: the job's own checkout (its target).
+        let peer = r.repo.as_deref().or(ctx.target.target.as_deref()).filter(|n| *n != ctx.target.repo_name);
+        let stack = match peer {
+            Some(n) => ctx.target.peers.iter().find(|p| p.repo_name == n).and_then(|p| p.repo.stack.as_ref()),
+            None => ctx.target.repo.stack.as_ref(),
         };
+        let workdir = work_dir(r.cwd.as_deref(), &peer.map_or_else(|| "/work".to_string(), stack::peer_mount))?;
         let default = stack.and_then(|s| s.service.clone());
-        Ok((call_service(r.service.as_deref(), default.as_deref())?, default, r))
+        Ok((call_service(r.service.as_deref(), default.as_deref())?, default, workdir, r))
     });
-    let (req, service, default) = match parsed {
-        Ok((service, default, r)) => (r, service, default),
+    let (req, service, default, workdir) = match parsed {
+        Ok((service, default, workdir, r)) => (r, service, default, workdir),
         Err(e) => { send(&mut wr, Done { error: Some(e), ..Done::default() }.line().as_bytes()).await; return; }
     };
     ctx.called.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -739,6 +758,7 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemapho
                 target: Target { sink: progress_sink(t.sink.clone(), tx.clone(), secrets_.clone()), ..t.clone() },
                 repo: req.repo.clone(),
                 service: service.clone(),
+                workdir: Some(workdir.clone()),
                 command: req.command.clone(),
                 timeout: Duration::from_secs(req.timeout.map_or(DEFAULT_TIMEOUT.as_secs(), |s| s.clamp(1, MAX_TIMEOUT.as_secs()))),
                 on_out: Box::new(move |b| o.lock().unwrap().push(b)),
@@ -989,7 +1009,7 @@ mod tests {
         let s = spec(&t, &["tests"]);
         let gw = Gateway::start(&sock, "plain-check".into(), t, s).await.unwrap();
         let client = concat!(env!("CARGO_MANIFEST_DIR"), "/../../images/agent-base/dat-box");
-        let command = async |name: &str| tokio::process::Command::new("node").arg(client).args(["--", name])
+        let command = async |name: &str| node_dat_box(client).args(["--", name])
             .env("DAT_BOX_SOCK", &sock).output().await.unwrap();
         let out = command("lint").await;
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1004,11 +1024,18 @@ mod tests {
             assert!(!out.status.success());
             assert!(String::from_utf8_lossy(&out.stderr).contains("unknown or unconfigured check"));
         }
-        let out = tokio::process::Command::new("node").arg(client).args(["--timeout", "1", "--", "build"])
+        let out = node_dat_box(client).args(["--timeout", "1", "--", "build"])
             .env("DAT_BOX_SOCK", &sock).output().await.unwrap();
         assert_eq!(out.status.code(), Some(124), "timed-out check is killed and reported");
         gw.shutdown().await.unwrap();
         assert!(!shell_marker(wt.path()).exists());
+    }
+
+    /// The image's `dat-box` as a job runs it: from `/work/src` (this host has no /work).
+    fn node_dat_box(client: &str) -> tokio::process::Command {
+        let mut c = tokio::process::Command::new("node");
+        c.args(["-e", &format!("process.cwd = () => '/work/src'; process.argv.splice(1, 0, 'dat-box'); require({client:?})"), "--"]);
+        c
     }
 
     /// The image's `dat-box` client against a real gateway (fake runner); skipped without node.
@@ -1032,7 +1059,7 @@ mod tests {
             })
         });
         let (gw, sock, events, _d) = start(wt.path(), "", &["tests"], run).await;
-        let dat_box = |args: &[&str]| tokio::process::Command::new("node").arg(client).args(args).env("DAT_BOX_SOCK", &sock).output();
+        let dat_box = |args: &[&str]| node_dat_box(client).args(args).env("DAT_BOX_SOCK", &sock).output();
         let out = dat_box(&["--service", "db", "--timeout", "5", "--", "echo", "hi"]).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "hello world\n");
         assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1043,6 +1070,11 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [("echo hi".to_string(), Some("db".to_string()), Duration::from_secs(5)),
             ("echo x > tests/a.php".to_string(), None, Duration::from_secs(480))]);
         assert_eq!(box_exec(&events).len(), 2);
+        // It sends its folder: run anywhere but under /work, the call is refused.
+        let out = tokio::process::Command::new("node").arg(client).args(["--", "true"]).current_dir("/").env("DAT_BOX_SOCK", &sock).output().await.unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stderr), "dat-box: run it under /work\n");
+        assert_eq!(out.status.code(), Some(125));
+        assert_eq!(box_exec(&events).len(), 2, "nothing ran");
         gw.shutdown().await.unwrap();
         let out = dat_box(&["--", "true"]).await.unwrap();
         assert_eq!(out.status.code(), Some(2));
@@ -1449,6 +1481,41 @@ mod tests {
         call(&sock, json!({"command": "id", "repo": "pr"})).await;
         assert_eq!(*seen.lock().unwrap(), [None, Some("pr".to_string())]);
         assert_eq!(box_exec(&events).last().unwrap()["repo"], "pr");
+    }
+
+    /// P11: `dat-box` sends its folder; `/work/<rel>` runs from that folder of the call's
+    /// checkout (a peer chunk's target is its peer), anything else is refused, and an old
+    /// client without a folder runs from the checkout's mount as before.
+    #[tokio::test]
+    async fn dat_box_maps_work_paths_into_the_checkout() {
+        let (wt, peer) = (repo(), repo());
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        let run = runner(move |c| { s.lock().unwrap().push(c.workdir.clone()); Box::pin(async { ok(0) }) });
+        let (mut t, _events) = target(wt.path(), "");
+        t.peers = vec![crate::stack::PeerTarget { repo_name: "pr".into(), repo: t.repo.clone(), wt: peer.path().into(), files: vec![], sha: None }];
+        t.target = Some("pr".into());
+        let mut sp = spec(&t, &[]);
+        (sp.gate.peers, sp.gate.target) = (t.peers.clone(), t.target.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("box.sock");
+        let _gw = Gateway::start_with(&sock, "job-1".into(), t, sp, run, no_stop()).await.unwrap();
+        call(&sock, json!({"command": "ls", "cwd": "/work/src"})).await;
+        call(&sock, json!({"command": "ls", "cwd": "/work"})).await;
+        call(&sock, json!({"command": "ls"})).await;
+        call(&sock, json!({"command": "ls", "cwd": "/work/src", "repo": "r"})).await;
+        for bad in ["/etc", "/workx", "/work/../etc", "work/src"] {
+            let lines = call(&sock, json!({"command": "ls", "cwd": bad})).await;
+            assert_eq!(lines.last().unwrap()["error"], "run it under /work", "{bad}");
+        }
+        let at = |w: &str| Some(w.to_string());
+        assert_eq!(*seen.lock().unwrap(), [at("/peers/pr/src"), at("/peers/pr"), at("/peers/pr"), at("/work/src")]);
+        // The folder is where compose runs in the box; its file then goes by its full path.
+        let stack: crate::profile::Stack = serde_yaml::from_str("{compose: c.yml, service: app}").unwrap();
+        let c = crate::stack::Checkout::peer("pr", peer.path(), &stack);
+        let a = crate::stack::exec_args("K", &c, "ls", "g", None, Some("/peers/pr/src"));
+        assert_eq!(a[..10], ["exec", "-w", "/peers/pr/src", "dat-box-K", "docker", "compose", "-p", "pr", "-f", "/peers/pr/c.yml"]);
+        assert_eq!(crate::stack::exec_args("K", &c, "ls", "g", None, Some("/peers/pr")), crate::stack::exec_args("K", &c, "ls", "g", None, None));
     }
 
     #[test]

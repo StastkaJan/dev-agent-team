@@ -805,6 +805,9 @@ impl Executor for LocalExecutor {
                 if let Err(e) = git::remove_worktree(&peer) {
                     failed.get_or_insert(e.context(format!("removing peer worktree {}", peer.display())));
                 }
+                // A writable peer's box shells leave their markers beside it too.
+                let _ = std::fs::remove_file(crate::boxshell::shell_marker(&peer));
+                let _ = std::fs::remove_file(crate::boxshell::taint_marker(&peer));
             }
             let _ = std::fs::remove_file(gates::marker(&wt));
             // The worktree is gone: so is whatever its box shells left to do.
@@ -828,7 +831,10 @@ impl Executor for LocalExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
-            scrubbed(&self.root, &spec.key, crate::boxshell::settle_worktree(&self.root, &spec.key, &spec.job_wt()?).await)?;
+            // Every checkout of the box: a writable peer's box shell may not have closed either.
+            for wt in std::iter::once(&spec.wt).chain(spec.peers.iter().map(|p| &p.wt)) {
+                scrubbed(&self.root, &spec.key, crate::boxshell::settle_worktree(&self.root, &spec.key, wt).await)?;
+            }
             let t = self.target(spec, sink)?;
             let out = async {
                 Ok(match kind {

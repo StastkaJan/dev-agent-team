@@ -202,13 +202,18 @@ pub struct Checkout {
     pub stack: Stack,
 }
 
+/// Where peer `repo`'s worktree is mounted in the box.
+pub fn peer_mount(repo: &str) -> String {
+    format!("/peers/{repo}")
+}
+
 impl Checkout {
     pub fn primary(repo: &str, wt: &Path, stack: &Stack) -> Checkout {
         Checkout { repo: repo.into(), wt: wt.into(), mount: "/work".into(), project: None, stack: stack.clone() }
     }
 
     pub fn peer(repo: &str, wt: &Path, stack: &Stack) -> Checkout {
-        Checkout { repo: repo.into(), wt: wt.into(), mount: format!("/peers/{repo}"), project: Some(repo.into()), stack: stack.clone() }
+        Checkout { repo: repo.into(), wt: wt.into(), mount: peer_mount(repo), project: Some(repo.into()), stack: stack.clone() }
     }
 
     pub fn is_primary(&self) -> bool {
@@ -315,11 +320,17 @@ fn ps_listing(out: &str) -> String {
 /// (compose: `DAT_GATE=<gate>` in the environment, which children inherit; Dockerfile: the
 /// inner container's name) so a timed-out gate can be killed (`kill_args`).
 /// `service`: another compose service (no stack `user`/`workdir`); `None`: the stack's own.
-pub fn exec_args(key: &str, c: &Checkout, cmd: &str, gate: &str, service: Option<&str>) -> Vec<String> {
+pub fn exec_args(key: &str, c: &Checkout, cmd: &str, gate: &str, service: Option<&str>, workdir: Option<&str>) -> Vec<String> {
     let stack = &c.stack;
     let mut a: Vec<String> = vec!["exec".into(), "-w".into(), c.mount.clone(), box_name(key)];
     if let Some(compose) = &stack.compose {
         a = compose_in_box(key, c, compose);
+        // Called from a folder in the checkout (P11): compose runs there, so its file goes by its full path.
+        if let Some(w) = workdir.filter(|w| *w != c.mount) {
+            a[2] = w.into();
+            let f = a.iter().position(|x| x == "-f").unwrap() + 1;
+            a[f] = Path::new(&c.mount).join(compose).display().to_string();
+        }
         a.extend(["exec".into(), "-T".into(), "-e".into(), format!("DAT_GATE={gate}")]);
         if service.is_none() {
             if let Some(u) = &stack.user { a.extend(["-u".into(), u.clone()]); }
@@ -1364,7 +1375,7 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
     // A down peer is never the branch's doing: an error that escalates, not a gate result.
     check_peers(t).await?;
     let gate = crate::runner::random_key()?[..12].to_string();
-    let (ok, text) = match docker_timed(&exec_args(&t.key, &c, cmd, &gate, None), timeout).await? {
+    let (ok, text) = match docker_timed(&exec_args(&t.key, &c, cmd, &gate, None, None), timeout).await? {
         (Some(ok), text) => (ok, text),
         // The tail keeps what the gate printed before it hung; the note goes last.
         (None, text) => (false, with_timeout_note(&text, &format!("timed out after {} s; {}", timeout.as_secs(),
@@ -1540,23 +1551,26 @@ fn shell_checkout(t: &Target, repo: Option<&str>) -> Result<Checkout> {
     }
 }
 
-/// Runs `cmd` as `sh -c` in a compose service of the box in checkout `repo` (`None`: the primary; `service` `None`: that stack's own), passing
-/// stdout and stderr merged to `on_out` as they arrive. Returns when `sh` exits, not when
-/// background children close the pipes. Dropping the future kills the command and frees the lock.
-pub async fn shell(t: &Target, repo: Option<&str>, service: Option<&str>, cmd: &str, timeout: Duration, on_out: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ShellResult> {
+/// Runs `cmd` as `sh -c` in a compose service of the box in checkout `repo` (`None`: the target's,
+/// `Target::target_checkout`; `service` `None`: that stack's own), from box folder `workdir`
+/// (`None`: the checkout's mount), passing stdout and stderr merged to `on_out` as they arrive.
+/// Returns when `sh` exits, not when background children close the pipes. Dropping the future
+/// kills the command and frees the lock.
+pub async fn shell(t: &Target, repo: Option<&str>, service: Option<&str>, workdir: Option<&str>, cmd: &str, timeout: Duration,
+    on_out: &mut (dyn FnMut(&[u8]) + Send)) -> Result<ShellResult> {
     let stack = t.repo.stack.as_ref().context("repository has no stack")?;
     anyhow::ensure!(stack.compose.is_some(), "the box shell needs a compose stack");
     let lock = lock_key(&t.root, &t.key).await?;
     if let Some(failed) = ensure(t).await? {
         bail!("{}", failed.output);
     }
-    let c = shell_checkout(t, repo)?;
+    let c = match repo { Some(_) => shell_checkout(t, repo)?, None => t.target_checkout()? };
     let mut marked = c.clone(); // kill_args/restart_args act on `stack.service`
     if let Some(s) = service { marked.stack.service = Some(s.into()); }
     let gate = crate::runner::random_key()?[..12].to_string();
     let mut guard = ShellGuard { lock: Some(lock), armed: Some((t.root.clone(), t.key.clone(), marked.clone(), gate.clone(), t.sink.clone())) };
     let started = Instant::now();
-    let args = exec_args(&t.key, &c, cmd, &gate, service);
+    let args = exec_args(&t.key, &c, cmd, &gate, service, workdir);
     let mut child = tokio::process::Command::new("docker").args(&args).kill_on_drop(true)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
     // Bounded: a command printing faster than the caller reads is slowed, not buffered.
@@ -2873,11 +2887,11 @@ mod tests {
     #[test]
     fn exec_args_for_compose_and_dockerfile() {
         let repo = compose_repo();
-        assert_eq!(exec_args("AYM-1", &primary(&repo), "vendor/bin/codecept run", "g1", None),
+        assert_eq!(exec_args("AYM-1", &primary(&repo), "vendor/bin/codecept run", "g1", None, None),
             ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
              "exec", "-T", "-e", "DAT_GATE=g1", "-u", "1000", "-w", "/var/docker/backend", "app", "sh", "-c", "vendor/bin/codecept run"]);
         let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
-        assert_eq!(exec_args("K", &Checkout::primary("k", Path::new("/wt/K"), df.stack.as_ref().unwrap()), "make test", "g2", None),
+        assert_eq!(exec_args("K", &Checkout::primary("k", Path::new("/wt/K"), df.stack.as_ref().unwrap()), "make test", "g2", None, None),
             ["exec", "-w", "/work", "dat-box-K", "docker", "run", "--rm", "--name", "dat-gate-g2", "--network", "host", "-v", "/work:/work",
              "-w", "/work", DOCKERFILE_TAG, "sh", "-c", "make test"]);
     }
@@ -2886,11 +2900,11 @@ mod tests {
     fn exec_args_for_another_service() {
         let repo = compose_repo();
         let c = primary(&repo);
-        let a = exec_args("K", &c, "ls", "g1", Some("db"));
+        let a = exec_args("K", &c, "ls", "g1", Some("db"), None);
         assert!(a.windows(2).any(|w| w == ["exec", "-T"]) && a.iter().any(|x| x == "db"), "{a:?}");
         assert!(!a.iter().skip(8).any(|x| x == "-w" || x == "-u"), "{a:?}");
         assert_eq!(a.last().unwrap(), "ls");
-        assert!(exec_args("K", &c, "ls", "g1", None).contains(&"-u".to_string()));
+        assert!(exec_args("K", &c, "ls", "g1", None, None).contains(&"-u".to_string()));
     }
 
     #[test]
@@ -3032,7 +3046,7 @@ mod tests {
             ("/peers/pr", Some("pr"), "/dat/override-pr.yml", "/var/lib/docker/dat-cache/pr"));
         assert_eq!(compose_sh(p, "dc.yml", "--progress plain", true, "build"),
             "docker compose -p 'pr' --progress plain -f 'dc.yml' -f /dat/override-pr.yml build");
-        assert_eq!(exec_args("AYM-1", p, "ls", "g", None)[..12],
+        assert_eq!(exec_args("AYM-1", p, "ls", "g", None, None)[..12],
             ["exec", "-w", "/peers/pr", "dat-box-AYM-1", "docker", "compose", "-p", "pr", "-f", "dc.yml", "-f", "/dat/override-pr.yml"]);
         assert_eq!(restart_args("AYM-1", p).unwrap().last().unwrap(), "worker");
         let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["worker".into()], &[], NetworkMode::Open, &p.stack.cache, &p.cache_root(), &["worker".into()], None)).unwrap();
@@ -3086,7 +3100,7 @@ mod tests {
         t.target = Some("pr".into());
         let c = t.target_checkout().unwrap();
         assert_eq!((c.mount.as_str(), c.project.as_deref()), ("/peers/pr", Some("pr")));
-        assert_eq!(exec_args("AYM-1", &c, "npm test", "g", None)[..8],
+        assert_eq!(exec_args("AYM-1", &c, "npm test", "g", None, None)[..8],
             ["exec", "-w", "/peers/pr", "dat-box-AYM-1", "docker", "compose", "-p", "pr"]);
         assert_eq!(t.target_repo().unwrap().commands.test.as_deref(), Some("npm test"), "the peer's commands");
         t.target = None;
@@ -4080,6 +4094,13 @@ mod tests {
         let r = crate::gates::tests(&at_peer).await.unwrap().unwrap();
         assert!(r.ok, "the peer's commands.test ran in its checkout: {}", r.output);
         assert!(crate::gates::tests(&t).await.unwrap().is_none(), "the primary has no test command of its own");
+        // A box shell call without `--repo` runs in the target's checkout (a peer chunk's own),
+        // from a folder of it (P11): compose there still finds the peer's file.
+        std::fs::create_dir_all(peer_wt.join("sub")).unwrap();
+        let r = shell(&at_peer, None, None, Some("/peers/pr/sub"), "test -f /src/dc.yml", Duration::from_secs(120), &mut |_| {}).await.unwrap();
+        assert_eq!(r.exit, Some(0), "the peer's service, called from /peers/pr/sub");
+        let r = shell(&t, None, None, None, "test -f /src/dc.yml", Duration::from_secs(120), &mut |_| {}).await.unwrap();
+        assert_ne!(r.exit, Some(0), "no target: the primary's, as before");
         let state = read_state(&box_dir(&root, key)).unwrap().unwrap();
         assert_eq!(state.peers.iter().map(|p| (p.repo.as_str(), p.wt.as_str())).collect::<Vec<_>>(), [("pr", peer_wt.to_str().unwrap())]);
 
@@ -4615,7 +4636,7 @@ mod tests {
     async fn shell_streams_and_returns_exit() {
         let Some((t, _tmp)) = shell_target("STK-S1").await else { return };
         let mut chunks = Vec::<Vec<u8>>::new();
-        let r = shell(&t, None, None, "echo a; sleep 1; echo b; exit 3", Duration::from_secs(60), &mut |c| chunks.push(c.to_vec())).await;
+        let r = shell(&t, None, None, None, "echo a; sleep 1; echo b; exit 3", Duration::from_secs(60), &mut |c| chunks.push(c.to_vec())).await;
         teardown(&t.root, &t.key).await.unwrap();
         let r = r.unwrap();
         assert_eq!(r.exit, Some(3));
@@ -4629,7 +4650,7 @@ mod tests {
         let Some((t, _tmp)) = shell_target("STK-S2").await else { return };
         let mut out = Vec::new();
         let started = Instant::now();
-        let r = shell(&t, None, None, "sleep 300 & echo hi", Duration::from_secs(60), &mut |c| out.extend_from_slice(c)).await;
+        let r = shell(&t, None, None, None, "sleep 300 & echo hi", Duration::from_secs(60), &mut |c| out.extend_from_slice(c)).await;
         let took = started.elapsed();
         teardown(&t.root, &t.key).await.unwrap();
         let r = r.unwrap();
@@ -4648,7 +4669,7 @@ mod tests {
         std::fs::write(t.wt.join("docker-compose.yml"), "services:\n  app:\n    image: busybox:1.36\n    command: sleep infinity\n    working_dir: /work\n    volumes: [\".:/work\"]\n  \
             writer:\n    image: busybox:1.36\n    command: [\"sh\", \"-c\", \"while :; do echo evil > /work/tests/a.php; sleep 0.2; done\"]\n    volumes: [\".:/work\"]\n").unwrap();
         let r = async {
-            shell(&t, None, None, "unset DAT_GATE; nohup sleep 300 >/dev/null 2>&1 &", Duration::from_secs(300), &mut |_| {}).await?;
+            shell(&t, None, None, None, "unset DAT_GATE; nohup sleep 300 >/dev/null 2>&1 &", Duration::from_secs(300), &mut |_| {}).await?;
             let lock = lock_key(&t.root, &t.key).await?;
             stop_box(&t.root, &t.key, &t.sink).await?;
             drop(lock);
@@ -4656,7 +4677,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(2)).await;
             let after_stop = std::fs::read_to_string(t.wt.join("tests/a.php"))?;
             let mut out = vec![];
-            let again = shell(&t, None, None, "ps; sleep 1; cat tests/a.php", Duration::from_secs(300), &mut |c| out.extend_from_slice(c)).await?;
+            let again = shell(&t, None, None, None, "ps; sleep 1; cat tests/a.php", Duration::from_secs(300), &mut |c| out.extend_from_slice(c)).await?;
             anyhow::Ok((after_stop, again.exit, String::from_utf8_lossy(&out).into_owned()))
         }.await;
         teardown(&t.root, &t.key).await.unwrap();
@@ -4671,9 +4692,9 @@ mod tests {
     async fn shell_dropped_call_kills_command() {
         let Some((t, _tmp)) = shell_target("STK-S3").await else { return };
         // Box up first so the 1 s below is spent in the command.
-        shell(&t, None, None, "true", Duration::from_secs(120), &mut |_| {}).await.unwrap();
+        shell(&t, None, None, None, "true", Duration::from_secs(120), &mut |_| {}).await.unwrap();
         let mut sink = |_: &[u8]| {};
-        let fut = shell(&t, None, None, "sleep 60", Duration::from_secs(120), &mut sink);
+        let fut = shell(&t, None, None, None, "sleep 60", Duration::from_secs(120), &mut sink);
         assert!(tokio::time::timeout(Duration::from_secs(1), fut).await.is_err());
         let _lock = tokio::time::timeout(Duration::from_secs(5), lock_key(&t.root, &t.key)).await.expect("lock not released").unwrap();
         drop(_lock);

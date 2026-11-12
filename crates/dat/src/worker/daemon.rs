@@ -650,14 +650,25 @@ fn remove_stale_with(docker: &str, root: &Path, restarted: &[(String, Meta)]) {
 /// Box shells the dead daemon never closed may have left writers in their boxes: stopped
 /// before any op uses those worktrees again (`boxshell::stop_after_crash`).
 async fn stop_crashed_shells(root: &Path) {
-    let dir = root.join("data/worktrees");
-    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some(key) = name.strip_suffix(".box-shell") else { continue };
-        if let Err(err) = crate::boxshell::stop_after_crash(root, key, &dir.join(key)).await {
+    for (key, wt) in crashed_shells(root) {
+        if let Err(err) = crate::boxshell::stop_after_crash(root, &key, &wt).await {
             eprintln!("worker daemon: stopping the box a crashed box shell of {key} left: {err:#}");
         }
     }
+}
+
+/// Each `<key>.box-shell` marker's run key and worktree: beside `data/worktrees/<key>`, and beside
+/// a writable peer's `data/worktrees/peers/<repo>/<key>`.
+fn crashed_shells(root: &Path) -> Vec<(String, PathBuf)> {
+    let top = root.join("data/worktrees");
+    let peers = std::fs::read_dir(top.join("peers")).into_iter().flatten().flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path());
+    std::iter::once(top.clone()).chain(peers).flat_map(|dir| {
+        std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(move |e| {
+            let key = e.file_name().to_str()?.strip_suffix(".box-shell")?.to_string();
+            Some((key.clone(), dir.join(key)))
+        })
+    }).collect()
 }
 
 /// Each box's stop of leftover gates: a kill pass per inner container, a second apart.
@@ -2378,6 +2389,17 @@ mod tests {
         std::fs::create_dir_all(&wt).unwrap();
         let repo: crate::profile::Repo = serde_yaml::from_str(repo_yaml).unwrap();
         json!({"spec": {"key": spec_key, "repo_name": "calc", "repo": repo, "wt": wt, "base_sha": null, "managed": true}, "kind": "tests"})
+    }
+
+    #[test]
+    fn crashed_shells_are_stopped_in_every_writable_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wts = tmp.path().join("data/worktrees");
+        for d in ["K-1", "peers/pr/K-2", "peers/pr/K-3"] { std::fs::create_dir_all(wts.join(d)).unwrap(); }
+        for m in ["K-1.box-shell", "peers/pr/K-2.box-shell", "K-9.setup-done"] { std::fs::write(wts.join(m), "").unwrap(); }
+        let mut found = crashed_shells(tmp.path());
+        found.sort();
+        assert_eq!(found, [("K-1".to_string(), wts.join("K-1")), ("K-2".to_string(), wts.join("peers/pr/K-2"))]);
     }
 
     fn start(id: &str, op: &str, args: Value) -> Msg {
