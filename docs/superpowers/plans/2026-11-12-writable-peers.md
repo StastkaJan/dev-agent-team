@@ -43,10 +43,15 @@
 | P9 | `--peer <repo>:rw` is stored as `Peer.rw: bool` (`skip_serializing_if = "std::ops::Not::not"`), a pre-mark only; `state` is still set at the switch. | Spec §4.3: `:rw` only pre-marks. |
 | P10 | Value-equality is pinned by hand-written fixture records (`crates/dat/tests/fixtures/ctx/*.json`: a local single-repo run with every moved field set, a worker run, a piece-2 peered run, a review-track run) plus a one-off, uncommitted check over a **copy** of the owner's live DB (Task 1 step 6). | No real records are committed (they hold ticket text). |
 | P11 | The `dat-box` path mapping (§5.1) is: `dat-box` sends its `cwd` (`process.cwd()`); the gateway maps `/work` or `/work/<rel>` to `<checkout mount>/<rel>` for `docker exec -w`, and refuses a cwd outside `/work`. With no `cwd` (old image), `-w` is the checkout mount as today. | `dat-box` has no cwd today; peers' compose files sit at `/peers/<repo>`. |
-| P12 | In a run with writable peers, the light (single-agent) package and `existing_pr` are refused at the switch (`readonly:` stays possible) and at start for `:rw`, with the messages in Task 10. | Spec §4.3 "Refused". |
+| P12 | In a run with writable peers, the light (single-agent) package and `existing_pr` are refused **when the plan is checked** (`check_plan_repos`, back to the manager / shown on the plan card) and at start for `:rw`; `make_writable` keeps the same check only as a guard. | Spec §4.3 "Refused"; `readonly:` is only answerable at PLAN_REVIEW. |
+| P13 | Until every writable-peer step exists, a plan chunk targeting a peer is rejected unless `App.writable_peers` (a `bool`, default `false`) is set; tests from Task 9 on set it. Task 16 deletes the field (always on). A run on a worker refuses the switch until Task 17. | Intermediate commits must never push only half of a multi-repo run (review #10). |
+| P14 | A writable repo with no commits of its own at publish (head == `base_sha`) gets no push and no MR, and is left out of Related MRs; the primary included. A `:rw` peer the plan never targets is still switched (spec §4.3) and then skipped this way. | GitHub refuses an MR with no commits; the spec's `:rw` rule stays. |
+| P15 | The wire row 6 is added **Reserved** in Task 3 and becomes Implemented with `VERSION = 6` in Task 17, the last task that changes the wire (Tasks 4, 5, 8, 9, 17 add fields). Spec B moves to 7 (noted in the relay spec table). | A worker built from an intermediate commit must not claim 6 and drop later fields. |
+| P16 | `readonly: <repo>` at PLAN_REVIEW sets `Peer.readonly: bool` (skip if false); refused for a peer that already has `state` (would drop commits — spec non-goal `discard:`). | `rw = false` is the default and can't mean "by request". |
 
 ## Global Constraints
 
+- **Wire:** `VERSION` stays 4 until Task 17 (P15). Every new field on a wire struct is `#[serde(default, skip_serializing_if = …)]`.
 - **Spec values, verbatim:** peer worktree `data/worktrees/peers/<repo>/<key>`; worker peer staging `data/worker/files-peers/<key>/<repo>`; worker bare clone `data/repos/remote/<repo>.git`; plan card line `MRs in: <repo>, <repo> · running only: <repo>, …`; answer `readonly: <repo>`; start flag `--peer <repo>:rw` (also `<repo>@<branch>:rw`); MR body sections `Related MRs`, `Merge order`, `Tested with`; writable peers' agent read path `git -C /refs/<repo> show <branch>:<path>`; all writable repos share branch `profile.branch(key)`.
 - **Single-repo runs and read-only peers behave as today; old run records load unchanged.** Any test you change must keep asserting today's literal for the single-repo case. New fields are `skip_serializing_if` their empty value.
 - **Cargo:** default `target/`, never `CARGO_TARGET_DIR` under `/tmp` (11 GB per-user quota). `cargo build -p dat` before `cargo test -p dat --bin dat` (flow tests need the binary). If `~/.cargo` isn't writable, prefix `CARGO_HOME=/tmp/ch`.
@@ -61,10 +66,10 @@
 ## Review Focus
 
 1. **A crash between two repos' publish steps** (one MR made, the next not; or a push done but not saved): a retry must not open a duplicate MR or lose the lease. Tested in Task 14 (`publish_resumes_after_the_first_mr_without_a_duplicate`, `a_crash_after_a_peer_push_adopts_it`).
-2. **A writable peer silently reset by piece-2 code** (refresh, a re-pick, `peers:` answer, stale cleanup, `forget` on a re-triage): its commits must never be lost. Tested in Task 2 and Task 16 (`forget_keeps_writable_peer_branches_until_done`).
+2. **A writable peer silently reset by piece-2 code** (refresh, a re-pick, `peers:` answer, stale cleanup, `forget` on a re-triage): its commits must never be lost. Tested in Task 2, Task 10 (`readonly_is_refused_for_a_peer_with_commits`) and Task 16 (`forget_keeps_writable_peer_branches_until_done`).
 3. **Old records and the app** (records written before this change; `IssueDetail.tsx`, `crates/api/src/review.rs`, SQL `json_extract(ctx,'$.worktree')`): keys must stay top-level. Tested in Task 1 (fixtures) and Task 13 (API keeps the single-repo fields).
 4. **A merged repo touched again** (a later comment, rebase, gate, push or plan chunk for it): frozen. Tested in Task 16 (`a_merged_repo_stays_frozen_when_another_mr_gets_a_comment`) and Task 7 (plan targeting a merged repo rejected).
-5. **An old worker getting a peered job**: must be refused before any peer op is sent. Tested in Task 3 (`an_old_worker_is_refused_a_peered_run`).
+5. **An old worker getting a peered job**: must be refused before any peer op is sent. Tested in Task 17 (`an_old_worker_is_refused_a_peered_run`).
 
 ---
 
@@ -79,7 +84,7 @@ Spec §4.1, §9.1. Moves the per-repo fields; nothing behaves differently.
 **Interfaces (produces; used by every later task):**
 ```rust
 // crates/dat/src/flow.rs
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]   // `Pr` (vcs.rs:11) gains `PartialEq, Eq` too: `Peer` derives `Eq`
 #[serde(default)]
 pub struct RepoState {
     pub worktree: Option<PathBuf>, pub source: Option<PathBuf>, pub branch: Option<String>,
@@ -108,6 +113,7 @@ fn adopt_interrupted_push(r: &mut RepoState, remote_now: Option<&str>);
 // crates/dat/src/peers.rs
 pub struct Peer { pub repo: String, pub r#ref: String, pub sha: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub rw: bool,          // P9, set by Task 10
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")] pub readonly: bool,    // P16, set by Task 10
     #[serde(default, skip_serializing_if = "Option::is_none")] pub state: Option<crate::flow::RepoState> }
 // Peer derives Default; tests use `..Default::default()` for the new fields.
 ```
@@ -138,12 +144,12 @@ fn a_writable_peer_holds_its_own_state() {
     assert_eq!(v["peers"][1]["state"]["branch"], "feat/A-1");
 }
 ```
-Also add, in `peers.rs` tests, an assertion that a piece-2 `Peer` JSON `{"repo","ref","sha"}` loads with `rw == false`, `state == None` and re-serializes equal.
+Also add `ctx_and_repo_state_keys_do_not_overlap`: build a `Ctx` with every `Option`/collection field set non-empty, serialize it, and assert the key count equals (number of Ctx's own serialized fields, listed in the test) + (number of `RepoState` keys) — a later Ctx field named like a `RepoState` field would shadow it and break the count. Also add, in `peers.rs` tests, an assertion that a piece-2 `Peer` JSON `{"repo","ref","sha"}` loads with `rw == false`, `state == None` and re-serializes equal.
 - [ ] **Step 2:** Run `cargo build -p dat && cargo test -p dat --bin dat old_records_round_trip_value_equal a_writable_peer_holds` — expect compile failure (`main`, `RepoState` missing).
 - [ ] **Step 3: Move the fields.** Replace every `ctx.<field>` / `next.<field>` / `saved.<field>` etc. for the 17 moved fields with `.main.<field>`; in `Ctx { .. }` literals use `main: RepoState { .. }`. Change the three lease helpers to the signatures above (callers pass `&ctx.main, ctx.existing_pr.is_some()`); `untouched` and `has_work` also return "touched"/"has work" when any writable peer has a `worktree` (no writable peers exist yet, so tests are unchanged).
 - [ ] **Step 4:** Run the two tests plus `cargo test -p dat --bin dat` (whole suite) — all pass with no test assertion changed except construction syntax.
 - [ ] **Step 5: Check readers of top-level keys** still match: `grep -n "json_extract(ctx\|json_remove(ctx" crates/dat/src`, `crates/api/src/review.rs:38-104`, `app/src/IssueDetail.tsx:95-107` — no change needed; `cargo test -p api` passes.
-- [ ] **Step 6: One-off live check (not committed).** `cp /home/mrceperka/Projects/shelly/dev-agent-team/data/dat.db <scratch>/live.db` (copy only; if the file is named differently, find it with `ls .../data/*.db`). Add a temporary `#[ignore]` test reading `DAT_LIVE_DB` that loads every `issues.ctx`, deserializes to `Ctx`, and asserts Value equality; run it with `DAT_LIVE_DB=<scratch>/live.db cargo test -p dat --bin dat -- --ignored live_records`; report the count and any mismatch; delete the test and the copy before committing.
+- [ ] **Step 6: One-off live check (not committed).** Do the first half **before Step 3** (on today's code): `cp /home/mrceperka/Projects/shelly/dev-agent-team/data/dat.db <scratch>/live.db` (copy only; find the file with `ls .../data/*.db` if named differently). Add a temporary `#[ignore]` test `live_records` that, for every `issues` row of `DAT_LIVE_DB`, writes `to_value(from_str::<Ctx>(ctx))` to `<scratch>/live-before/<key>.json` (normalised through today's type: container `#[serde(default)]` fills old missing keys, so raw text isn't comparable). After Step 3, change the test to compare the same normalisation through the new type with each saved file; run `DAT_LIVE_DB=… cargo test -p dat --bin dat -- --ignored live_records`; report the count and any mismatch; delete the test, the copy and the dumps before committing.
 - [ ] **Step 7:** Clippy diff clean; commit `refactor(flow): per-repo RepoState, flattened into Ctx`.
 
 ### Task 2: Read-only peer code leaves writable peers alone
@@ -158,6 +164,7 @@ Behaviour:
 - `refresh_peers` and `ensure_peer_checkouts` skip peers with `state` (no refresh, no dirty reset, no `sha` clearing, no re-checkout).
 - `ensure_peer_checkouts`' stale removal passes every current peer (writable included) as `keep` (already true) — add a test that a writable peer's worktree survives it.
 - `set_peers` refuses a `want` that drops or changes the `ref` of a writable peer: `bail!("{repo} has commits for this run (writable); it can't be dropped. Answer `readonly: {repo}` before the plan is approved, or stop the run")`. `refiner_peers` (re-pick at triage) reports the same as a `peers_dropped` refusal and keeps the writable peer.
+- `set_peers` with a changed set also resets `state.baseline_ok = None` for every writable peer (their baseline reruns with the new box).
 - `add_peer_context`: for a writable peer `read` is ``format!("git -C /refs/{repo} show {branch}:<path>")`` (its `state.branch`), not the `sha`.
 - `forget` keeps removing every peer worktree of the key (forget is the end of the run's local state); Task 16 adds branch deletion.
 
@@ -166,6 +173,7 @@ Behaviour:
   - `a_peers_answer_cannot_drop_a_writable_peer` — `waiting_for_me` with answer `peers: none` at PLAN_REVIEW fails with the message above; `ctx.peers` unchanged.
   - `a_refiner_repick_keeps_a_writable_peer` — `refiner_peers` with `[]` keeps it and logs `peers_dropped`.
   - `agents_read_a_writable_peer_at_its_branch` — `add_peer_context` gives `git -C /refs/pr show feat/P-1:<path>`.
+  - `a_changed_peer_set_reruns_writable_baselines` — adding a read-only peer via `set_peers` clears the writable peer's `baseline_ok`.
 - [ ] **Step 2:** Run them; they fail.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run them and the whole `peers`/flow peer tests (`cargo test -p dat --bin dat peer`) — pass.
@@ -193,9 +201,9 @@ fn prepare_peer_worktrees<'a>(&'a self, spec: &'a PeerWorktreeSpec) -> BoxFut<'a
 - `GateSpec.peers[i].wt` is derived from the primary's worktree on the run's machine (spec §7 "from the worker's primary worktree, not from its own root"): add `peers::worktree_beside(primary_wt: &Path, repo: &str, key: &str) -> PathBuf` = `primary_wt.parent()/peers/<repo>/<key>` and use it in `gate_spec` for every run (locally identical to `peers::worktree(root, …)`; pin with a test). No new ctx field.
 - `check_gate` validates each `PeerTarget` like the primary (no `setup_host`, `check_stack`, preload images) and its `wt` passes `own_worktree` with the gate's key. A peer whose stack has `files:` patterns is refused on a worker with `"peer {repo}: files: on a worker need protocol 6 file shipping"`; Task 4 replaces this with real shipping.
 - Remove the `PEERS_HERE_ONLY` refusals in `LocalExecutor::target` (:562), `check_gate` (:1817), `remote.rs` :1783/:1841. Keep the constant and the trait default of `refresh_peer` (Task 5 implements it remotely).
-- `VERSION = 6`; registry row 6 Implemented; relay spec table row `| 6 | implemented | peer repos (PR #37) | prepare_peer_worktrees, refresh_peer, peer files, peer worktree paths |`.
+- Wire (P15): `VERSION` stays 4; add registry row `(6, Row::Reserved) // peer repos (PR #37)`; relay spec table row `| 6 | reserved | peer repos (PR #37) | prepare_peer_worktrees, refresh_peer, peer files, GateSpec.target, SyncSpec.extra, dat-box cwd |` and change row 5's note to say spec B takes the next free row after 6. Fix spec §7 of the writable-peers spec: "from 4 to 6 (5 is reserved for spec B)".
 
-- [ ] **Step 1: Tests:** `own_worktree_accepts_a_peer_worktree_of_its_key` (daemon.rs tests); `a_worker_prepares_peer_worktrees_and_moves_them` (remote.rs tests against a real daemon, pattern of remote.rs:2762: sync two repos, prepare with sha A, then sha B — same path, HEAD == B; a dropped peer's worktree is removed); `a_peered_gate_runs_on_a_worker` (daemon check_gate accepts peers whose worktrees exist; refuses one whose `wt` is outside `data/worktrees/peers`); `an_old_worker_is_refused_a_peered_run` (hello with version 4 → `VersionMismatch` text names 6); `the_protocol_registry_is_unique_and_matches_version` passes with 6.
+- [ ] **Step 1: Tests:** `own_worktree_accepts_a_peer_worktree_of_its_key` (daemon.rs tests); `a_worker_prepares_peer_worktrees_and_moves_them` (remote.rs tests against a real daemon, pattern of remote.rs:2762: sync two repos, prepare with sha A, then sha B — same path, HEAD == B; a dropped peer's worktree is removed); `a_peered_gate_runs_on_a_worker` (daemon check_gate accepts peers whose worktrees exist; refuses one whose `wt` is outside `data/worktrees/peers`); `the_protocol_registry_is_unique_and_matches_version` passes.
 - [ ] **Step 2:** Run — fail.
 - [ ] **Step 3:** Implement.
 - [ ] **Step 4:** Run those tests, `cargo test -p dat --bin dat worker::`, and every test asserting `PEERS_HERE_ONLY` (`grep -rn PEERS_HERE_ONLY\|"peers run only" crates/dat/src`): update the ones whose refusal is gone to assert the new behaviour; the flow-level refusals (start, placement, move, refiner) stay until Task 5.
@@ -211,7 +219,7 @@ Spec §7 ("Code", "`files:`", "Host images"), plus per-peer `check_remote_repo` 
 - Consumes: `prepare_peer_worktrees` (Task 3).
 - Produces:
 ```rust
-// executor.rs — GateSpec gains, per peer, the files shipped for it:
+// stack.rs:920 — PeerTarget gains the files shipped for it:
 pub struct PeerTarget { pub repo_name: String, pub repo: Repo, pub wt: PathBuf,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub files: Vec<ShippedFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub sha: Option<String> }  // the peer's commit, for host-built images
@@ -240,8 +248,8 @@ Spec §7 ("Refresh and health", `/refs`, "replaces piece 2's refusals").
 **Interfaces:**
 - Consumes: `prepare_peer_worktrees`, `sync_peers`, `PeerTarget.files/sha` (Tasks 3-4).
 - Produces: `RemoteExecutor::refresh_peer` (op `"refresh_peer"`, args `{spec, repo, sha}`; laptop first runs `sync_peers` for that peer and ships its files); `GitOp::IsClean` → `GitOut::Bool` (or the existing out type's equivalent) used by `refresh_peers` through the executor instead of local `git::is_clean`.
-- `ensure_peer_checkouts`: on a worker → `sync_peers` + `prepare_peer_worktrees`; locally unchanged. Remove its `ensure!(… Local …)` (:1705).
-- `/refs`: `sync_refs` adds each peer's `sha` (and, from Task 10 on, writable peers' branch heads) to that repo's wants. `check_ref_branches` accepts wants = branch tips ∪ `extra` where the sync spec gains `#[serde(default)] extra: Vec<String>` (each a `commit_id`), stored under `refs/dat-peer/<sha>` so `git -C /refs/<repo> show <sha>:<path>` works on the shallow copy.
+- `ensure_peer_checkouts`: on a worker → `sync_peers`, then for a peer whose worktree may already exist on the worker (it had a `sha` before, or `prepare_peer_worktrees`' answer lists it as existing) route the move through the remote `refresh_peer` (stops the box first, as the local `symlink_metadata` check at :1722 does today); only brand-new peers go through `prepare_peer_worktrees`. Locally unchanged. Remove its `ensure!(… Local …)` (:1705).
+- `/refs`: `sync_refs(&self, key: &str, ctx: &Ctx, exec: &dyn Executor)` (new `ctx` parameter; update every caller, flow.rs:919-923) adds each peer's `sha` (and, from Task 10 on, writable peers' branch heads) to that repo's wants. `check_ref_branches` (daemon.rs:845-857) accepts wants = branch tips ∪ `extra` (today it demands equality) where the sync spec gains `#[serde(default)] extra: Vec<String>` (each a `commit_id`), stored under `refs/dat-peer/<sha>` so `git -C /refs/<repo> show <sha>:<path>` works on the shallow copy.
 - Remove: `peers::check_host`'s refusal (delete the fn and its call in main.rs:1536), main.rs:1181 message, `from_refiner`'s worker question (:154-157), `resolve_host`'s forcing to Local (:2058-2059), `keep_peers_here` bails (delete it if empty), `check_move`'s refusal (:2326). A peered run is placed like any run.
 
 - [ ] **Step 1: Tests:** `a_worker_refreshes_a_peer_from_its_bare_clone` (stack/daemon, fake docker records `compose -p <repo> stop`, checkout moved to sha B); `refresh_peers_asks_the_worker_if_the_peer_is_clean` (flow with `Recording`: a `git IsClean` op recorded for a worker run); `peers_go_to_a_worker_like_any_run` (flow: `--on w` + `--peer pr` resolves to worker w; refiner pick on a worker run asks nothing; `dat move` to a worker allowed); `refs_sync_includes_peer_commits` (remote.rs real daemon: `git -C <refs copy> show <peer sha>:f` works). Update piece-2 tests that asserted the refusals (`peers.rs:275-282, :312`, `flow.rs:4265, 4277, 4384-4397, 4424`, `executor.rs:987-999`, `remote.rs:2638-2653`, `daemon.rs:2929`) to the new behaviour.
@@ -279,7 +287,7 @@ pub(crate) fn plan_repos(ctx: &Ctx, plan: &Value) -> Vec<String>;
 ```
 - Schema: chunk property `"repo": {"type":"string"}` (optional); payload properties `"merge_order": {"type":"array","items":{"type":"string"}}`, `"merge_reason": {"type":"string"}` (optional).
 - Manager input gains `repos: [{repo, role: "primary"|"peer (read-only)"|"peer (writable)", ref}]` only when the run has peers. `prompts/manager.md` gains a short "Repositories" paragraph: chunks change exactly one repo (`repo`, default the primary); a peer's code is read at `/refs/<repo>`; give `merge_order` (+ one-line `merge_reason`) only when the MRs must merge in an order; never target a repo marked merged.
-- In `planning`: `check_plan_repos`; on error, push feedback `"Plan rejected: {err}"` and ask the manager again (same mechanism as an empty-chunks plan — read what :1979 does and follow it; if it bails, add one re-ask round using `feedback`, then bail). For now additionally reject any chunk whose repo is a peer: `"chunk {id} targets peer {repo}; peers are read-only in this version"` (removed in Task 10).
+- In `planning`: `check_plan_repos`; on error, push feedback `"Plan rejected: {err}"` and ask the manager again (same mechanism as an empty-chunks plan — read what :1979 does and follow it; if it bails, add one re-ask round using `feedback`, then bail). Additionally reject any chunk whose repo is a peer: `"chunk {id} targets peer {repo}; peers are read-only in this version"` (P13: from Task 9 on only when `!App.writable_peers`; Task 16 removes it).
 
 - [ ] **Step 1: Tests:** unit `chunk_repos_are_checked` (primary default; unknown repo; merged repo — build a peer with `state.merged = true`; bad `merge_order`); flow `a_plan_targeting_an_unknown_repo_goes_back_to_the_manager` (fake manager output via `Recording`/`FakeExecutor` `input.output`, see how existing planning tests feed manager output); `the_manager_sees_the_runs_repos` (input has `repos` only with peers; single-repo input unchanged — assert `input.get("repos").is_none()`).
 - [ ] **Step 2–4:** fail, implement, pass.
@@ -295,7 +303,10 @@ Spec §5.2 (first bullet), §9.4 (first half).
 ```rust
 // GateSpec and stack::Target gain:
 #[serde(default, skip_serializing_if = "Option::is_none")] pub target: Option<String>, // repo name; None = primary
-impl Target { pub fn target_checkout(&self) -> Result<stack::Checkout>; }       // shell_checkout(self, self.target.as_deref())
+impl Target {
+    pub fn target_checkout(&self) -> Result<stack::Checkout>;   // shell_checkout(self, self.target.as_deref())
+    pub fn job_wt(&self) -> PathBuf;                             // the target checkout's worktree (== wt when target is None)
+}
 // flow.rs
 fn gate_spec_for(&self, key: &str, ctx: &Ctx, repo: &str) -> Result<GateSpec>;     // gate_spec + target (None when repo is the primary)
 async fn run_gate_in(&self, key: &str, ctx: &mut Ctx, repo: &str, kind: GateKind) -> Result<Vec<GateResult>>;
@@ -305,8 +316,9 @@ async fn run_gate_in(&self, key: &str, ctx: &mut Ctx, repo: &str, kind: GateKind
 - A non-stack primary with `target: None` is today's path (`run_cmd`), unchanged. A peer target always has a compose stack.
 - `gate` events: add `"repo": <repo>` only when the run has writable peers (single-repo events unchanged — pin with a test).
 - Worker `check_gate`: `target` must name the primary or one of `spec.peers`.
+- Every consumer of "the job's worktree" switches from `spec.wt`/`target.wt` to `job_wt()`: box-shell lock, shell/taint markers, guard take/restore and `discard_work` (`boxshell/mod.rs:~292-314, 413, 443, 511`), `LocalExecutor::gate`'s `settle_worktree` (executor.rs:755), the daemon's `check_shell` (`job.worktree == shell.gate.job_wt()`, daemon.rs:1852). `wt` stays the primary's (box identity, mounts).
 
-- [ ] **Step 1: Tests:** `a_gate_targets_a_peer_checkout` (stack.rs: `exec_args` built for the peer's `/peers/<repo>` and `-p <repo>`, its `commands.tests`; real-box variant gated by `DAT_BOX_TESTS`); `the_setup_stamp_is_per_repo`; `gate_events_name_the_repo_only_with_writable_peers` (flow).
+- [ ] **Step 1: Tests:** `job_wt_is_the_target_checkouts_worktree` (and `check_shell` accepts a job whose worktree is the peer's when `target` is that peer); `a_gate_targets_a_peer_checkout` (stack.rs: `exec_args` built for the peer's `/peers/<repo>` and `-p <repo>`, its `commands.tests`; real-box variant gated by `DAT_BOX_TESTS`); `the_setup_stamp_is_per_repo`; `gate_events_name_the_repo_only_with_writable_peers` (flow).
 - [ ] **Step 2–4:** fail, implement, pass (`cargo test -p dat --bin dat gates:: stack:: gate`).
 - [ ] **Step 5:** Clippy; commit `feat(stack): gates run in a target checkout`.
 
@@ -314,7 +326,7 @@ async fn run_gate_in(&self, key: &str, ctx: &mut Ctx, repo: &str, kind: GateKind
 
 Spec §5.1, §5.3, §8 (terminal), P2, P11.
 
-**Files:** `crates/dat/src/flow.rs` (`Ctx` new field `chunk_repo`; `agent_job` :869-1178; `chunk` :2838; `chunks` :2018; `planning` :1962; `box_shell` :2366; `readonly_base` :2458; `put_back_*` :2477-2491; `sweep_box` :2508; `discard_work` :2531; `checkpoint` :2700; `settle_remote` :2658; `stop_crashed_shells` :3305; `layout_json` :3517; `tests_file` :3511; `implement`/`green_fix`/`review_loop` :2903-2956), `crates/dat/src/boxshell/mod.rs` (`Request` :133, `ShellCall` :118, `Gateway::start` :275, `start_with` :309), `images/agent-base/dat-box`, `crates/dat/src/stack.rs` (`shell` :1499), `crates/dat/src/agent_term.rs` (`dat_worktree_of` :105, test :513), `crates/dat/src/executor.rs` (`forget` :717 markers).
+**Files:** `crates/dat/src/flow.rs` (`Ctx` new field `chunk_repo`; `agent_job` :869-1178; `chunk` :2838; `chunks` :2018; `planning` :1962; `box_shell` :2366; `readonly_base` :2458; `put_back_*` :2477-2491; `sweep_box` :2508; `discard_work` :2531; `checkpoint` :2700; `settle_remote` :2658; `stop_crashed_shells` :3305; `layout_json` :3517; `tests_file` :3511; `implement`/`green_fix`/`review_loop` :2903-2956), `crates/dat/src/boxshell/mod.rs` (`Request` :133, `ShellCall` :118, `Gateway::start` :275, `start_with` :292), `images/agent-base/dat-box`, `crates/dat/src/stack.rs` (`shell` :1499), `crates/dat/src/agent_term.rs` (`dat_worktree_of` :105, test :513), `crates/dat/src/executor.rs` (`forget` :717 markers).
 
 **Interfaces:**
 - Consumes: `RepoState`, `Ctx::repo_state(_mut)` (Task 1); `chunk_repo_of` (Task 7); `gate_spec_for`, `run_gate_in` (Task 8).
@@ -331,9 +343,11 @@ fn work(&self, ctx: &Ctx) -> Result<(String, profile::Repo, PathBuf)>;
 - Box shell: `stack::shell(t, repo, …)` with `repo: None` uses `t.target_checkout()`; `dat-box` sends `cwd: process.cwd()`; gateway maps per P11 (`/work` → mount, `/work/<rel>` → `<mount>/<rel>`; anything else refused: `"dat-box: run it under /work"`); old requests without `cwd` keep `-w <mount>`.
 - `settle_worktree`, `stop_crashed_shells`, `forget` (markers) loop over every writable worktree (primary + `peers[*].state.worktree`).
 - `agent_term`: `dat_worktree_of` accepts `data/worktrees/peers/<repo>/<key>` when the run `key`'s ctx has that peer with `state` (read the ctx from the DB the way `agent_term` gets run info today; if it has no DB access, add a `writable_peer(root, repo, key) -> bool` check via `db::open` read-only). Read-only peer worktrees stay refused (keep test :513).
-- Prompts: every job input gains `repo: <work repo>` and (with peers) `repos` (same shape as Task 7) — only when the run has peers.
+- Prompts: every job input gains `repo: <work repo>` and (with peers) `repos` (same shape as Task 7) — only when the run has peers. In a peer chunk, `add_peer_context` also lists the primary and every other writable repo with a `read` command at its run branch (`git -C /refs/<repo> show <branch>:<path>`; on a worker Task 17 switches it to `synced_sha`), so the job can read the primary's in-progress changes.
+- The worker daemon's own crash scan (`stop_crashed_shells`, daemon.rs:~652) also scans `data/worktrees/peers/*/<key>.box-shell`.
+- `App.writable_peers: bool` (P13): `check_plan_repos` keeps rejecting peer chunks unless it is set; tests in this task set it.
 
-- [ ] **Step 1: Tests:** `a_peer_chunk_runs_its_jobs_in_the_peer_worktree` (flow with `Recording`/`FakeExecutor`: set a writable peer by hand as in Task 2, a plan with one chunk `repo: pr`; temporarily bypass Task 7's peer rejection by calling `chunk()` directly; assert the recorded `JobSpec.worktree` is the peer's, the Tests gate's `target` is `pr`, the checkpoint commit lands on the peer's branch); `put_back_is_cleared_when_the_chunk_repo_changes`; `dat_box_maps_work_paths_into_the_checkout` (boxshell unit: `/work/src` with a peer target → `-w /peers/pr/src`; `/etc` refused; no cwd → mount); `a_terminal_opens_in_a_writable_peer_worktree` (agent_term); `crashed_shells_are_stopped_in_every_writable_worktree`.
+- [ ] **Step 1: Tests:** `a_peer_chunk_runs_its_jobs_in_the_peer_worktree` (flow with `Recording`/`FakeExecutor`: set a writable peer by hand as in Task 2, a plan with one chunk `repo: pr`; temporarily bypass Task 7's peer rejection by calling `chunk()` directly; assert the recorded `JobSpec.worktree` is the peer's, the Tests gate's `target` is `pr`, the checkpoint commit lands on the peer's branch); `put_back_is_cleared_when_the_chunk_repo_changes`; `dat_box_maps_work_paths_into_the_checkout` (boxshell unit: `/work/src` with a peer target → `-w /peers/pr/src`; `/etc` refused; no cwd → mount); `a_terminal_opens_in_a_writable_peer_worktree` (agent_term); `crashed_shells_are_stopped_in_every_writable_worktree` (laptop and daemon); `a_peer_chunks_guard_touches_only_the_peer_worktree` (put-back/discard after a peer job leaves the primary worktree untouched); `a_peer_chunk_can_read_the_primarys_branch`.
 - [ ] **Step 2–4:** fail, implement, pass; whole `cargo test -p dat --bin dat`.
 - [ ] **Step 5:** `images/agent-base/dat-box` changed: note in the report that `dat/agent-base` must be rebuilt (don't rebuild the owner's image). Clippy; commit `feat(flow): chunk jobs and gates work in the chunk's repo`.
 
@@ -348,7 +362,7 @@ Spec §4.3 (bullets 2-5), §9.5, P9, P12.
 - Produces:
 ```rust
 // peers.rs
-pub struct PeerArg { pub repo: String, pub r#ref: Option<String>, pub rw: bool }   // "repo[@branch][:rw]"
+pub struct PeerArg { pub repo: String, pub r#ref: Option<String>, pub rw: bool }   // "repo[@branch][:rw]": strip a trailing ":rw" before the '@' split; `from_args` carries `rw` into `Peer.rw`
 pub fn parse_readonly(a: &str) -> Option<Result<String>>;                         // "readonly: <repo>"
 pub fn plan_line(primary: &str, writable: &[String], peers: &[Peer]) -> String;  // "MRs in: aym, pr · running only: web" (omit " · running only: …" when none)
 // git.rs
@@ -361,16 +375,18 @@ pub fn start_run_branch(wt: &Path, branch: &str, sha: &str) -> Result<()>;
 /// save, then that repo's Setup gate and Tests baseline (`state.baseline_ok`). Idempotent.
 async fn make_writable(&self, key: &str, ctx: &mut Ctx) -> Result<()>;
 ```
-- `waiting_for_me` at PLAN_REVIEW: `readonly: <repo>` → feedback `"Requester: {repo} stays read-only; don't change it"` + mark the repo excluded for planning (`Peer.rw = false`; the manager input's `role` shows `peer (read-only, by request)`) → Planning. `approve` → Chunks as today.
+- `waiting_for_me` at PLAN_REVIEW: `readonly: <repo>` (P16) → refused with `set_peers`' message if the peer has `state`; else `Peer.readonly = true`, `Peer.rw = false`, feedback `"Requester: {repo} stays read-only; don't change it"` → Planning. The manager input's `role` shows `peer (read-only, by request)`; `check_plan_repos` rejects a chunk for a `readonly` peer. `approve` → Chunks as today.
+- `make_writable` on a worker run (P13): refused (`"writable peers on a worker arrive in a later version"`) until Task 17.
+- Remote branch (review #16): at the switch read `git::remote_branch_tip(peer source, branch)`; if it exists and is an ancestor of (or equal to) `sha`, set `state.remote_tip` to it (the lease); else escalate `"branch {branch} already exists on {repo}'s remote at {tip}, not on this run's base"`.
 - `chunks()` first calls `make_writable` (so the switch is its own resumable step before the first chunk; a crash mid-switch reruns it). Baseline red in a peer → feedback naming the repo → Planning (same as the primary's baseline handling; read :1946-1957).
 - The switch's in-box step: if the box is running, take the key lock and `compose -p <repo> stop` as `stack::refresh_peer` does, then (after branch creation) bring it up again — expose `stack::stop_peer(t, repo)` / reuse `refresh_peer` with the same sha if that does exactly stop → checkout(same sha, now on a branch — **branch, not detached**) → up. Pick the smaller change; document which in the report.
 - The MR target of a writable peer is `peer.ref` if non-empty, else the repo's `base_branch()`; store it as `Peer.r#ref` (already resolved at checkout, piece-2 D6).
-- Refusals (P12): `make_writable` with `is_light(ctx)` → `bail!("writable peers need a team package; answer `readonly: {repo}`")`; with `existing_pr` → `bail!("this run continues an existing MR, so {repo} can't get one; answer `readonly: {repo}`")`. `--peer x:rw` with `--no-peers` or a light package is refused at start.
-- Remove Task 7's temporary "peers are read-only in this version" rejection.
+- Refusals (P12): `check_plan_repos` rejects a peer chunk when `is_light(ctx)` or `existing_pr` is set (text below, sent back to the manager and shown on the plan card if the manager insists). `make_writable` repeats the check as a guard: with `is_light(ctx)` → `bail!("writable peers need a team package; answer `readonly: {repo}`")`; with `existing_pr` → `bail!("this run continues an existing MR, so {repo} can't get one; answer `readonly: {repo}`")`. `--peer x:rw` with `--no-peers` or a light package is refused at start.
+- Task 7's "peers are read-only in this version" rejection stays, now conditional on `!self.writable_peers` (P13); Task 10's tests set `writable_peers`.
 - Plan card: `plan_review_card` adds `"repos": plan_line(…)` and `how` mentions `readonly: <repo>` when the plan targets a peer. App plan card renders `b.repos` as one line above the plan and `b.how` as the hint (both optional; absent for single-repo runs).
 - `add_peer_context`/`sync_refs`: writable peers' branch heads are included (Task 2/5 hooks).
 
-- [ ] **Step 1: Tests:** `parse_rw_and_readonly` (peers.rs); `plan_line_lists_writable_and_running_only`; git `start_run_branch_reuses_only_an_ancestor` (new, existing equal, existing ancestor, existing diverged → error text); flow `approving_a_plan_with_a_peer_chunk_makes_it_writable` (`peered_app`: plan with chunks for `aym` and `pr`; approve; step CHUNKS once; `pr` has `state` with `branch == profile.branch(key)`, `base_sha == old sha`, a `pr` baseline gate event; the peer's worktree HEAD is on the branch); `a_switch_interrupted_after_the_branch_resumes`; `readonly_answer_replans_without_the_repo`; `rw_premark_switches_at_first_approval`; `a_light_package_cannot_make_a_peer_writable`; `an_existing_pr_run_cannot_make_a_peer_writable`.
+- [ ] **Step 1: Tests:** `parse_rw_and_readonly` (peers.rs: `a@b:rw`, `a:rw`, `a@b`, `readonly: a`); `plan_line_lists_writable_and_running_only`; git `start_run_branch_reuses_only_an_ancestor` (new, existing equal, existing ancestor, existing diverged → error text); flow `approving_a_plan_with_a_peer_chunk_makes_it_writable` (`peered_app`: plan with chunks for `aym` and `pr`; approve; step CHUNKS once; `pr` has `state` with `branch == profile.branch(key)`, `base_sha == old sha`, a `pr` baseline gate event; the peer's worktree HEAD is on the branch); `a_switch_interrupted_after_the_branch_resumes`; `readonly_answer_replans_without_the_repo`; `readonly_is_refused_for_a_peer_with_commits`; `a_remote_branch_from_an_earlier_run_is_adopted_as_the_lease`; `rw_premark_switches_at_first_approval`; `a_light_package_cannot_make_a_peer_writable`; `an_existing_pr_run_cannot_make_a_peer_writable`.
 - [ ] **Step 2–4:** fail, implement, pass; `cd app && npx tsc --noEmit`.
 - [ ] **Step 5:** Clippy; commit `feat(flow): plan approval makes targeted peers writable`.
 
@@ -408,9 +424,11 @@ Spec §5.4, P3, P5.
 - Consumes: `Ctx::repos`, `work_repo`.
 - Produces: findings JSON gains `"repo": <repo>` (always present in runs with writable peers; absent otherwise); ids `"{repo}:self-{n}"` in runs with writable peers; feedback lines `"- [{repo}] {file}:{line}: {comment}"` in runs with writable peers (today's `"- {file}:{line}: {comment}"` otherwise).
 - `self_review`: build one labelled diff per writable not-merged repo (`"=== {repo} ===\n{diff}"` joined; `changed_files` prefixed `"{repo}/"` in multi-repo runs) — reviewers and verifier see all repos at once (one review for the run). A candidate's `repo` is the prefix of its `file`; strip it into `repo`.
+- Each repo's diff uses `--src-prefix=a/<repo>/ --dst-prefix=b/<repo>/` in multi-repo runs (add a prefix parameter to the diff helper / `GitOp`), so anchors and `file` paths are unique; the prefix is stripped into `repo`.
+- `SelfReview.head` in multi-repo runs is every active repo's head (`"<repo>=<sha>"` joined by `,`), so a round that only changes a peer re-runs the review; "empty" is tested on the combined diff.
 - `defer_nits` writes the `findings` row with `repo = work_repo(ctx)`.
 
-- [ ] **Step 1: Tests:** `self_review_sees_every_writable_repo_labelled` (`ScriptedExecutor` `SCRIPTED_FINDINGS` marker, worker/testing.rs:236, or `FakeExecutor` outputs); `a_peer_blocker_replans_naming_the_repo`; `deferred_nits_record_the_chunk_repo`; `single_repo_finding_ids_are_unchanged`.
+- [ ] **Step 1: Tests:** `self_review_sees_every_writable_repo_labelled` (`ScriptedExecutor` `SCRIPTED_FINDINGS` marker, worker/testing.rs:236, or `FakeExecutor` outputs); `a_peer_blocker_replans_naming_the_repo`; `deferred_nits_record_the_chunk_repo`; `single_repo_finding_ids_are_unchanged`; `a_round_that_changes_only_a_peer_is_reviewed_again`.
 - [ ] **Step 2–4:** fail, implement, pass.
 - [ ] **Step 5:** Clippy; commit `feat(review): self-review covers every writable repo`.
 
@@ -446,6 +464,8 @@ Spec §6.2, P6.
 ```rust
 // vcs.rs
 pub async fn open_pr_for(&self, repo: &Repo, name: &str, branch: &str) -> Result<Option<Pr>>;
+// create_pr gains `target: &str` (the MR's target branch): primary passes `repo.base_branch()?` (today's value), a peer its `Peer.r#ref`.
+// GitHub `base`, GitLab `target_branch`, Bitbucket destination, Local record `dest`.
 // GitHub: GET /repos/{o}/{r}/pulls?state=open&head={owner}:{branch}; GitLab: GET /projects/{id}/merge_requests?state=opened&source_branch={branch};
 // Bitbucket: GET {API}/{ws}/{repo}/pullrequests?state=OPEN&q=source.branch.name="{branch}"; Local: scan data/local/prs/<name>/*.json for branch + state OPEN.
 // flow.rs
@@ -454,7 +474,7 @@ async fn mr_for(&self, key: &str, ctx: &mut Ctx, repo: &str, body: &str, draft: 
 fn linked_body(body: &str, me: &str, repos: &[(String, Pr)], merge: Option<(&[String], &str)>, tested: &str) -> String;
 ```
 - `pr_draft` for a run **without** writable peers: unchanged code path (pin: existing tests and `the_pr_body_and_comment_name_the_peers_tested_with`).
-- With writable peers: `rebase` (Task 11); then for each writable not-merged repo, primary first: if `pushed_sha` doesn't equal its branch head → `pr_writer` for that repo (input as today but `diff`/`diff_stat` of that repo's worktree, plus `repo` and `repos`) → `publish_repo` → `mr_for` (skip if `pr` is set: then `update_pr` with the new body as today). Each step saves ctx before the next. Then for each repo with `!linked`: `update_pr(linked_body(…))`, set `linked`, save. `pr` events carry `repo` only in multi-repo runs.
+- With writable peers: `rebase` (Task 11); then (P14) skip any repo whose head equals its `base_sha` (no push, no MR, not in Related MRs); then for each writable not-merged repo, primary first: if `pushed_sha` doesn't equal its branch head → `pr_writer` for that repo (input as today but `diff`/`diff_stat` of that repo's worktree, plus `repo` and `repos`) → `publish_repo` → `mr_for` (skip if `pr` is set: then `update_pr` with the new body as today). `publish_repo` also resets that repo's `ci_since = now`, `ci_seen = false` (as `pr_draft` does for the primary today, flow.rs:3077-3079). Each step saves ctx before the next. Whenever a repo's body is rewritten (a later round's `pr_writer`), it is passed through `linked_body` again before `update_pr` (never posted unlinked once every active repo has `pr`). Then for each repo with `!linked`: `update_pr(linked_body(…))`, set `linked`, save. `pr` events carry `repo` only in multi-repo runs.
 - `linked_body`: appends, after the pr_writer body:
   ```
   ### Related MRs
@@ -471,7 +491,7 @@ fn linked_body(body: &str, me: &str, repos: &[(String, Pr)], merge: Option<(&[St
   (Merge order only when the plan gave `merge_order`), then the existing `Tested with` section listing read-only peers. A repo's body stored in its `pr_body` is the final linked text.
 - App: the `pr` event line shows `PR (<repo>) <link>` when `repo` is present.
 
-- [ ] **Step 1: Tests:** `open_pr_for` per forge (hosted_vcs mock server for GitHub and GitLab, Local file scan); flow (local VCS, `peered_app`-style two writable repos): `publish_opens_one_linked_mr_per_repo` (bodies contain `### Related MRs` with the sibling's URL, merge order and reason); `publish_resumes_after_the_first_mr_without_a_duplicate` (fail the second repo's push once via `Recording` injection, then step again: still exactly one MR file for the primary); `a_crash_after_a_peer_push_adopts_it` (set the peer's `publishing` = its pushed sha, remote holds it → `remote_tip` adopted); `linked_body_is_exact` (unit, literal text).
+- [ ] **Step 1: Tests:** `open_pr_for` per forge (hosted_vcs mock server for GitHub and GitLab, Local file scan); flow (local VCS, `peered_app`-style two writable repos): `publish_opens_one_linked_mr_per_repo` (bodies contain `### Related MRs` with the sibling's URL, merge order and reason); `publish_resumes_after_the_first_mr_without_a_duplicate` (fail the second repo's push once via `Recording` injection, then step again: still exactly one MR file for the primary); `a_peer_mr_targets_its_ref` (peer `pr@release`: its local MR record's `dest` is `release`); `a_repo_without_commits_gets_no_mr`; `a_later_round_keeps_the_links` (second publish round: bodies still carry Related MRs); `a_crash_after_a_peer_push_adopts_it` (set the peer's `publishing` = its pushed sha, remote holds it → `remote_tip` adopted); `linked_body_is_exact` (unit, literal text).
 - [ ] **Step 2–4:** fail, implement, pass.
 - [ ] **Step 5:** Clippy; commit `feat(flow): resumable publish, one linked MR per repo`.
 
@@ -496,7 +516,7 @@ Spec §6.3 bullets 1-2.
 - `pr_ready`: `update_pr(draft=false)` for every not-merged repo; one tracker comment (`main.pr_commented` guards it); one `pr_ready` item.
 - App: the `pr_ready` card renders `b.prs` as a list of links when present.
 
-- [ ] **Step 1: Tests:** `ci_waits_for_every_mr` (make Local `ci()` answer per repo — if `Vcs::Local::ci` always returns Success, add a test hook: a `data/local/prs/<repo>/ci.json` `{commit: status}` read by Local `ci`, defaulting to Success); `ci_red_in_one_mr_replans_naming_it`; `pr_ready_marks_every_mr_and_comments_once` (tracker comment text literal, a retry doesn't post twice, one `pr_ready` inbox item with `prs`).
+- [ ] **Step 1: Tests:** `ci_waits_for_every_mr` (make Local `ci()` answer per repo — if `Vcs::Local::ci` always returns Success, add a test hook: a `data/local/prs/<repo>/ci.json` `{commit: status}` read by Local `ci`, defaulting to Success); `ci_red_in_one_mr_replans_naming_it`; `a_republished_peer_waits_for_its_new_ci` (stale `ci_since` doesn't waive it); `pr_ready_marks_every_mr_and_comments_once` (tracker comment text literal, a retry doesn't post twice, one `pr_ready` inbox item with `prs`).
 - [ ] **Step 2–4:** fail, implement, pass; `npx tsc --noEmit`.
 - [ ] **Step 5:** Clippy; commit `feat(flow): CI, ready and the tracker comment cover every MR`.
 
@@ -511,9 +531,10 @@ Spec §6.3 bullets 3-4, §8 (one MR closed), D7, P7, P8.
 - Produces: event `done {merged: [repo], closed: [repo]}` (multi-repo only); `git::delete_branch(source: &Path, branch: &str) -> Result<()>` (`branch -D`, ok if missing).
 - `pr_monitor` with writable peers: for each not-merged repo, `pr_state`: `MERGED` → `merged = true` (save, event `pr_merged {repo}`); `DECLINED`/`SUPERSEDED` → `closed = true` (save, event `pr_closed {repo}`). New comments on any open MR (per-repo `pr_seen`) → feedback `"[{repo}] New comments on the MR …"` → Planning. All repos merged or closed → event `done` → Done.
 - Frozen: Tasks 11-15 already loop over `Ctx::active_repos()`; check each of those loops does, and `check_plan_repos` (Task 7) rejects a chunk for a `closed` repo too.
-- Cleanup (P8): `finish_cleanups` for a DONE run, after `forget`: for each writable peer, `git::delete_branch(peer source, state.branch)`. Worker runs: the worker's `forget` already removes its worktrees; branch deletion is laptop-side only (the laptop's clone of each peer).
+- Cleanup (P8): `finish_cleanups` loads the run's ctx (it has only the `Cleanup` row today, flow.rs:661) and, for a DONE run, after `forget`: for each writable peer whose branch head equals its `pushed_sha`/`remote_tip` or whose MR is merged/closed, `git::delete_branch(peer source, state.branch)`; a branch with unpushed work (e.g. DONE by `stop`) is kept and logged (`peer_branch_kept {repo, branch}`). Worker runs: the worker's `forget` removes its worktrees; branch deletion is laptop-side only.
+- Delete `App.writable_peers` (P13): writable peers are on for local runs.
 
-- [ ] **Step 1: Tests:** `a_merged_repo_stays_frozen_when_another_mr_gets_a_comment` (merge the peer's local PR JSON, comment on the primary's; replan; next plan targeting the peer is rejected; rebase/publish don't touch the peer); `done_waits_for_every_mr_and_records_closed_ones`; `forget_keeps_writable_peer_branches_until_done` (a re-triage `forget` at flow.rs:1819 keeps the peer's branch; DONE cleanup deletes it).
+- [ ] **Step 1: Tests:** `a_merged_repo_stays_frozen_when_another_mr_gets_a_comment` (merge the peer's local PR JSON, comment on the primary's; replan; next plan targeting the peer is rejected; rebase/publish don't touch the peer); `done_waits_for_every_mr_and_records_closed_ones`; `forget_keeps_writable_peer_branches_until_done` (a non-DONE `finish_cleanups`/direct `forget` keeps the peer's branch; DONE cleanup deletes a pushed one and keeps an unpushed one).
 - [ ] **Step 2–4:** fail, implement, pass.
 - [ ] **Step 5:** Clippy; commit `feat(flow): monitor every MR; merged repos stay frozen`.
 
@@ -527,9 +548,11 @@ Spec §5.3 (worker sentence), §7 (last paragraph), §9.10.
 - Consumes: Tasks 3-5 (peer worktrees on a worker), 10 (`make_writable`), 14 (`publish_repo`).
 - Produces: `fetch_back(key, ctx, exec, repo: &str)` (per repo; `FetchSpec{repo, key, branch, source}` with that repo's `RepoState`; writes that repo's `synced_sha`, `source`); `prepare_peer_worktrees` with `branch: Some(b)` creates/keeps branch `b` in the worker's bare clone of that repo and checks it out (not detached), reusing per `start_run_branch`'s rule.
 - `checkpoint` fetches back the repo it committed in. `publish_repo` on a worker pushes `refs/dat/run/<key>` of **that repo's** clone with that repo's lease (`synced_sha` must contain its `base_sha`, as today for the primary).
-- `make_writable` on a worker: `prepare_peer_worktrees` with the branch; `synced_sha = base_sha`.
+- `make_writable` on a worker: `prepare_peer_worktrees` with the branch; `synced_sha = base_sha`; lift Task 10's worker refusal.
+- Agents' `read` path for writable repos on a worker: `git -C /refs/<repo> show <synced_sha>:<path>`, and `sync_refs` adds each writable repo's `synced_sha` to `extra` (the laptop's clone holds it under `refs/dat/run/<key>`).
+- Wire (P15): `VERSION = 6`; registry row 6 → `Implemented`; fix `proto.rs:~473` `assert_eq!(VERSION, 4)` and the `VERSION` doc comment (add "6: peer worktrees, `refresh_peer`, peer files, `GateSpec.target`, `SyncSpec.extra`, dat-box cwd"); relay spec table row 6 → implemented.
 
-- [ ] **Step 1: Tests:** `a_writable_peer_on_a_worker_fetches_back_and_pushes` (extend Task 6's `WorkerRun::with_peer`: plan with a peer chunk, approve, run the chunk with `ScriptedExecutor` writing a file, assert the laptop's peer clone has `refs/dat/run/<key>` at the worker's commit and `publish_repo` pushes it to the peer's local-VCS remote).
+- [ ] **Step 1: Tests:** `an_old_worker_is_refused_a_peered_run` (hello with version 4 → `VersionMismatch` text names 6); `a_worker_job_reads_a_writable_peer_at_its_synced_sha`; `a_writable_peer_on_a_worker_fetches_back_and_pushes` (extend Task 6's `WorkerRun::with_peer`: plan with a peer chunk, approve, run the chunk with `ScriptedExecutor` writing a file, assert the laptop's peer clone has `refs/dat/run/<key>` at the worker's commit and `publish_repo` pushes it to the peer's local-VCS remote).
 - [ ] **Step 2–4:** fail, implement, pass; whole `cargo test -p dat --bin dat`.
 - [ ] **Step 5:** Clippy; commit `feat(worker): writable peers on a worker`.
 
