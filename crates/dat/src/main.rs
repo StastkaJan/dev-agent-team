@@ -1090,7 +1090,7 @@ async fn main() -> Result<()> {
                     };
                     let peers = gate_peers(&profile, &repo, &peer)?;
                     let t = stack::Target { root: root.clone(), key, repo_name: repo, repo: r, wt, base_sha: base,
-                        boxes: profile.boxes.clone(), managed: false, shipped: None, peers,
+                        boxes: profile.boxes.clone(), managed: false, shipped: None, peers, target: None,
                         sink: std::sync::Arc::new(|kind, data| eprintln!("{kind} {data}")) };
                     let results = match gate.as_str() {
                         "setup" => gates::setup(&t).await?.into_iter().collect::<Vec<_>>(),

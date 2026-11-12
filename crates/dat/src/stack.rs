@@ -914,6 +914,38 @@ pub struct Target {
     /// Other repositories' stacks in the same box, in setup order (peer repos spec §6). Only
     /// on this machine: a worker refuses a gate that names any.
     pub peers: Vec<PeerTarget>,
+    /// The checkout a gate runs in: a repo name (the primary's or a peer's); `None`: the primary.
+    pub target: Option<String>,
+}
+
+/// The worktree of `target` (a peer's name; `None` or the primary's name: `wt`).
+pub fn job_wt_of(repo_name: &str, wt: &Path, target: Option<&str>, peers: &[PeerTarget]) -> PathBuf {
+    match target.filter(|n| *n != repo_name).and_then(|n| peers.iter().find(|p| p.repo_name == n)) {
+        Some(p) => p.wt.clone(),
+        None => wt.to_path_buf(),
+    }
+}
+
+impl Target {
+    /// The checkout gates run in.
+    pub fn target_checkout(&self) -> Result<Checkout> {
+        shell_checkout(self, self.target.as_deref())
+    }
+
+    /// The target checkout's worktree (`wt` when the target is the primary): what the box
+    /// shell's lock, markers and guard act on.
+    pub fn job_wt(&self) -> PathBuf {
+        job_wt_of(&self.repo_name, &self.wt, self.target.as_deref(), &self.peers)
+    }
+
+    /// The target repo's configuration: its `commands` and `stack`.
+    pub fn target_repo(&self) -> Result<&Repo> {
+        match self.target.as_deref().filter(|n| *n != self.repo_name) {
+            None => Ok(&self.repo),
+            Some(n) => self.peers.iter().find(|p| p.repo_name == n).map(|p| &p.repo)
+                .with_context(|| format!("{n} is not a peer of this run")),
+        }
+    }
 }
 
 /// One peer of a run: a configured repository with a compose `stack:`, checked out at `wt`
@@ -1322,7 +1354,7 @@ pub async fn exec(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
 }
 
 async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> Result<GateResult> {
-    let c = checkouts(t)?.swap_remove(0);
+    let c = t.target_checkout()?;
     let _lock = lock_key(&t.root, &t.key).await?;
     if let Some(failed) = ensure(t).await? {
         return Ok(failed);
@@ -2971,7 +3003,7 @@ mod tests {
     #[test]
     fn a_single_repo_target_has_one_checkout_at_work() {
         let tmp = tempfile::tempdir().unwrap();
-        let t = Target { root: tmp.path().into(), key: "K-1".into(), repo_name: "aym".into(), repo: compose_repo(),
+        let t = Target { target: None, root: tmp.path().into(), key: "K-1".into(), repo_name: "aym".into(), repo: compose_repo(),
             wt: PathBuf::from("/wt/K-1"), base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None, peers: vec![] };
         let cs = checkouts(&t).unwrap();
         assert_eq!(cs.len(), 1);
@@ -2983,7 +3015,7 @@ mod tests {
 
     fn peered_target(root: &Path) -> Target {
         let peer: Repo = serde_yaml::from_str("vcs: local\negress: [registry.npmjs.org, peer-only.example.net]\nstack: {compose: dc.yml, service: worker, memory: 2g, cpus: 2, cache: {worker: [/root/.npm]}, prepare: 'mkdir -p \"$DAT_CACHE/x\"'}").unwrap();
-        Target { root: root.into(), key: "AYM-1".into(), repo_name: "aym".into(), repo: compose_repo(), wt: PathBuf::from("/wt/AYM-1"),
+        Target { target: None, root: root.into(), key: "AYM-1".into(), repo_name: "aym".into(), repo: compose_repo(), wt: PathBuf::from("/wt/AYM-1"),
             base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None,
             peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: PathBuf::from("/r/data/worktrees/peers/pr/AYM-1") , files: vec![], sha: None }] }
     }
@@ -3025,6 +3057,40 @@ mod tests {
         assert_eq!(shell_checkout(&t, Some("aym")).unwrap().mount, "/work", "the primary by name");
         let e = shell_checkout(&t, Some("nope")).unwrap_err().to_string();
         assert!(e.contains("nope is not a peer of this run"), "{e}");
+    }
+
+    #[test]
+    fn job_wt_is_the_target_checkouts_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let t = peered_target(tmp.path());
+        assert_eq!(t.job_wt(), Path::new("/wt/AYM-1"));
+        let own = Target { target: Some("aym".into()), ..t.clone() };
+        assert_eq!(own.job_wt(), Path::new("/wt/AYM-1"), "the primary by name");
+        let peer = Target { target: Some("pr".into()), ..t.clone() };
+        assert_eq!(peer.job_wt(), Path::new("/r/data/worktrees/peers/pr/AYM-1"));
+        assert_eq!(peer.wt, Path::new("/wt/AYM-1"), "wt stays the primary's");
+        let spec = crate::executor::GateSpec { key: "AYM-1".into(), repo_name: "aym".into(), repo: t.repo.clone(), wt: t.wt.clone(), base_sha: None,
+            managed: true, files: vec![], peers: t.peers.clone(), target: Some("pr".into()) };
+        assert_eq!(spec.job_wt(), peer.job_wt());
+        assert!(serde_json::to_value(crate::executor::GateSpec { target: None, ..spec }).unwrap().get("target").is_none());
+    }
+
+    #[test]
+    fn a_gate_targets_a_peer_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut t = peered_target(tmp.path());
+        t.peers[0].repo.commands.test = Some("npm test".into());
+        t.target = Some("pr".into());
+        let c = t.target_checkout().unwrap();
+        assert_eq!((c.mount.as_str(), c.project.as_deref()), ("/peers/pr", Some("pr")));
+        assert_eq!(exec_args("AYM-1", &c, "npm test", "g", None)[..8],
+            ["exec", "-w", "/peers/pr", "dat-box-AYM-1", "docker", "compose", "-p", "pr"]);
+        assert_eq!(t.target_repo().unwrap().commands.test.as_deref(), Some("npm test"), "the peer's commands");
+        t.target = None;
+        assert_eq!(t.target_checkout().unwrap().mount, "/work");
+        assert!(t.target_repo().unwrap().commands.test.is_none(), "the primary's own");
+        t.target = Some("nope".into());
+        assert!(t.target_checkout().is_err() && t.target_repo().is_err());
     }
 
     #[test]
@@ -3989,7 +4055,7 @@ mod tests {
             networks: [e2epeer]\nnetworks:\n  e2epeer: {external: true}\n").unwrap();
         let repo: Repo = serde_yaml::from_str(&format!(
             "vcs: local\nstack: {{compose: docker-compose.yml, service: app, memory: {TEST_BOX_MEMORY}, cpus: 1, network: open}}")).unwrap();
-        let t = Target { root: root.clone(), key: key.into(), repo_name: "stk-peered".into(), repo, wt: wt.clone(), base_sha: None,
+        let t = Target { target: None, root: root.clone(), key: key.into(), repo_name: "stk-peered".into(), repo, wt: wt.clone(), base_sha: None,
             boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false, sink: noop_sink(),
             shipped: None, peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: peer_wt.clone() , files: vec![], sha: None }] };
         require_capacity(&t);
@@ -4076,7 +4142,7 @@ mod tests {
         let events = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let seen = events.clone();
         // A repo of its own per mode: the two tests never compete for cache volumes.
-        let t = Target { root: root.clone(), key: key.into(), repo_name: format!("stk-{network}"), repo, wt: wt.clone(), base_sha: None,
+        let t = Target { target: None, root: root.clone(), key: key.into(), repo_name: format!("stk-{network}"), repo, wt: wt.clone(), base_sha: None,
             boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false,
             sink: std::sync::Arc::new(move |kind, _| seen.lock().unwrap().push(kind.to_string())), shipped: None, peers: vec![] };
         require_capacity(&t);
@@ -4345,7 +4411,7 @@ mod tests {
         let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
         let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files: files.clone(),
             bare: root.join("data/repos/remote/aym.git"), peer_bares: Default::default() };
-        let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: None,
+        let t = Target { target: None, root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: None,
             boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped), peers: vec![] };
         let found = box_files(&t, &checkouts(&t).unwrap()).unwrap().remove(0);
         assert_eq!(found, [(root.join("data/worker/files/K-1/0"), ".env.local".to_string())]);
@@ -4385,7 +4451,7 @@ mod tests {
         let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
         let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files,
             bare: root.join("data/repos/remote/aym.git"), peer_bares: Default::default() };
-        let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: None,
+        let t = Target { target: None, root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: None,
             boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped.clone()), peers: vec![] };
         let dir = box_dir(root, "K-1");
         std::fs::create_dir_all(&dir).unwrap();
@@ -4403,7 +4469,7 @@ mod tests {
         std::fs::write(src.join(".env.local"), "TOKEN=glpat-abcdefgh12345\n").unwrap();
         let repo: Repo = serde_yaml::from_str(&format!("vcs: local\nsource: {}\nstack: {{compose: c.yml, files: [.env.local]}}", src.display())).unwrap();
         let root = tmp.path().join("root");
-        let t = Target { root: root.clone(), key: "K-2".into(), repo_name: "r".into(), repo, wt: wt.clone(), base_sha: None,
+        let t = Target { target: None, root: root.clone(), key: "K-2".into(), repo_name: "r".into(), repo, wt: wt.clone(), base_sha: None,
             boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None, peers: vec![] };
         assert_eq!(box_secrets(&t).unwrap(), ["glpat-abcdefgh12345"]);
         std::fs::write(wt.join(".gitignore"), "").unwrap(); // the branch un-ignores it
@@ -4526,7 +4592,7 @@ mod tests {
         std::fs::copy(root.join("crates/dat/tests/fixtures/stack/docker-compose.yml"), wt.join("docker-compose.yml")).unwrap();
         let repo: Repo = serde_yaml::from_str(&format!(
             "vcs: local\nstack: {{compose: docker-compose.yml, service: app, memory: {TEST_BOX_MEMORY}, cpus: 1, network: open}}")).unwrap();
-        let t = Target { root, key: key.into(), repo_name: "stk-shell".into(), repo, wt, base_sha: None,
+        let t = Target { target: None, root, key: key.into(), repo_name: "stk-shell".into(), repo, wt, base_sha: None,
             boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false, sink: noop_sink(), shipped: None, peers: vec![] };
         require_capacity(&t);
         Some((t, tmp))

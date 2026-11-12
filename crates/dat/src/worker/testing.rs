@@ -48,7 +48,7 @@ pub(crate) fn shell_job(wt: &Path, files: Vec<ShippedFile>) -> JobSpec {
     let stack = if files.is_empty() { "{compose: c.yml, service: app, agent_shell: true}" }
         else { "{compose: c.yml, service: app, agent_shell: true, files: [.env.local]}" };
     let repo: crate::profile::Repo = serde_yaml::from_str(&format!("vcs: local\nstack: {stack}")).unwrap();
-    let gate = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.into(), base_sha: None, managed: true, files, peers: vec![] };
+    let gate = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.into(), base_sha: None, managed: true, files, peers: vec![] };
     job.shell = Some(crate::boxshell::ShellSpec { gate, readonly: vec!["tests".into()], whole_ro: false, writable: vec![] });
     job
 }

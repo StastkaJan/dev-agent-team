@@ -119,6 +119,16 @@ pub struct GateSpec {
     /// Other repositories' stacks in the run's box (peer repos spec §6); runs here only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<crate::stack::PeerTarget>,
+    /// The checkout the gate runs in: a repo name (the primary's or a peer's); `None`: the primary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+impl GateSpec {
+    /// The target checkout's worktree (`wt` when the target is the primary).
+    pub fn job_wt(&self) -> PathBuf {
+        crate::stack::job_wt_of(&self.repo_name, &self.wt, self.target.as_deref(), &self.peers)
+    }
 }
 
 /// One `files:` match a worker's box gets (spec §6.1). Only its name, size and mode travel in
@@ -611,7 +621,7 @@ impl LocalExecutor {
         Ok(stack::Target {
             root: self.root.clone(), key: spec.key.clone(), repo_name: spec.repo_name.clone(), repo: spec.repo.clone(),
             wt: spec.wt.clone(), base_sha: spec.base_sha.clone(), boxes: self.boxes.clone(), managed: spec.managed, sink, shipped,
-            peers: spec.peers.clone(),
+            peers: spec.peers.clone(), target: spec.target.clone(),
         })
     }
 
@@ -818,7 +828,7 @@ impl Executor for LocalExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
-            scrubbed(&self.root, &spec.key, crate::boxshell::settle_worktree(&self.root, &spec.key, &spec.wt).await)?;
+            scrubbed(&self.root, &spec.key, crate::boxshell::settle_worktree(&self.root, &spec.key, &spec.job_wt()).await)?;
             let t = self.target(spec, sink)?;
             let out = async {
                 Ok(match kind {
@@ -1032,7 +1042,7 @@ mod tests {
 
     fn shell_spec(wt: &Path) -> crate::boxshell::ShellSpec {
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, agent_shell: true}").unwrap();
-        let gate = GateSpec { key: "K-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None, managed: true, files: vec![], peers: vec![] };
+        let gate = GateSpec { target: None, key: "K-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None, managed: true, files: vec![], peers: vec![] };
         crate::boxshell::ShellSpec { gate, readonly: vec!["tests".into()], whole_ro: false, writable: vec![] }
     }
 
@@ -1601,7 +1611,7 @@ mod tests {
         let repo: crate::profile::Repo = serde_yaml::from_str(
             "vcs: local\ncommands: {setup: 'true'}\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
         let files = vec![ShippedFile { rel: ".env.local".into(), size: 3, mode: 0o644, src: PathBuf::new() }];
-        let spec = GateSpec { key: key.clone(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true, files: files.clone(), peers: vec![] };
+        let spec = GateSpec { target: None, key: key.clone(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true, files: files.clone(), peers: vec![] };
         let gate = |owned_only| {
             let exec = LocalExecutor { root: tmp.path().to_path_buf(), boxes: Default::default(), owned_only };
             let spec = spec.clone();

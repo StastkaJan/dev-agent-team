@@ -2779,7 +2779,7 @@ mod tests {
         let sink: crate::stack::Sink = Arc::new(move |kind: &str, data: Value| ev.lock().unwrap().push((kind.to_string(), data)));
         let wt = worker.path().join("data/worktrees/K-1");
         std::fs::create_dir_all(&wt).unwrap(); // the daemon only touches a real worktree dir
-        let spec = GateSpec { key: "K-1".into(), repo_name: "calc".into(), repo: serde_yaml::from_str("vcs: local").unwrap(),
+        let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "calc".into(), repo: serde_yaml::from_str("vcs: local").unwrap(),
             wt: wt.clone(), base_sha: None, managed: true, files: vec![], peers: vec![] };
         let exec: &dyn Executor = &r;
         let results = exec.gate(&spec, GateKind::Tests, sink).await.unwrap();
@@ -3188,7 +3188,7 @@ mod tests {
         let r = unreachable(tmp.path(), 100);
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local").unwrap();
         let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: repo.clone(), wt: tmp.path().join("peer"), files: vec![], sha: None };
-        let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt: tmp.path().join("wt"), base_sha: None, managed: true, files: vec![], peers: vec![peer] };
+        let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt: tmp.path().join("wt"), base_sha: None, managed: true, files: vec![], peers: vec![peer] };
         let want = format!("{} (needs worker protocol 6)", crate::executor::PEERS_HERE_ONLY);
         let exec: &dyn Executor = &r;
         let e = exec.gate(&spec, GateKind::Green, crate::stack::noop_sink()).await.unwrap_err();
@@ -3241,7 +3241,7 @@ mod tests {
         std::fs::write(laptop.path().join(".env.local"), "A=1\n").unwrap();
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local], \
             preload_images: [ssp-app, {image: ssp-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
-        let mut spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some("a".repeat(40)), managed: true,
+        let mut spec = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some("a".repeat(40)), managed: true,
             files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: laptop.path().join(".env.local") }], peers: vec![] };
         let exec: &dyn Executor = &r;
         let results = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap();
@@ -3344,7 +3344,7 @@ exit 0
             start: base.clone(), source: None, detached: false }).await.unwrap();
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\n\
             stack: {dockerfile: Dockerfile, network: open, files: [.env.local], preload_images: [ssp-app]}").unwrap();
-        let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: Some(base), managed: true,
+        let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: Some(base), managed: true,
             files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: src.join(".env.local") }], peers: vec![] };
         let events = Arc::new(Mutex::new(vec![]));
         let ev = events.clone();
@@ -3423,7 +3423,7 @@ exit 0
         let peer_repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, network: open, files: [.env], preload_images: [{image: pr-app, context: _docker/app}]}").unwrap();
         let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: peer_repo, wt: peer_wt, sha: Some(shas["pr"].clone()),
             files: vec![ShippedFile { rel: ".env".into(), size: 0, mode: 0, src: laptop.path().join("pr/.env") }] };
-        let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some(shas["aym"].clone()), managed: true,
+        let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some(shas["aym"].clone()), managed: true,
             files: vec![], peers: vec![peer] };
         let events = Arc::new(Mutex::new(vec![]));
         let ev = events.clone();
@@ -3501,7 +3501,7 @@ exit 0
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\nstack: {compose: c.yml, service: app, network: open, memory: 2g}").unwrap();
         let peer_repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, network: open}").unwrap();
         let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: peer_repo, wt: peer_wt.clone(), sha: Some(shas["pr"].clone()), files: vec![] };
-        let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some(shas["aym"].clone()), managed: true,
+        let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some(shas["aym"].clone()), managed: true,
             files: vec![], peers: vec![peer] };
         let results = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap();
         assert!(results.iter().all(|g| g.ok), "{results:?}");

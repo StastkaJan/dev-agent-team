@@ -1866,6 +1866,9 @@ impl Daemon {
         crate::stack::check_key(&spec.key)?;
         super::files::check_manifest(&spec.files)?;
         self.own_worktree(&spec.wt, Some(&spec.key), client).await?;
+        if let Some(t) = &spec.target {
+            ensure!(*t == spec.repo_name || spec.peers.iter().any(|p| p.repo_name == *t), "gate target {t:?} is neither the run's repository nor one of its peers");
+        }
         for p in &mut spec.peers {
             ensure!(crate::peers::name_ok(&p.repo_name), "peer {:?}: invalid repository name", p.repo_name);
             self.own_worktree(&p.wt, Some(&spec.key), client).await?;
@@ -1924,7 +1927,7 @@ impl Daemon {
     /// worktree, guarding the job's own workspace paths, for a role the laptop gives one to.
     async fn check_shell(&self, job: &mut JobSpec, client: &str) -> Result<()> {
         let Some(shell) = job.shell.as_mut() else { return Ok(()) };
-        ensure!(job.worktree.as_ref() == Some(&shell.gate.wt), "a box shell runs on the job's worktree");
+        ensure!(job.worktree.as_ref() == Some(&shell.gate.job_wt()), "a box shell runs on the job's worktree");
         self.check_gate(&mut shell.gate, client).await?;
         let a = &job.agent;
         ensure!(crate::boxshell::enabled(&shell.gate.repo), "a box shell needs `agent_shell` or configured plain-repository checks");
@@ -3126,6 +3129,21 @@ mod tests {
         shell(&mut job).gate.wt = tmp.path().join("data/worktrees/K-2");
         let e = run(&job).await.unwrap_err();
         assert!(e.contains("the job's worktree"), "{e}");
+        // A gate target names the primary or a peer; the job's worktree is the target's.
+        let peer_wt = tmp.path().join("data/worktrees/peers/pr/K-1");
+        std::fs::create_dir_all(&peer_wt).unwrap();
+        let mut job = shell_job(&wt, vec![]);
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: shell(&mut job).gate.repo.clone(), wt: peer_wt.clone(), files: vec![], sha: None };
+        shell(&mut job).gate.peers = vec![peer];
+        shell(&mut job).gate.target = Some("pr".into());
+        let e = run(&job).await.unwrap_err();
+        assert!(e.contains("the job's worktree"), "the job still sits in the primary's: {e}");
+        job.worktree = Some(peer_wt);
+        assert_eq!(run(&job).await.unwrap()["output"]["status"], "done");
+        shell(&mut job).gate.target = Some("nope".into());
+        job.worktree = Some(wt.clone());
+        let e = run(&job).await.unwrap_err();
+        assert!(e.contains("neither the run's repository nor one of its peers"), "{e}");
         let mut job = shell_job(&wt, vec![]);
         shell(&mut job).gate.key = "K-2".into();
         let e = run(&job).await.unwrap_err();

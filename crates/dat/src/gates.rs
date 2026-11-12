@@ -36,7 +36,7 @@ pub fn report(results: &[GateResult], out: &mut impl std::io::Write) -> std::io:
 }
 
 async fn run_cmd(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
-    let (root, repo, wt) = (&t.root, &t.repo, &t.wt);
+    let (root, repo, wt) = (&t.root, t.target_repo()?, t.job_wt());
     let key = random_key()?;
     let allow = root.join("data/proxy/allow").join(&key);
     let hosts: Vec<&str> = REGISTRIES.iter().copied().chain(repo.egress.iter().map(String::as_str)).collect();
@@ -163,7 +163,7 @@ async fn run_host(root: &Path, repo: &Repo, wt: &Path, cmd: &str) -> Result<Gate
 
 async fn run(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
     (t.sink)("gate_started", serde_json::json!({"name": name}));
-    if t.repo.stack.is_some() {
+    if t.target_repo()?.stack.is_some() {
         crate::stack::exec(t, name, cmd).await
     } else {
         let mut r = run_cmd(t, name, cmd).await?;
@@ -174,7 +174,8 @@ async fn run(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
 
 /// Install dependencies when the worktree, manifests, or setup commands change.
 pub async fn setup(t: &Target) -> Result<Option<GateResult>> {
-    let (c, wt) = (&t.repo.commands, t.wt.as_path());
+    let (repo, wt) = (t.target_repo()?, t.job_wt());
+    let (c, wt) = (&repo.commands, wt.as_path());
     let stamp = deps_stamp(wt, c);
     if (c.setup_host.is_none() && c.setup.is_none())
         || std::fs::read_to_string(marker(wt)).is_ok_and(|m| m == stamp)
@@ -184,7 +185,7 @@ pub async fn setup(t: &Target) -> Result<Option<GateResult>> {
     let mut r = None;
     if let Some(cmd) = &c.setup_host {
         (t.sink)("gate_started", serde_json::json!({"name": "setup_host"}));
-        r = Some(run_host(&t.root, &t.repo, wt, cmd).await?);
+        r = Some(run_host(&t.root, repo, wt, cmd).await?);
     }
     if let (Some(cmd), true) = (&c.setup, r.as_ref().is_none_or(|r| r.ok)) {
         r = Some(run(t, "setup", cmd).await?);
@@ -199,7 +200,7 @@ pub async fn tests(t: &Target) -> Result<Option<GateResult>> {
     if let Some(r) = setup(t).await?.filter(|r| !r.ok) {
         return Ok(Some(r));
     }
-    match &t.repo.commands.test {
+    match &t.target_repo()?.commands.test {
         Some(cmd) => run(t, "test", cmd).await.map(Some),
         None => Ok(None),
     }
@@ -207,7 +208,7 @@ pub async fn tests(t: &Target) -> Result<Option<GateResult>> {
 
 /// Green gate: every configured check, stopping at the first failure.
 pub async fn green(t: &Target) -> Result<Vec<GateResult>> {
-    let c = &t.repo.commands;
+    let c = &t.target_repo()?.commands;
     let mut results = vec![];
     if let Some(r) = setup(t).await?.filter(|r| !r.ok) {
         return Ok(vec![r]);
@@ -271,9 +272,27 @@ mod tests {
         let s = seen.clone();
         let sink: crate::stack::Sink = std::sync::Arc::new(move |k, d| s.lock().unwrap().push((k.to_string(), d)));
         let t = crate::stack::Target { root: tmp.path().into(), key: "KEY-1".into(), repo_name: "r".into(), repo, wt: tmp.path().into(),
-            base_sha: None, boxes: Default::default(), managed: false, sink, shipped: None, peers: vec![] };
+            base_sha: None, boxes: Default::default(), managed: false, sink, shipped: None, peers: vec![], target: None };
         assert!(setup(&t).await.unwrap().unwrap().ok);
         assert_eq!(*seen.lock().unwrap(), [("gate_started".to_string(), serde_json::json!({"name": "setup_host"}))]);
+    }
+
+    #[tokio::test]
+    async fn the_setup_stamp_is_per_repo() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = (tmp.path().join("a/KEY-1"), tmp.path().join("peers/pr/KEY-1"));
+        for d in [&a, &b] { std::fs::create_dir_all(d).unwrap(); }
+        let repo = |cmd: &str| -> Repo { serde_yaml::from_str(&format!("vcs: local\ncommands: {{setup_host: '{cmd}'}}")).unwrap() };
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: repo("echo peer >> ../../count"), wt: b.clone(), files: vec![], sha: None };
+        let mut t = crate::stack::Target { target: None, root: tmp.path().into(), key: "KEY-1".into(), repo_name: "r".into(), repo: repo("echo main >> ../count"),
+            wt: a.clone(), base_sha: None, boxes: Default::default(), managed: false, sink: crate::stack::noop_sink(), shipped: None, peers: vec![peer] };
+        assert!(setup(&t).await.unwrap().unwrap().ok);
+        t.target = Some("pr".into());
+        assert!(setup(&t).await.unwrap().unwrap().ok, "the primary's stamp does not cover the peer");
+        assert!(setup(&t).await.unwrap().is_none());
+        assert_ne!(marker(&a), marker(&b));
+        assert!(marker(&a).exists() && marker(&b).exists());
+        assert_eq!(std::fs::read_to_string(tmp.path().join("peers/count")).unwrap(), "peer\n", "the peer's command ran in the peer's worktree");
     }
 
     #[tokio::test]
@@ -283,7 +302,7 @@ mod tests {
         std::fs::create_dir(&wt).unwrap();
         let repo: Repo = serde_yaml::from_str("vcs: local\ncommands: {setup_host: 'echo run >> ../count'}").unwrap();
         let mut t = crate::stack::Target { root: tmp.path().into(), key: "KEY-1".into(), repo_name: "r".into(), repo, wt: wt.clone(),
-            base_sha: None, boxes: Default::default(), managed: false, sink: crate::stack::noop_sink(), shipped: None, peers: vec![] };
+            base_sha: None, boxes: Default::default(), managed: false, sink: crate::stack::noop_sink(), shipped: None, peers: vec![], target: None };
         let runs = || std::fs::read_to_string(tmp.path().join("count")).unwrap_or_default().lines().count();
         assert!(setup(&t).await.unwrap().unwrap().ok);
         assert!(setup(&t).await.unwrap().is_none());

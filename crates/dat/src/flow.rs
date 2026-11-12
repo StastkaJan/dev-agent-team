@@ -249,7 +249,6 @@ impl Ctx {
         self.peers.iter_mut().find(|p| p.repo == name).and_then(|p| p.state.as_mut())
     }
 
-    #[allow(dead_code)] // used by Task 3
     pub fn has_writable_peers(&self) -> bool {
         self.peers.iter().any(|p| p.state.is_some())
     }
@@ -2597,13 +2596,29 @@ impl App {
         }).collect::<Result<Vec<_>>>()?;
         Ok(GateSpec {
             key: key.into(), repo_name: ctx.repo.clone().context("repository name")?, repo,
-            wt, base_sha: ctx.main.base_sha.clone(), managed: true, files, peers,
+            wt, base_sha: ctx.main.base_sha.clone(), managed: true, files, peers, target: None,
         })
+    }
+
+    /// `gate_spec`, aimed at `repo`'s checkout (`None` target when it is the primary).
+    pub(crate) fn gate_spec_for(&self, key: &str, ctx: &Ctx, repo: &str) -> Result<GateSpec> {
+        let mut spec = self.gate_spec(key, ctx)?;
+        if repo != spec.repo_name {
+            anyhow::ensure!(spec.peers.iter().any(|p| p.repo_name == repo), "{repo} is not a checked-out peer of this run");
+            spec.target = Some(repo.into());
+        }
+        Ok(spec)
     }
 
     /// Runs a gate on the run's machine; box events go to the run's event log.
     pub(crate) async fn run_gate(&self, key: &str, ctx: &mut Ctx, kind: GateKind) -> Result<Vec<GateResult>> {
-        let spec = self.gate_spec(key, ctx)?;
+        let primary = ctx.repo.clone().context("repository name")?;
+        self.run_gate_in(key, ctx, &primary, kind).await
+    }
+
+    /// `run_gate` in `repo`'s checkout (a peer's, or the primary's).
+    pub(crate) async fn run_gate_in(&self, key: &str, ctx: &mut Ctx, repo: &str, kind: GateKind) -> Result<Vec<GateResult>> {
+        let spec = self.gate_spec_for(key, ctx, repo)?;
         let mut results = self.executor(ctx)?.gate(&spec, kind, self.box_sink(key)).await?;
         if ctx.peers.is_empty() { return Ok(results); }
         if kind == GateKind::Green && !results.is_empty() && results.iter().all(|r| r.ok) {
@@ -2620,8 +2635,20 @@ impl App {
         self.event_gate(key, ctx, &r.name, r.ok)
     }
 
+    /// A `gate` event for `repo`'s gate.
+    #[allow(dead_code)] // used by Task 9
+    fn gate_event_in(&self, key: &str, ctx: &Ctx, repo: &str, r: &GateResult) -> Result<()> {
+        self.event_gate_in(key, ctx, repo, &r.name, r.ok)
+    }
+
     fn event_gate(&self, key: &str, ctx: &Ctx, name: &str, ok: bool) -> Result<()> {
+        self.event_gate_in(key, ctx, ctx.repo.as_deref().unwrap_or_default(), name, ok)
+    }
+
+    /// The event names its repo only in a run with writable peers.
+    fn event_gate_in(&self, key: &str, ctx: &Ctx, repo: &str, name: &str, ok: bool) -> Result<()> {
         let mut e = json!({"name": name, "ok": ok});
+        if ctx.has_writable_peers() { e["repo"] = json!(repo); }
         if !ctx.peers.is_empty() { e["peers"] = json!(peers::shas(&ctx.peers)); }
         self.event(key, "gate", e)
     }
@@ -5014,6 +5041,29 @@ mod tests {
         let red = app.run_gate("P-1", &mut ctx, GateKind::Green).await.unwrap();
         assert!(red[0].output.starts_with(&format!("pr moved {}→ffffffffffff since the last green gate\n", &sha[..12])), "{}", red[0].output);
         assert_eq!(ctx.peers_green.get("pr"), Some(&sha), "a red gate keeps the last green shas");
+    }
+
+    #[tokio::test]
+    async fn gate_events_name_the_repo_only_with_writable_peers() {
+        let (tmp, app, _pr, _rec) = peered_app();
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        let last = |app: &App| -> Value {
+            let ev: String = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='gate' ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0))?)).unwrap();
+            serde_json::from_str(&ev).unwrap()
+        };
+        let r = GateResult { name: "lint".into(), ok: true, output: String::new() };
+        app.gate_event_in("P-1", &ctx, "pr", &r).unwrap();
+        assert!(last(&app).get("repo").is_none(), "a read-only peer leaves the event as it was");
+        ctx.peers[0].state = Some(Default::default());
+        app.gate_event_in("P-1", &ctx, "pr", &r).unwrap();
+        assert_eq!(last(&app)["repo"], "pr");
+        app.gate_event("P-1", &ctx, &r).unwrap();
+        assert_eq!(last(&app)["repo"], ctx.repo.as_deref().unwrap(), "the plain form names the primary");
+        let primary = ctx.repo.clone().unwrap();
+        assert_eq!(app.gate_spec_for("P-1", &ctx, &primary).unwrap().target, None);
+        assert_eq!(app.gate_spec_for("P-1", &ctx, "pr").unwrap().target.as_deref(), Some("pr"));
+        assert!(app.gate_spec_for("P-1", &ctx, "nope").is_err());
     }
 
     #[test]
