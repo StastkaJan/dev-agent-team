@@ -95,6 +95,9 @@ pub struct PeerCheckout {
 pub struct PeerWorktreeSpec {
     pub key: String,
     pub peers: Vec<PeerCheckout>,
+    /// Peers whose worktrees already exist: left as they are, not removed as stale.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep: Vec<String>,
 }
 
 /// Why `refresh_peer` is refused by an executor that has no peers.
@@ -156,6 +159,8 @@ pub enum GitOp {
     PutBack { base: String, paths: Vec<String> },
     /// `git::changed_files`: the names in `base...HEAD`.
     ChangedFiles { base: String },
+    /// `git::is_clean`: no change in the worktree (a peer's, for the refresh check).
+    IsClean,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -164,6 +169,7 @@ pub enum GitOut {
     Text(String),
     Commit(Option<String>),
     Files(Vec<String>),
+    Bool(bool),
     Done,
 }
 
@@ -219,6 +225,10 @@ pub struct SyncSpec {
     /// in `data/repos/refs/<repo>.git`. `None` is code sync.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branches: Option<BTreeMap<String, String>>,
+    /// A `/refs` sync only: commits besides the branch tips (peers' commits, spec §7), each kept
+    /// under `refs/dat-peer/<sha>` so `git show <sha>:<path>` works on the shallow copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<String>,
 }
 
 /// Worker → laptop: the run branch into the laptop's `refs/dat/run/<key>`.
@@ -280,7 +290,7 @@ pub trait Executor: Send + Sync {
         Box::pin(async { bail!("peer worktrees are not available through this executor") })
     }
     /// Moves peer `repo` of `spec`'s run to `sha`, in its box too (peer repos spec §6.5).
-    /// Peers run only on this machine: every other executor refuses.
+    /// Only an executor with a stack has peers: every other one refuses.
     fn refresh_peer<'a>(&'a self, _spec: &'a GateSpec, _repo: &'a str, _sha: &'a str, _sink: stack::Sink) -> BoxFut<'a, ()> {
         Box::pin(async { bail!("{PEERS_HERE_ONLY}") })
     }
@@ -299,6 +309,14 @@ impl<'e> dyn Executor + 'e {
         match self.git(wt, GitOp::ChangedFiles { base: base.into() }).await? {
             GitOut::Files(f) => Ok(f),
             other => bail!("git changed_files: unexpected {other:?}"),
+        }
+    }
+
+    /// `git::is_clean` of `wt`.
+    pub async fn is_clean(&self, wt: &Path) -> Result<bool> {
+        match self.git(wt, GitOp::IsClean).await? {
+            GitOut::Bool(b) => Ok(b),
+            other => bail!("git is_clean: unexpected {other:?}"),
         }
     }
 
@@ -533,6 +551,7 @@ fn git_op(wt: &Path, op: GitOp) -> Result<GitOut> {
         GitOp::SnapshotTree => GitOut::Text(git::snapshot_tree(wt)?),
         GitOp::PutBack { base, paths } => GitOut::Text(git::put_back(wt, &base, &paths)?.to_string()),
         GitOp::ChangedFiles { base } => GitOut::Files(git::changed_files(wt, &base)?),
+        GitOp::IsClean => GitOut::Bool(git::is_clean(wt)?),
     })
 }
 
@@ -730,7 +749,7 @@ impl Executor for LocalExecutor {
             // Only a worker has no profile to name sources: the laptop's flow makes its own.
             ensure!(self.owned_only, "peer worktrees on this machine are made by the flow");
             stack::check_key(&spec.key)?;
-            let names: Vec<String> = spec.peers.iter().map(|p| p.repo.clone()).collect();
+            let names: Vec<String> = spec.peers.iter().map(|p| p.repo.clone()).chain(spec.keep.iter().cloned()).collect();
             for wt in crate::peers::stale_worktrees(&self.root, &spec.key, &names) {
                 git::remove_worktree(&wt)?;
             }
@@ -740,6 +759,10 @@ impl Executor for LocalExecutor {
                 let bare = self.bare_repo(&p.repo)?;
                 ensure!(bare.join("HEAD").is_file(), "repository {} was never synced to this worker", p.repo);
                 let wt = crate::peers::worktree(&self.root, &p.repo, &spec.key);
+                // An old checkout moves under a running box (its services write as root): the box goes first.
+                if std::fs::symlink_metadata(&wt).is_ok() && self.has_box(&spec.key) {
+                    stack::teardown(&self.root, &spec.key).await?;
+                }
                 git::prepare_detached(&git::common_dir(&bare)?, &wt, &p.sha)?;
                 out.push((p.repo.clone(), wt));
             }

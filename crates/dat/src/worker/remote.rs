@@ -774,6 +774,9 @@ impl Drop for CancelGuard<'_> {
     }
 }
 
+/// What a `/refs` sync sent: the branch map and the extra (peer) commits.
+type RefsSent = (BTreeMap<String, String>, Vec<String>);
+
 pub struct RemoteExecutor {
     name: String,
     /// The laptop's root: transcripts, op seq files, pending cancels, the transport's pid file.
@@ -788,7 +791,7 @@ pub struct RemoteExecutor {
     /// When connecting first failed, since the last success: shared by every waiting caller.
     lost_since: Mutex<Option<Instant>>,
     /// The `/refs` branch map this worker last took, per repository: an unchanged one isn't sent again.
-    refs_sent: Mutex<HashMap<String, BTreeMap<String, String>>>,
+    refs_sent: Mutex<HashMap<String, RefsSent>>,
     /// One `/refs` sync of a repository at a time, so its `refs_sent` follows the order the
     /// worker applied them in; other repositories don't wait.
     refs_turns: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -802,6 +805,8 @@ pub struct RemoteExecutor {
     /// Tests: runs once, on a new connection, right before it becomes `current`.
     #[cfg(test)]
     before_publish: Mutex<Option<Box<dyn FnOnce(&RemoteExecutor) + Send>>>,
+    #[cfg(test)]
+    peers_ok: AtomicBool,
 }
 
 impl Drop for RemoteExecutor {
@@ -822,6 +827,8 @@ impl RemoteExecutor {
             relay: Arc::new(mcp_relay::Relay::new(root, name, crate::mcp::agent_endpoint())),
             #[cfg(test)]
             before_publish: Mutex::new(None),
+            #[cfg(test)]
+            peers_ok: AtomicBool::new(false),
         })
     }
 
@@ -1508,6 +1515,23 @@ impl RemoteExecutor {
         }
     }
 
+    /// A worker on protocol 4 would drop `GateSpec.peers` unseen and run without them, so
+    /// nothing with peers goes to one. Task 17 removes this when `proto::VERSION` becomes 6.
+    fn refuse_peers(&self, peers: usize) -> Result<()> {
+        #[cfg(test)]
+        if self.peers_ok.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        ensure!(peers == 0 || proto::VERSION >= 6, "{} (needs worker protocol 6)", crate::executor::PEERS_HERE_ONLY);
+        Ok(())
+    }
+
+    /// Tests: lets peers through the protocol check, to drive the daemon's own ops.
+    #[cfg(test)]
+    pub fn allow_peers(&self) {
+        self.peers_ok.store(true, Ordering::SeqCst);
+    }
+
     /// `files:` contents to the worker as chunks of one `box_files` op (spec §6.1); the op's
     /// arguments carry only names and sizes. Chunks never resume: a dropped connection is a
     /// new attempt, as with code sync.
@@ -1714,7 +1738,7 @@ impl Executor for RemoteExecutor {
                 Some(b) => {
                     let lock = self.refs_turns.lock().unwrap().entry(spec.repo.clone()).or_default().clone();
                     let turn = lock.lock_owned().await;
-                    if self.refs_sent.lock().unwrap().get(&spec.repo) == Some(b) {
+                    if self.refs_sent.lock().unwrap().get(&spec.repo).is_some_and(|(sb, se)| sb == b && *se == spec.extra) {
                         return Ok(());
                     }
                     // Unknown until this sync ends: one that fails may still have landed.
@@ -1758,7 +1782,7 @@ impl Executor for RemoteExecutor {
                 match r {
                     Ok(_) => {
                         if let Some(b) = &spec.branches {
-                            self.refs_sent.lock().unwrap().insert(spec.repo.clone(), b.clone());
+                            self.refs_sent.lock().unwrap().insert(spec.repo.clone(), (b.clone(), spec.extra.clone()));
                         }
                         return Ok(());
                     }
@@ -1798,7 +1822,25 @@ impl Executor for RemoteExecutor {
     }
 
     fn prepare_peer_worktrees<'a>(&'a self, spec: &'a crate::executor::PeerWorktreeSpec) -> BoxFut<'a, Vec<(String, PathBuf)>> {
-        Box::pin(async move { self.simple("prepare_peer_worktrees", serde_json::to_value(spec)?).await })
+        Box::pin(async move {
+            self.refuse_peers(spec.peers.len())?;
+            self.simple("prepare_peer_worktrees", serde_json::to_value(spec)?).await
+        })
+    }
+
+    /// The peer's files first (its code is on the worker already: the flow synced it), then the
+    /// worker stops its box if it runs, moves the checkout and rebuilds a ready box.
+    fn refresh_peer<'a>(&'a self, spec: &'a GateSpec, repo: &'a str, sha: &'a str, sink: crate::stack::Sink) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            self.refuse_peers(spec.peers.len())?;
+            let mut spec = spec.clone();
+            self.ship_gate_files(&mut spec).await?;
+            let id = runner::random_key()?;
+            self.call(&id, "refresh_peer", &json!({"spec": spec, "repo": repo, "sha": sha}), |_, data| {
+                forward_box(&sink, data);
+                Ok(())
+            }).await.map(drop)
+        })
     }
 
     fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
@@ -1816,6 +1858,7 @@ impl Executor for RemoteExecutor {
             // The box a shell call makes takes the `files:` staged by then: they go first, as
             // for a gate, and the shell's gate names the manifest of the bytes shipped.
             if let Some(shell) = spec.shell.as_mut() {
+                self.refuse_peers(shell.gate.peers.len())?;
                 // Before `op`'s start: a drain's refusal names `op` (never created either).
                 self.ship_gate_files(&mut shell.gate).await.map_err(|e| retag(e, op))?;
             }
@@ -1867,6 +1910,7 @@ impl Executor for RemoteExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
+            self.refuse_peers(spec.peers.len())?;
             // Read once: the manifest the gate names is that of the bytes shipped.
             let mut spec = spec.clone();
             self.ship_gate_files(&mut spec).await?;
@@ -2677,15 +2721,16 @@ mod tests {
         let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
         let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
             .with_timing(fast()).with_pipe_exe(dat);
+        r.allow_peers();
         let exec: &dyn Executor = &r;
         for (repo, src, want) in [("pa", &a, &a2), ("pb", &b, &b1)] {
             exec.sync_code(&SyncSpec { repo: repo.into(), wants: vec![want.clone()], depth: 20, author_name: None, author_email: None,
-                export: String::new(), source: src.clone(), branches: None }).await.unwrap();
+                export: String::new(), source: src.clone(), branches: None, extra: vec![] }).await.unwrap();
         }
         let peers = |sha: &str, both: bool| {
             let mut v = vec![PeerCheckout { repo: "pa".into(), sha: sha.into(), branch: None }];
             if both { v.push(PeerCheckout { repo: "pb".into(), sha: b1.clone(), branch: None }); }
-            PeerWorktreeSpec { key: "K-1".into(), peers: v }
+            PeerWorktreeSpec { key: "K-1".into(), peers: v, keep: vec![] }
         };
         let got = exec.prepare_peer_worktrees(&peers(&a1, true)).await.unwrap();
         let (wa, wb) = (worker.path().join("data/worktrees/peers/pa/K-1"), worker.path().join("data/worktrees/peers/pb/K-1"));
@@ -2696,11 +2741,11 @@ mod tests {
         assert_eq!(git(&wa, &["rev-parse", "HEAD"]), a2);
         assert!(!wb.exists(), "a dropped peer's worktree is removed");
         // Bad names and ids never reach git.
-        let bad = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "../x".into(), sha: a1.clone(), branch: None }] };
+        let bad = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "../x".into(), sha: a1.clone(), branch: None }], keep: vec![] };
         assert!(exec.prepare_peer_worktrees(&bad).await.is_err());
-        let bad = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "pa".into(), sha: "--output=x".into(), branch: None }] };
+        let bad = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "pa".into(), sha: "--output=x".into(), branch: None }], keep: vec![] };
         assert!(exec.prepare_peer_worktrees(&bad).await.unwrap_err().to_string().contains("not a commit id"));
-        let never = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "nope".into(), sha: a1, branch: None }] };
+        let never = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "nope".into(), sha: a1, branch: None }], keep: vec![] };
         assert!(exec.prepare_peer_worktrees(&never).await.unwrap_err().to_string().contains("never synced"));
     }
 
@@ -2816,7 +2861,7 @@ mod tests {
             .with_timing(fast()).with_pipe_exe(dat);
         let exec: &dyn Executor = &r;
         let sync = |want: &str| SyncSpec { repo: "calc".into(), wants: vec![want.into()], depth: 20,
-            author_name: Some("Laptop User".into()), author_email: Some("me@example.invalid".into()), export: String::new(), source: src.clone(), branches: None };
+            author_name: Some("Laptop User".into()), author_email: Some("me@example.invalid".into()), export: String::new(), source: src.clone(), branches: None, extra: vec![] };
 
         exec.sync_code(&sync(&base)).await.unwrap();
         let bare = worker.path().join("data/repos/remote/calc.git");
@@ -2960,7 +3005,7 @@ mod tests {
         let r = RemoteExecutor::new("evil", tmp.path(), Transport::Unix(rpc_sock), 1).unwrap().with_timing(fast());
         let exec: &dyn Executor = &r;
         let spec = SyncSpec { repo: "calc".into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
-            export: String::new(), source: src.clone(), branches: None };
+            export: String::new(), source: src.clone(), branches: None, extra: vec![] };
         let _ = tokio::time::timeout(Duration::from_secs(30), exec.sync_code(&spec)).await.expect("the sync ends");
         let fetched = tokio::time::timeout(Duration::from_secs(30), fetched_rx).await.unwrap().unwrap();
         assert!(!fetched, "the v2 client's fetch by SHA is refused");
@@ -2976,14 +3021,14 @@ mod tests {
         let exec: &dyn Executor = &r;
         for repo in ["calc", "../escape"] {
             let spec = SyncSpec { repo: repo.into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
-                export: String::new(), source: src.clone(), branches: None };
+                export: String::new(), source: src.clone(), branches: None, extra: vec![] };
             let e = exec.sync_code(&spec).await.unwrap_err();
             assert!(format!("{e:#}").contains("failed three times"), "{e:#}");
             assert_eq!(git(&src, &["for-each-ref", "refs/dat-export"]), "", "{repo}: exports are removed on errors too");
         }
         assert!(d.daemon.tunnels.lock().unwrap().is_empty() && d.daemon.pipes.lock().unwrap().is_empty());
         let bad = SyncSpec { repo: "calc".into(), wants: vec!["HEAD".into()], depth: 20, author_name: None, author_email: None,
-            export: String::new(), source: src.clone(), branches: None };
+            export: String::new(), source: src.clone(), branches: None, extra: vec![] };
         assert!(exec.sync_code(&bad).await.is_err(), "wants are commit ids");
     }
 
@@ -3050,7 +3095,7 @@ mod tests {
             wants.sort();
             wants.dedup();
             SyncSpec { repo: "ui".into(), wants, depth: crate::executor::REFS_DEPTH, author_name: None, author_email: None,
-                export: String::new(), source: src.join(".git"), branches: Some(branches) }
+                export: String::new(), source: src.join(".git"), branches: Some(branches), extra: vec![] }
         };
         exec.sync_code(&refs(&[("master", &tip), ("feature", &feature)])).await.unwrap();
         let copy = worker.path().join("data/repos/refs/ui.git");
@@ -3072,6 +3117,73 @@ mod tests {
         assert!(exec.sync_code(&lying).await.is_err(), "wants must be exactly the branches' tips");
     }
 
+    /// A peer's commit (not any branch's tip) goes into the `/refs` copy too, so an agent can
+    /// `git -C /refs/<repo> show <sha>:<path>` it; it leaves when the peer does.
+    #[tokio::test]
+    async fn refs_sync_includes_peer_commits() {
+        use crate::executor::LocalExecutor;
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe};
+        use std::collections::BTreeMap;
+        let dat = test_dat_exe();
+        let (laptop, worker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let src = laptop.path().join("pr");
+        let tip = repo_with_commits(&src, 5);
+        let peer = git(&src, &["rev-parse", "HEAD~2"]);
+        let local = LocalExecutor { root: worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
+        let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
+            .with_timing(fast()).with_pipe_exe(dat);
+        let spec = |extra: Vec<String>| {
+            let mut wants = vec![tip.clone()];
+            wants.extend(extra.iter().cloned());
+            wants.sort();
+            SyncSpec { repo: "pr".into(), wants, depth: crate::executor::REFS_DEPTH, author_name: None, author_email: None, export: String::new(),
+                source: src.join(".git"), branches: Some(BTreeMap::from([("master".into(), tip.clone())])), extra }
+        };
+        r.sync_code(&spec(vec![peer.clone()])).await.unwrap();
+        let copy = worker.path().join("data/repos/refs/pr.git");
+        assert_eq!(git(&copy, &["show", &format!("{peer}:f")]), "2", "the peer's commit is readable");
+        assert_eq!(git(&copy, &["rev-parse", &format!("refs/dat-peer/{peer}")]), peer);
+        assert_eq!(git(&copy, &["show", "origin/master:f"]), "4");
+        // A new peer commit is sent again (the cache knows the extras); the old one's ref goes.
+        let newer = git(&src, &["rev-parse", "HEAD~1"]);
+        r.sync_code(&spec(vec![newer.clone()])).await.unwrap();
+        assert_eq!(git(&copy, &["for-each-ref", "--format=%(refname)", "refs/dat-peer/"]), format!("refs/dat-peer/{newer}"));
+        // The worker checks that wants are exactly the tips and the extras.
+        let mut lying = spec(vec![peer.clone()]);
+        lying.extra = vec![];
+        assert!(r.sync_code(&lying).await.is_err(), "a want that is neither a tip nor an extra");
+        let mut bad = spec(vec![]);
+        bad.extra = vec!["--output=x".into()];
+        assert!(r.sync_code(&bad).await.is_err());
+    }
+
+    /// A worker that speaks protocol 4 would drop `peers` unseen: nothing with peers goes to
+    /// it. Task 17 removes this with the check.
+    #[tokio::test]
+    async fn nothing_with_peers_goes_to_a_protocol_4_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let r = unreachable(tmp.path(), 100);
+        let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local").unwrap();
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: repo.clone(), wt: tmp.path().join("peer"), files: vec![], sha: None };
+        let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt: tmp.path().join("wt"), base_sha: None, managed: true, files: vec![], peers: vec![peer] };
+        let want = format!("{} (needs worker protocol 6)", crate::executor::PEERS_HERE_ONLY);
+        let exec: &dyn Executor = &r;
+        let e = exec.gate(&spec, GateKind::Green, crate::stack::noop_sink()).await.unwrap_err();
+        assert_eq!(e.to_string(), want);
+        let e = exec.refresh_peer(&spec, "pr", &"a".repeat(40), crate::stack::noop_sink()).await.unwrap_err();
+        assert_eq!(e.to_string(), want);
+        let e = exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: "K-1".into(),
+            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: "a".repeat(40), branch: None }], keep: vec![] }).await.unwrap_err();
+        assert_eq!(e.to_string(), want);
+        // A box shell's gate is a spec too.
+        let mut job = crate::worker::testing::fake_job(&[], 0);
+        job.worktree = Some(spec.wt.clone());
+        job.shell = Some(crate::boxshell::ShellSpec { gate: spec.clone(), readonly: vec![], whole_ro: false, writable: vec![] });
+        let e = exec.agent_job(job, "op-1", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap_err();
+        assert_eq!(e.to_string(), want);
+    }
+
     /// The laptop skips an unchanged branch map, but a worker that lost its copy says so, and
     /// gets it again on the next sync.
     #[tokio::test]
@@ -3086,7 +3198,7 @@ mod tests {
         let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
             .with_timing(fast()).with_pipe_exe(dat);
         let spec = SyncSpec { repo: "ui".into(), wants: vec![tip.clone()], depth: crate::executor::REFS_DEPTH, author_name: None,
-            author_email: None, export: String::new(), source: src.join(".git"), branches: Some(BTreeMap::from([("master".into(), tip.clone())])) };
+            author_email: None, export: String::new(), source: src.join(".git"), branches: Some(BTreeMap::from([("master".into(), tip.clone())])), extra: vec![] };
         r.sync_code(&spec).await.unwrap();
         let copy = worker.path().join("data/repos/refs/ui.git");
         std::fs::remove_dir_all(&copy).unwrap();
@@ -3205,7 +3317,7 @@ exit 0
         std::fs::write(src.join(".env.local"), "DB_PASSWORD=hunter2-sekrit\n").unwrap();
         std::fs::set_permissions(src.join(".env.local"), std::fs::Permissions::from_mode(0o640)).unwrap();
         exec.sync_code(&SyncSpec { repo: "aym".into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
-            export: String::new(), source: src.clone(), branches: None }).await.unwrap();
+            export: String::new(), source: src.clone(), branches: None, extra: vec![] }).await.unwrap();
         let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
             start: base.clone(), source: None, detached: false }).await.unwrap();
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\n\
@@ -3260,6 +3372,7 @@ exit 0
         let argv = vec!["env".into(), format!("PATH={}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default()),
             dat.display().to_string(), "--root".into(), worker.path().display().to_string(), "worker".into(), "rpc".into()];
         let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_pipe_exe(dat);
+        r.allow_peers();
         let exec: &dyn Executor = &r;
         let mut shas = BTreeMap::new();
         for name in ["aym", "pr"] {
@@ -3276,14 +3389,14 @@ exit 0
             git(&src, &["commit", "-qm", "ignore"]);
             let sha = git(&src, &["rev-parse", "HEAD"]);
             exec.sync_code(&SyncSpec { repo: name.into(), wants: vec![sha.clone()], depth: 20, author_name: None, author_email: None,
-                export: String::new(), source: src.clone(), branches: None }).await.unwrap();
+                export: String::new(), source: src.clone(), branches: None, extra: vec![] }).await.unwrap();
             shas.insert(name, sha);
         }
         std::fs::write(laptop.path().join("pr/.env"), "PEER_SECRET=hunter2-peer\n").unwrap();
         let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
             start: shas["aym"].clone(), source: None, detached: false }).await.unwrap();
         let peer_wt = exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: "K-1".into(),
-            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: shas["pr"].clone(), branch: None }] }).await.unwrap().remove(0).1;
+            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: shas["pr"].clone(), branch: None }], keep: vec![] }).await.unwrap().remove(0).1;
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\nstack: {compose: c.yml, service: app, network: open, memory: 2g}").unwrap();
         let peer_repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, network: open, files: [.env], preload_images: [{image: pr-app, context: _docker/app}]}").unwrap();
         let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: peer_repo, wt: peer_wt, sha: Some(shas["pr"].clone()),
@@ -3316,6 +3429,77 @@ exit 0
         }
         exec.teardown("K-1").await.unwrap();
         assert!(!staged.exists() && !copy.exists(), "teardown drops the peer's staging and the box's copies");
+    }
+
+    /// `refresh_peer` over `dat worker rpc` with a fake docker: a running box's peer project is
+    /// stopped (`compose -p pr ... stop`), then its worktree moves to the new commit, taken from
+    /// the worker's bare clone, which the laptop synced first.
+    #[tokio::test]
+    async fn a_worker_refreshes_a_peer_from_its_bare_clone() {
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe, write_script, StopDaemon};
+        let (laptop, worker, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        if !crate::stack::mount_ok(worker.path()).unwrap_or(false) {
+            eprintln!("skipped: needs findmnt and a nosuid,nodev tmp mount");
+            return;
+        }
+        let _stop = StopDaemon(worker.path().to_path_buf());
+        // A box that runs, and compose that answers its config and containers.
+        let docker = BOX_DOCKER.replace("  \"inspect \"*) case \"$*\" in *IPAddress*) echo 10.89.0.2 ;;", "  \"inspect \"*) case \"$*\" in *IPAddress*) echo 10.89.0.2 ;; *State.Running*) echo true ;;")
+            .replace("esac\nexit 0", "  \"exec \"*) case \"$*\" in *\"config --format json\"*) echo '{\"services\":{\"app\":{\"image\":\"x\"}}}' ;; *\"ps -a --format json\"*) echo '{\"Service\":\"app\",\"State\":\"running\"}' ;; esac ;;\nesac\nexit 0");
+        write_script(&bin.path().join("docker"), &docker);
+        let dat = test_dat_exe();
+        let argv = vec!["env".into(), format!("PATH={}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default()),
+            dat.display().to_string(), "--root".into(), worker.path().display().to_string(), "worker".into(), "rpc".into()];
+        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_pipe_exe(dat);
+        r.allow_peers();
+        let exec: &dyn Executor = &r;
+        let sync = |name: &str, sha: String| {
+            let src = laptop.path().join(name);
+            let name = name.to_string();
+            async move {
+                exec.sync_code(&SyncSpec { repo: name, wants: vec![sha], depth: 20, author_name: None, author_email: None,
+                    export: String::new(), source: src, branches: None, extra: vec![] }).await
+            }
+        };
+        let mut shas = BTreeMap::new();
+        for name in ["aym", "pr"] {
+            let src = laptop.path().join(name);
+            repo_with_commits(&src, 1);
+            std::fs::write(src.join("c.yml"), "services: {app: {image: x}}\n").unwrap();
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-qm", "compose"]);
+            let sha = git(&src, &["rev-parse", "HEAD"]);
+            sync(name, sha.clone()).await.unwrap();
+            shas.insert(name, sha);
+        }
+        let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
+            start: shas["aym"].clone(), source: None, detached: false }).await.unwrap();
+        let peer_wt = exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: "K-1".into(),
+            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: shas["pr"].clone(), branch: None }], keep: vec![] }).await.unwrap().remove(0).1;
+        let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\nstack: {compose: c.yml, service: app, network: open, memory: 2g}").unwrap();
+        let peer_repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, network: open}").unwrap();
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: peer_repo, wt: peer_wt.clone(), sha: Some(shas["pr"].clone()), files: vec![] };
+        let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some(shas["aym"].clone()), managed: true,
+            files: vec![], peers: vec![peer] };
+        let results = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap();
+        assert!(results.iter().all(|g| g.ok), "{results:?}");
+        // The peer moves on, on the laptop: its commit goes to the worker's bare clone, then the checkout moves.
+        let src = laptop.path().join("pr");
+        std::fs::write(src.join("NEW"), "x").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["commit", "-qm", "moved"]);
+        let moved = git(&src, &["rev-parse", "HEAD"]);
+        assert!(exec.refresh_peer(&spec, "pr", &moved, crate::stack::noop_sink()).await.is_err(), "the worker never saw this commit");
+        sync("pr", moved.clone()).await.unwrap();
+        exec.refresh_peer(&spec, "pr", &moved, crate::stack::noop_sink()).await.unwrap();
+        assert_eq!(git(&peer_wt, &["rev-parse", "HEAD"]), moved);
+        assert!(peer_wt.join("NEW").exists());
+        let log = std::fs::read_to_string(bin.path().join("docker.log")).unwrap();
+        assert!(log.lines().any(|l| l.contains("compose -p 'pr'") && l.ends_with(" stop")), "the peer's project was stopped: {log}");
+        // Names and ids are checked on the worker.
+        assert!(exec.refresh_peer(&spec, "../x", &moved, crate::stack::noop_sink()).await.is_err());
+        assert!(exec.refresh_peer(&spec, "pr", "--output=x", crate::stack::noop_sink()).await.is_err());
+        assert!(exec.refresh_peer(&spec, "aym", &moved, crate::stack::noop_sink()).await.is_err(), "the primary is no peer");
     }
 
     /// The admin session's drain, held (needed mode) until `admin` is dropped.

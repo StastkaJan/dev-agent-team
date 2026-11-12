@@ -99,6 +99,23 @@ pub fn set_origin_branches(git_dir: &Path, branches: &BTreeMap<String, String>) 
     update_refs(git_dir, &updates)
 }
 
+/// `refs/dat-peer/<sha>` for each of `shas` (present in the repository) and no other: the
+/// peers' commits of a `/refs` copy, which `git show <sha>:<path>` can then read.
+pub fn set_peer_refs(git_dir: &Path, shas: &[String]) -> Result<()> {
+    let out = host_git().arg("--git-dir").arg(git_dir).args(["for-each-ref", "--format=%(refname)", "refs/dat-peer/"]).output()?;
+    ensure!(out.status.success(), "git for-each-ref: {}", String::from_utf8_lossy(&out.stderr).trim());
+    let mut script = String::new();
+    for name in String::from_utf8_lossy(&out.stdout).lines() {
+        if !name.strip_prefix("refs/dat-peer/").is_some_and(|s| shas.iter().any(|w| w == s)) {
+            script.push_str(&format!("delete {name}\n"));
+        }
+    }
+    for sha in shas {
+        script.push_str(&format!("update refs/dat-peer/{sha} {sha}\n"));
+    }
+    update_refs(git_dir, &script)
+}
+
 /// `refs/dat-export/<export>/<sha>` for each want: the only refs the laptop's upload-pack
 /// shows for this sync attempt. Pair it with an `Unexport` made first.
 pub fn export(git_dir: &Path, export: &str, wants: &[String]) -> Result<()> {

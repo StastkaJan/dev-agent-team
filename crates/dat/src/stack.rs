@@ -1430,8 +1430,12 @@ pub async fn refresh_peer(t: &Target, repo: &str, sha: &str) -> Result<()> {
         run("/", sweep_script(uid, gid, &[&c.mount]), "sweep", Duration::from_secs(300)).await?;
     }
     let checkout = || -> Result<()> {
-        let source = p.repo.source_path().context("the repository has no `source` checkout")?;
-        crate::git::prepare_detached(&crate::git::common_dir(&source)?, &c.wt, sha)
+        // A worker has no checkout: the peer's commit came into its bare clone (spec §7).
+        let git_dir = match &t.shipped {
+            Some(sh) => crate::git::common_dir(sh.peer_bares.get(repo).context("peer without a bare clone")?)?,
+            None => crate::git::common_dir(&p.repo.source_path().context("the repository has no `source` checkout")?)?,
+        };
+        crate::git::prepare_detached(&git_dir, &c.wt, sha)
     };
     checkout().map_err(|e| failed("checkout", &format!("{e:#}")))?;
     // The worktree is at `sha` now, whatever happens next: so is the box's record of it (a

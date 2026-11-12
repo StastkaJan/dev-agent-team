@@ -175,6 +175,7 @@ impl Executor for FakeExecutor {
                 GitOp::Rebase { .. } | GitOp::PutBack { .. } => GitOut::Text(String::new()),
                 GitOp::SnapshotTree => GitOut::Text("7ree".into()),
                 GitOp::ChangedFiles { .. } => GitOut::Files(vec!["a.txt".into()]),
+                GitOp::IsClean => GitOut::Bool(true),
                 GitOp::CommitAll { .. } => GitOut::Commit(Some("c0ffee".into())),
                 GitOp::ResetTo { .. } | GitOp::Squash { .. } => GitOut::Done,
             })

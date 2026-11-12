@@ -460,7 +460,7 @@ impl App {
             let depth = repo.stack.as_ref().and_then(|s| s.history_depth).unwrap_or(crate::executor::DEFAULT_HISTORY_DEPTH);
             exec.sync_code(&crate::executor::SyncSpec {
                 repo: name.clone(), wants, depth, author_name: None, author_email: None,
-                export: String::new(), source: source.clone(), branches: None,
+                export: String::new(), source: source.clone(), branches: None, extra: vec![],
             }).await?;
         }
         // 5: a finished run of this key on this machine is cleaned up first (spec §5.6, key

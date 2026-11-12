@@ -990,7 +990,7 @@ impl App {
         let (refs, ref_names) = match (agent.workspace.mode == "none", remote) {
             (true, _) => (vec![], vec![]),
             (false, false) => (runner::refs(&self.root, &self.profile).await, vec![]),
-            (false, true) => (vec![], self.sync_refs(key, &*exec).await),
+            (false, true) => (vec![], self.sync_refs(key, ctx, &*exec).await),
         };
         let writes = agent.workspace.mode == "rw" || !agent.workspace.writable.is_empty();
         anyhow::ensure!(!(ctx.review.is_some() && writes), "role {role} would write to a PR under review; review roles are read-only");
@@ -1720,8 +1720,8 @@ impl App {
 
     /// Every writer of `ctx.peers` after the run started (a `peers:` answer, the refiner's pick)
     /// goes through here. A peer kept on the same branch keeps its checkout. A changed set takes
-    /// down the box with the old peers and runs the baseline again (D1); the run stays on this
-    /// machine (`keep_peers_here`). Applied to `ctx` only once accepted: a refusal changes nothing.
+    /// down the box with the old peers and runs the baseline again (D1). Applied to `ctx` only
+    /// once accepted: a refusal changes nothing.
     async fn set_peers(&self, key: &str, ctx: &mut Ctx, want: Vec<peers::Peer>) -> Result<()> {
         let want: Vec<peers::Peer> = want.into_iter()
             .map(|p| ctx.peers.iter().find(|c| c.repo == p.repo && self.same_ref(c, &p.r#ref)).cloned().unwrap_or(p))
@@ -1736,7 +1736,6 @@ impl App {
         let mut next = ctx.clone();
         let changed = next.peers != want;
         next.peers = want;
-        self.keep_peers_here(key, &mut next)?;
         if changed {
             if next.main.worktree.is_some() {
                 self.executor(&next)?.teardown(key).await?;
@@ -1758,64 +1757,88 @@ impl App {
             && self.profile.repos.get(&have.repo).and_then(|r| r.base_branch().ok()).is_some_and(|b| b == have.r#ref)
     }
 
-    /// Peered runs run on this machine (peer repos spec §3). After its peers change, a run
-    /// placed on a worker by default with nothing there yet is placed here again; one started
-    /// with `--on <worker>`, or with work on its worker, is refused.
-    fn keep_peers_here(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
-        let on = ctx.host.clone().or_else(|| ctx.worker.clone().map(Host::Worker));
-        let (Some(Host::Worker(w)), false) = (on, ctx.peers.is_empty()) else { return Ok(()) };
-        if has_work(ctx).is_some() {
-            bail!("peers run only on this machine (peer repos spec §3): {key} already has work on {w}; \
-                answer `peers: none` to go on there without them");
+    /// Peer `i`'s clone, and the commit its `ref` (the repo's base branch when empty, D6) is at
+    /// after a fetch; the ref is written back. A branch that's gone asks for another one.
+    async fn resolve_peer(&self, ctx: &mut Ctx, i: usize) -> Result<(profile::Repo, PathBuf, String)> {
+        let name = ctx.peers[i].repo.clone();
+        let repo = self.profile.repos.get(&name).with_context(|| format!("peer {name}: no such repository"))?.clone();
+        let source = repo.ensure_source(&self.root, &name).await?;
+        if ctx.peers[i].r#ref.is_empty() {
+            ctx.peers[i].r#ref = repo.base_branch()?;
         }
-        if let HostChoice::Explicit(_) = ctx.host_choice {
-            bail!("peers run only on this machine (peer repos spec §3): {key} was started with `--on {w}`; \
-                answer `peers: none` to run there without them, or stop and restart with `--on local`");
-        }
-        crate::host::unset_host(ctx);
-        self.resolve_host(key, ctx)
+        let r#ref = ctx.peers[i].r#ref.clone();
+        let not_found = || anyhow::anyhow!("peer {name}: branch {ref} not found; answer `peers: {name}@<branch>` or `peers: none`");
+        let sha = match git::branch_start(&source, &r#ref) {
+            Ok(sha) => sha.ok_or_else(not_found)?,
+            // With an origin a gone branch fails the fetch: ask origin whether that's why.
+            // Any other fetch error is reported as it is (F20).
+            Err(e) => match git::origin_lacks_branch(&source, &r#ref) {
+                Ok(true) => return Err(not_found()),
+                _ => return Err(e),
+            },
+        };
+        Ok((repo, source, sha))
     }
 
     /// Peer worktrees (peer repos spec §6.1): those of peers the run no longer has go; each
     /// peer without a commit gets one, its `ref` (the repo's base branch when empty, D6)
     /// resolved after a fetch. A new worktree is a detached checkout of the peer's clone; an
     /// existing one moves through the executor's refresh, so a box using it is stopped first
-    /// (ruling F29). A branch that's gone asks for another one.
+    /// (ruling F29). A branch that's gone asks for another one. On a worker the commits go
+    /// into its bare clones first, and its daemon makes the worktrees (`prepare_peer_worktrees`).
     pub(crate) async fn ensure_peer_checkouts(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
-        let wanted: Vec<String> = ctx.peers.iter().map(|p| p.repo.clone()).collect();
-        for wt in peers::stale_worktrees(&self.root, key, &wanted) {
-            git::remove_worktree(&wt)?;
+        let exec = self.executor(ctx)?;
+        let remote = exec.worker().is_some();
+        if !remote {
+            let wanted: Vec<String> = ctx.peers.iter().map(|p| p.repo.clone()).collect();
+            for wt in peers::stale_worktrees(&self.root, key, &wanted) {
+                git::remove_worktree(&wt)?;
+            }
         }
         // Writable peers have their own worktree on their own branch: never re-checked-out here.
         if ctx.peers.iter().all(|p| p.sha.is_some() || peers::is_writable(p)) { return Ok(()); }
-        anyhow::ensure!(ctx.worker.is_none() && self.run_host(ctx) == Host::Local, "peers run only on this machine");
+        if remote {
+            return self.checkout_peers_on_worker(key, ctx, &*exec).await;
+        }
         for i in 0..ctx.peers.len() {
             if ctx.peers[i].sha.is_some() || peers::is_writable(&ctx.peers[i]) { continue; }
             let name = ctx.peers[i].repo.clone();
-            let repo = self.profile.repos.get(&name).with_context(|| format!("peer {name}: no such repository"))?.clone();
-            let source = repo.ensure_source(&self.root, &name).await?;
-            if ctx.peers[i].r#ref.is_empty() {
-                ctx.peers[i].r#ref = repo.base_branch()?;
-            }
+            let (repo, source, sha) = self.resolve_peer(ctx, i).await?;
             let r#ref = ctx.peers[i].r#ref.clone();
-            let not_found = || anyhow::anyhow!("peer {name}: branch {ref} not found; answer `peers: {name}@<branch>` or `peers: none`");
-            let sha = match git::branch_start(&source, &r#ref) {
-                Ok(sha) => sha.ok_or_else(not_found)?,
-                // With an origin a gone branch fails the fetch: ask origin whether that's why.
-                // Any other fetch error is reported as it is (F20).
-                Err(e) => match git::origin_lacks_branch(&source, &r#ref) {
-                    Ok(true) => return Err(not_found()),
-                    _ => return Err(e),
-                },
-            };
             let wt = peers::worktree(&self.root, &name, key);
             if std::fs::symlink_metadata(&wt).is_ok() {
                 let mut spec = self.gate_spec(key, ctx)?;
                 spec.peers.push(crate::stack::PeerTarget { repo_name: name.clone(), repo, wt, files: vec![], sha: None });
-                self.executor(ctx)?.refresh_peer(&spec, &name, &sha, self.box_sink(key)).await?;
+                exec.refresh_peer(&spec, &name, &sha, self.box_sink(key)).await?;
             } else {
                 git::prepare_detached(&git::common_dir(&source)?, &wt, &sha)?;
             }
+            ctx.peers[i].sha = Some(sha.clone());
+            self.event(key, "peer_checked_out", json!({"repo": name, "ref": r#ref, "sha": sha}))?;
+            self.save_ctx(key, ctx)?;
+        }
+        Ok(())
+    }
+
+    /// `ensure_peer_checkouts` on a worker: each peer without a commit is synced there and gets
+    /// its worktree from the daemon (which tears down a box before it moves an old one); the
+    /// peers that have one stay as they are.
+    async fn checkout_peers_on_worker(&self, key: &str, ctx: &mut Ctx, exec: &dyn Executor) -> Result<()> {
+        let mut fresh = vec![];
+        for i in 0..ctx.peers.len() {
+            if ctx.peers[i].sha.is_some() || peers::is_writable(&ctx.peers[i]) { continue; }
+            let (_, _, sha) = self.resolve_peer(ctx, i).await?;
+            fresh.push((i, sha));
+        }
+        // Only the new commits travel: a copy of the run with just those peers, at their commits.
+        let mut probe = ctx.clone();
+        probe.peers = fresh.iter().map(|(i, sha)| peers::Peer { sha: Some(sha.clone()), ..ctx.peers[*i].clone() }).collect();
+        self.sync_peers(key, &probe, exec).await?;
+        let keep = ctx.peers.iter().filter(|p| p.sha.is_some() || peers::is_writable(p)).map(|p| p.repo.clone()).collect();
+        let want = fresh.iter().map(|(i, sha)| crate::executor::PeerCheckout { repo: ctx.peers[*i].repo.clone(), sha: sha.clone(), branch: None }).collect();
+        exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: key.into(), peers: want, keep }).await?;
+        for (i, sha) in fresh {
+            let (name, r#ref) = (ctx.peers[i].repo.clone(), ctx.peers[i].r#ref.clone());
             ctx.peers[i].sha = Some(sha.clone());
             self.event(key, "peer_checked_out", json!({"repo": name, "ref": r#ref, "sha": sha}))?;
             self.save_ctx(key, ctx)?;
@@ -1848,7 +1871,8 @@ impl App {
             };
             // One git can't read (a service's root-owned file) is as good as dirty: the
             // refresh sweeps the mount first.
-            let clean = match git::is_clean(&peers::worktree(&self.root, &p.repo, key)) {
+            let exec = self.executor(ctx)?;
+            let clean = match exec.is_clean(&peers::worktree_beside(&Self::wt(ctx)?, &p.repo, key)).await {
                 Ok(clean) => clean,
                 Err(e) => {
                     self.event(key, "peer_status_failed", json!({"repo": p.repo, "error": format!("{e:#}")}))?;
@@ -1857,7 +1881,9 @@ impl App {
             };
             if to == from && clean { continue; }
             let spec = self.gate_spec(key, ctx)?;
-            if let Err(e) = self.executor(ctx)?.refresh_peer(&spec, &p.repo, &to, self.box_sink(key)).await {
+            // A worker has the commit before it moves its checkout there.
+            let moved = if exec.worker().is_some() && to != from { self.sync_peer(&p.repo, &to, &*exec).await } else { Ok(()) };
+            if let Err(e) = match moved { Ok(()) => exec.refresh_peer(&spec, &p.repo, &to, self.box_sink(key)).await, Err(e) => Err(e) } {
                 // Its checkout may have moved before the failure: forget the commit, so the
                 // next refresh point redoes the whole refresh (`ensure_peer_checkouts`, F29).
                 ctx.peers[i].sha = None;
@@ -1876,7 +1902,7 @@ impl App {
     /// run can't go on with them; the peers then stay as they were.
     async fn refiner_peers(&self, key: &str, ctx: &mut Ctx, pick: &Value) -> Result<Option<String>> {
         let Some(primary) = ctx.repo.clone() else { return Ok(None) };
-        let ch = peers::from_refiner(&self.profile, &primary, pick, &ctx.peers, ctx.peers_fixed, &ctx.host_choice);
+        let ch = peers::from_refiner(&self.profile, &primary, pick, &ctx.peers, ctx.peers_fixed);
         for (repo, why) in &ch.dropped {
             self.event(key, "peers_dropped", json!({"repo": repo, "why": why}))?;
         }
@@ -2151,10 +2177,7 @@ impl App {
         if ctx.host.is_some() || ctx.worker.is_some() || ctx.repo.is_none() || op_worker(ctx).is_some() {
             return Ok(());
         }
-        let (mut host, mut reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref());
-        if !ctx.peers.is_empty() && host.worker().is_some() {
-            (host, reason) = (Host::Local, "peers run on this machine");
-        }
+        let (host, reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref());
         // A worker is placed under the settings lock (`workers_save` changes a root under it
         // once the worker has no unfinished runs), and only as this serve loaded it.
         let _lock = match host.worker() {
@@ -2428,9 +2451,6 @@ impl App {
         anyhow::ensure!(on.as_ref() != Some(to), "{key} is already on {}", to.name());
         if let Some(h) = has_work(ctx) {
             bail!("{key} already has work on {h}");
-        }
-        if let (Some(w), false) = (to.worker(), ctx.peers.is_empty()) {
-            bail!("peers run only on this machine (peer repos spec §3): {key} can't move to {w}");
         }
         if let Some(w) = to.worker() {
             check_worker(&self.profile, w)?;
@@ -2857,34 +2877,39 @@ impl App {
         exec.sync_code(&SyncSpec {
             repo: name.into(), wants, depth,
             author_name: git::config_get(&source, "user.name"), author_email: git::config_get(&source, "user.email"),
-            export: String::new(), source, branches: None,
+            export: String::new(), source, branches: None, extra: vec![],
         }).await?;
         Ok(sha)
     }
 
     /// Worker runs: each checked-out peer's commit into the worker's bare clone of its repo
-    /// (spec §7), with that repo's own `history_depth`.
-    #[allow(dead_code)] // used by Task 5
+    /// (spec §7).
     pub(crate) async fn sync_peers(&self, _key: &str, ctx: &Ctx, exec: &dyn Executor) -> Result<()> {
         for p in &ctx.peers {
-            let Some(sha) = &p.sha else { continue };
-            let repo = self.profile.repos.get(&p.repo).with_context(|| format!("peer {}: no such repository", p.repo))?;
-            let source = repo.source_path().with_context(|| format!("peer {}: repository checkout", p.repo))?;
-            let depth = repo.stack.as_ref().and_then(|s| s.history_depth).unwrap_or(DEFAULT_HISTORY_DEPTH);
-            exec.sync_code(&SyncSpec {
-                repo: p.repo.clone(), wants: vec![sha.clone()], depth,
-                author_name: git::config_get(&source, "user.name"), author_email: git::config_get(&source, "user.email"),
-                export: String::new(), source, branches: None,
-            }).await.with_context(|| format!("peer {}", p.repo))?;
+            if let Some(sha) = &p.sha {
+                self.sync_peer(&p.repo, sha, exec).await?;
+            }
         }
         Ok(())
+    }
+
+    /// `sha` of peer `repo` into the worker's bare clone of it, with that repo's own `history_depth`.
+    async fn sync_peer(&self, name: &str, sha: &str, exec: &dyn Executor) -> Result<()> {
+        let repo = self.profile.repos.get(name).with_context(|| format!("peer {name}: no such repository"))?;
+        let source = repo.source_path().with_context(|| format!("peer {name}: repository checkout"))?;
+        let depth = repo.stack.as_ref().and_then(|s| s.history_depth).unwrap_or(DEFAULT_HISTORY_DEPTH);
+        exec.sync_code(&SyncSpec {
+            repo: name.into(), wants: vec![sha.into()], depth,
+            author_name: git::config_get(&source, "user.name"), author_email: git::config_get(&source, "user.email"),
+            export: String::new(), source, branches: None, extra: vec![],
+        }).await.with_context(|| format!("peer {name}"))
     }
 
     /// Worker runs: every profile repository's branch tips into the worker's own read-only
     /// `/refs` copy, through the tunnel (spec §11a). Returns the names synced. One that fails is
     /// left out, as one that fails to fetch is left stale here, with a `refs_skipped` event
     /// saying why.
-    async fn sync_refs(&self, key: &str, exec: &dyn Executor) -> Vec<String> {
+    async fn sync_refs(&self, key: &str, ctx: &Ctx, exec: &dyn Executor) -> Vec<String> {
         let mut names = vec![];
         let skipped = |repo: &str, reason: String| {
             eprintln!("refs: {repo} left out of worker {}: {reason}", exec.worker().unwrap_or_default());
@@ -2901,11 +2926,15 @@ impl App {
                     continue;
                 }
             };
-            let mut wants: Vec<String> = branches.values().cloned().collect();
+            // The peers' commits too, so `git -C /refs/<repo> show <sha>:<path>` works there (spec §7).
+            let mut extra: Vec<String> = ctx.peers.iter().filter(|p| p.repo == name).filter_map(|p| p.sha.clone()).collect();
+            extra.sort();
+            extra.dedup();
+            let mut wants: Vec<String> = branches.values().chain(&extra).cloned().collect();
             wants.sort();
             wants.dedup();
             let spec = SyncSpec { repo: name.clone(), wants, depth: REFS_DEPTH, author_name: None, author_email: None,
-                export: String::new(), source: dir, branches: Some(branches) };
+                export: String::new(), source: dir, branches: Some(branches), extra };
             match exec.sync_code(&spec).await {
                 Ok(()) => names.push(name),
                 Err(e) => skipped(&name, format!("{e:#}")),
@@ -3913,9 +3942,22 @@ mod tests {
     /// Records the executor calls `readonly_base` makes; the rest is `FakeExecutor`'s.
     struct Recording(Mutex<Vec<String>>);
 
+    impl Recording {
+        /// A first entry "as worker" makes it answer as a worker (`worker()`), with no real git there.
+        fn as_worker(&self) -> bool { self.0.lock().unwrap().first().is_some_and(|f| f == "as worker") }
+    }
+
     impl Executor for Recording {
-        fn worker(&self) -> Option<&str> { None }
-        fn sync_code<'a>(&'a self, s: &'a SyncSpec) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.sync_code(s) }
+        fn worker(&self) -> Option<&str> { self.as_worker().then_some("desk") }
+        fn sync_code<'a>(&'a self, s: &'a SyncSpec) -> crate::executor::BoxFut<'a, ()> {
+            self.0.lock().unwrap().push(format!("sync_code {} {}", s.repo, s.wants.join(",")));
+            Box::pin(async { Ok(()) })
+        }
+        fn prepare_peer_worktrees<'a>(&'a self, s: &'a crate::executor::PeerWorktreeSpec) -> crate::executor::BoxFut<'a, Vec<(String, PathBuf)>> {
+            let want: Vec<String> = s.peers.iter().map(|p| format!("{}@{}", p.repo, p.sha)).collect();
+            self.0.lock().unwrap().push(format!("prepare_peer_worktrees {} keep={}", want.join(","), s.keep.join(",")));
+            Box::pin(async { Ok(vec![]) })
+        }
         fn fetch_commits<'a>(&'a self, s: &'a FetchSpec) -> crate::executor::BoxFut<'a, Option<String>> { crate::worker::testing::FakeExecutor.fetch_commits(s) }
         fn prepare_worktree<'a>(&'a self, s: &'a WorktreeSpec) -> crate::executor::BoxFut<'a, PathBuf> { crate::worker::testing::FakeExecutor.prepare_worktree(s) }
         fn restart<'a>(&'a self, w: &'a Path, b: &'a str, s: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.restart(w, b, s) }
@@ -3940,6 +3982,10 @@ mod tests {
             let fail = matches!(op, crate::executor::GitOp::PutBack { .. }) && self.0.lock().unwrap().first().is_some_and(|f| f == "fail put_back");
             self.0.lock().unwrap().push(format!("git {op:?}"));
             if fail { return Box::pin(async { anyhow::bail!("git checkout of 1 read-only paths failed") }); }
+            // The peer worktrees of these tests are real directories: ask git, as a laptop would.
+            if matches!(op, crate::executor::GitOp::IsClean) && !self.as_worker() {
+                return Box::pin(async move { Ok(crate::executor::GitOut::Bool(git::is_clean(w)?)) });
+            }
             crate::worker::testing::FakeExecutor.git(w, op)
         }
         fn sweep<'a>(&'a self, k: &'a str, s: crate::stack::Sink) -> crate::executor::BoxFut<'a, ()> {
@@ -4511,36 +4557,41 @@ mod tests {
     }
 
     #[test]
-    fn a_peered_run_whose_default_is_a_worker_stays_here() {
+    fn peers_go_to_a_worker_like_any_run() {
         let tmp = tempfile::tempdir().unwrap();
         profile::test_bundle(tmp.path(), "run_on: desk\nworkers:\n  desk: {root: /unused, command: ['true']}\n",
             "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         app.db(|c| { c.execute("INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at) VALUES ('P-2','PLANNING','h','{}',0,0)", [])?; Ok(()) }).unwrap();
-        let mut ctx = Ctx { repo: Some("aym".into()), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], ..Default::default() };
+        let peers = vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }];
+        // The default is a worker: a peered run goes there, with the default's reason.
+        let mut ctx = Ctx { repo: Some("aym".into()), peers: peers.clone(), ..Default::default() };
         app.resolve_host("P-2", &mut ctx).unwrap();
-        assert_eq!(ctx.host, Some(Host::Local));
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
         let reason: String = app.db(|c| Ok(c.query_row("SELECT json_extract(json,'$.reason') FROM events WHERE kind='placed'", [], |r| r.get(0))?)).unwrap();
-        assert_eq!(reason, "peers run on this machine");
+        assert!(!reason.contains("peers"), "{reason}");
+        // `--on desk` with a peer: the worker, as the start placed it.
+        let mut ctx = Ctx { repo: Some("aym".into()), peers, host_choice: HostChoice::Explicit(Host::Worker("desk".into())), ..Default::default() };
+        crate::host::set_host(&mut ctx, Host::Worker("desk".into()));
+        app.resolve_host("P-2", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
     }
 
     #[test]
-    fn a_peered_run_moves_only_to_this_machine() {
+    fn a_peered_run_moves_like_any_run() {
         let tmp = tempfile::tempdir().unwrap();
         profile::test_bundle(tmp.path(), "workers:\n  desk: {root: /unused, command: ['true']}\n", "aym: {vcs: local}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         let desk = Host::Worker("desk".into());
         let peered = Ctx { host: Some(Host::Local), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], ..Default::default() };
-        let e = app.check_move("P-3", IssueState::Planning, &peered, &desk).unwrap_err().to_string();
-        assert!(e.contains("peers run only on this machine") && e.contains("desk"), "{e}");
+        assert!(app.check_move("P-3", IssueState::Planning, &peered, &desk).is_ok());
         let on_desk = Ctx { host: Some(desk.clone()), ..peered.clone() };
         assert!(app.check_move("P-3", IssueState::Planning, &on_desk, &Host::Local).is_ok());
-        // A single-repo run still moves to a worker as before (the worker checks apply).
-        let single = Ctx { host: Some(Host::Local), ..Default::default() };
-        let e = app.check_move("P-3", IssueState::Planning, &single, &desk).err().map(|e| e.to_string()).unwrap_or_default();
-        assert!(!e.contains("peers"), "{e}");
+        // Work already on the machine still stops a move, peers or not.
+        let worked = Ctx { main: RepoState { worktree: Some(tmp.path().join("wt")), ..Default::default() }, ..on_desk };
+        assert!(app.check_move("P-3", IssueState::Planning, &worked, &Host::Local).unwrap_err().to_string().contains("already has work"));
     }
 
     #[tokio::test]
@@ -4627,38 +4678,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_peers_answer_keeps_the_run_on_this_machine() {
-        let (tmp, app, _) = desk_default_app();
+    async fn a_peers_answer_leaves_a_worker_run_where_it_is() {
+        let (_tmp, app, _) = desk_default_app();
         let desk = Host::Worker("desk".into());
         let on_desk = |choice: HostChoice, card: String| {
             let mut c = Ctx { repo: Some("aym".into()), host_choice: choice, inbox: Some(card), ..Default::default() };
             crate::host::set_host(&mut c, desk.clone());
             c
         };
-        // Placed on the default worker, nothing there yet: re-placed here.
-        let mut ctx = on_desk(HostChoice::Default, answered(&app, "P-4", "needs_info", "peers: pr"));
-        assert_eq!(app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap(), IssueState::Triage);
-        assert_eq!((ctx.host.clone(), ctx.worker.clone()), (Some(Host::Local), None));
-        assert_eq!(app.db(|c| Ok(placed(c, "P-4"))).unwrap(), [("local".to_string(), "peers run on this machine".to_string())]);
-        // Started with `--on desk`: refused (F11); `peers: none` still goes.
-        let mut ctx = on_desk(HostChoice::Explicit(desk.clone()), answered(&app, "P-4", "needs_info", "peers: pr"));
-        let e = app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap_err().to_string();
-        assert!(e.contains("peers run only on this machine") && e.contains("--on desk") && e.contains("peers: none"), "{e}");
-        assert!(ctx.peers.is_empty() && ctx.host == Some(desk.clone()));
-        let mut ctx = on_desk(HostChoice::Explicit(desk.clone()), answered(&app, "P-4", "needs_info", "peers: none"));
-        assert_eq!(app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap(), IssueState::Triage);
-        assert_eq!(ctx.host, Some(desk.clone()));
-        // Work on the default worker already: refused, the run stays.
-        let mut ctx = on_desk(HostChoice::Default, answered(&app, "P-4", "escalation", "peers: pr"));
-        ctx.main.worktree = Some(tmp.path().join("wt"));
-        let e = app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap_err().to_string();
-        assert!(e.contains("peers run only on this machine") && e.contains("already has work on desk"), "{e}");
-        assert!(ctx.peers.is_empty() && ctx.host == Some(desk));
+        for choice in [HostChoice::Default, HostChoice::Explicit(desk.clone())] {
+            let mut ctx = on_desk(choice, answered(&app, "P-4", "needs_info", "peers: pr"));
+            assert_eq!(app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap(), IssueState::Triage);
+            assert_eq!((ctx.host.clone(), ctx.peers.len()), (Some(desk.clone()), 1));
+        }
+        assert!(app.db(|c| Ok(placed(c, "P-4"))).unwrap().is_empty(), "nothing is placed again");
     }
 
     #[tokio::test]
-    async fn the_refiners_peers_keep_the_run_on_this_machine() {
-        let (tmp, app, _) = desk_default_app();
+    async fn the_refiners_peers_leave_a_worker_run_where_it_is() {
+        let (_tmp, app, _) = desk_default_app();
         let desk = Host::Worker("desk".into());
         let pick = json!([{"repo": "pr"}, {"repo": "aym"}]);
         let on_desk = |choice: HostChoice| {
@@ -4666,31 +4704,16 @@ mod tests {
             crate::host::set_host(&mut c, desk.clone());
             c
         };
-        // Placed on the default worker before the pick, nothing there yet: re-placed here.
-        let mut ctx = on_desk(HostChoice::Default);
-        assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap(), None);
-        assert_eq!(ctx.peers, vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }]);
-        assert_eq!(ctx.host, Some(Host::Local));
+        for choice in [HostChoice::Default, HostChoice::Explicit(desk.clone())] {
+            let mut ctx = on_desk(choice);
+            assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap(), None, "no question for a worker run");
+            assert_eq!(ctx.peers, vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }]);
+            assert_eq!(ctx.host, Some(desk.clone()));
+        }
         let dropped: Vec<String> = app.db(|c| Ok(c.prepare("SELECT json_extract(json,'$.repo') FROM events WHERE kind='peers_dropped'")?
             .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)).unwrap();
-        assert_eq!(dropped, ["aym"]);
-        let list: String = app.db(|c| Ok(c.query_row("SELECT json_extract(json,'$.list') FROM events WHERE kind='peers'", [], |r| r.get(0))?)).unwrap();
-        assert_eq!(list, "pr @ default branch");
-        // Started with `--on desk`: a question (D9), the run stays.
-        let mut ctx = on_desk(HostChoice::Explicit(desk.clone()));
-        let q = app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap().unwrap();
-        assert!(q.contains("peers run only on this machine") && q.contains("desk"), "{q}");
-        assert!(ctx.peers.is_empty(), "the picks wait for the answer, not on the worker");
-        assert_eq!(ctx.host, Some(desk.clone()));
-        // Work on the default worker already: escalates.
-        let mut ctx = Ctx { main: RepoState { worktree: Some(tmp.path().join("wt")), ..Default::default() }, ..on_desk(HostChoice::Default) };
-        let e = app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap_err().to_string();
-        assert!(e.contains("already has work on desk"), "{e}");
-        assert!(ctx.peers.is_empty() && ctx.host == Some(desk.clone()), "a refused pick changes nothing: {:?}", ctx.peers);
-        // No peers: nothing moves; a fixed set ignores the pick.
-        let mut ctx = on_desk(HostChoice::Default);
-        assert_eq!(app.refiner_peers("P-4", &mut ctx, &json!([])).await.unwrap(), None);
-        assert_eq!(ctx.host, Some(desk.clone()));
+        assert_eq!(dropped, ["aym", "aym"]);
+        // A fixed set ignores the pick.
         let mut ctx = Ctx { peers_fixed: true, ..on_desk(HostChoice::Default) };
         assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap(), None);
         assert!(ctx.peers.is_empty() && ctx.host == Some(desk));
@@ -4786,6 +4809,50 @@ mod tests {
 
     fn refreshes(rec: &Recording) -> Vec<String> {
         rec.0.lock().unwrap().iter().filter(|c| c.starts_with("refresh_peer")).cloned().collect()
+    }
+
+    /// On a worker the peer's commit goes there before its checkout moves, and the clean check is
+    /// the executor's git op (the worktree is the worker's, not this machine's).
+    #[tokio::test]
+    async fn refresh_peers_asks_the_worker_if_the_peer_is_clean() {
+        let (tmp, app, pr, rec) = peered_app();
+        rec.0.lock().unwrap().insert(0, "as worker".into());
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        let sha = ctx.peers[0].sha.clone().unwrap();
+        let log = |rec: &Recording| rec.0.lock().unwrap().iter().skip(1).cloned().collect::<Vec<_>>();
+        assert_eq!(log(&rec), [format!("sync_code pr {sha}"), format!("prepare_peer_worktrees pr@{sha} keep=")]);
+        assert!(!crate::peers::worktree(tmp.path(), "pr", "P-1").exists(), "the worktree is the worker's, not made here");
+        rec.0.lock().unwrap().truncate(1);
+        app.refresh_peers("P-1", &mut ctx).await.unwrap();
+        assert_eq!(log(&rec), ["git IsClean"], "an unmoved, clean peer: only the question");
+        // The peer's branch moves: its commit goes to the worker, then the move.
+        std::fs::write(pr.join("g"), "1").unwrap();
+        crate::worker::testing::git(&pr, &["add", "g"]);
+        crate::worker::testing::git(&pr, &["commit", "-qm", "g"]);
+        let new = crate::worker::testing::git(&pr, &["rev-parse", "HEAD"]);
+        rec.0.lock().unwrap().truncate(1);
+        app.refresh_peers("P-1", &mut ctx).await.unwrap();
+        assert_eq!(log(&rec), ["git IsClean".to_string(), format!("sync_code pr {new}"), format!("refresh_peer pr {new}")]);
+        assert_eq!(ctx.peers[0].sha.as_deref(), Some(new.as_str()));
+        // A peer already checked out keeps its worktree when another is added.
+        ctx.peers.push(crate::peers::Peer { repo: "aym".into(), ..Default::default() });
+        rec.0.lock().unwrap().truncate(1);
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        let added = ctx.peers[1].sha.clone().unwrap();
+        assert_eq!(log(&rec), [format!("sync_code aym {added}"), format!("prepare_peer_worktrees aym@{added} keep=pr")]);
+    }
+
+    /// The protocol check: a peered run's gate on a worker that can't have the peers is refused at
+    /// the remote boundary, not run without them.
+    #[tokio::test]
+    async fn a_peered_gate_on_a_protocol_4_worker_is_refused() {
+        let (tmp, app, _) = desk_default_app();
+        let mut ctx = Ctx { repo: Some("aym".into()), peers: vec![crate::peers::Peer { repo: "pr".into(), sha: Some("a".repeat(40)), ..Default::default() }],
+            main: RepoState { worktree: Some(tmp.path().join("wt")), ..Default::default() }, ..Default::default() };
+        crate::host::set_host(&mut ctx, Host::Worker("desk".into()));
+        let e = app.run_gate("P-4", &mut ctx, GateKind::Green).await.unwrap_err().to_string();
+        assert_eq!(e, format!("{} (needs worker protocol 6)", crate::executor::PEERS_HERE_ONLY));
     }
 
     /// `peered_ctx` after its checkout, with `pr` made writable on `feat/P-1`.

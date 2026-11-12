@@ -704,6 +704,13 @@ struct GateArgs {
 }
 
 #[derive(Deserialize)]
+struct RefreshPeerArgs {
+    spec: GateSpec,
+    repo: String,
+    sha: String,
+}
+
+#[derive(Deserialize)]
 struct GitArgs {
     wt: PathBuf,
     op: GitOp,
@@ -844,8 +851,13 @@ fn commit_id(rev: &str) -> Result<()> {
     Ok(())
 }
 
-/// A `/refs` sync names at most `MAX_REF_BRANCHES` valid branches, and wants exactly their tips.
-fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String]) -> Result<()> {
+/// A `/refs` sync names at most `MAX_REF_BRANCHES` valid branches and as many `extra` commits
+/// (peers'), and wants exactly the tips and the extras.
+fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String], extra: &[String]) -> Result<()> {
+    ensure!(extra.len() <= crate::executor::MAX_REF_BRANCHES, "refs: {} extra commits; at most {}", extra.len(), crate::executor::MAX_REF_BRANCHES);
+    for sha in extra {
+        commit_id(sha)?;
+    }
     ensure!(branches.len() <= crate::executor::MAX_REF_BRANCHES, "refs: {} branches; at most {}", branches.len(), crate::executor::MAX_REF_BRANCHES);
     for (b, sha) in branches {
         crate::git::check_branch(b)?;
@@ -854,10 +866,10 @@ fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String]) -> 
     let mut want: Vec<&String> = wants.iter().collect();
     want.sort();
     want.dedup();
-    let mut named: Vec<&String> = branches.values().collect();
+    let mut named: Vec<&String> = branches.values().chain(extra).collect();
     named.sort();
     named.dedup();
-    ensure!(want == named, "refs: the wanted commits are not the branches' tips");
+    ensure!(want == named, "refs: the wanted commits are not the branches' tips and the extra commits");
     Ok(())
 }
 
@@ -1694,10 +1706,20 @@ impl Daemon {
                         commit_id(from)?;
                         commit_id(onto)?;
                     }
-                    GitOp::Head | GitOp::CommitAll { .. } | GitOp::SnapshotTree => {}
+                    GitOp::Head | GitOp::CommitAll { .. } | GitOp::SnapshotTree | GitOp::IsClean => {}
                 }
                 let _turn = self.turn(&key).await;
                 serde_json::to_value(exec.git(&g.wt, g.op).await?)?
+            }
+            "refresh_peer" => {
+                let mut r: RefreshPeerArgs = args(&op, a)?;
+                ensure!(crate::peers::name_ok(&r.repo), "peer {:?}: invalid repository name", r.repo);
+                commit_id(&r.sha)?;
+                self.check_gate(&mut r.spec, &owner.client).await?;
+                ensure!(r.spec.peers.iter().any(|p| p.repo_name == r.repo), "peer {}: not part of this run", r.repo);
+                let _turn = self.turn(&r.spec.key).await;
+                exec.refresh_peer(&r.spec, &r.repo, &r.sha, self.box_sink(&id)).await?;
+                Value::Null
             }
             "prepare_peer_worktrees" => {
                 let spec: crate::executor::PeerWorktreeSpec = args(&op, a)?;
@@ -1705,6 +1727,9 @@ impl Daemon {
                 for p in &spec.peers {
                     ensure!(crate::peers::name_ok(&p.repo), "peer {:?}: invalid repository name", p.repo);
                     commit_id(&p.sha)?;
+                }
+                for repo in &spec.keep {
+                    ensure!(crate::peers::name_ok(repo), "peer {repo:?}: invalid repository name");
                 }
                 self.claim(&spec.key, &owner.client).await?;
                 let _turn = self.turn(&spec.key).await;
@@ -2107,7 +2132,7 @@ impl Daemon {
             None => local.bare_repo(&spec.repo)?,
             Some(b) => {
                 ensure!(spec.depth == crate::executor::REFS_DEPTH, "refs: depth must be {}", crate::executor::REFS_DEPTH);
-                check_ref_branches(b, &spec.wants)?;
+                check_ref_branches(b, &spec.wants, &spec.extra)?;
                 let dir = local.refs_repo(&spec.repo)?;
                 _turn = Some(self.turn(&format!("refs:{}", spec.repo)).await);
                 dir
@@ -2137,6 +2162,7 @@ impl Daemon {
         }
         if let Some(b) = &spec.branches {
             tunnel::set_origin_branches(&bare, b)?;
+            tunnel::set_peer_refs(&bare, &spec.extra)?;
         }
         Ok(json!({"fetched": missing.len()}))
     }
