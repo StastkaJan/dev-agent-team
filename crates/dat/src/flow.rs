@@ -1720,8 +1720,9 @@ impl App {
 
     /// Every writer of `ctx.peers` after the run started (a `peers:` answer, the refiner's pick)
     /// goes through here. A peer kept on the same branch keeps its checkout. A changed set takes
-    /// down the box with the old peers and runs the baseline again (D1). Applied to `ctx` only
-    /// once accepted: a refusal changes nothing.
+    /// down the box with the old peers and runs the baseline again (D1); the run stays on this
+    /// machine while peers can't go to a worker (`keep_peers_here`). Applied to `ctx` only once
+    /// accepted: a refusal changes nothing.
     async fn set_peers(&self, key: &str, ctx: &mut Ctx, want: Vec<peers::Peer>) -> Result<()> {
         let want: Vec<peers::Peer> = want.into_iter()
             .map(|p| ctx.peers.iter().find(|c| c.repo == p.repo && self.same_ref(c, &p.r#ref)).cloned().unwrap_or(p))
@@ -1736,6 +1737,7 @@ impl App {
         let mut next = ctx.clone();
         let changed = next.peers != want;
         next.peers = want;
+        self.keep_peers_here(key, &mut next)?;
         if changed {
             if next.main.worktree.is_some() {
                 self.executor(&next)?.teardown(key).await?;
@@ -1755,6 +1757,26 @@ impl App {
     fn same_ref(&self, have: &peers::Peer, want: &str) -> bool {
         have.r#ref == want || want.is_empty()
             && self.profile.repos.get(&have.repo).and_then(|r| r.base_branch().ok()).is_some_and(|b| b == have.r#ref)
+    }
+
+    /// Peered runs run on this machine until peers can go to a worker (peer repos spec §3;
+    /// `peers_on_workers`, which Task 17 removes). After its peers change, a run placed on a
+    /// worker by default with nothing there yet is placed here again; one started with
+    /// `--on <worker>`, or with work on its worker, is refused.
+    fn keep_peers_here(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        if crate::worker::remote::peers_on_workers() { return Ok(()); }
+        let on = ctx.host.clone().or_else(|| ctx.worker.clone().map(Host::Worker));
+        let (Some(Host::Worker(w)), false) = (on, ctx.peers.is_empty()) else { return Ok(()) };
+        if has_work(ctx).is_some() {
+            bail!("peers run only on this machine (peer repos spec §3): {key} already has work on {w}; \
+                answer `peers: none` to go on there without them");
+        }
+        if let HostChoice::Explicit(_) = ctx.host_choice {
+            bail!("peers run only on this machine (peer repos spec §3): {key} was started with `--on {w}`; \
+                answer `peers: none` to run there without them, or stop and restart with `--on local`");
+        }
+        crate::host::unset_host(ctx);
+        self.resolve_host(key, ctx)
     }
 
     /// Peer `i`'s clone, and the commit its `ref` (the repo's base branch when empty, D6) is at
@@ -1902,7 +1924,7 @@ impl App {
     /// run can't go on with them; the peers then stay as they were.
     async fn refiner_peers(&self, key: &str, ctx: &mut Ctx, pick: &Value) -> Result<Option<String>> {
         let Some(primary) = ctx.repo.clone() else { return Ok(None) };
-        let ch = peers::from_refiner(&self.profile, &primary, pick, &ctx.peers, ctx.peers_fixed);
+        let ch = peers::from_refiner(&self.profile, &primary, pick, &ctx.peers, ctx.peers_fixed, &ctx.host_choice);
         for (repo, why) in &ch.dropped {
             self.event(key, "peers_dropped", json!({"repo": repo, "why": why}))?;
         }
@@ -2177,7 +2199,10 @@ impl App {
         if ctx.host.is_some() || ctx.worker.is_some() || ctx.repo.is_none() || op_worker(ctx).is_some() {
             return Ok(());
         }
-        let (host, reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref());
+        let (mut host, mut reason) = crate::host::default_for(&self.profile, ctx.repo.as_deref());
+        if !ctx.peers.is_empty() && host.worker().is_some() && !crate::worker::remote::peers_on_workers() {
+            (host, reason) = (Host::Local, "peers run on this machine");
+        }
         // A worker is placed under the settings lock (`workers_save` changes a root under it
         // once the worker has no unfinished runs), and only as this serve loaded it.
         let _lock = match host.worker() {
@@ -2451,6 +2476,9 @@ impl App {
         anyhow::ensure!(on.as_ref() != Some(to), "{key} is already on {}", to.name());
         if let Some(h) = has_work(ctx) {
             bail!("{key} already has work on {h}");
+        }
+        if let (Some(w), false, false) = (to.worker(), ctx.peers.is_empty(), crate::worker::remote::peers_on_workers()) {
+            bail!("peers run only on this machine (peer repos spec §3): {key} can't move to {w}");
         }
         if let Some(w) = to.worker() {
             check_worker(&self.profile, w)?;
@@ -4557,7 +4585,41 @@ mod tests {
     }
 
     #[test]
+    fn a_peered_run_whose_default_is_a_worker_stays_here() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "run_on: desk\nworkers:\n  desk: {root: /unused, command: ['true']}\n",
+            "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        app.db(|c| { c.execute("INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at) VALUES ('P-2','PLANNING','h','{}',0,0)", [])?; Ok(()) }).unwrap();
+        let mut ctx = Ctx { repo: Some("aym".into()), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], ..Default::default() };
+        app.resolve_host("P-2", &mut ctx).unwrap();
+        assert_eq!(ctx.host, Some(Host::Local));
+        let reason: String = app.db(|c| Ok(c.query_row("SELECT json_extract(json,'$.reason') FROM events WHERE kind='placed'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(reason, "peers run on this machine");
+    }
+
+    #[test]
+    fn a_peered_run_moves_only_to_this_machine() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "workers:\n  desk: {root: /unused, command: ['true']}\n", "aym: {vcs: local}\n");
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let desk = Host::Worker("desk".into());
+        let peered = Ctx { host: Some(Host::Local), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], ..Default::default() };
+        let e = app.check_move("P-3", IssueState::Planning, &peered, &desk).unwrap_err().to_string();
+        assert!(e.contains("peers run only on this machine") && e.contains("desk"), "{e}");
+        let on_desk = Ctx { host: Some(desk.clone()), ..peered.clone() };
+        assert!(app.check_move("P-3", IssueState::Planning, &on_desk, &Host::Local).is_ok());
+        // A single-repo run still moves to a worker as before (the worker checks apply).
+        let single = Ctx { host: Some(Host::Local), ..Default::default() };
+        let e = app.check_move("P-3", IssueState::Planning, &single, &desk).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(!e.contains("peers"), "{e}");
+    }
+
+    #[test]
     fn peers_go_to_a_worker_like_any_run() {
+        crate::worker::remote::allow_peers_on_workers();
         let tmp = tempfile::tempdir().unwrap();
         profile::test_bundle(tmp.path(), "run_on: desk\nworkers:\n  desk: {root: /unused, command: ['true']}\n",
             "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
@@ -4580,6 +4642,7 @@ mod tests {
 
     #[test]
     fn a_peered_run_moves_like_any_run() {
+        crate::worker::remote::allow_peers_on_workers();
         let tmp = tempfile::tempdir().unwrap();
         profile::test_bundle(tmp.path(), "workers:\n  desk: {root: /unused, command: ['true']}\n", "aym: {vcs: local}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
@@ -4678,7 +4741,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_peers_answer_keeps_the_run_on_this_machine() {
+        let (tmp, app, _) = desk_default_app();
+        let desk = Host::Worker("desk".into());
+        let on_desk = |choice: HostChoice, card: String| {
+            let mut c = Ctx { repo: Some("aym".into()), host_choice: choice, inbox: Some(card), ..Default::default() };
+            crate::host::set_host(&mut c, desk.clone());
+            c
+        };
+        // Placed on the default worker, nothing there yet: re-placed here.
+        let mut ctx = on_desk(HostChoice::Default, answered(&app, "P-4", "needs_info", "peers: pr"));
+        assert_eq!(app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap(), IssueState::Triage);
+        assert_eq!((ctx.host.clone(), ctx.worker.clone()), (Some(Host::Local), None));
+        assert_eq!(app.db(|c| Ok(placed(c, "P-4"))).unwrap(), [("local".to_string(), "peers run on this machine".to_string())]);
+        // Started with `--on desk`: refused (F11); `peers: none` still goes.
+        let mut ctx = on_desk(HostChoice::Explicit(desk.clone()), answered(&app, "P-4", "needs_info", "peers: pr"));
+        let e = app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap_err().to_string();
+        assert!(e.contains("peers run only on this machine") && e.contains("--on desk") && e.contains("peers: none"), "{e}");
+        assert!(ctx.peers.is_empty() && ctx.host == Some(desk.clone()));
+        let mut ctx = on_desk(HostChoice::Explicit(desk.clone()), answered(&app, "P-4", "needs_info", "peers: none"));
+        assert_eq!(app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap(), IssueState::Triage);
+        assert_eq!(ctx.host, Some(desk.clone()));
+        // Work on the default worker already: refused, the run stays.
+        let mut ctx = on_desk(HostChoice::Default, answered(&app, "P-4", "escalation", "peers: pr"));
+        ctx.main.worktree = Some(tmp.path().join("wt"));
+        let e = app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap_err().to_string();
+        assert!(e.contains("peers run only on this machine") && e.contains("already has work on desk"), "{e}");
+        assert!(ctx.peers.is_empty() && ctx.host == Some(desk));
+    }
+
+    #[tokio::test]
     async fn a_peers_answer_leaves_a_worker_run_where_it_is() {
+        crate::worker::remote::allow_peers_on_workers();
         let (_tmp, app, _) = desk_default_app();
         let desk = Host::Worker("desk".into());
         let on_desk = |choice: HostChoice, card: String| {
@@ -4695,7 +4789,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_refiners_peers_keep_the_run_on_this_machine() {
+        let (tmp, app, _) = desk_default_app();
+        let desk = Host::Worker("desk".into());
+        let pick = json!([{"repo": "pr"}, {"repo": "aym"}]);
+        let on_desk = |choice: HostChoice| {
+            let mut c = Ctx { repo: Some("aym".into()), host_choice: choice, ..Default::default() };
+            crate::host::set_host(&mut c, desk.clone());
+            c
+        };
+        // Placed on the default worker before the pick, nothing there yet: re-placed here.
+        let mut ctx = on_desk(HostChoice::Default);
+        assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap(), None);
+        assert_eq!(ctx.peers, vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }]);
+        assert_eq!(ctx.host, Some(Host::Local));
+        let dropped: Vec<String> = app.db(|c| Ok(c.prepare("SELECT json_extract(json,'$.repo') FROM events WHERE kind='peers_dropped'")?
+            .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)).unwrap();
+        assert_eq!(dropped, ["aym"]);
+        let list: String = app.db(|c| Ok(c.query_row("SELECT json_extract(json,'$.list') FROM events WHERE kind='peers'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(list, "pr @ default branch");
+        // Started with `--on desk`: a question (D9), the run stays.
+        let mut ctx = on_desk(HostChoice::Explicit(desk.clone()));
+        let q = app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap().unwrap();
+        assert!(q.contains("peers run only on this machine") && q.contains("desk"), "{q}");
+        assert!(ctx.peers.is_empty(), "the picks wait for the answer, not on the worker");
+        assert_eq!(ctx.host, Some(desk.clone()));
+        // Work on the default worker already: escalates.
+        let mut ctx = Ctx { main: RepoState { worktree: Some(tmp.path().join("wt")), ..Default::default() }, ..on_desk(HostChoice::Default) };
+        let e = app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap_err().to_string();
+        assert!(e.contains("already has work on desk"), "{e}");
+        assert!(ctx.peers.is_empty() && ctx.host == Some(desk.clone()), "a refused pick changes nothing: {:?}", ctx.peers);
+        // No peers: nothing moves; a fixed set ignores the pick.
+        let mut ctx = on_desk(HostChoice::Default);
+        assert_eq!(app.refiner_peers("P-4", &mut ctx, &json!([])).await.unwrap(), None);
+        assert_eq!(ctx.host, Some(desk.clone()));
+        let mut ctx = Ctx { peers_fixed: true, ..on_desk(HostChoice::Default) };
+        assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap(), None);
+        assert!(ctx.peers.is_empty() && ctx.host == Some(desk));
+    }
+
+    #[tokio::test]
     async fn the_refiners_peers_leave_a_worker_run_where_it_is() {
+        crate::worker::remote::allow_peers_on_workers();
         let (_tmp, app, _) = desk_default_app();
         let desk = Host::Worker("desk".into());
         let pick = json!([{"repo": "pr"}, {"repo": "aym"}]);

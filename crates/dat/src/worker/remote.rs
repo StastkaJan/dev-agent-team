@@ -774,6 +774,28 @@ impl Drop for CancelGuard<'_> {
     }
 }
 
+/// Whether a peered run may be placed on a worker: not before the wire carries peers (protocol 6).
+/// The flow keeps piece 2's placement rules while this is false (peers stay on this machine).
+/// Task 17 deletes it, with `RemoteExecutor::refuse_peers`.
+pub(crate) fn peers_on_workers() -> bool {
+    #[cfg(test)]
+    if PEERS_ON_WORKERS.with(std::cell::Cell::get) {
+        return true;
+    }
+    proto::VERSION >= 6
+}
+
+#[cfg(test)]
+thread_local! {
+    static PEERS_ON_WORKERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Tests: peered runs may be placed on workers, on this thread (a `#[tokio::test]` runs on one).
+#[cfg(test)]
+pub(crate) fn allow_peers_on_workers() {
+    PEERS_ON_WORKERS.with(|c| c.set(true));
+}
+
 /// What a `/refs` sync sent: the branch map and the extra (peer) commits.
 type RefsSent = (BTreeMap<String, String>, Vec<String>);
 

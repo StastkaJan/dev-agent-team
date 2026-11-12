@@ -125,8 +125,9 @@ fn args_of(peers: &[Peer]) -> Vec<PeerArg> {
 /// Spec §4 / D9: a fixed set (`--peer`, `--no-peers`, a `peers:` answer) stays, and an invalid
 /// one is asked about; otherwise the refiner's `payload_peers` (`[{repo, ref?}]`) less the
 /// entries that fail validation. A peer the run already has on the same branch keeps its
-/// checkout.
-pub fn from_refiner(profile: &crate::profile::Profile, primary: &str, payload_peers: &Value, current: &[Peer], fixed: bool) -> Chosen {
+/// checkout. While peers can't go to a worker, peers on a run started with `--on <worker>` are asked about too.
+pub fn from_refiner(profile: &crate::profile::Profile, primary: &str, payload_peers: &Value, current: &[Peer], fixed: bool,
+    choice: &crate::host::HostChoice) -> Chosen {
     let mut out = Chosen::default();
     if fixed {
         out.peers = current.to_vec();
@@ -171,6 +172,12 @@ pub fn from_refiner(profile: &crate::profile::Profile, primary: &str, payload_pe
             }
         }
     }
+    if let (None, crate::host::HostChoice::Explicit(crate::host::Host::Worker(w)), false, false) =
+        (&out.question, choice, out.peers.is_empty(), crate::worker::remote::peers_on_workers())
+    {
+        out.question = Some(format!("This ticket needs {} running beside it; peers run only on this machine. \
+            Answer `peers: none` to run on {w} without them, or stop and restart with `--on local`.", describe(&out.peers)));
+    }
     out
 }
 
@@ -181,6 +188,17 @@ pub fn is_writable(p: &Peer) -> bool {
 
 pub fn from_args(args: &[PeerArg]) -> Vec<Peer> {
     args.iter().map(|a| Peer { repo: a.repo.clone(), r#ref: a.r#ref.clone().unwrap_or_default(), sha: None, ..Default::default() }).collect()
+}
+
+/// Peers run only on this machine until `peers_on_workers` (Task 17 removes this): an explicit
+/// worker with peers is refused at start.
+pub fn check_host(choice: &crate::host::HostChoice, peers: &[PeerArg]) -> Result<()> {
+    if let crate::host::HostChoice::Explicit(h) = choice {
+        if let (Some(w), false, false) = (h.worker(), peers.is_empty(), crate::worker::remote::peers_on_workers()) {
+            bail!("peers run only on this machine (peer repos spec §3): drop --on {w}, or start with --no-peers");
+        }
+    }
+    Ok(())
 }
 
 pub fn worktree(root: &Path, repo: &str, key: &str) -> PathBuf {
@@ -302,6 +320,16 @@ mod tests {
         assert_eq!(serde_json::to_value(&p).unwrap(), old);
     }
 
+    #[test]
+    fn peers_refuse_an_explicit_worker() {
+        use crate::host::{Host, HostChoice};
+        let pr = vec![parse_arg("pr").unwrap()];
+        let e = check_host(&HostChoice::Explicit(Host::Worker("desk".into())), &pr).unwrap_err().to_string();
+        assert!(e.contains("peers run only on this machine") && e.contains("--on desk"), "{e}");
+        assert!(check_host(&HostChoice::Explicit(Host::Local), &pr).is_ok());
+        assert!(check_host(&HostChoice::Default, &pr).is_ok());
+        assert!(check_host(&HostChoice::Explicit(Host::Worker("desk".into())), &[]).is_ok());
+    }
     use std::collections::BTreeMap;
 
     fn profile() -> crate::profile::Profile {
@@ -317,18 +345,23 @@ mod tests {
 
     #[test]
     fn the_refiners_pick_is_filtered_and_a_fixed_set_wins() {
+        use crate::host::{Host, HostChoice};
         let p = profile();
         let pick = serde_json::json!([{"repo": "pr", "ref": "feat/x"}, {"repo": "plain"}, {"repo": "aym"}]);
-        let c = from_refiner(&p, "aym", &pick, &[], false);
+        let c = from_refiner(&p, "aym", &pick, &[], false, &crate::host::HostChoice::Default);
         assert_eq!(c.peers, vec![Peer { repo: "pr".into(), r#ref: "feat/x".into(), sha: None, ..Default::default() }]);
         assert_eq!(c.dropped.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["plain", "aym"]);
         assert!(c.question.is_none());
         let fixed = vec![Peer { repo: "pr".into(), ..Default::default() }];
-        assert_eq!(from_refiner(&p, "aym", &pick, &fixed, true).peers, fixed, "a fixed set ignores the refiner");
+        assert_eq!(from_refiner(&p, "aym", &pick, &fixed, true, &crate::host::HostChoice::Default).peers, fixed, "a fixed set ignores the refiner");
         let bad = vec![Peer { repo: "plain".into(), ..Default::default() }];
-        let q = from_refiner(&p, "aym", &serde_json::json!([]), &bad, true).question.unwrap();
+        let q = from_refiner(&p, "aym", &serde_json::json!([]), &bad, true, &crate::host::HostChoice::Default).question.unwrap();
         assert!(q.contains("plain has no compose `stack:`") && q.contains("peers:"), "{q}");
-        assert!(from_refiner(&p, "aym", &serde_json::Value::Null, &[], false).peers.is_empty());
+        assert!(from_refiner(&p, "aym", &serde_json::Value::Null, &[], false, &HostChoice::Default).peers.is_empty());
+        let q = from_refiner(&p, "aym", &pick, &[], false, &HostChoice::Explicit(Host::Worker("desk".into()))).question.unwrap();
+        assert!(q.contains("peers run only on this machine") && q.contains("peers: none") && q.contains("--on local"), "{q}");
+        crate::worker::remote::allow_peers_on_workers();
+        assert!(from_refiner(&p, "aym", &pick, &[], false, &HostChoice::Explicit(Host::Worker("desk".into()))).question.is_none(), "peers go to a worker once the wire has them");
     }
 
     #[test]
@@ -336,12 +369,12 @@ mod tests {
         let p = profile();
         let current = vec![Peer { repo: "pr".into(), r#ref: "x".into(), sha: Some("a".repeat(40)), ..Default::default() }];
         let pick = serde_json::json!([{"repo": "pr", "ref": "x"}, {"repo": "pr"}, "pr", {"repo": "nope"}, {"repo": "aym", "ref": "-bad"}]);
-        let c = from_refiner(&p, "aym", &pick, &current, false);
+        let c = from_refiner(&p, "aym", &pick, &current, false, &crate::host::HostChoice::Default);
         assert_eq!(c.peers, current, "the same peer and branch keeps its checkout");
         let why: Vec<&str> = c.dropped.iter().map(|(_, w)| w.as_str()).collect();
         assert_eq!(why.len(), 4, "{why:?}");
         assert!(why[0].contains("listed twice") && why[2].contains("not a configured repository"), "{why:?}");
-        let c = from_refiner(&p, "df", &serde_json::json!([{"repo": "pr"}]), &[], false);
+        let c = from_refiner(&p, "df", &serde_json::json!([{"repo": "pr"}]), &[], false, &crate::host::HostChoice::Default);
         assert!(c.peers.is_empty() && c.dropped[0].1.contains("df has no compose"), "{:?}", c.dropped);
     }
 
