@@ -2117,9 +2117,16 @@ impl App {
         input["done_chunks"] = json!(done);
         if !ctx.peers.is_empty() {
             let base = self.repo(ctx).and_then(|r| r.base_branch()).unwrap_or_default();
-            let mut repos = vec![json!({"repo": ctx.repo, "role": "primary", "ref": base})];
+            // A frozen repo (its MR merged or closed) says so in its role.
+            let role = |repo: &str, role: &str| match ctx.repo_state(repo) {
+                Some(s) if s.merged => format!("{role}, merged"),
+                Some(s) if s.closed => format!("{role}, closed"),
+                _ => role.to_string(),
+            };
+            let primary = ctx.repo.as_deref().unwrap_or_default();
+            let mut repos = vec![json!({"repo": ctx.repo, "role": role(primary, "primary"), "ref": base})];
             repos.extend(ctx.peers.iter().map(|p| json!({"repo": p.repo, "ref": p.r#ref,
-                "role": if peers::is_writable(p) { "peer (writable)" } else { "peer (read-only)" }})));
+                "role": role(&p.repo, if peers::is_writable(p) { "peer (writable)" } else { "peer (read-only)" })})));
             input["repos"] = json!(repos);
         }
         // A plan naming a repo the run doesn't have goes back to the manager once, with why.
@@ -3812,8 +3819,10 @@ pub(crate) fn check_plan_repos(ctx: &Ctx, plan: &Value) -> Result<()> {
         if !known.contains(&repo.as_str()) {
             bail!("chunk {id} targets {repo}, which is not in this run (repos: {})", known.join(", "));
         }
-        if ctx.repo_state(&repo).is_some_and(|s| s.merged) {
-            bail!("chunk {id} targets {repo}, whose MR is merged");
+        match ctx.repo_state(&repo) {
+            Some(s) if s.merged => bail!("chunk {id} targets {repo}, whose MR is merged"),
+            Some(s) if s.closed => bail!("chunk {id} targets {repo}, whose MR is closed"),
+            _ => {}
         }
     }
     let targeted = plan_repos(ctx, plan);
@@ -3843,7 +3852,7 @@ pub(crate) fn plan_repos(ctx: &Ctx, plan: &Value) -> Vec<String> {
 fn reject_peer_chunks(ctx: &Ctx, plan: &Value) -> Result<()> {
     for chunk in plan["chunks"].as_array().into_iter().flatten() {
         let repo = chunk_repo_of(ctx, chunk);
-        if Some(repo.as_str()) != ctx.repo.as_deref() {
+        if repo != ctx.repo.as_deref().unwrap_or_default() {
             bail!("chunk {} targets peer {repo}; peers are read-only in this version", chunk["id"].as_str().unwrap_or("?"));
         }
     }
@@ -5035,7 +5044,8 @@ mod tests {
         let merged = RepoState { merged: true, branch: Some("b".into()), ..Default::default() };
         let ctx = Ctx { repo: Some("aym".into()), peers: vec![
             crate::peers::Peer { repo: "pr".into(), ..Default::default() },
-            crate::peers::Peer { repo: "old".into(), state: Some(merged), ..Default::default() }], ..Default::default() };
+            crate::peers::Peer { repo: "old".into(), state: Some(merged), ..Default::default() },
+            crate::peers::Peer { repo: "shut".into(), state: Some(RepoState { closed: true, ..Default::default() }), ..Default::default() }], ..Default::default() };
         let plan = |chunks: Value, order: Value| json!({"chunks": chunks, "merge_order": order});
         assert_eq!(chunk_repo_of(&ctx, &chunk("1", None)), "aym", "the primary by default");
         assert_eq!(chunk_repo_of(&ctx, &chunk("1", Some("pr"))), "pr");
@@ -5044,8 +5054,9 @@ mod tests {
         assert_eq!(plan_repos(&ctx, &ok), ["aym", "pr"], "primary first, then peers order");
         assert_eq!(plan_repos(&ctx, &plan(json!([chunk("1", Some("pr"))]), json!(null))), ["pr"]);
         let err = |p: Value| check_plan_repos(&ctx, &p).unwrap_err().to_string();
-        assert_eq!(err(plan(json!([chunk("1", Some("nope"))]), json!(null))), "chunk 1 targets nope, which is not in this run (repos: aym, pr, old)");
+        assert_eq!(err(plan(json!([chunk("1", Some("nope"))]), json!(null))), "chunk 1 targets nope, which is not in this run (repos: aym, pr, old, shut)");
         assert_eq!(err(plan(json!([chunk("3", Some("old"))]), json!(null))), "chunk 3 targets old, whose MR is merged");
+        assert_eq!(err(plan(json!([chunk("4", Some("shut"))]), json!(null))), "chunk 4 targets shut, whose MR is closed");
         assert!(err(plan(json!([chunk("1", None)]), json!(["pr"]))).starts_with("merge_order: pr is not a repo the plan changes"));
         assert!(err(plan(json!([chunk("1", None)]), json!(["aym", "aym"]))).starts_with("merge_order: aym is listed twice"));
     }
@@ -5089,6 +5100,13 @@ mod tests {
         assert_eq!(manager_inputs(&rec).len(), 2);
     }
 
+    #[test]
+    fn without_a_primary_name_a_chunk_without_repo_is_not_a_peer_chunk() {
+        let ctx = Ctx::default();
+        reject_peer_chunks(&ctx, &json!({"chunks": [chunk("1", None)]})).unwrap();
+        assert!(reject_peer_chunks(&ctx, &json!({"chunks": [chunk("1", Some("pr"))]})).is_err());
+    }
+
     #[tokio::test]
     async fn a_chunk_in_a_peer_is_still_rejected() {
         let pr = crate::peers::Peer { repo: "pr".into(), ..Default::default() };
@@ -5108,6 +5126,12 @@ mod tests {
         let (r, _, rec, _t) = plan_with(vec![], vec![plan_of(json!([chunk("1", None)]))]).await;
         assert!(r.is_ok(), "{r:?}");
         assert!(manager_inputs(&rec)[0].get("repos").is_none());
+        // A frozen repo says so in its role.
+        let frozen = |merged, closed| crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), state: Some(RepoState { merged, closed, ..Default::default() }), ..Default::default() };
+        let (_, _, rec, _t) = plan_with(vec![frozen(true, false)], vec![plan_of(json!([chunk("1", None)]))]).await;
+        assert_eq!(manager_inputs(&rec)[0]["repos"][1]["role"], "peer (writable), merged");
+        let (_, _, rec, _t) = plan_with(vec![frozen(false, true)], vec![plan_of(json!([chunk("1", None)]))]).await;
+        assert_eq!(manager_inputs(&rec)[0]["repos"][1]["role"], "peer (writable), closed");
     }
 
     fn refreshes(rec: &Recording) -> Vec<String> {

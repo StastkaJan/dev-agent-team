@@ -40,4 +40,4 @@ Repositories: when the input has `repos`, the run spans several repositories.
 Each chunk changes exactly one repo: set `repo` to its name (default: the
 primary). A peer's code is read at `/refs/<repo>`. Give `merge_order` (repo
 names, first to merge first) and a one-line `merge_reason` only when the MRs
-must merge in an order. Never target a repo marked merged.
+must merge in an order. Never target a repo marked merged or closed.
