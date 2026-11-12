@@ -1,6 +1,6 @@
 # Writable peers: one ticket, MRs in several repos
 
-Status: design, 2026-11-11. Piece 3 of [peer repos](2026-11-11-peer-repos-design.md) (piece 2 is
+Status: design, 2026-11-11; workers added 2026-11-12. Piece 3 of [peer repos](2026-11-11-peer-repos-design.md) (piece 2 is
 built on the same branch, PR #37). Reviewed adversarially against the code once. Details are
 expected to move after a real aym + puppeteer-runner ticket runs through it.
 
@@ -18,7 +18,7 @@ by hand. Piece 3 lets one run change several repos and open one MR in each.
 | D2 | MRs are **linked, otherwise independent**: each body lists its sibling MRs; the plan may give a **merge order** (text in the MRs and the tracker comment). | GitLab "blocked by" (Premium) |
 | D3 | **A chunk targets one repo**; its jobs see that repo at `/work` with today's layout, guards and gates. | One multi-repo workspace; linked sub-runs |
 | D4 | Writable repos share one branch name (`profile.branch(key)`). A run that continues an existing MR (`existing_pr`) can't have writable peers. | Mixed branch names |
-| D5 | Local-only, as piece 2. | Workers |
+| D5 | **The whole box runs on one machine, this one or a worker**: every repo of a run (primary, read-only and writable peers) lives on that machine; a run is never split. Covers piece 2's read-only peers too (§7). | Local-only; repos on different machines |
 | D6 | **Publish is resumable per repo**: state is saved after each push and each MR; an MR is looked up by source branch before one is created. | All-or-nothing publish step |
 | D7 | **A repo whose MR is merged is frozen**: no rebase, push, gate or chunk for it afterwards. | Re-plan everything |
 
@@ -31,7 +31,7 @@ Goals:
 - One local review, one CI wait, one tracker comment, one `pr_ready` inbox item per run.
 - Single-repo runs and read-only peers behave as today; old run records load unchanged.
 
-Non-goals: writable peers on workers; with light (single-agent) packages; with a primary that
+Non-goals: one run's repos on different machines; writable peers with light (single-agent) packages; with a primary that
 continues an existing MR; chunks that edit two repos; runs without a primary; GitLab dependencies;
 a `discard:` answer (dropping a writable repo's commits) — later if needed.
 
@@ -58,8 +58,8 @@ pub struct RepoState {
   records). Every reader of top-level ctx keys keeps working (`json_extract(ctx,'$.worktree')`,
   `crates/api/src/review.rs`, `IssueDetail.tsx`).
 - A writable peer holds its state on the peer: `Peer.state: Option<RepoState>`; **writable ⇔
-  `state.is_some()`**. No second list. Fields like `synced_sha`/`remote_tip` stay unused for peers
-  (local-only).
+  `state.is_some()`**. No second list. `synced_sha`/`remote_tip` are used per repo on a worker
+  (§7), as for the primary today.
 - Helpers that mix run and repo state (`push_lease`, `rebased`, `adopt_interrupted_push`) take
   `(&RepoState, continues_existing_pr: bool)`. `untouched` and `has_work` consider writable peers.
 - Per run as today: plan, brief, feedback, chunk position, inbox, note, host, peers, `peers_green`,
@@ -118,9 +118,10 @@ branch (`git -C /refs/<repo> show <branch>:<path>`), not at the frozen `sha`.
 ### 5.3 Commits
 
 Each chunk commits in its repo's worktree with today's rule (`commit_all`: everything not ignored),
-the same as the primary today, whose services also write into `/work`. Run refs
-(`refs/dat/run/<key>`) stay primary-only and worker-only; local writable peers commit straight to
-their branch.
+the same as the primary today, whose services also write into `/work`. Locally, every repo commits
+straight to its branch. On a worker, each repo's commits come back to the laptop as the primary's
+do today (`fetch_back` with that repo into `refs/dat/run/<key>` of that repo's own clone; one git
+dir per repo, so no ref clash), and the laptop pushes each repo.
 
 ### 5.4 Review inside the run
 
@@ -162,7 +163,49 @@ and the run's context. `pr` events carry `repo`.
 - DONE when every MR is merged or closed. Cleanup and forget remove every worktree and the local
   run branches dat created.
 
-## 7. Edge cases
+## 7. The whole box on a worker (D5)
+
+A run with peers is placed like any run: `--on <worker>`, the profile default, or `dat move`. The
+worker must be able to run every repo of the run (`check_remote_repo` and the worker's stale-image
+check run per peer). This replaces piece 2's "peers run here only" refusals (start, placement,
+`dat move`, the refiner's question, the worker's own checks).
+
+What the laptop ships, per peer:
+- **Code**: the peer's commit through the existing per-repo `sync_code`, into the worker's bare
+  clone of that repo (`data/repos/remote/<repo>.git`), with the peer's `history_depth`.
+- **Worktree**: a new operation creates or moves the peer's detached checkout at
+  `data/worktrees/peers/<repo>/<key>` on the worker, idempotent and crash-safe like
+  `prepare_worktree`; it takes the run's peer list and removes stale peer worktrees of the key.
+  The worker's worktree rule (`own_worktree`) accepts that path when its leaf is the op's key.
+- **`files:`**: a manifest per checkout; a peer's files are staged in their own dir
+  (`data/worker/files-peers/<key>/<repo>`; the primary's staging replaces its whole dir) and mounted
+  from copies like the primary's. The stale/orphan staging cleanup covers the peer dirs.
+- **Host images**: a peer's host-built preload images use that peer's bare clone and commit.
+- **Config**: the full repo config already travels with each peer (`PeerTarget.repo`); the worker
+  validates each peer as it validates the primary (no `setup_host`, stack, images, files, worktree
+  ownership). The laptop builds the peer's worktree path from the worker's primary worktree, not
+  from its own root.
+
+Refresh and health:
+- A new worker operation `refresh_peer` (laptop side: sync the peer's commit, ship its files, then
+  the op) runs the same in-box steps as locally: stop, sweep, check out from the worker's bare
+  clone, build, up.
+- The "is the peer clean" check becomes a git operation on the worker.
+- The health check runs in the box already.
+
+Agents read peer code at an exact commit through `/refs/<repo>`, a shallow copy on the worker: the
+run's peer commits (and writable peers' branch heads) are added to what that sync fetches.
+
+Writable peers on a worker: each repo's commits come back per repo (§5.3); `synced_sha`,
+`remote_tip` and the push lease work per repo as for the primary today; publish (§6.2) pushes each
+repo from the laptop.
+
+Protocol: the worker protocol goes from 4 to 5. An old worker ignores unknown fields and would
+check a peer out over the primary's worktree or overwrite its staged files, so it must not accept a
+peered job; until a worker updates, `dat doctor` and placement show it as incompatible (as for
+other version changes).
+
+## 8. Edge cases
 
 - A writable peer's MR target branch is gone at rebase: escalate, naming the repo.
 - One MR closed unmerged while others are open: keep monitoring the rest; the DONE event records
@@ -170,7 +213,7 @@ and the run's context. `pr` events carry `repo`.
 - The user wants a terminal in a writable peer's worktree (e.g. to resolve a conflict):
   `agent_term` allows writable peer worktrees (it refuses read-only ones today).
 
-## 8. Implementation order (each step behaviour-neutral until the switch exists)
+## 9. Implementation order (each step behaviour-neutral until the switch exists)
 
 1. `RepoState` + flatten + `Peer.state`; Value-equality test on serialized records; all flow tests
    pass unchanged.
@@ -181,8 +224,12 @@ and the run's context. `pr` events carry `repo`.
 6. Per-repo self-review, findings, local review API and the tab's repo switcher.
 7. Resumable publish (§6.2).
 8. CI, ready, monitor across MRs, merged repos frozen, DONE.
+9. Read-only peers on workers (§7): protocol 5, peer worktree op, per-peer code sync, files and
+   images, `refresh_peer` op, `/refs` peer commits, refusals lifted. Independent of 2-8; may land
+   right after step 1.
+10. Writable peers on workers: per-repo fetch back and push from the laptop.
 
-## 9. Testing
+## 10. Testing
 
 - Unit: Value-equal serialization; old records load; chunk `repo` validation; gate target checkout;
   MR body with Related MRs and merge order; tracker comment; plan-review card; branch reuse rule.
@@ -190,6 +237,10 @@ and the run's context. `pr` events carry `repo`.
   rebase; publish interrupted after the first MR, resumed without a duplicate MR; CI red in one MR;
   one MR merged then a comment on the other (the merged repo stays frozen); DONE only when every MR
   is closed; piece-2 refresh/re-pick paths leave a writable peer alone.
+- Worker (in-process worker harness): a peered run on a worker syncs each peer, creates its
+  worktree, refreshes it, runs a gate with the peer up; a writable peer's commits come back and are
+  pushed; an old-protocol worker is refused; `worker-loopback-e2e.sh` gains a peered run.
 - Sandbox e2e (Haiku): calcstack2 primary + calcpeer writable; two MRs linking each other; merge
   order in the tracker comment.
-- Real run (after deploy): a small aym + puppeteer-runner automatic-keys ticket; expect follow-ups.
+- Real run (after deploy): a small aym + puppeteer-runner automatic-keys ticket, locally and on
+  `tower`; expect follow-ups.

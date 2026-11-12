@@ -255,6 +255,9 @@ manual `dat-box` check, enqueues an automatic-keys job and sees puppeteer consum
 
 ## 11. Later: peers on workers
 
+Designed in [writable peers §7](2026-11-11-writable-peers-design.md#7-the-whole-box-on-a-worker-d5)
+(2026-11-12), for read-only and writable peers. The notes below are what that design starts from.
+
 Workers don't hold repos; the laptop ships code (`sync_code`), `files:` (one staging dir per
 key, rels under `/work`) and host images per run. Peers there need: syncing each peer's sha,
 an executor op that makes and moves the peer worktree, per-checkout `files:` staging, peer
