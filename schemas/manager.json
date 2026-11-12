@@ -51,6 +51,9 @@
        "tests": {
         "type": "boolean"
        },
+       "repo": {
+        "type": "string"
+       },
        "refactor": {
         "type": "boolean",
         "description": "true when the chunk must not change behaviour, including coverage-only chunks (tests must pass before and after, so acceptance may name only code that exists now; a chunk whose tests call a new function is false)"
@@ -66,6 +69,15 @@
       ]
      },
      "minItems": 1
+    },
+    "merge_order": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "merge_reason": {
+     "type": "string"
     },
     "risks": {
      "type": "array",

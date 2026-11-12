@@ -233,14 +233,12 @@ pub struct RepoState {
 
 impl Ctx {
     /// Primary first (its name is `ctx.repo`), then each writable peer in `peers` order.
-    #[allow(dead_code)] // used by Task 3
     pub fn repos(&self) -> Vec<(&str, &RepoState)> {
         let mut v = vec![(self.repo.as_deref().unwrap_or(""), &self.main)];
         v.extend(self.peers.iter().filter_map(|p| p.state.as_ref().map(|s| (p.repo.as_str(), s))));
         v
     }
 
-    #[allow(dead_code)] // used by Task 3
     pub fn repo_state(&self, name: &str) -> Option<&RepoState> {
         self.repos().into_iter().find(|(n, _)| *n == name).map(|(_, s)| s)
     }
@@ -2114,16 +2112,33 @@ impl App {
         }
         let mut input = Self::issue_json(ctx);
         input["brief"] = ctx.brief.clone().unwrap_or_default();
-        input["feedback"] = json!(ctx.feedback);
         input["previous_plan"] = ctx.plan.clone().unwrap_or_default();
         let done = done_chunks(ctx);
         input["done_chunks"] = json!(done);
-        let out = self.agent(key, ctx, "manager", input).await?;
-        let plan = out["payload"].clone();
-        let chunks = plan["chunks"].as_array().map_or(0, Vec::len);
-        if chunks == 0 {
-            bail!("manager produced no chunks: {}", out["summary"]);
+        if !ctx.peers.is_empty() {
+            let base = self.repo(ctx).and_then(|r| r.base_branch()).unwrap_or_default();
+            let mut repos = vec![json!({"repo": ctx.repo, "role": "primary", "ref": base})];
+            repos.extend(ctx.peers.iter().map(|p| json!({"repo": p.repo, "ref": p.r#ref,
+                "role": if peers::is_writable(p) { "peer (writable)" } else { "peer (read-only)" }})));
+            input["repos"] = json!(repos);
         }
+        // A plan naming a repo the run doesn't have goes back to the manager once, with why.
+        let mut asked_again = false;
+        let plan = loop {
+            input["feedback"] = json!(ctx.feedback);
+            let out = self.agent(key, ctx, "manager", input.clone()).await?;
+            let plan = out["payload"].clone();
+            if plan["chunks"].as_array().map_or(0, Vec::len) == 0 {
+                bail!("manager produced no chunks: {}", out["summary"]);
+            }
+            let Err(err) = check_plan_repos(ctx, &plan).and_then(|()| reject_peer_chunks(ctx, &plan)) else { break plan };
+            if asked_again {
+                bail!("manager's plan was rejected twice: {err}");
+            }
+            asked_again = true;
+            ctx.feedback.push(format!("Plan rejected: {err}"));
+            input["previous_plan"] = plan;
+        };
         ctx.plan = Some(plan.clone());
         ctx.done_chunks = done;
         ctx.feedback.clear();
@@ -3781,6 +3796,60 @@ fn add_peer_context(input: &mut Value, ctx: &Ctx) {
     obj.insert("peers_note".into(), json!("Peer repos run in the same box beside /work; read their code with each peer's `read` command (no new mount). Their stacks are not yours to change."));
 }
 
+/// The chunk's repo: `chunk["repo"]`, else the primary (`ctx.repo`).
+pub(crate) fn chunk_repo_of(ctx: &Ctx, chunk: &Value) -> String {
+    chunk["repo"].as_str().filter(|r| !r.is_empty()).map(str::to_string)
+        .unwrap_or_else(|| ctx.repo.clone().unwrap_or_default())
+}
+
+/// Every chunk's repo is the primary or one of the run's peers, and not a merged repo;
+/// `merge_order`, if present, lists only repos the plan targets, each once.
+pub(crate) fn check_plan_repos(ctx: &Ctx, plan: &Value) -> Result<()> {
+    let primary = ctx.repo.clone().unwrap_or_default();
+    let known: Vec<&str> = std::iter::once(primary.as_str()).chain(ctx.peers.iter().map(|p| p.repo.as_str())).collect();
+    for chunk in plan["chunks"].as_array().into_iter().flatten() {
+        let (id, repo) = (chunk["id"].as_str().unwrap_or("?"), chunk_repo_of(ctx, chunk));
+        if !known.contains(&repo.as_str()) {
+            bail!("chunk {id} targets {repo}, which is not in this run (repos: {})", known.join(", "));
+        }
+        if ctx.repo_state(&repo).is_some_and(|s| s.merged) {
+            bail!("chunk {id} targets {repo}, whose MR is merged");
+        }
+    }
+    let targeted = plan_repos(ctx, plan);
+    let mut seen: Vec<&str> = vec![];
+    for r in plan["merge_order"].as_array().into_iter().flatten() {
+        let r = r.as_str().unwrap_or_default();
+        if !targeted.iter().any(|t| t == r) {
+            bail!("merge_order: {r} is not a repo the plan changes (it changes: {})", targeted.join(", "));
+        }
+        if seen.contains(&r) {
+            bail!("merge_order: {r} is listed twice");
+        }
+        seen.push(r);
+    }
+    Ok(())
+}
+
+/// Repos the plan changes, primary first then in `peers` order.
+pub(crate) fn plan_repos(ctx: &Ctx, plan: &Value) -> Vec<String> {
+    let hit: Vec<String> = plan["chunks"].as_array().into_iter().flatten().map(|c| chunk_repo_of(ctx, c)).collect();
+    let primary = ctx.repo.clone().unwrap_or_default();
+    std::iter::once(primary).chain(ctx.peers.iter().map(|p| p.repo.clone()))
+        .filter(|r| hit.contains(r)).collect()
+}
+
+/// A chunk in a peer is not supported yet (P13; Task 16 removes this).
+fn reject_peer_chunks(ctx: &Ctx, plan: &Value) -> Result<()> {
+    for chunk in plan["chunks"].as_array().into_iter().flatten() {
+        let repo = chunk_repo_of(ctx, chunk);
+        if Some(repo.as_str()) != ctx.repo.as_deref() {
+            bail!("chunk {} targets peer {repo}; peers are read-only in this version", chunk["id"].as_str().unwrap_or("?"));
+        }
+    }
+    Ok(())
+}
+
 /// What a role whose last job changed read-only files is told in its next job's input: the
 /// count, and the names the guard gave. The guard put them back, not git, and dat (not the
 /// role) stages and commits: S2S-102's implementer took the reverts for a read-only git index.
@@ -3991,6 +4060,15 @@ mod tests {
         fn restart<'a>(&'a self, w: &'a Path, b: &'a str, s: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.restart(w, b, s) }
         fn forget<'a>(&'a self, k: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.forget(k) }
         fn agent_job<'a>(&'a self, s: JobSpec, o: &'a str, l: crate::executor::LineSink<'a>, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, crate::runner::Outcome> {
+            // The manager answers with the next "manager_output <json>" entry; its input is logged.
+            if s.agent.role == "manager" {
+                let mut log = self.0.lock().unwrap();
+                log.push(format!("manager_input {}", s.input));
+                if let Some(i) = log.iter().position(|e| e.starts_with("manager_output ")) {
+                    let out: Value = serde_json::from_str(&log.remove(i)["manager_output ".len()..]).unwrap();
+                    return Box::pin(async { Ok(crate::runner::Outcome { output: Some(out), ..Default::default() }) });
+                }
+            }
             crate::worker::testing::FakeExecutor.agent_job(s, o, l, k)
         }
         fn resume_job<'a>(&'a self, o: &'a str, j: &'a str, l: crate::executor::LineSink<'a>, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, crate::runner::Outcome> {
@@ -4940,6 +5018,96 @@ mod tests {
         let mut plain = json!({"chunk": 1});
         add_peer_context(&mut plain, &Ctx::default());
         assert_eq!(plain, json!({"chunk": 1}), "a run without peers gets nothing new");
+    }
+
+    fn plan_of(chunks: Value) -> Value {
+        json!({"status": "done", "summary": "s", "payload": {"approach": "a", "size": "small", "chunks": chunks}})
+    }
+
+    fn chunk(id: &str, repo: Option<&str>) -> Value {
+        let mut c = json!({"id": id, "title": "t", "spec": "s", "acceptance": [], "files": [], "tests": true});
+        if let Some(r) = repo { c["repo"] = json!(r); }
+        c
+    }
+
+    #[test]
+    fn chunk_repos_are_checked() {
+        let merged = RepoState { merged: true, branch: Some("b".into()), ..Default::default() };
+        let ctx = Ctx { repo: Some("aym".into()), peers: vec![
+            crate::peers::Peer { repo: "pr".into(), ..Default::default() },
+            crate::peers::Peer { repo: "old".into(), state: Some(merged), ..Default::default() }], ..Default::default() };
+        let plan = |chunks: Value, order: Value| json!({"chunks": chunks, "merge_order": order});
+        assert_eq!(chunk_repo_of(&ctx, &chunk("1", None)), "aym", "the primary by default");
+        assert_eq!(chunk_repo_of(&ctx, &chunk("1", Some("pr"))), "pr");
+        let ok = plan(json!([chunk("1", Some("pr")), chunk("2", None)]), json!(["pr", "aym"]));
+        check_plan_repos(&ctx, &ok).unwrap();
+        assert_eq!(plan_repos(&ctx, &ok), ["aym", "pr"], "primary first, then peers order");
+        assert_eq!(plan_repos(&ctx, &plan(json!([chunk("1", Some("pr"))]), json!(null))), ["pr"]);
+        let err = |p: Value| check_plan_repos(&ctx, &p).unwrap_err().to_string();
+        assert_eq!(err(plan(json!([chunk("1", Some("nope"))]), json!(null))), "chunk 1 targets nope, which is not in this run (repos: aym, pr, old)");
+        assert_eq!(err(plan(json!([chunk("3", Some("old"))]), json!(null))), "chunk 3 targets old, whose MR is merged");
+        assert!(err(plan(json!([chunk("1", None)]), json!(["pr"]))).starts_with("merge_order: pr is not a repo the plan changes"));
+        assert!(err(plan(json!([chunk("1", None)]), json!(["aym", "aym"]))).starts_with("merge_order: aym is listed twice"));
+    }
+
+    fn manager_inputs(rec: &Recording) -> Vec<Value> {
+        rec.0.lock().unwrap().iter().filter_map(|e| e.strip_prefix("manager_input ")).map(|j| serde_json::from_str(j).unwrap()).collect()
+    }
+
+    /// A planning run on `aym` whose manager answers with `outputs` in turn.
+    async fn plan_with(peers: Vec<crate::peers::Peer>, outputs: Vec<Value>) -> (Result<IssueState>, Ctx, Arc<Recording>, tempfile::TempDir) {
+        let (tmp, mut app, _pr, rec) = peered_app();
+        let mut manager = crate::worker::testing::agent();
+        manager.role = "manager".into();
+        let top = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        (manager.prompt, manager.output_schema) = (top.join("prompts/manager.md"), top.join("schemas/manager.json"));
+        app.agents.insert("manager".into(), manager);
+        app.creds = vec![Credential { id: "c1".into(), kind: "subscription".into(), max_concurrent: 2, reserve_for_human: false, enabled: true, codex: false }];
+        std::fs::write(tmp.path().join(".env"), "CLAUDE_TOKEN_C1=tok-test\n").unwrap();
+        for o in outputs { rec.0.lock().unwrap().push(format!("manager_output {o}")); }
+        let mut ctx = peered_ctx(tmp.path());
+        ctx.peers = peers;
+        ctx.brief = Some(json!("b"));
+        ctx.main.baseline_ok = Some(true);
+        let r = app.planning("P-1", &mut ctx).await;
+        (r, ctx, rec, tmp)
+    }
+
+    #[tokio::test]
+    async fn a_plan_targeting_an_unknown_repo_goes_back_to_the_manager() {
+        let bad = plan_of(json!([chunk("1", Some("nope"))]));
+        let good = plan_of(json!([chunk("1", None)]));
+        let (r, ctx, rec, _t) = plan_with(vec![], vec![bad.clone(), good]).await;
+        assert!(r.is_ok(), "{r:?}");
+        let inputs = manager_inputs(&rec);
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[1]["feedback"], json!(["Plan rejected: chunk 1 targets nope, which is not in this run (repos: aym)"]));
+        assert!(ctx.feedback.is_empty(), "feedback is cleared once a plan is taken");
+        // Twice wrong: the run stops.
+        let (r, _, rec, _t) = plan_with(vec![], vec![bad.clone(), bad]).await;
+        assert!(r.unwrap_err().to_string().contains("rejected twice"));
+        assert_eq!(manager_inputs(&rec).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn a_chunk_in_a_peer_is_still_rejected() {
+        let pr = crate::peers::Peer { repo: "pr".into(), ..Default::default() };
+        let (r, _, rec, _t) = plan_with(vec![pr.clone()], vec![plan_of(json!([chunk("1", Some("pr"))])), plan_of(json!([chunk("1", None)]))]).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(manager_inputs(&rec)[1]["feedback"], json!(["Plan rejected: chunk 1 targets peer pr; peers are read-only in this version"]));
+    }
+
+    #[tokio::test]
+    async fn the_manager_sees_the_runs_repos() {
+        let pr = crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), ..Default::default() };
+        let (r, _, rec, _t) = plan_with(vec![pr], vec![plan_of(json!([chunk("1", None)]))]).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(manager_inputs(&rec)[0]["repos"], json!([
+            {"repo": "aym", "role": "primary", "ref": "master"},
+            {"repo": "pr", "role": "peer (read-only)", "ref": "master"}]));
+        let (r, _, rec, _t) = plan_with(vec![], vec![plan_of(json!([chunk("1", None)]))]).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(manager_inputs(&rec)[0].get("repos").is_none());
     }
 
     fn refreshes(rec: &Recording) -> Vec<String> {
