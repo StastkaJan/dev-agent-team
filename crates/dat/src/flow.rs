@@ -626,6 +626,15 @@ pub(crate) fn check_remote_repo(name: &str, repo: &profile::Repo, worker: &str) 
     Ok(())
 }
 
+/// `check_remote_repo` for each of the run's peers, named for the peer (spec §7).
+pub(crate) fn check_remote_peers(profile: &profile::Profile, peers: &[peers::Peer], worker: &str) -> Result<()> {
+    for p in peers {
+        let repo = profile.repos.get(&p.repo).with_context(|| format!("peer {}: no such repository", p.repo))?;
+        check_remote_repo(&p.repo, repo, worker).with_context(|| format!("peer {}", p.repo))?;
+    }
+    Ok(())
+}
+
 /// How long after a worker's last run finished the reaper still asks it to clean up.
 const REAP_ASK_SECS: i64 = 86_400;
 
@@ -1802,7 +1811,7 @@ impl App {
             let wt = peers::worktree(&self.root, &name, key);
             if std::fs::symlink_metadata(&wt).is_ok() {
                 let mut spec = self.gate_spec(key, ctx)?;
-                spec.peers.push(crate::stack::PeerTarget { repo_name: name.clone(), repo, wt });
+                spec.peers.push(crate::stack::PeerTarget { repo_name: name.clone(), repo, wt, files: vec![], sha: None });
                 self.executor(ctx)?.refresh_peer(&spec, &name, &sha, self.box_sink(key)).await?;
             } else {
                 git::prepare_detached(&git::common_dir(&source)?, &wt, &sha)?;
@@ -1990,6 +1999,7 @@ impl App {
             if let Some(worker) = exec.worker() {
                 check_run_key(key, worker)?;
                 check_remote_repo(&name, &repo, worker)?;
+                check_remote_peers(&self.profile, &ctx.peers, worker)?;
             }
             // A lost sync makes no worktree: the run can still move.
             let start = self.start_point(&*exec, &name, &repo, &start).await?;
@@ -2218,13 +2228,22 @@ impl App {
         self.images_ready(&w, ctx, &[]).await
     }
 
+    /// The images the run's repository and each peer's need (`worker::stale::needed`, unioned).
+    fn run_images(&self, ctx: &Ctx) -> std::collections::BTreeSet<String> {
+        let mut needed = crate::worker::stale::needed(&self.root, &self.profile, ctx.repo.as_deref());
+        for p in &ctx.peers {
+            needed.extend(crate::worker::stale::needed(&self.root, &self.profile, Some(&p.repo)));
+        }
+        needed
+    }
+
     /// Worker `w` has the images the run needs (its agents', dat/proxy, and a stack repo's
     /// box images: `worker::stale::needed`) as this laptop's setup builds them. One out of
     /// date, or images that couldn't be judged, is a "fix it, then it goes on" wait
     /// (`HostUnavailable`): `dat worker setup` rebuilds them while the run waits, and the next
     /// probe finds it. A job checks its own images too (`job_images`).
     async fn images_ready(&self, w: &str, ctx: &Ctx, extra: &[&str]) -> Result<()> {
-        let mut needed = crate::worker::stale::needed(&self.root, &self.profile, ctx.repo.as_deref());
+        let mut needed = self.run_images(ctx);
         needed.extend(extra.iter().map(|s| s.to_string()));
         match self.remote(w)?.images_ready(IMAGES_LIMIT, &needed).await {
             Ok(None) => Ok(()),
@@ -2475,31 +2494,37 @@ impl App {
         Ok((shell, note))
     }
 
+    /// A repository's `files:` as resolved from its own `source` checkout, to ship to a worker
+    /// (spec §6.1).
+    fn shipped_files(repo: &profile::Repo) -> Result<Vec<ShippedFile>> {
+        let Some(st) = repo.stack.as_ref().filter(|st| !st.files.is_empty()) else { return Ok(vec![]) };
+        let source = repo.source_path().context("`files:` need the repository's `source` checkout")?;
+        crate::stack::resolve_source_files(&source, st)?.into_iter()
+            // The mode shipped is `read_for_shipping`'s, which reads each file once.
+            .map(|(src, rel)| Ok(ShippedFile { size: std::fs::metadata(&src)?.len(), mode: 0, rel, src }))
+            .collect()
+    }
+
     /// Gate inputs for this run; the executor adds its root, box limits and sink. A worker has
     /// no checkout: there `files:` are resolved here and shipped (spec §6.1), and the laptop's
     /// `source` path stays here.
     pub(crate) fn gate_spec(&self, key: &str, ctx: &Ctx) -> Result<GateSpec> {
         let mut repo = self.repo(ctx)?.clone();
-        let files = match (&ctx.worker, &repo.stack) {
-            (Some(_), Some(st)) if !st.files.is_empty() => {
-                let source = repo.source_path().context("`files:` need the repository's `source` checkout")?;
-                crate::stack::resolve_source_files(&source, st)?.into_iter()
-                    // The mode shipped is `read_for_shipping`'s, which reads each file once.
-                    .map(|(src, rel)| Ok(ShippedFile { size: std::fs::metadata(&src)?.len(), mode: 0, rel, src }))
-                    .collect::<Result<Vec<_>>>()?
-            }
-            _ => vec![],
-        };
+        let on_worker = ctx.worker.is_some();
+        let files = if on_worker { Self::shipped_files(&repo)? } else { vec![] };
         if ctx.worker.is_some() {
             repo.source = None; // the worker drops it too; it means nothing there
         }
         // Checked-out peers only (spec §6.1): one without a commit has no worktree yet.
         let wt = Self::wt(ctx)?;
-        let peers = ctx.peers.iter().filter(|p| p.sha.is_some()).map(|p| Ok(crate::stack::PeerTarget {
-            repo_name: p.repo.clone(),
-            repo: self.profile.repos.get(&p.repo).with_context(|| format!("peer {}: no such repository", p.repo))?.clone(),
-            wt: peers::worktree_beside(&wt, &p.repo, key),
-        })).collect::<Result<Vec<_>>>()?;
+        let peers = ctx.peers.iter().filter(|p| p.sha.is_some()).map(|p| {
+            let mut repo = self.profile.repos.get(&p.repo).with_context(|| format!("peer {}: no such repository", p.repo))?.clone();
+            let files = if on_worker { Self::shipped_files(&repo).with_context(|| format!("peer {}", p.repo))? } else { vec![] };
+            if on_worker {
+                repo.source = None;
+            }
+            Ok(crate::stack::PeerTarget { repo_name: p.repo.clone(), repo, wt: peers::worktree_beside(&wt, &p.repo, key), files, sha: p.sha.clone() })
+        }).collect::<Result<Vec<_>>>()?;
         Ok(GateSpec {
             key: key.into(), repo_name: ctx.repo.clone().context("repository name")?, repo,
             wt, base_sha: ctx.main.base_sha.clone(), managed: true, files, peers,
@@ -2835,6 +2860,24 @@ impl App {
             export: String::new(), source, branches: None,
         }).await?;
         Ok(sha)
+    }
+
+    /// Worker runs: each checked-out peer's commit into the worker's bare clone of its repo
+    /// (spec §7), with that repo's own `history_depth`.
+    #[allow(dead_code)] // used by Task 5
+    pub(crate) async fn sync_peers(&self, _key: &str, ctx: &Ctx, exec: &dyn Executor) -> Result<()> {
+        for p in &ctx.peers {
+            let Some(sha) = &p.sha else { continue };
+            let repo = self.profile.repos.get(&p.repo).with_context(|| format!("peer {}: no such repository", p.repo))?;
+            let source = repo.source_path().with_context(|| format!("peer {}: repository checkout", p.repo))?;
+            let depth = repo.stack.as_ref().and_then(|s| s.history_depth).unwrap_or(DEFAULT_HISTORY_DEPTH);
+            exec.sync_code(&SyncSpec {
+                repo: p.repo.clone(), wants: vec![sha.clone()], depth,
+                author_name: git::config_get(&source, "user.name"), author_email: git::config_get(&source, "user.email"),
+                export: String::new(), source, branches: None,
+            }).await.with_context(|| format!("peer {}", p.repo))?;
+        }
+        Ok(())
     }
 
     /// Worker runs: every profile repository's branch tips into the worker's own read-only
@@ -5704,6 +5747,26 @@ mod tests {
             b("U-1", "", true, true), b("L-2", &ours, true, false), b("L-3", &ours, false, true)];
         let remote = HashSet::from(["R-1".to_string()]);
         assert_eq!(startup_sweep_keys(root, boxes, &remote), ["L-1", "U-1"]);
+    }
+
+    #[test]
+    fn a_peered_run_checks_every_repo_for_the_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stack = "stack: {compose: c.yml, service: app}";
+        profile::test_bundle(tmp.path(), "{}\n", &format!(
+            "aym: {{vcs: local}}\npr: {{vcs: local, {stack}}}\nweb: {{vcs: local, commands: {{setup_host: npm ci}}}}\n"));
+        let p = profile::load(tmp.path(), "t").unwrap();
+        let peers = |names: &[&str]| names.iter().map(|n| crate::peers::Peer { repo: n.to_string(), ..Default::default() }).collect::<Vec<_>>();
+        assert!(check_remote_peers(&p, &peers(&["pr"]), "desk").is_ok());
+        let e = format!("{:#}", check_remote_peers(&p, &peers(&["pr", "web"]), "desk").unwrap_err());
+        assert!(e.contains("peer web") && e.contains("setup_host"), "{e}");
+        // The images the worker must have are the union over the run's repositories.
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), p, conn);
+        let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+        assert!(!app.run_images(&ctx).contains(crate::stack::BOX_IMAGE), "a primary without a stack needs no box image");
+        ctx.peers = peers(&["pr"]);
+        assert!(app.run_images(&ctx).contains(crate::stack::BOX_IMAGE) && app.run_images(&ctx).contains(crate::stack::EGRESS_IMAGE));
     }
 
     #[test]

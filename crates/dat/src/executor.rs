@@ -585,6 +585,7 @@ impl LocalExecutor {
                 staged: crate::worker::files::staged_dir(&self.root, &spec.key)?,
                 files: spec.files.clone(),
                 bare: self.bare_repo(&spec.repo_name)?,
+                peer_bares: spec.peers.iter().map(|p| Ok((p.repo_name.clone(), self.bare_repo(&p.repo_name)?))).collect::<Result<_>>()?,
             }),
             false => None,
         };
@@ -1016,7 +1017,7 @@ mod tests {
     fn gate_specs_without_peers_serialize_as_before() {
         let v = serde_json::to_value(GateSpec { peers: vec![], ..shell_spec(Path::new("/wt/K-1")).gate }).unwrap();
         assert!(v.get("peers").is_none(), "{v}");
-        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: serde_yaml::from_str("vcs: local").unwrap(), wt: "/r/data/worktrees/peers/pr/K-1".into() };
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: serde_yaml::from_str("vcs: local").unwrap(), wt: "/r/data/worktrees/peers/pr/K-1".into() , files: vec![], sha: None };
         let v = serde_json::to_value(GateSpec { peers: vec![peer], ..shell_spec(Path::new("/wt/K-1")).gate }).unwrap();
         let back: GateSpec = serde_json::from_value(v).unwrap();
         assert_eq!((back.peers[0].repo_name.as_str(), back.peers[0].wt.as_path()), ("pr", Path::new("/r/data/worktrees/peers/pr/K-1")));
@@ -1035,7 +1036,7 @@ mod tests {
     async fn a_workers_local_executor_takes_a_peered_spec() {
         let tmp = tempfile::tempdir().unwrap();
         let worker = LocalExecutor { owned_only: true, ..LocalExecutor::new(tmp.path(), Boxes::default()) };
-        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: serde_yaml::from_str("vcs: local").unwrap(), wt: tmp.path().join("data/worktrees/peers/pr/K-1") };
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: serde_yaml::from_str("vcs: local").unwrap(), wt: tmp.path().join("data/worktrees/peers/pr/K-1") , files: vec![], sha: None };
         let spec = GateSpec { peers: vec![peer], ..shell_spec(&tmp.path().join("data/worktrees/K-1")).gate };
         let e = worker.refresh_peer(&spec, "pr", "abc", crate::stack::noop_sink()).await.unwrap_err();
         assert!(e.to_string().contains("has no compose `stack:`"), "{e}");

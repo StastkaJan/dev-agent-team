@@ -891,6 +891,8 @@ pub struct Shipped {
     pub files: Vec<crate::executor::ShippedFile>,
     /// `data/repos/remote/<repo>.git`, filled by code sync.
     pub bare: PathBuf,
+    /// Each peer's `data/repos/remote/<repo>.git`, for its host-built images.
+    pub peer_bares: std::collections::BTreeMap<String, PathBuf>,
 }
 
 /// Everything `stack.rs` needs for one run; owned, so it can travel to a worker later (#6).
@@ -921,6 +923,13 @@ pub struct PeerTarget {
     pub repo_name: String,
     pub repo: Repo,
     pub wt: PathBuf,
+    /// Worker runs: this peer's `files:`, shipped like the primary's (staged in
+    /// `data/worker/files-peers/<key>/<repo>`). Empty on this machine.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub files: Vec<crate::executor::ShippedFile>,
+    /// The peer's commit, for its host-built images on a worker.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha: Option<String>,
 }
 
 const EXEC_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -1795,12 +1804,19 @@ pub fn box_files(t: &Target, cs: &[Checkout]) -> Result<Vec<Vec<(PathBuf, String
         (None, None) => bail!("`files:` needs the repository's `source` checkout"),
     };
     let mut all = vec![primary];
-    // A peer's files: from its own source checkout, still ignored in its worktree (spec §6.1).
+    // A peer's files: from its own source checkout, still ignored in its worktree (spec §6.1);
+    // on a worker, the ones the laptop shipped for it.
     for (c, p) in cs[1..].iter().zip(&t.peers) {
-        let files = match p.repo.source_path() {
-            Some(src) => resolve_files(&src, &c.wt, &c.stack).map_err(|e| anyhow::anyhow!("peer {}: {e:#}", c.repo))?,
-            None if c.stack.patterns().is_empty() => vec![],
-            None => bail!("peer {}: `files:` needs the repository's `source` checkout", c.repo),
+        let peer = |e: anyhow::Error| anyhow::anyhow!("peer {}: {e:#}", c.repo);
+        let files = match (&t.shipped, p.repo.source_path()) {
+            (Some(_), _) => {
+                let staged = crate::worker::files::verify_staged(&crate::worker::files::staged_peer_dir(&t.root, &t.key, &c.repo)?, &p.files).map_err(peer)?;
+                check_branch_ignores(&c.wt, &staged.iter().map(|(_, r)| r.clone()).collect::<Vec<_>>()).map_err(peer)?;
+                staged
+            }
+            (None, Some(src)) => resolve_files(&src, &c.wt, &c.stack).map_err(peer)?,
+            (None, None) if c.stack.patterns().is_empty() => vec![],
+            (None, None) => bail!("peer {}: `files:` needs the repository's `source` checkout", c.repo),
         };
         all.push(files);
     }
@@ -1842,6 +1858,23 @@ fn mount_files(t: &Target, dir: &Path, files: &[(PathBuf, String)]) -> Result<Ve
     // Exclusive: a fresh box dir has none, and mkdir never follows a symlink planted there.
     std::fs::create_dir(&into).with_context(|| format!("create {}", into.display()))?;
     crate::worker::files::copy_into(&staged, &sh.files, &into)
+}
+
+/// A worker's copies of peer `p`'s shipped files, `data/boxes/<key>/files-peers/<repo>`: as the
+/// primary's (`mount_files`). Here, the files are mounted where they are.
+fn mount_peer_files(t: &Target, dir: &Path, p: &PeerTarget, files: &[(PathBuf, String)]) -> Result<Vec<(PathBuf, String)>> {
+    if t.shipped.is_none() { return Ok(files.to_vec()); }
+    let staged = crate::worker::files::verify_staged(&crate::worker::files::staged_peer_dir(&t.root, &t.key, &p.repo_name)?, &p.files)?;
+    if staged.is_empty() {
+        return Ok(vec![]);
+    }
+    use std::os::unix::fs::DirBuilderExt;
+    let parent = dir.join("files-peers");
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&parent).with_context(|| format!("create {}", parent.display()))?;
+    anyhow::ensure!(std::fs::symlink_metadata(&parent)?.is_dir(), "{} must be a directory", parent.display());
+    let into = parent.join(&p.repo_name);
+    std::fs::create_dir(&into).with_context(|| format!("create {}", into.display()))?;
+    crate::worker::files::copy_into(&staged, &p.files, &into)
 }
 
 /// Box up and healthy. `Some(result)` is a box setup failure the branch may have caused,
@@ -1923,9 +1956,11 @@ async fn ensure(t: &Target) -> Result<Option<GateResult>> {
                         Some(sh) => Some(crate::worker::files::staging_lock(&sh.staged).await),
                         None => None,
                     };
-                    // Worker staging is the primary's only; a peer's files are mounted where they are.
                     let mut per: Vec<Vec<(PathBuf, String)>> = files.clone();
                     per[0] = mount_files(t, &dir, &files[0])?;
+                    for (i, p) in t.peers.iter().enumerate() {
+                        per[i + 1] = mount_peer_files(t, &dir, p, &files[i + 1])?;
+                    }
                     per
                 };
                 // Setup output may print them (`prepare`): scrubbed from every failure below.
@@ -2171,14 +2206,23 @@ async fn preload(t: &Target, c: &Checkout, entry: &PreloadImage) -> Result<Value
         crate::worker::images::check_entry(entry).map_err(host)?;
     }
     let latest = host_id(&format!("{image}:latest")).map_err(host)?;
-    // The run's base commit is the primary's: a peer has none, so its worker builds fail closed.
-    let base = if c.is_primary() { t.base_sha.as_deref() } else { None };
+    // The run's base commit is the primary's; a peer's is its own commit, which only a worker
+    // builds from (here its worktree is what is built).
+    let peer = t.peers.iter().find(|p| !c.is_primary() && p.repo_name == c.repo);
+    let base = match peer {
+        None => t.base_sha.as_deref(),
+        Some(p) => p.sha.as_deref().filter(|_| t.shipped.is_some()),
+    };
+    let bare = |sh: &Shipped| match peer {
+        None => Ok(sh.bare.clone()),
+        Some(p) => sh.peer_bares.get(&p.repo_name).cloned().with_context(|| format!("peer {}: no bare repository on this worker", p.repo_name)),
+    };
     let (labelled, changed) = match (entry, &t.shipped) {
         // A worker labels by the context at the run's base: its bare repo has none of the
         // branch's work, and a context the branch changed is built in the box (spec §6.2).
         (PreloadImage::Built { context, .. }, Some(sh)) => {
             let base = base.context("a worker builds host images at the run's base commit, and the gate names none").map_err(host)?;
-            match worker_base_context(&sh.bare, &c.wt, base, context).map_err(host)? {
+            match worker_base_context(&bare(sh).map_err(host)?, &c.wt, base, context).map_err(host)? {
                 Some(tree) => (host_labelled(image, &tree).map_err(host)?, false),
                 None => (None, true),
             }
@@ -2200,8 +2244,11 @@ async fn preload(t: &Target, c: &Checkout, entry: &PreloadImage) -> Result<Value
             let base = base.context("no base commit to build at").map_err(host)?;
             // The box's own verified copies (`mount_files`), not the staging: a later shipment
             // or a reap can't change what this build reads.
-            let files = crate::worker::files::staged_pairs(&box_dir(&t.root, key).join("files"), &sh.files);
-            let id = crate::worker::images::build(&t.root, &sh.bare, base, image, &context, &build_args, &files).await
+            let files = match peer {
+                None => crate::worker::files::staged_pairs(&box_dir(&t.root, key).join("files"), &sh.files),
+                Some(p) => crate::worker::files::staged_pairs(&box_dir(&t.root, key).join("files-peers").join(&p.repo_name), &p.files),
+            };
+            let id = crate::worker::images::build(&t.root, &bare(sh).map_err(host)?, base, image, &context, &build_args, &files).await
                 .map_err(|e| Step::WorkerBuild.fail(e))?;
             (ImageSource::Host(id), true)
         }
@@ -2934,7 +2981,7 @@ mod tests {
         let peer: Repo = serde_yaml::from_str("vcs: local\negress: [registry.npmjs.org, peer-only.example.net]\nstack: {compose: dc.yml, service: worker, memory: 2g, cpus: 2, cache: {worker: [/root/.npm]}, prepare: 'mkdir -p \"$DAT_CACHE/x\"'}").unwrap();
         Target { root: root.into(), key: "AYM-1".into(), repo_name: "aym".into(), repo: compose_repo(), wt: PathBuf::from("/wt/AYM-1"),
             base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None,
-            peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: PathBuf::from("/r/data/worktrees/peers/pr/AYM-1") }] }
+            peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: PathBuf::from("/r/data/worktrees/peers/pr/AYM-1") , files: vec![], sha: None }] }
     }
 
     #[test]
@@ -3940,7 +3987,7 @@ mod tests {
             "vcs: local\nstack: {{compose: docker-compose.yml, service: app, memory: {TEST_BOX_MEMORY}, cpus: 1, network: open}}")).unwrap();
         let t = Target { root: root.clone(), key: key.into(), repo_name: "stk-peered".into(), repo, wt: wt.clone(), base_sha: None,
             boxes: crate::profile::Boxes { memory_budget: Some(TEST_BUDGET.into()), max: TEST_MAX }, managed: false, sink: noop_sink(),
-            shipped: None, peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: peer_wt.clone() }] };
+            shipped: None, peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: peer_wt.clone() , files: vec![], sha: None }] };
         require_capacity(&t);
         let ping = "nc peer-echo 7000 </dev/null | grep -q pong";
         let gate = |what: &'static str| { let t = t.clone(); async move {
@@ -4293,7 +4340,7 @@ mod tests {
         crate::worker::files::stage(root, "K-1", &files, b"A=1\nB=").unwrap();
         let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
         let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files: files.clone(),
-            bare: root.join("data/repos/remote/aym.git") };
+            bare: root.join("data/repos/remote/aym.git"), peer_bares: Default::default() };
         let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: None,
             boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped), peers: vec![] };
         let found = box_files(&t, &checkouts(&t).unwrap()).unwrap().remove(0);
@@ -4333,7 +4380,7 @@ mod tests {
         crate::worker::files::stage(root, "K-1", &files, b"TOKEN=old-secret-123456").unwrap();
         let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
         let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files,
-            bare: root.join("data/repos/remote/aym.git") };
+            bare: root.join("data/repos/remote/aym.git"), peer_bares: Default::default() };
         let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: None,
             boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped.clone()), peers: vec![] };
         let dir = box_dir(root, "K-1");

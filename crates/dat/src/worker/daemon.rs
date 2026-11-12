@@ -730,6 +730,9 @@ struct ReapArgs {
 struct BoxFilesArgs {
     key: String,
     files: Vec<crate::executor::ShippedFile>,
+    /// A peer's files; none: the primary's.
+    #[serde(default)]
+    repo: Option<String>,
 }
 
 fn args<T: serde::de::DeserializeOwned>(op: &str, v: Value) -> Result<T> {
@@ -1466,16 +1469,20 @@ impl Daemon {
     /// Staged files no box was made from: keys this reap doesn't keep, without a box dir,
     /// untouched for `STAGED_STALE` (a shipment the gate then refused, or a run that ended).
     async fn drop_stale_staged(&self, keep: &[String]) {
+        // The primary's staging and the key's peer staging: stale when none of them is fresh.
         let stale = |key: &str| {
-            let dir = self.root.join("data/worker/files").join(key);
-            let old = std::fs::symlink_metadata(&dir).and_then(|m| m.modified())
-                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= STAGED_STALE));
+            let dirs = ["data/worker/files", "data/worker/files-peers"].map(|d| self.root.join(d).join(key));
+            let old = dirs.iter().filter_map(|d| std::fs::symlink_metadata(d).and_then(|m| m.modified()).ok())
+                .all(|t| t.elapsed().is_ok_and(|age| age >= STAGED_STALE));
             old && !self.root.join("data/boxes").join(key).exists()
         };
-        let keys: Vec<String> = std::fs::read_dir(self.root.join("data/worker/files")).into_iter().flatten().flatten()
+        let mut keys: Vec<String> = ["data/worker/files", "data/worker/files-peers"].iter()
+            .flat_map(|d| std::fs::read_dir(self.root.join(d)).into_iter().flatten().flatten())
             .filter_map(|e| e.file_name().to_str().map(String::from))
             .filter(|k| crate::stack::valid_key(k) && !keep.contains(k))
             .collect();
+        keys.sort();
+        keys.dedup();
         for key in keys {
             let _staging = self.staging_lock(&key).await;
             if stale(&key) {
@@ -1496,6 +1503,7 @@ impl Daemon {
                 .filter_map(|e| e.file_name().to_str().map(String::from)).collect()
         };
         let mut keys = names("data/worker/files");
+        keys.extend(names("data/worker/files-peers"));
         keys.extend(names("data/boxes"));
         keys.sort();
         keys.dedup();
@@ -1503,12 +1511,11 @@ impl Daemon {
             let lock = self.turns.lock().unwrap().entry(key.clone()).or_default().clone();
             let Ok(_turn) = lock.try_lock_owned() else { continue };
             let _staging = self.staging_lock(&key).await;
-            if old(&self.root.join("data/worker/files").join(&key)) {
-                super::files::remove_staged(&self.root, &key);
-            }
-            let copies = self.root.join("data/boxes").join(&key).join("files");
-            if old(&copies) {
-                let _ = std::fs::remove_dir_all(&copies);
+            for dir in [self.root.join("data/worker/files").join(&key), self.root.join("data/worker/files-peers").join(&key),
+                self.root.join("data/boxes").join(&key).join("files"), self.root.join("data/boxes").join(&key).join("files-peers")] {
+                if old(&dir) {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
             }
         }
     }
@@ -1840,7 +1847,15 @@ impl Daemon {
             ensure!(p.wt.parent().and_then(Path::file_name).is_some_and(|n| *n == *p.repo_name), "peer {}: worktree {} is another repository's", p.repo_name, p.wt.display());
             p.repo.source = None;
             ensure!(p.repo.commands.setup_host.is_none(), "peer {}: `setup_host` runs with the laptop's credentials; not on a worker", p.repo_name);
-            ensure!(p.repo.stack.as_ref().is_none_or(|s| s.files.is_empty()), "peer {}: files: on a worker need protocol 6 file shipping", p.repo_name);
+            super::files::check_manifest(&p.files).with_context(|| format!("peer {}", p.repo_name))?;
+            // A peer's `files:` patterns are present exactly when the files it names were shipped.
+            let patterns = p.repo.stack.as_ref().is_some_and(|s| !s.files.is_empty());
+            ensure!(patterns != p.files.is_empty(),
+                "peer {}: stack `files:` must come with the files the laptop shipped ({} patterns, {} files)", p.repo_name,
+                p.repo.stack.as_ref().map_or(0, |s| s.files.len()), p.files.len());
+            if let Some(sha) = &p.sha {
+                commit_id(sha)?;
+            }
             if let Some(st) = &p.repo.stack {
                 for entry in &st.preload_images {
                     check_image("preload", entry.image())?;
@@ -2160,6 +2175,9 @@ impl Daemon {
     async fn box_files(&self, id: &str, a: BoxFilesArgs, owner: Session) -> Result<Value> {
         crate::stack::check_key(&a.key)?;
         super::files::check_manifest(&a.files)?;
+        if let Some(repo) = &a.repo {
+            ensure!(crate::peers::name_ok(repo), "peer {repo:?}: invalid repository name");
+        }
         ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
         self.claim(&a.key, &owner.client).await?;
         let total: u64 = a.files.iter().map(|f| f.size).sum();
@@ -2176,12 +2194,15 @@ impl Daemon {
             .map_err(|_| anyhow!("box files: {} stayed busy with a gate or job for {} s", a.key, FILES_DEADLINE.as_secs()))?;
         let staging = self.staging_lock(&a.key).await;
         let (root, key, n) = (self.root.clone(), a.key.clone(), a.files.len());
-        let files = a.files;
+        let (files, repo) = (a.files, a.repo);
         // Disk work off the runtime. The locks and the slot go with it: they are held until it
         // is done, even if this op is cancelled meanwhile.
         tokio::task::spawn_blocking(move || {
             let _held = (turn, staging, slot);
-            super::files::stage(&root, &key, &files, &data)
+            match repo {
+                Some(repo) => super::files::stage_peer(&root, &key, &repo, &files, &data),
+                None => super::files::stage(&root, &key, &files, &data),
+            }
         }).await??;
         Ok(json!({"files": n, "bytes": total}))
     }
@@ -2970,9 +2991,23 @@ mod tests {
         gate["spec"]["peers"] = json!([peer(&wt, json!({"vcs": "local", "commands": {"setup_host": "npm ci"}}))]);
         assert!(c.run("g4", "gate", gate.clone()).await.unwrap_err().contains("setup_host"));
         let files = json!({"vcs": "local", "stack": {"compose": "c.yml", "files": ["secrets/*"]}});
-        gate["spec"]["peers"] = json!([peer(&wt, files)]);
-        let e = c.run("g5", "gate", gate).await.unwrap_err();
-        assert!(e.contains("peer pr: files: on a worker need protocol 6 file shipping"), "{e}");
+        // Patterns without a shipped manifest (and a manifest without patterns) are refused;
+        // the stack's `files:` and the shipped files come together.
+        gate["spec"]["peers"] = json!([peer(&wt, files.clone())]);
+        let e = c.run("g5", "gate", gate.clone()).await.unwrap_err();
+        assert!(e.contains("peer pr: stack `files:` must come with the files the laptop shipped"), "{e}");
+        let mut shipped = peer(&wt, files);
+        shipped["files"] = json!([{"rel": "secrets/a", "size": 1, "mode": 420}]);
+        gate["spec"]["peers"] = json!([shipped.clone()]);
+        let e = c.run("g6", "gate", gate.clone()).await.unwrap_err();
+        assert!(!e.contains("must come with"), "a shipped manifest passes the check: {e}");
+        shipped["repo"] = json!({"vcs": "local"});
+        gate["spec"]["peers"] = json!([shipped]);
+        assert!(c.run("g7", "gate", gate.clone()).await.unwrap_err().contains("must come with"));
+        let mut bad = peer(&wt, json!({"vcs": "local"}));
+        bad["sha"] = json!("not-a-sha");
+        gate["spec"]["peers"] = json!([bad]);
+        assert!(c.run("g8", "gate", gate).await.is_err());
     }
 
     #[tokio::test]
@@ -4160,6 +4195,40 @@ exit 0
         assert!(!staged("K-old").exists(), "an hour old, no box: gone");
         assert!(staged("K-new").exists(), "a fresh shipment stays for its gate");
         assert!(staged("K-box").exists(), "a box's files stay while it lives");
+    }
+
+    #[tokio::test]
+    async fn stale_peer_staging_is_swept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let f = [crate::executor::ShippedFile { rel: ".env".into(), size: 3, mode: 0o644, src: PathBuf::new() }];
+        let peers = |k: &str| tmp.path().join("data/worker/files-peers").join(k);
+        let age = |p: &Path, secs: u64| {
+            let t = std::time::SystemTime::now() - Duration::from_secs(secs);
+            std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+        };
+        // Peer files alone (no primary staging) count too; a box's peer copies go when old.
+        for k in ["K-old", "K-new", "K-box", "K-torn"] {
+            crate::worker::files::stage_peer(tmp.path(), k, "pr", &f, b"A=1").unwrap();
+        }
+        crate::worker::files::stage(tmp.path(), "K-torn", &f, b"A=1").unwrap();
+        age(&peers("K-old"), 2 * 3600);
+        age(&peers("K-box"), 2 * 3600);
+        age(&peers("K-torn"), 2 * 3600); // the primary's staging is fresh: the key stays
+        std::fs::create_dir_all(tmp.path().join("data/boxes/K-box")).unwrap();
+        c.run("r1", "reap", json!({"keep": []})).await.unwrap();
+        assert!(!peers("K-old").exists(), "peer staging an hour old, no box: gone");
+        assert!(peers("K-new").exists() && peers("K-box").exists() && peers("K-torn").exists());
+        // Teardown drops the whole key dir; a day-old box copy of a peer goes with the orphans.
+        d.daemon.drop_staged("K-new").await;
+        assert!(!peers("K-new").exists());
+        let copies = tmp.path().join("data/boxes/K-box/files-peers/pr");
+        std::fs::create_dir_all(&copies).unwrap();
+        age(&tmp.path().join("data/boxes/K-box/files-peers"), 25 * 3600);
+        age(&peers("K-box"), 25 * 3600);
+        d.daemon.drop_orphaned_files(&[]).await;
+        assert!(!copies.exists() && !peers("K-box").exists());
     }
 
     /// A laptop that never comes back sends no reap, and the others' reaps keep its keys: the

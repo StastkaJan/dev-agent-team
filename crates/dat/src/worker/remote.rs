@@ -1512,7 +1512,35 @@ impl RemoteExecutor {
     /// arguments carry only names and sizes. Chunks never resume: a dropped connection is a
     /// new attempt, as with code sync.
     pub(crate) async fn ship_files(&self, key: &str, manifest: &[ShippedFile], data: Arc<Vec<u8>>) -> Result<()> {
-        let args = json!({"key": key, "files": manifest});
+        self.ship_files_of(key, None, manifest, data).await
+    }
+
+    /// `ship_files` of a peer's files: staged in the peer's own dir.
+    pub(crate) async fn ship_peer_files(&self, key: &str, repo: &str, manifest: &[ShippedFile], data: Arc<Vec<u8>>) -> Result<()> {
+        self.ship_files_of(key, Some(repo), manifest, data).await
+    }
+
+    /// Ships the `files:` a gate names, the primary's and each peer's, and makes `gate` name
+    /// the manifests of the bytes shipped (each file is read once).
+    async fn ship_gate_files(&self, gate: &mut GateSpec) -> Result<()> {
+        if !gate.files.is_empty() {
+            let (manifest, data) = super::files::read_for_shipping(&gate.files)?;
+            self.ship_files(&gate.key, &manifest, Arc::new(data)).await?;
+            gate.files = manifest;
+        }
+        for p in gate.peers.iter_mut().filter(|p| !p.files.is_empty()) {
+            let (manifest, data) = super::files::read_for_shipping(&p.files)?;
+            self.ship_peer_files(&gate.key, &p.repo_name, &manifest, Arc::new(data)).await?;
+            p.files = manifest;
+        }
+        Ok(())
+    }
+
+    async fn ship_files_of(&self, key: &str, repo: Option<&str>, manifest: &[ShippedFile], data: Arc<Vec<u8>>) -> Result<()> {
+        let mut args = json!({"key": key, "files": manifest});
+        if let Some(repo) = repo {
+            args["repo"] = json!(repo);
+        }
         let mut last = None;
         for _ in 0..3 {
             let op = runner::random_key()?;
@@ -1787,11 +1815,9 @@ impl Executor for RemoteExecutor {
             let mut spec = spec;
             // The box a shell call makes takes the `files:` staged by then: they go first, as
             // for a gate, and the shell's gate names the manifest of the bytes shipped.
-            if let Some(shell) = spec.shell.as_mut().filter(|s| !s.gate.files.is_empty()) {
-                let (manifest, data) = super::files::read_for_shipping(&shell.gate.files)?;
+            if let Some(shell) = spec.shell.as_mut() {
                 // Before `op`'s start: a drain's refusal names `op` (never created either).
-                self.ship_files(&shell.gate.key, &manifest, Arc::new(data)).await.map_err(|e| retag(e, op))?;
-                shell.gate.files = manifest;
+                self.ship_gate_files(&mut shell.gate).await.map_err(|e| retag(e, op))?;
             }
             let input = serde_json::to_vec(&spec.input)?;
             let big_input = (input.len() > proto::BLOB_INLINE_MAX).then(|| {
@@ -1843,11 +1869,7 @@ impl Executor for RemoteExecutor {
         Box::pin(async move {
             // Read once: the manifest the gate names is that of the bytes shipped.
             let mut spec = spec.clone();
-            if !spec.files.is_empty() {
-                let (manifest, data) = super::files::read_for_shipping(&spec.files)?;
-                self.ship_files(&spec.key, &manifest, Arc::new(data)).await?;
-                spec.files = manifest;
-            }
+            self.ship_gate_files(&mut spec).await?;
             let id = runner::random_key()?;
             let v = self.call(&id, "gate", &json!({"spec": spec, "kind": kind}), |_, data| {
                 forward_box(&sink, data);
@@ -3216,6 +3238,84 @@ exit 0
 
         exec.teardown("K-1").await.unwrap();
         assert!(!staged.exists() && !copy.exists(), "teardown drops the staging and the box's copies");
+    }
+
+    /// A peer's `files:` and commit travel with a gate, as the primary's: its code synced into
+    /// its own bare clone, its worktree beside the primary's, its `.env` staged in its own dir
+    /// and mounted from a private copy at `/peers/<repo>/.env`.
+    #[tokio::test]
+    async fn a_worker_box_mounts_the_files_a_peers_gate_shipped() {
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe, write_script, StopDaemon};
+        let (laptop, worker, bin) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        if !crate::stack::mount_ok(worker.path()).unwrap_or(false) {
+            eprintln!("skipped: needs findmnt and a nosuid,nodev tmp mount");
+            return;
+        }
+        let _stop = StopDaemon(worker.path().to_path_buf());
+        // Compose answers its config and its containers as JSON, for each project.
+        // A host image the worker builds exists only after `docker build` ran.
+        let docker = BOX_DOCKER.replace("case \"$1 $2\" in\n", "case \"$1 $2\" in\n  \"build \"*) touch \"$d/built\" ;;\n  \"images \"*) [ -e \"$d/built\" ] && echo sha256:6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b ;;\n").replace("esac\nexit 0", "  \"exec \"*) case \"$*\" in *\"config --format json\"*) echo '{\"services\":{\"app\":{\"image\":\"x\"}}}' ;; *\"ps -a --format json\"*) echo '{\"Service\":\"app\",\"State\":\"running\"}' ;; esac ;;\nesac\nexit 0");
+        write_script(&bin.path().join("docker"), &docker);
+        let dat = test_dat_exe();
+        let argv = vec!["env".into(), format!("PATH={}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default()),
+            dat.display().to_string(), "--root".into(), worker.path().display().to_string(), "worker".into(), "rpc".into()];
+        let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_pipe_exe(dat);
+        let exec: &dyn Executor = &r;
+        let mut shas = BTreeMap::new();
+        for name in ["aym", "pr"] {
+            let src = laptop.path().join(name);
+            repo_with_commits(&src, 1);
+            std::fs::write(src.join(".gitignore"), ".env\n").unwrap();
+            std::fs::write(src.join("c.yml"), "services: {app: {image: x}}\n").unwrap();
+            if name == "pr" {
+                // Only the peer's repository has this build context.
+                std::fs::create_dir_all(src.join("_docker/app")).unwrap();
+                std::fs::write(src.join("_docker/app/Dockerfile"), "FROM scratch\n").unwrap();
+            }
+            git(&src, &["add", "."]);
+            git(&src, &["commit", "-qm", "ignore"]);
+            let sha = git(&src, &["rev-parse", "HEAD"]);
+            exec.sync_code(&SyncSpec { repo: name.into(), wants: vec![sha.clone()], depth: 20, author_name: None, author_email: None,
+                export: String::new(), source: src.clone(), branches: None }).await.unwrap();
+            shas.insert(name, sha);
+        }
+        std::fs::write(laptop.path().join("pr/.env"), "PEER_SECRET=hunter2-peer\n").unwrap();
+        let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
+            start: shas["aym"].clone(), source: None, detached: false }).await.unwrap();
+        let peer_wt = exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: "K-1".into(),
+            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: shas["pr"].clone(), branch: None }] }).await.unwrap().remove(0).1;
+        let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\nstack: {compose: c.yml, service: app, network: open, memory: 2g}").unwrap();
+        let peer_repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, network: open, files: [.env], preload_images: [{image: pr-app, context: _docker/app}]}").unwrap();
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: peer_repo, wt: peer_wt, sha: Some(shas["pr"].clone()),
+            files: vec![ShippedFile { rel: ".env".into(), size: 0, mode: 0, src: laptop.path().join("pr/.env") }] };
+        let spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some(shas["aym"].clone()), managed: true,
+            files: vec![], peers: vec![peer] };
+        let events = Arc::new(Mutex::new(vec![]));
+        let ev = events.clone();
+        let sink: crate::stack::Sink = Arc::new(move |kind: &str, data: Value| ev.lock().unwrap().push((kind.to_string(), data)));
+        let results = exec.gate(&spec, GateKind::Tests, sink).await.unwrap();
+        assert_eq!(results.iter().map(|g| (g.name.as_str(), g.ok)).collect::<Vec<_>>(), [("test", true)], "{results:?}");
+
+        // The peer's host image was built from the peer's own bare clone at the peer's commit: the
+        // primary's repository has no `_docker/app`.
+        let up = events.lock().unwrap().iter().find(|(k, _)| k == "box_up").map(|(_, d)| d.clone()).expect("box_up");
+        assert_eq!(up["images"][0]["image"], "pr-app", "{up}");
+        assert_eq!(up["images"][0]["source"], "worker-build", "{up}");
+        let staged = worker.path().join("data/worker/files-peers/K-1/pr/0");
+        let copy = worker.path().join("data/boxes/K-1/files-peers/pr/0");
+        assert_eq!(std::fs::read(&staged).unwrap(), b"PEER_SECRET=hunter2-peer\n");
+        assert_eq!(std::fs::read(&copy).unwrap(), b"PEER_SECRET=hunter2-peer\n");
+        assert!(!worker.path().join("data/worker/files/K-1").exists(), "the primary shipped nothing");
+        let log = std::fs::read_to_string(bin.path().join("docker.log")).unwrap();
+        let run = log.lines().find(|l| l.starts_with("run -d --name dat-box-K-1 ")).unwrap_or_else(|| panic!("no box run: {log}"));
+        assert!(run.contains(&format!(" -v {}:/peers/pr/.env:ro ", copy.display())), "the box mounts the peer's copy: {run}");
+        assert!(!log.contains("hunter2"), "file contents never reach docker's arguments");
+        for f in files_under(&worker.path().join("data/worker/ops")).into_iter().chain(files_under(&laptop.path().join("data/workers"))) {
+            let text = String::from_utf8_lossy(&std::fs::read(&f).unwrap()).into_owned();
+            assert!(!text.contains("hunter2"), "{} holds a file's contents", f.display());
+        }
+        exec.teardown("K-1").await.unwrap();
+        assert!(!staged.exists() && !copy.exists(), "teardown drops the peer's staging and the box's copies");
     }
 
     /// The admin session's drain, held (needed mode) until `admin` is dropped.

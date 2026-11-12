@@ -1523,7 +1523,7 @@ fn gate_peers(profile: &profile::Profile, primary: &str, peer: &[String]) -> Res
         wts.push(canon);
     }
     peers::validate(profile, primary, &args)?;
-    Ok(args.into_iter().zip(wts).map(|(a, wt)| stack::PeerTarget { repo: profile.repos[&a.repo].clone(), repo_name: a.repo, wt }).collect())
+    Ok(args.into_iter().zip(wts).map(|(a, wt)| stack::PeerTarget { repo: profile.repos[&a.repo].clone(), repo_name: a.repo, wt, files: vec![], sha: None }).collect())
 }
 
 /// `dat start`'s peers: `None` = the refiner chooses, `Some(v)` = fixed (empty = `--no-peers`).
