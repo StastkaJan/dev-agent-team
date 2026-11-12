@@ -1927,7 +1927,7 @@ impl Daemon {
     /// worktree, guarding the job's own workspace paths, for a role the laptop gives one to.
     async fn check_shell(&self, job: &mut JobSpec, client: &str) -> Result<()> {
         let Some(shell) = job.shell.as_mut() else { return Ok(()) };
-        ensure!(job.worktree.as_ref() == Some(&shell.gate.job_wt()), "a box shell runs on the job's worktree");
+        ensure!(job.worktree.as_ref() == Some(&shell.gate.job_wt()?), "a box shell runs on the job's worktree");
         self.check_gate(&mut shell.gate, client).await?;
         let a = &job.agent;
         ensure!(crate::boxshell::enabled(&shell.gate.repo), "a box shell needs `agent_shell` or configured plain-repository checks");
@@ -3143,7 +3143,7 @@ mod tests {
         shell(&mut job).gate.target = Some("nope".into());
         job.worktree = Some(wt.clone());
         let e = run(&job).await.unwrap_err();
-        assert!(e.contains("neither the run's repository nor one of its peers"), "{e}");
+        assert!(e.contains("not a peer of this run"), "{e}");
         let mut job = shell_job(&wt, vec![]);
         shell(&mut job).gate.key = "K-2".into();
         let e = run(&job).await.unwrap_err();

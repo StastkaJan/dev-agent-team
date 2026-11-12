@@ -2621,7 +2621,8 @@ impl App {
         let spec = self.gate_spec_for(key, ctx, repo)?;
         let mut results = self.executor(ctx)?.gate(&spec, kind, self.box_sink(key)).await?;
         if ctx.peers.is_empty() { return Ok(results); }
-        if kind == GateKind::Green && !results.is_empty() && results.iter().all(|r| r.ok) {
+        // peers_green is the shas the primary's last green gate ran at: a peer's gate says nothing of it.
+        if kind == GateKind::Green && repo == spec.repo_name && !results.is_empty() && results.iter().all(|r| r.ok) {
             ctx.peers_green = peers::shas(&ctx.peers);
         }
         if let Some(n) = peers::moved_note(&ctx.peers, &ctx.peers_green) {
@@ -5064,6 +5065,17 @@ mod tests {
         assert_eq!(app.gate_spec_for("P-1", &ctx, &primary).unwrap().target, None);
         assert_eq!(app.gate_spec_for("P-1", &ctx, "pr").unwrap().target.as_deref(), Some("pr"));
         assert!(app.gate_spec_for("P-1", &ctx, "nope").is_err());
+    }
+
+    #[tokio::test]
+    async fn a_peers_green_gate_does_not_record_the_peer_shas() {
+        let (tmp, app, _pr, _rec) = peered_app();
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        assert!(!app.run_gate_in("P-1", &mut ctx, "pr", GateKind::Green).await.unwrap().is_empty());
+        assert!(ctx.peers_green.is_empty(), "only the primary's gate says what the peers were at");
+        app.run_gate("P-1", &mut ctx, GateKind::Green).await.unwrap();
+        assert!(!ctx.peers_green.is_empty());
     }
 
     #[test]

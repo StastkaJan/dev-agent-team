@@ -36,7 +36,7 @@ pub fn report(results: &[GateResult], out: &mut impl std::io::Write) -> std::io:
 }
 
 async fn run_cmd(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
-    let (root, repo, wt) = (&t.root, t.target_repo()?, t.job_wt());
+    let (root, repo, wt) = (&t.root, t.target_repo()?, t.job_wt()?);
     let key = random_key()?;
     let allow = root.join("data/proxy/allow").join(&key);
     let hosts: Vec<&str> = REGISTRIES.iter().copied().chain(repo.egress.iter().map(String::as_str)).collect();
@@ -76,7 +76,7 @@ pub fn check_commands(repo: &Repo) -> impl Iterator<Item = (&'static str, &str)>
 }
 
 pub async fn check(t: &Target, name: &str, timeout: std::time::Duration, on_out: &mut (dyn FnMut(&[u8]) + Send)) -> Result<crate::stack::ShellResult> {
-    let (_, cmd) = check_commands(&t.repo).find(|(n, _)| *n == name)
+    let (_, cmd) = check_commands(t.target_repo()?).find(|(n, _)| *n == name)
         .with_context(|| format!("unknown or unconfigured check {name:?}; use lint, typecheck, test, or build"))?;
     let started = std::time::Instant::now();
     (t.sink)("gate_started", serde_json::json!({"name": name}));
@@ -174,7 +174,7 @@ async fn run(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
 
 /// Install dependencies when the worktree, manifests, or setup commands change.
 pub async fn setup(t: &Target) -> Result<Option<GateResult>> {
-    let (repo, wt) = (t.target_repo()?, t.job_wt());
+    let (repo, wt) = (t.target_repo()?, t.job_wt()?);
     let (c, wt) = (&repo.commands, wt.as_path());
     let stamp = deps_stamp(wt, c);
     if (c.setup_host.is_none() && c.setup.is_none())

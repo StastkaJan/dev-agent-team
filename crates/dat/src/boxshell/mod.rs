@@ -156,6 +156,8 @@ static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::ne
 
 struct Ctx {
     job_id: String,
+    /// The target checkout's worktree (`Target::job_wt`), checked when the gateway starts.
+    job_wt: PathBuf,
     target: Target,
     run: Runner,
     stop: Stopper,
@@ -292,26 +294,27 @@ impl Gateway {
     pub async fn start_with(sock: &Path, job_id: String, target: Target, spec: ShellSpec, run: Runner, stop: Stopper) -> Result<Gateway> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
         // An earlier gateway on this worktree (a cancelled job's) may still be closing.
-        let worktree = worktree_lock(&target.job_wt()).lock_owned().await;
+        let job_wt = target.job_wt()?;
+        let worktree = worktree_lock(&job_wt).lock_owned().await;
         // The baseline must never be taken from a failed job's tampered read-only paths, nor
         // from a tree that a crashed box shell's leftovers may still be writing.
-        let crashed = std::fs::symlink_metadata(shell_marker(&target.job_wt())).is_ok();
-        if crashed || std::fs::symlink_metadata(taint_marker(&target.job_wt())).is_ok() {
+        let crashed = std::fs::symlink_metadata(shell_marker(&job_wt)).is_ok();
+        if crashed || std::fs::symlink_metadata(taint_marker(&job_wt)).is_ok() {
             {
                 let _lock = stack::lock_key(&target.root, &target.key).await?;
                 stop(target.clone()).await.context("an earlier box shell on this worktree did not close, and its box can't be stopped: not starting")?;
             }
-            let wt = target.job_wt();
+            let wt = job_wt.clone();
             tokio::task::spawn_blocking(move || discard_work(&wt)).await?.context(
                 "an earlier box shell could not put this worktree's read-only paths back, and resetting it to HEAD fails: not starting")?;
         }
-        let (wt, s, store) = (target.job_wt(), spec.clone(), guard_store(sock)?);
+        let (wt, s, store) = (job_wt.clone(), spec.clone(), guard_store(sock)?);
         let baseline = tokio::task::spawn_blocking(move || guard::take(&wt, &s.readonly, s.whole_ro, &s.writable, &store)).await?
             .context("recording read-only paths")?;
         if std::fs::symlink_metadata(sock).is_ok_and(|m| m.file_type().is_socket()) {
             std::fs::remove_file(sock).with_context(|| format!("removing stale {}", sock.display()))?;
         }
-        let marker = shell_marker(&target.job_wt());
+        let marker = shell_marker(&job_wt);
         std::fs::write(&marker, b"").with_context(|| marker.display().to_string())?;
         let listener = match UnixListener::bind(sock) {
             Ok(l) => l,
@@ -322,7 +325,7 @@ impl Gateway {
         };
         std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
         LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let ctx = Arc::new(Ctx { job_id, target, run, stop, baseline, turn: Default::default(), secrets: Default::default(), called: Default::default(), put_back: Default::default(), call_secrets: Default::default(), _worktree: worktree });
+        let ctx = Arc::new(Ctx { job_id, job_wt, target, run, stop, baseline, turn: Default::default(), secrets: Default::default(), called: Default::default(), put_back: Default::default(), call_secrets: Default::default(), _worktree: worktree });
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
         let c = ctx.clone();
         let accept = tokio::spawn(async move {
@@ -410,7 +413,7 @@ impl Drop for Gateway {
                 // box shell on this worktree stops it and resets the worktree first.
                 let t = &ctx.target;
                 let failed = match stack::lock_key_blocking(&t.root, &t.key) {
-                    Ok(_lock) => ctx.baseline.restore(&t.job_wt()).1.map(|e| format!("{e:#}")),
+                    Ok(_lock) => ctx.baseline.restore(&ctx.job_wt).1.map(|e| format!("{e:#}")),
                     Err(e) => Some(format!("box lock: {e:#}; read-only paths not restored")),
                 };
                 if let Some(e) = failed {
@@ -429,7 +432,7 @@ async fn finish(ctx: &Arc<Ctx>) -> Result<Closed> {
         Ok(c) => return Ok(c),
         Err(e) => e,
     };
-    let wt = ctx.target.job_wt();
+    let wt = ctx.job_wt.clone();
     Err(match tokio::task::spawn_blocking(move || discard_work(&wt)).await {
         Ok(Ok(())) => e.context("the worktree was reset to HEAD"),
         Ok(Err(r)) => e.context(format!("resetting the worktree failed too: {r:#}")),
@@ -440,7 +443,7 @@ async fn finish(ctx: &Arc<Ctx>) -> Result<Closed> {
 /// A dropped gateway (a cancelled or stopped job) whose read-only paths couldn't be put back:
 /// as after a failed close, the worktree goes back to HEAD, or stays marked for the next start.
 fn discard_after_drop(ctx: &Ctx) {
-    if let Err(e) = discard_work(&ctx.target.job_wt()) {
+    if let Err(e) = discard_work(&ctx.job_wt) {
         eprintln!("box shell {}: {e:#}", ctx.job_id);
     }
 }
@@ -508,7 +511,7 @@ fn guard_store(sock: &Path) -> Result<PathBuf> {
 /// `baseline.restore`, off the async runtime: it reads and writes files.
 async fn restore(ctx: &Arc<Ctx>) -> (Vec<String>, Option<anyhow::Error>) {
     let c = ctx.clone();
-    tokio::task::spawn_blocking(move || c.baseline.restore(&c.target.job_wt())).await
+    tokio::task::spawn_blocking(move || c.baseline.restore(&c.job_wt)).await
         .unwrap_or_else(|e| (vec![], Some(anyhow::anyhow!("restoring: {e}"))))
 }
 
@@ -574,7 +577,7 @@ async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
     };
     anyhow::ensure!(errs.is_empty(), "closing the box shell: {errs}");
     // Closed cleanly: nothing of this shell runs any more.
-    let _ = std::fs::remove_file(shell_marker(&t.job_wt()));
+    let _ = std::fs::remove_file(shell_marker(&ctx.job_wt));
     Ok(Closed { reverted, put_back: all.len(), put_back_names })
 }
 

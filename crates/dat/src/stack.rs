@@ -918,11 +918,12 @@ pub struct Target {
     pub target: Option<String>,
 }
 
-/// The worktree of `target` (a peer's name; `None` or the primary's name: `wt`).
-pub fn job_wt_of(repo_name: &str, wt: &Path, target: Option<&str>, peers: &[PeerTarget]) -> PathBuf {
-    match target.filter(|n| *n != repo_name).and_then(|n| peers.iter().find(|p| p.repo_name == n)) {
-        Some(p) => p.wt.clone(),
-        None => wt.to_path_buf(),
+/// The peer a gate's `target` names: `None` for the primary (no target, or its own name), an
+/// error for a name that is neither the primary nor a peer.
+pub fn target_peer<'a>(repo_name: &str, target: Option<&str>, peers: &'a [PeerTarget]) -> Result<Option<&'a PeerTarget>> {
+    match target.filter(|n| *n != repo_name) {
+        None => Ok(None),
+        Some(n) => peers.iter().find(|p| p.repo_name == n).map(Some).with_context(|| format!("{n} is not a peer of this run")),
     }
 }
 
@@ -932,19 +933,20 @@ impl Target {
         shell_checkout(self, self.target.as_deref())
     }
 
+    /// The target peer; `None`: the primary.
+    pub fn target_peer(&self) -> Result<Option<&PeerTarget>> {
+        target_peer(&self.repo_name, self.target.as_deref(), &self.peers)
+    }
+
     /// The target checkout's worktree (`wt` when the target is the primary): what the box
     /// shell's lock, markers and guard act on.
-    pub fn job_wt(&self) -> PathBuf {
-        job_wt_of(&self.repo_name, &self.wt, self.target.as_deref(), &self.peers)
+    pub fn job_wt(&self) -> Result<PathBuf> {
+        Ok(self.target_peer()?.map_or_else(|| self.wt.clone(), |p| p.wt.clone()))
     }
 
     /// The target repo's configuration: its `commands` and `stack`.
     pub fn target_repo(&self) -> Result<&Repo> {
-        match self.target.as_deref().filter(|n| *n != self.repo_name) {
-            None => Ok(&self.repo),
-            Some(n) => self.peers.iter().find(|p| p.repo_name == n).map(|p| &p.repo)
-                .with_context(|| format!("{n} is not a peer of this run")),
-        }
+        Ok(self.target_peer()?.map_or(&self.repo, |p| &p.repo))
     }
 }
 
@@ -3063,15 +3065,16 @@ mod tests {
     fn job_wt_is_the_target_checkouts_worktree() {
         let tmp = tempfile::tempdir().unwrap();
         let t = peered_target(tmp.path());
-        assert_eq!(t.job_wt(), Path::new("/wt/AYM-1"));
+        assert_eq!(t.job_wt().unwrap(), Path::new("/wt/AYM-1"));
         let own = Target { target: Some("aym".into()), ..t.clone() };
-        assert_eq!(own.job_wt(), Path::new("/wt/AYM-1"), "the primary by name");
+        assert_eq!(own.job_wt().unwrap(), Path::new("/wt/AYM-1"), "the primary by name");
         let peer = Target { target: Some("pr".into()), ..t.clone() };
-        assert_eq!(peer.job_wt(), Path::new("/r/data/worktrees/peers/pr/AYM-1"));
+        assert_eq!(peer.job_wt().unwrap(), Path::new("/r/data/worktrees/peers/pr/AYM-1"));
         assert_eq!(peer.wt, Path::new("/wt/AYM-1"), "wt stays the primary's");
         let spec = crate::executor::GateSpec { key: "AYM-1".into(), repo_name: "aym".into(), repo: t.repo.clone(), wt: t.wt.clone(), base_sha: None,
             managed: true, files: vec![], peers: t.peers.clone(), target: Some("pr".into()) };
-        assert_eq!(spec.job_wt(), peer.job_wt());
+        assert_eq!(spec.job_wt().unwrap(), peer.job_wt().unwrap());
+        assert!(Target { target: Some("nope".into()), ..t.clone() }.job_wt().is_err(), "an unknown target is never the primary");
         assert!(serde_json::to_value(crate::executor::GateSpec { target: None, ..spec }).unwrap().get("target").is_none());
     }
 
@@ -4039,6 +4042,7 @@ mod tests {
         git(&src, &["init", "-q", "-b", "main"]);
         std::fs::write(src.join("dc.yml"), "services:\n  echo:\n    image: busybox:1.36\n    \
             command: sh -c 'while true; do echo pong | nc -l -p 7000; done'\n    \
+            volumes: ['.:/src:ro']\n    \
             networks:\n      default: {}\n      e2epeer: {aliases: [peer-echo]}\n\
             networks:\n  e2epeer: {external: true}\n").unwrap();
         git(&src, &["add", "."]);
@@ -4046,7 +4050,7 @@ mod tests {
         let first = git(&src, &["rev-parse", "HEAD"]);
         let peer_wt = crate::peers::worktree(tmp.path(), "pr", key);
         crate::git::prepare_detached(&src, &peer_wt, &first).unwrap();
-        let peer: Repo = serde_yaml::from_str(&format!("vcs: local\nsource: {}\nstack: {{compose: dc.yml, service: echo, memory: 512m, cpus: 1, \
+        let peer: Repo = serde_yaml::from_str(&format!("vcs: local\nsource: {}\ncommands: {{test: 'test -f /src/dc.yml'}}\nstack: {{compose: dc.yml, service: echo, memory: 512m, cpus: 1, \
             network: open, prepare: 'docker network create e2epeer >/dev/null 2>&1 || true'}}", src.display())).unwrap();
         // The primary: no prepare, on the network only the peer's prepare makes.
         let wt = tmp.path().join(key);
@@ -4067,6 +4071,15 @@ mod tests {
 
         // The network exists only because the peer's prepare ran before the primary's up.
         gate("first gate").await;
+        // A gate aimed at the peer runs in its project: its service mounts its own worktree at /src,
+        // which the primary's service does not have; `commands.test` is the peer's.
+        let at_peer = Target { target: Some("pr".into()), ..t.clone() };
+        let r = exec(&at_peer, "t", "test -f /src/dc.yml").await.unwrap();
+        assert!(r.ok, "the peer's service sees its worktree: {}", r.output);
+        assert!(!exec(&t, "t", "test -f /src/dc.yml").await.unwrap().ok, "the primary's service does not");
+        let r = crate::gates::tests(&at_peer).await.unwrap().unwrap();
+        assert!(r.ok, "the peer's commands.test ran in its checkout: {}", r.output);
+        assert!(crate::gates::tests(&t).await.unwrap().is_none(), "the primary has no test command of its own");
         let state = read_state(&box_dir(&root, key)).unwrap().unwrap();
         assert_eq!(state.peers.iter().map(|p| (p.repo.as_str(), p.wt.as_str())).collect::<Vec<_>>(), [("pr", peer_wt.to_str().unwrap())]);
 

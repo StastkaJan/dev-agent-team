@@ -126,8 +126,8 @@ pub struct GateSpec {
 
 impl GateSpec {
     /// The target checkout's worktree (`wt` when the target is the primary).
-    pub fn job_wt(&self) -> PathBuf {
-        crate::stack::job_wt_of(&self.repo_name, &self.wt, self.target.as_deref(), &self.peers)
+    pub fn job_wt(&self) -> Result<PathBuf> {
+        Ok(crate::stack::target_peer(&self.repo_name, self.target.as_deref(), &self.peers)?.map_or_else(|| self.wt.clone(), |p| p.wt.clone()))
     }
 }
 
@@ -828,7 +828,7 @@ impl Executor for LocalExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
-            scrubbed(&self.root, &spec.key, crate::boxshell::settle_worktree(&self.root, &spec.key, &spec.job_wt()).await)?;
+            scrubbed(&self.root, &spec.key, crate::boxshell::settle_worktree(&self.root, &spec.key, &spec.job_wt()?).await)?;
             let t = self.target(spec, sink)?;
             let out = async {
                 Ok(match kind {
