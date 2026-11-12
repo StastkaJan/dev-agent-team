@@ -1717,6 +1717,13 @@ impl App {
         let want: Vec<peers::Peer> = want.into_iter()
             .map(|p| ctx.peers.iter().find(|c| c.repo == p.repo && self.same_ref(c, &p.r#ref)).cloned().unwrap_or(p))
             .collect();
+        // Writable peers hold commits of this run: they stay, on their branch (spec §4.2).
+        for p in ctx.peers.iter().filter(|p| peers::is_writable(p)) {
+            if !want.iter().any(|w| w.repo == p.repo && peers::is_writable(w)) {
+                let repo = &p.repo;
+                bail!("{repo} has commits for this run (writable); it can't be dropped. Answer `readonly: {repo}` before the plan is approved, or stop the run");
+            }
+        }
         let mut next = ctx.clone();
         let changed = next.peers != want;
         next.peers = want;
@@ -1726,6 +1733,9 @@ impl App {
                 self.executor(&next)?.teardown(key).await?;
             }
             next.main.baseline_ok = None;
+            for p in next.peers.iter_mut().filter_map(|p| p.state.as_mut()) {
+                p.baseline_ok = None;
+            }
             next.peers_green.clear();
         }
         *ctx = next;
@@ -1767,10 +1777,11 @@ impl App {
         for wt in peers::stale_worktrees(&self.root, key, &wanted) {
             git::remove_worktree(&wt)?;
         }
-        if ctx.peers.iter().all(|p| p.sha.is_some()) { return Ok(()); }
+        // Writable peers have their own worktree on their own branch: never re-checked-out here.
+        if ctx.peers.iter().all(|p| p.sha.is_some() || peers::is_writable(p)) { return Ok(()); }
         anyhow::ensure!(ctx.worker.is_none() && self.run_host(ctx) == Host::Local, "peers run only on this machine");
         for i in 0..ctx.peers.len() {
-            if ctx.peers[i].sha.is_some() { continue; }
+            if ctx.peers[i].sha.is_some() || peers::is_writable(&ctx.peers[i]) { continue; }
             let name = ctx.peers[i].repo.clone();
             let repo = self.profile.repos.get(&name).with_context(|| format!("peer {name}: no such repository"))?.clone();
             let source = repo.ensure_source(&self.root, &name).await?;
@@ -1811,6 +1822,7 @@ impl App {
         self.ensure_peer_checkouts(key, ctx).await?;
         for i in 0..ctx.peers.len() {
             let p = ctx.peers[i].clone();
+            if peers::is_writable(&p) { continue; }
             let Some(from) = p.sha.clone() else { continue };
             let repo = self.profile.repos.get(&p.repo).with_context(|| format!("peer {}: no such repository", p.repo))?;
             let source = repo.ensure_source(&self.root, &p.repo).await?;
@@ -3656,6 +3668,10 @@ const PUT_BACK_NAMES: usize = 20;
 fn add_peer_context(input: &mut Value, ctx: &Ctx) {
     let Some(obj) = input.as_object_mut() else { return };
     let list: Vec<Value> = ctx.peers.iter().filter_map(|p| {
+        // A writable peer moves with the run's commits: read it at its branch, not a pinned sha.
+        if let Some(branch) = p.state.as_ref().and_then(|s| s.branch.as_deref()) {
+            return Some(json!({"repo": p.repo, "ref": p.r#ref, "sha": p.sha, "read": format!("git -C /refs/{} show {branch}:<path>", p.repo)}));
+        }
         let sha = p.sha.as_deref()?;
         Some(json!({"repo": p.repo, "ref": p.r#ref, "sha": sha, "read": format!("git -C /refs/{} show {sha}:<path>", p.repo)}))
     }).collect();
@@ -4726,6 +4742,86 @@ mod tests {
 
     fn refreshes(rec: &Recording) -> Vec<String> {
         rec.0.lock().unwrap().iter().filter(|c| c.starts_with("refresh_peer")).cloned().collect()
+    }
+
+    /// `peered_ctx` after its checkout, with `pr` made writable on `feat/P-1`.
+    async fn writable_peered(tmp: &Path, app: &App) -> Ctx {
+        let mut ctx = peered_ctx(tmp);
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        ctx.peers[0].state = Some(RepoState { worktree: Some(crate::peers::worktree(tmp, "pr", "P-1")), branch: Some("feat/P-1".into()), baseline_ok: Some(true), ..Default::default() });
+        ctx
+    }
+
+    #[tokio::test]
+    async fn refresh_skips_a_writable_peer() {
+        let (tmp, app, pr, rec) = peered_app();
+        let mut ctx = writable_peered(tmp.path(), &app).await;
+        let before = ctx.peers[0].clone();
+        std::fs::write(pr.join("moved.txt"), "x").unwrap();
+        sh_git(&pr, &["add", "moved.txt"]);
+        sh_git(&pr, &["commit", "-qm", "move"]);
+        let dirty = crate::peers::worktree(tmp.path(), "pr", "P-1").join("mine.txt");
+        std::fs::write(&dirty, "x").unwrap();
+        app.refresh_peers("P-1", &mut ctx).await.unwrap();
+        assert!(refreshes(&rec).is_empty());
+        assert!(dirty.exists());
+        assert_eq!(ctx.peers[0], before);
+    }
+
+    #[tokio::test]
+    async fn a_writable_peers_worktree_survives_the_stale_sweep() {
+        let (tmp, app, _pr, _rec) = peered_app();
+        let mut ctx = writable_peered(tmp.path(), &app).await;
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        assert!(crate::peers::worktree(tmp.path(), "pr", "P-1").is_dir());
+    }
+
+    #[tokio::test]
+    async fn a_peers_answer_cannot_drop_a_writable_peer() {
+        let (tmp, app, _pr, _rec) = peered_app();
+        let mut ctx = writable_peered(tmp.path(), &app).await;
+        let card = app.inbox_add("P-1", "plan_review", "plan", json!({})).unwrap();
+        app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='peers: none' WHERE id=?1", [&card])?; Ok(()) }).unwrap();
+        ctx.inbox = Some(card);
+        let before = ctx.peers.clone();
+        let e = app.waiting_for_me("P-1", IssueState::PlanReview, &mut ctx).await.unwrap_err().to_string();
+        assert_eq!(e, "pr has commits for this run (writable); it can't be dropped. Answer `readonly: pr` before the plan is approved, or stop the run");
+        assert_eq!(ctx.peers, before);
+    }
+
+    #[tokio::test]
+    async fn a_refiner_repick_keeps_a_writable_peer() {
+        let (tmp, app, _pr, _rec) = peered_app();
+        let mut ctx = writable_peered(tmp.path(), &app).await;
+        let before = ctx.peers.clone();
+        assert_eq!(app.refiner_peers("P-1", &mut ctx, &json!([])).await.unwrap(), None);
+        assert_eq!(ctx.peers, before);
+        let dropped: Vec<String> = app.db(|c| Ok(c.prepare("SELECT json_extract(json,'$.repo') FROM events WHERE kind='peers_dropped'")?
+            .query_map([], |r| r.get(0))?.collect::<std::result::Result<_, _>>()?)).unwrap();
+        assert_eq!(dropped, ["pr"]);
+        // Another branch for it is refused too.
+        assert_eq!(app.refiner_peers("P-1", &mut ctx, &json!([{"repo": "pr", "ref": "other"}])).await.unwrap(), None);
+        assert_eq!(ctx.peers, before);
+    }
+
+    #[test]
+    fn agents_read_a_writable_peer_at_its_branch() {
+        let state = RepoState { branch: Some("feat/P-1".into()), ..Default::default() };
+        let ctx = Ctx { peers: vec![crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), sha: Some("c".repeat(40)), state: Some(state), ..Default::default() }], ..Default::default() };
+        let mut input = json!({"chunk": 1});
+        add_peer_context(&mut input, &ctx);
+        assert_eq!(input["peers"][0]["read"], "git -C /refs/pr show feat/P-1:<path>");
+    }
+
+    #[tokio::test]
+    async fn a_changed_peer_set_reruns_writable_baselines() {
+        let (tmp, app, _pr, _rec) = peered_app();
+        let mut ctx = writable_peered(tmp.path(), &app).await;
+        let mut want = ctx.peers.clone();
+        want.push(crate::peers::Peer { repo: "aym".into(), ..Default::default() });
+        app.set_peers("P-1", &mut ctx, want).await.unwrap();
+        assert_eq!(ctx.peers.len(), 2);
+        assert_eq!(ctx.peers[0].state.as_ref().unwrap().baseline_ok, None);
     }
 
     #[tokio::test]

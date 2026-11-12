@@ -159,12 +159,29 @@ pub fn from_refiner(profile: &crate::profile::Profile, primary: &str, payload_pe
         out.peers = from_args(&kept).into_iter()
             .map(|p| current.iter().find(|c| c.repo == p.repo && c.r#ref == p.r#ref).cloned().unwrap_or(p))
             .collect();
+        // A writable peer can't be dropped or moved to another branch (an empty ref names its own).
+        for w in current.iter().filter(|p| is_writable(p)) {
+            let same = out.peers.iter().position(|p| p.repo == w.repo);
+            if !same.is_some_and(|i| out.peers[i].r#ref.is_empty() || out.peers[i].r#ref == w.r#ref) {
+                out.dropped.push((w.repo.clone(), format!("{} has commits for this run (writable); it can't be dropped. \
+                    Answer `readonly: {}` before the plan is approved, or stop the run", w.repo, w.repo)));
+            }
+            match same {
+                Some(i) => out.peers[i] = w.clone(),
+                None => out.peers.push(w.clone()),
+            }
+        }
     }
     if let (None, crate::host::HostChoice::Explicit(crate::host::Host::Worker(w)), false) = (&out.question, choice, out.peers.is_empty()) {
         out.question = Some(format!("This ticket needs {} running beside it; peers run only on this machine. \
             Answer `peers: none` to run on {w} without them, or stop and restart with `--on local`.", describe(&out.peers)));
     }
     out
+}
+
+/// A peer with commits of its own in this run (`state` set): kept by every re-pick.
+pub fn is_writable(p: &Peer) -> bool {
+    p.state.is_some()
 }
 
 pub fn from_args(args: &[PeerArg]) -> Vec<Peer> {
