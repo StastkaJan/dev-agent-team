@@ -391,6 +391,7 @@ mod tests {
         (3, Row::Implemented), // MCP on LAN workers (PR #29): mcp_call, mcp_reply, stored blob_get, mcp_probe
         (4, Row::Implemented), // spec A R1: via principal, op owner, forbidden:, updating:, admin
         (5, Row::Reserved),    // spec B B2b: content_have/put, JobSpec.skills, content_missing:
+        (6, Row::Reserved),    // peer repos (PR #37)
     ];
 
     #[test]

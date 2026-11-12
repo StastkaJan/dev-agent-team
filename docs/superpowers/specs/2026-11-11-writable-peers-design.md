@@ -200,7 +200,7 @@ Writable peers on a worker: each repo's commits come back per repo (§5.3); `syn
 `remote_tip` and the push lease work per repo as for the primary today; publish (§6.2) pushes each
 repo from the laptop.
 
-Protocol: the worker protocol goes from 4 to 5. An old worker ignores unknown fields and would
+Protocol: the worker protocol goes from 4 to 6 (5 is reserved for spec B). An old worker ignores unknown fields and would
 check a peer out over the primary's worktree or overwrite its staged files, so it must not accept a
 peered job; until a worker updates, `dat doctor` and placement show it as incompatible (as for
 other version changes).

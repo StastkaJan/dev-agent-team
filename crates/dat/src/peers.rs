@@ -202,6 +202,12 @@ pub fn worktree(root: &Path, repo: &str, key: &str) -> PathBuf {
     root.join("data/worktrees/peers").join(repo).join(key)
 }
 
+/// Peer worktree beside a primary's `data/worktrees/<key>` on the run's machine (a worker's
+/// root is not the laptop's): `<primary's parent>/peers/<repo>/<key>`.
+pub fn worktree_beside(primary_wt: &Path, repo: &str, key: &str) -> PathBuf {
+    primary_wt.parent().unwrap_or(Path::new("")).join("peers").join(repo).join(key)
+}
+
 /// Run `key`'s peer worktrees (`data/worktrees/peers/<repo>/<key>`) of repos not in `keep`, sorted.
 pub fn stale_worktrees(root: &Path, key: &str, keep: &[String]) -> Vec<PathBuf> {
     if !crate::stack::valid_key(key) { return vec![]; }
@@ -296,6 +302,12 @@ pub fn peer_down(ps: &str, service: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_peer_worktree_beside_the_primary_is_the_one_under_the_root() {
+        let root = Path::new("/r");
+        assert_eq!(worktree_beside(&root.join("data/worktrees/K-1"), "pr", "K-1"), worktree(root, "pr", "K-1"));
+    }
 
     #[test]
     fn a_piece_2_peer_loads_read_only_and_saves_unchanged() {

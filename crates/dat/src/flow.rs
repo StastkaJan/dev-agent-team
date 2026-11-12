@@ -2494,14 +2494,15 @@ impl App {
             repo.source = None; // the worker drops it too; it means nothing there
         }
         // Checked-out peers only (spec §6.1): one without a commit has no worktree yet.
+        let wt = Self::wt(ctx)?;
         let peers = ctx.peers.iter().filter(|p| p.sha.is_some()).map(|p| Ok(crate::stack::PeerTarget {
             repo_name: p.repo.clone(),
             repo: self.profile.repos.get(&p.repo).with_context(|| format!("peer {}: no such repository", p.repo))?.clone(),
-            wt: peers::worktree(&self.root, &p.repo, key),
+            wt: peers::worktree_beside(&wt, &p.repo, key),
         })).collect::<Result<Vec<_>>>()?;
         Ok(GateSpec {
             key: key.into(), repo_name: ctx.repo.clone().context("repository name")?, repo,
-            wt: Self::wt(ctx)?, base_sha: ctx.main.base_sha.clone(), managed: true, files, peers,
+            wt, base_sha: ctx.main.base_sha.clone(), managed: true, files, peers,
         })
     }
 
@@ -4706,7 +4707,7 @@ mod tests {
 
     /// A ctx of an `aym` run with `pr` as its (not yet checked out) peer.
     fn peered_ctx(root: &Path) -> Ctx {
-        Ctx { repo: Some("aym".into()), host: Some(Host::Local), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], main: RepoState { worktree: Some(root.join("wt")), ..Default::default() }, ..Default::default() }
+        Ctx { repo: Some("aym".into()), host: Some(Host::Local), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], main: RepoState { worktree: Some(root.join("data/worktrees/P-1")), ..Default::default() }, ..Default::default() }
     }
 
     #[tokio::test]

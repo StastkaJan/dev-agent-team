@@ -81,7 +81,23 @@ impl std::fmt::Debug for WorkerMcp {
     }
 }
 
-/// Why a worker refuses a gate or shell that names peers.
+/// A peer's code at one commit, for a run's peer worktrees on a worker (peer repos spec §7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerCheckout {
+    pub repo: String,
+    pub sha: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>, // Task 17
+}
+
+/// Run `key`'s peer worktrees: one detached checkout per peer, at its `sha`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerWorktreeSpec {
+    pub key: String,
+    pub peers: Vec<PeerCheckout>,
+}
+
+/// Why `refresh_peer` is refused by an executor that has no peers.
 pub const PEERS_HERE_ONLY: &str = "peers run only on this machine (peer repos spec §3)";
 
 /// A gate run's inputs; the executor adds its own root, box limits and event sink.
@@ -258,6 +274,11 @@ pub trait Executor: Send + Sync {
     fn teardown<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()>;
     /// Removes every box except those of `keep`.
     fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped>;
+    /// Makes `spec`'s peer worktrees on the executing machine (moving existing ones, removing
+    /// those of peers no longer listed): repo → worktree path there.
+    fn prepare_peer_worktrees<'a>(&'a self, _spec: &'a PeerWorktreeSpec) -> BoxFut<'a, Vec<(String, PathBuf)>> {
+        Box::pin(async { bail!("peer worktrees are not available through this executor") })
+    }
     /// Moves peer `repo` of `spec`'s run to `sha`, in its box too (peer repos spec §6.5).
     /// Peers run only on this machine: every other executor refuses.
     fn refresh_peer<'a>(&'a self, _spec: &'a GateSpec, _repo: &'a str, _sha: &'a str, _sink: stack::Sink) -> BoxFut<'a, ()> {
@@ -559,7 +580,6 @@ impl LocalExecutor {
     }
 
     fn target(&self, spec: &GateSpec, sink: stack::Sink) -> Result<stack::Target> {
-        anyhow::ensure!(!self.owned_only || spec.peers.is_empty(), "{PEERS_HERE_ONLY}");
         let shipped = match self.owned_only {
             true => Some(stack::Shipped {
                 staged: crate::worker::files::staged_dir(&self.root, &spec.key)?,
@@ -701,6 +721,28 @@ impl Executor for LocalExecutor {
                 git::prepare(&source, &wt, &spec.branch, &spec.start)?;
             }
             Ok(wt)
+        })
+    }
+
+    fn prepare_peer_worktrees<'a>(&'a self, spec: &'a PeerWorktreeSpec) -> BoxFut<'a, Vec<(String, PathBuf)>> {
+        Box::pin(async move {
+            // Only a worker has no profile to name sources: the laptop's flow makes its own.
+            ensure!(self.owned_only, "peer worktrees on this machine are made by the flow");
+            stack::check_key(&spec.key)?;
+            let names: Vec<String> = spec.peers.iter().map(|p| p.repo.clone()).collect();
+            for wt in crate::peers::stale_worktrees(&self.root, &spec.key, &names) {
+                git::remove_worktree(&wt)?;
+            }
+            let mut out = Vec::new();
+            for p in &spec.peers {
+                ensure!(crate::peers::name_ok(&p.repo), "peer {:?}: invalid repository name", p.repo);
+                let bare = self.bare_repo(&p.repo)?;
+                ensure!(bare.join("HEAD").is_file(), "repository {} was never synced to this worker", p.repo);
+                let wt = crate::peers::worktree(&self.root, &p.repo, &spec.key);
+                git::prepare_detached(&git::common_dir(&bare)?, &wt, &p.sha)?;
+                out.push((p.repo.clone(), wt));
+            }
+            Ok(out)
         })
     }
 
@@ -988,15 +1030,15 @@ mod tests {
         assert!(e.to_string().contains("peers run only on this machine"), "{e}");
     }
 
-    /// A worker daemon's `LocalExecutor` refuses a peered spec before anything runs.
+    /// A worker daemon's `LocalExecutor` no longer refuses a peered spec up front: it checks the peer itself.
     #[tokio::test]
-    async fn a_workers_local_executor_refuses_peer_refreshes() {
+    async fn a_workers_local_executor_takes_a_peered_spec() {
         let tmp = tempfile::tempdir().unwrap();
         let worker = LocalExecutor { owned_only: true, ..LocalExecutor::new(tmp.path(), Boxes::default()) };
         let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: serde_yaml::from_str("vcs: local").unwrap(), wt: tmp.path().join("data/worktrees/peers/pr/K-1") };
         let spec = GateSpec { peers: vec![peer], ..shell_spec(&tmp.path().join("data/worktrees/K-1")).gate };
         let e = worker.refresh_peer(&spec, "pr", "abc", crate::stack::noop_sink()).await.unwrap_err();
-        assert!(e.to_string().contains("peers run only on this machine"), "{e}");
+        assert!(e.to_string().contains("has no compose `stack:`"), "{e}");
     }
 
     /// `forget` removes the run's peer worktrees with its own, and no other run's.

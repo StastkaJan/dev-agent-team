@@ -1425,9 +1425,16 @@ impl Daemon {
     async fn own_worktree(&self, wt: &Path, key: Option<&str>, client: &str) -> Result<String> {
         let not = || format!("{} is not a worktree of this worker", wt.display());
         let plain = wt.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
-        ensure!(plain && wt.parent().is_some_and(|p| self.worktrees.iter().any(|d| d == p)), not());
+        let up = |p: &Path, n: usize| -> Option<PathBuf> { p.ancestors().nth(n).map(Path::to_path_buf) };
+        let in_worktrees = |p: Option<PathBuf>| p.is_some_and(|p| self.worktrees.contains(&p));
+        let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        // `data/worktrees/<key>`, or a peer's: `data/worktrees/peers/<repo>/<key>`.
+        let peer = plain && wt.parent().and_then(Path::file_name).and_then(|n| n.to_str()).is_some_and(crate::peers::name_ok)
+            && wt.ancestors().nth(2).and_then(Path::file_name).is_some_and(|n| n == "peers")
+            && in_worktrees(up(wt, 3));
+        ensure!(plain && (peer || in_worktrees(wt.parent().map(Path::to_path_buf))), not());
         let name = wt.file_name().and_then(|n| n.to_str()).filter(|n| crate::stack::valid_key(n) && *n != "chat").ok_or_else(|| anyhow!(not()))?;
-        ensure!(std::fs::symlink_metadata(wt).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()), not());
+        ensure!(real_dir(wt) && (!peer || [1, 2].iter().all(|n| up(wt, *n).is_some_and(|p| real_dir(&p)))), not());
         if let Some(k) = key {
             ensure!(k == name, "{} is not the worktree of {k}", wt.display());
         }
@@ -1685,6 +1692,17 @@ impl Daemon {
                 let _turn = self.turn(&key).await;
                 serde_json::to_value(exec.git(&g.wt, g.op).await?)?
             }
+            "prepare_peer_worktrees" => {
+                let spec: crate::executor::PeerWorktreeSpec = args(&op, a)?;
+                crate::stack::check_key(&spec.key)?;
+                for p in &spec.peers {
+                    ensure!(crate::peers::name_ok(&p.repo), "peer {:?}: invalid repository name", p.repo);
+                    commit_id(&p.sha)?;
+                }
+                self.claim(&spec.key, &owner.client).await?;
+                let _turn = self.turn(&spec.key).await;
+                serde_json::to_value(exec.prepare_peer_worktrees(&spec).await?)?
+            }
             "prepare_worktree" => {
                 let mut spec: WorktreeSpec = args(&op, a)?;
                 crate::stack::check_key(&spec.key)?;
@@ -1814,9 +1832,26 @@ impl Daemon {
     /// worktree, no laptop checkout or `setup_host`, and only what this worker builds.
     async fn check_gate(&self, spec: &mut GateSpec, client: &str) -> Result<()> {
         crate::stack::check_key(&spec.key)?;
-        ensure!(spec.peers.is_empty(), "{}", crate::executor::PEERS_HERE_ONLY);
         super::files::check_manifest(&spec.files)?;
         self.own_worktree(&spec.wt, Some(&spec.key), client).await?;
+        for p in &mut spec.peers {
+            ensure!(crate::peers::name_ok(&p.repo_name), "peer {:?}: invalid repository name", p.repo_name);
+            self.own_worktree(&p.wt, Some(&spec.key), client).await?;
+            ensure!(p.wt.parent().and_then(Path::file_name).is_some_and(|n| *n == *p.repo_name), "peer {}: worktree {} is another repository's", p.repo_name, p.wt.display());
+            p.repo.source = None;
+            ensure!(p.repo.commands.setup_host.is_none(), "peer {}: `setup_host` runs with the laptop's credentials; not on a worker", p.repo_name);
+            ensure!(p.repo.stack.as_ref().is_none_or(|s| s.files.is_empty()), "peer {}: files: on a worker need protocol 6 file shipping", p.repo_name);
+            if let Some(st) = &p.repo.stack {
+                for entry in &st.preload_images {
+                    check_image("preload", entry.image())?;
+                    super::images::check_entry(entry)?;
+                    ensure!(spec.base_sha.is_some() || matches!(entry, PreloadImage::Plain(_)),
+                        "peer {}: preload image {} is built at the run's base commit, and this gate names no base commit", p.repo_name, entry.image());
+                }
+            }
+            p.repo.check_stack()?;
+            check_image("peer", &p.repo.image)?;
+        }
         let repo = &mut spec.repo;
         repo.source = None; // the laptop's checkout; nothing of it is here
         ensure!(repo.commands.setup_host.is_none(), "`setup_host` runs with the laptop's credentials; not on a worker");
@@ -2887,6 +2922,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn own_worktree_accepts_a_peer_worktree_of_its_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let d = &d.daemon;
+        let peer = |repo: &str, key: &str| tmp.path().join("data/worktrees/peers").join(repo).join(key);
+        std::fs::create_dir_all(peer("pr", "K-1")).unwrap();
+        assert_eq!(d.own_worktree(&peer("pr", "K-1"), Some("K-1"), "c").await.unwrap(), "K-1");
+        let refused = |r: Result<String>| r.unwrap_err().to_string();
+        // Another run's key, a name that isn't a repo, a path that climbs, a peer collection that isn't `peers`.
+        assert!(refused(d.own_worktree(&peer("pr", "K-1"), Some("K-2"), "c").await).contains("is not the worktree of K-2"));
+        std::fs::create_dir_all(peer("Bad Name", "K-1")).unwrap();
+        assert!(refused(d.own_worktree(&peer("Bad Name", "K-1"), None, "c").await).contains("not a worktree"));
+        std::fs::create_dir_all(tmp.path().join("data/worktrees/x")).unwrap();
+        let up = tmp.path().join("data/worktrees/peers/../x");
+        assert!(refused(d.own_worktree(&up, None, "c").await).contains("not a worktree"));
+        std::fs::create_dir_all(tmp.path().join("data/other/pr/K-1")).unwrap();
+        assert!(refused(d.own_worktree(&tmp.path().join("data/other/pr/K-1"), None, "c").await).contains("not a worktree"));
+        // A symlink in the leaf or in the repo directory is no worktree.
+        std::os::unix::fs::symlink("/etc", peer("pr", "K-3")).unwrap();
+        assert!(refused(d.own_worktree(&peer("pr", "K-3"), None, "c").await).contains("not a worktree"));
+        let outside = tmp.path().join("outside/K-4");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join("data/worktrees/peers/linked")).unwrap();
+        assert!(refused(d.own_worktree(&peer("linked", "K-4"), None, "c").await).contains("not a worktree"));
+        // Another laptop's run stays theirs.
+        assert!(d.own_worktree(&peer("pr", "K-1"), Some("K-1"), "other").await.is_err());
+    }
+
+    /// A gate that names peers runs on a worker when their worktrees are the run's own.
+    #[tokio::test]
+    async fn a_peered_gate_runs_on_a_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let mut gate = gate_args(tmp.path(), "K-1", "K-1", "vcs: local");
+        let wt = tmp.path().join("data/worktrees/peers/pr/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let peer = |wt: &Path, repo: Value| json!({"repo_name": "pr", "repo": repo, "wt": wt});
+        gate["spec"]["peers"] = json!([peer(&wt, json!({"vcs": "local"}))]);
+        assert!(c.run("g1", "gate", gate.clone()).await.is_ok());
+        gate["spec"]["peers"] = json!([peer(Path::new("/etc"), json!({"vcs": "local"}))]);
+        assert!(c.run("g2", "gate", gate.clone()).await.unwrap_err().contains("is not a worktree of this worker"));
+        // The primary worktree isn't the run's peer worktree.
+        gate["spec"]["peers"] = json!([peer(&tmp.path().join("data/worktrees/K-1"), json!({"vcs": "local"}))]);
+        assert!(c.run("g3", "gate", gate.clone()).await.unwrap_err().contains("another repository's"));
+        gate["spec"]["peers"] = json!([peer(&wt, json!({"vcs": "local", "commands": {"setup_host": "npm ci"}}))]);
+        assert!(c.run("g4", "gate", gate.clone()).await.unwrap_err().contains("setup_host"));
+        let files = json!({"vcs": "local", "stack": {"compose": "c.yml", "files": ["secrets/*"]}});
+        gate["spec"]["peers"] = json!([peer(&wt, files)]);
+        let e = c.run("g5", "gate", gate).await.unwrap_err();
+        assert!(e.contains("peer pr: files: on a worker need protocol 6 file shipping"), "{e}");
+    }
+
+    #[tokio::test]
     async fn tokens_never_reach_the_op_dir_or_the_laptop() {
         let tmp = tempfile::tempdir().unwrap();
         let _d = up(tmp.path()).await;
@@ -2926,7 +3015,7 @@ mod tests {
         assert!(err(c.run("b6", "gate", gate).await).contains("setup_host"));
         let peer = json!({"repo_name": "pr", "repo": {"vcs": "local"}, "wt": "/etc"});
         let gate = json!({"spec": {"key": "K-1", "repo_name": "web", "repo": {"vcs": "local"}, "wt": wt, "base_sha": null, "managed": true, "peers": [peer]}, "kind": "setup"});
-        assert!(err(c.run("b6p", "gate", gate).await).contains("peers run only on this machine"));
+        assert!(err(c.run("b6p", "gate", gate).await).contains("is not a worktree of this worker"));
         let mut job = fake_job(&["x"], 0);
         job.refs = vec![("ui".into(), "/src/ui.git".into())];
         assert!(err(c.run("b7", "agent_job", serde_json::to_value(&job).unwrap()).await).contains("/refs"));

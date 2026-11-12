@@ -1769,6 +1769,10 @@ impl Executor for RemoteExecutor {
         Box::pin(async move { self.simple("prepare_worktree", serde_json::to_value(spec)?).await })
     }
 
+    fn prepare_peer_worktrees<'a>(&'a self, spec: &'a crate::executor::PeerWorktreeSpec) -> BoxFut<'a, Vec<(String, PathBuf)>> {
+        Box::pin(async move { self.simple("prepare_peer_worktrees", serde_json::to_value(spec)?).await })
+    }
+
     fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move { self.simple::<Value>("restart", json!({"wt": wt, "branch": branch, "base": base})).await.map(drop) })
     }
@@ -1780,7 +1784,6 @@ impl Executor for RemoteExecutor {
     fn agent_job<'a>(&'a self, spec: JobSpec, op: &'a str, on_line: LineSink<'a>, sink: crate::stack::Sink) -> BoxFut<'a, Outcome> {
         Box::pin(async move {
             runner::job_dir(&self.root, &spec.id, &spec.input)?;
-            ensure!(spec.shell.as_ref().is_none_or(|s| s.gate.peers.is_empty()), "{}", crate::executor::PEERS_HERE_ONLY);
             let mut spec = spec;
             // The box a shell call makes takes the `files:` staged by then: they go first, as
             // for a gate, and the shell's gate names the manifest of the bytes shipped.
@@ -1838,7 +1841,6 @@ impl Executor for RemoteExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
-            ensure!(spec.peers.is_empty(), "{}", crate::executor::PEERS_HERE_ONLY);
             // Read once: the manifest the gate names is that of the bytes shipped.
             let mut spec = spec.clone();
             if !spec.files.is_empty() {
@@ -2635,22 +2637,49 @@ mod tests {
         assert_eq!(one_line("a\nb\r\nc"), "a\\nb\\r\\nc");
     }
 
-    /// Peers are local-only (peer repos spec §3): a worker never gets a gate or a shell that names them.
+    /// Peer worktrees on a worker: made from its bare clones, moved in place, and dropped with their peer.
     #[tokio::test]
-    async fn a_worker_refuses_peers_before_sending() {
-        let (_laptop, worker, _d, r) = pair().await;
-        let wt = worker.path().join("data/worktrees/K-1");
-        std::fs::create_dir_all(&wt).unwrap();
-        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: serde_yaml::from_str("vcs: local").unwrap(), wt: "/r/data/worktrees/peers/pr/K-1".into() };
-        let spec = GateSpec { key: "K-1".into(), repo_name: "calc".into(), repo: serde_yaml::from_str("vcs: local").unwrap(),
-            wt, base_sha: None, managed: true, files: vec![], peers: vec![peer] };
+    async fn a_worker_prepares_peer_worktrees_and_moves_them() {
+        use crate::executor::{LocalExecutor, PeerCheckout, PeerWorktreeSpec};
+        use crate::worker::testing::{git, repo_with_commits, test_dat_exe};
+        let dat = test_dat_exe();
+        let (laptop, worker) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (a, b) = (laptop.path().join("a"), laptop.path().join("b"));
+        let a1 = repo_with_commits(&a, 2);
+        let b1 = repo_with_commits(&b, 2);
+        std::fs::write(a.join("f"), "next").unwrap();
+        git(&a, &["add", "f"]);
+        git(&a, &["commit", "-qm", "next"]);
+        let a2 = git(&a, &["rev-parse", "HEAD"]);
+        let local = LocalExecutor { root: worker.path().to_path_buf(), boxes: Default::default(), owned_only: true };
+        let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
+        let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
+            .with_timing(fast()).with_pipe_exe(dat);
         let exec: &dyn Executor = &r;
-        let e = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap_err().to_string();
-        assert_eq!(e, "peers run only on this machine (peer repos spec §3)");
-        let mut job = crate::worker::testing::fake_job(&["x"], 0);
-        job.shell = Some(crate::boxshell::ShellSpec { gate: spec, readonly: vec![], whole_ro: false, writable: vec![] });
-        let e = exec.agent_job(job, "j1", &mut |_, _| {}, crate::stack::noop_sink()).await.unwrap_err().to_string();
-        assert!(e.contains("peers run only on this machine"), "{e}");
+        for (repo, src, want) in [("pa", &a, &a2), ("pb", &b, &b1)] {
+            exec.sync_code(&SyncSpec { repo: repo.into(), wants: vec![want.clone()], depth: 20, author_name: None, author_email: None,
+                export: String::new(), source: src.clone(), branches: None }).await.unwrap();
+        }
+        let peers = |sha: &str, both: bool| {
+            let mut v = vec![PeerCheckout { repo: "pa".into(), sha: sha.into(), branch: None }];
+            if both { v.push(PeerCheckout { repo: "pb".into(), sha: b1.clone(), branch: None }); }
+            PeerWorktreeSpec { key: "K-1".into(), peers: v }
+        };
+        let got = exec.prepare_peer_worktrees(&peers(&a1, true)).await.unwrap();
+        let (wa, wb) = (worker.path().join("data/worktrees/peers/pa/K-1"), worker.path().join("data/worktrees/peers/pb/K-1"));
+        assert_eq!(got, [("pa".to_string(), wa.clone()), ("pb".to_string(), wb.clone())]);
+        assert_eq!(git(&wa, &["rev-parse", "HEAD"]), a1);
+        let again = exec.prepare_peer_worktrees(&peers(&a2, false)).await.unwrap();
+        assert_eq!(again, [("pa".to_string(), wa.clone())], "the same path");
+        assert_eq!(git(&wa, &["rev-parse", "HEAD"]), a2);
+        assert!(!wb.exists(), "a dropped peer's worktree is removed");
+        // Bad names and ids never reach git.
+        let bad = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "../x".into(), sha: a1.clone(), branch: None }] };
+        assert!(exec.prepare_peer_worktrees(&bad).await.is_err());
+        let bad = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "pa".into(), sha: "--output=x".into(), branch: None }] };
+        assert!(exec.prepare_peer_worktrees(&bad).await.unwrap_err().to_string().contains("not a commit id"));
+        let never = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "nope".into(), sha: a1, branch: None }] };
+        assert!(exec.prepare_peer_worktrees(&never).await.unwrap_err().to_string().contains("never synced"));
     }
 
     #[tokio::test]
