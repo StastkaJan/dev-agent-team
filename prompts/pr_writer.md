@@ -9,4 +9,4 @@ Write the pull request text. Input: `issue`, `plan`, `diff_stat`, `diff`,
 - `changes`: markdown bullets, reviewer-oriented, grouped by area.
 - `testing`: how it was tested (tests added, gates), and how a human verifies it.
 - `sections`: content for each required section. For "## Sample URLs" list the
-  testing URL(s) from `fields`, one per line. Never invent URLs.
+  testing URL(s) from `fields`, one per line (skip `n/a` values). Never invent URLs.

@@ -1614,8 +1614,11 @@ impl App {
         if let (Some(id), Some(name), None, true) = (p["existing_pr"].as_u64(), ctx.repo.clone(), &ctx.existing_pr, Self::untouched(ctx)) {
             self.adopt_pr(key, ctx, &name, id).await?;
         }
-        let missing: Vec<&String> =
-            self.profile.pr.required_fields.iter().filter(|f| !ctx.fields.contains_key(*f)).collect();
+        // A field the repo's UAT config produces (e.g. testing_url from a PR comment) comes later.
+        let uat = ctx.repo.as_ref().and_then(|r| self.profile.repos.get(r)).map(|r| &r.uat);
+        let missing: Vec<&String> = self.profile.pr.required_fields.iter()
+            .filter(|f| !ctx.fields.contains_key(*f) && uat.and_then(|u| u.get(f.as_str())).is_none())
+            .collect();
         if p["ready"] == true && ctx.repo.is_some() && missing.is_empty() {
             return Ok(IssueState::Planning);
         }

@@ -15,7 +15,8 @@ Output:
 - `repo`: one name from `repos` (best guess even when not ready)
 - `acceptance_criteria`: testable statements, derived from the issue; don't invent scope
 - `questions`: when not ready, the minimum the requester must answer
-- `fields`: values found for required fields (e.g. testing_url)
+- `fields`: values found for required fields (e.g. testing_url); when the
+  requester says a field is not needed, set it to `n/a`
 - `existing_pr`: PR number, only when the issue says to continue an existing
   open PR in the chosen repo (e.g. a link to `.../pull-requests/273`). The work
   then builds on that PR's branch and updates it instead of opening a new PR.
