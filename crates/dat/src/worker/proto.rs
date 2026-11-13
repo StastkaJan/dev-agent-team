@@ -13,7 +13,7 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 /// 3: MCP calls (`mcp_call`, `mcp_reply`), `blob_get` of a stored blob, `mcp_probe`.
 /// 4: the connector's `via` principal, op owners, `forbidden:`, `updating:`, `admin` (relay spec §5.3).
 /// 6: peer worktrees (`PeerCheckout.branch`, `reset`), `refresh_peer`, peer files, `GateSpec.target`,
-/// `SyncSpec.extra`, dat-box cwd.
+/// `SyncSpec.extra`, dat-box cwd, `JobSpec.peers`.
 pub const VERSION: u32 = 6;
 /// A refusal that is an escalation, never a retry (spec §5.3).
 pub const FORBIDDEN: &str = "forbidden:";

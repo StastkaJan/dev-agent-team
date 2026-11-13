@@ -213,6 +213,10 @@ pub struct Ctx {
     /// Peer shas at the last all-green Green gate (spec §8, §9).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub peers_green: BTreeMap<String, String>,
+    /// The peer set changed (`set_peers`): checkouts of dropped peers may still be on disk. A
+    /// worker keeps them until `ensure_peer_checkouts` tells it which to keep.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub peers_stale: bool,
     /// Events (kind, data) about what this ctx records, written by the step's `save` in its
     /// transaction: a step retried before the save never logs them twice.
     #[serde(skip)]
@@ -1225,6 +1229,7 @@ impl App {
                             (Some((_, tools)), false) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
                             (None, _) => None,
                         },
+                        peers: Some(ctx.peers.iter().map(|p| p.repo.clone()).collect()),
                     };
                     let op = runner::random_key()?;
                     if remote {
@@ -1897,6 +1902,7 @@ impl App {
                 p.baseline_ok = None;
             }
             next.peers_green.clear();
+            next.peers_stale = true;
         }
         *ctx = next;
         Ok(())
@@ -1938,19 +1944,35 @@ impl App {
     /// existing one moves through the executor's refresh, so a box using it is stopped first
     /// (ruling F29). A branch that's gone asks for another one. On a worker the commits go
     /// into its bare clones first, and its daemon makes the worktrees (`prepare_peer_worktrees`).
+    /// After a change of the set (`peers_stale`) a worker prunes its dropped ones even when no
+    /// peer needs a checkout: its runner mounts every peer worktree it finds at `/peers`.
     pub(crate) async fn ensure_peer_checkouts(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
         let exec = self.executor(ctx)?;
         let remote = exec.worker().is_some();
+        let wanted: Vec<String> = ctx.peers.iter().map(|p| p.repo.clone()).collect();
         if !remote {
-            let wanted: Vec<String> = ctx.peers.iter().map(|p| p.repo.clone()).collect();
             for wt in peers::stale_worktrees(&self.root, key, &wanted) {
                 git::remove_worktree(&wt)?;
             }
         }
         // Writable peers have their own worktree on their own branch: never re-checked-out here.
-        if ctx.peers.iter().all(|p| p.sha.is_some() || peers::is_writable(p)) { return Ok(()); }
+        let all_checked_out = ctx.peers.iter().all(|p| p.sha.is_some() || peers::is_writable(p));
+        if remote && all_checked_out && ctx.peers_stale {
+            exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: key.into(), peers: vec![], keep: wanted }).await?;
+        }
+        if ctx.peers_stale && (!remote || all_checked_out) {
+            ctx.peers_stale = false;
+            self.save_ctx(key, ctx)?;
+        }
+        if all_checked_out { return Ok(()); }
         if remote {
-            return self.checkout_peers_on_worker(key, ctx, &*exec).await;
+            // Its `prepare_peer_worktrees` prunes the dropped ones as well.
+            self.checkout_peers_on_worker(key, ctx, &*exec).await?;
+            if ctx.peers_stale {
+                ctx.peers_stale = false;
+                self.save_ctx(key, ctx)?;
+            }
+            return Ok(());
         }
         for i in 0..ctx.peers.len() {
             if ctx.peers[i].sha.is_some() || peers::is_writable(&ctx.peers[i]) { continue; }
@@ -2002,7 +2024,7 @@ impl App {
     /// worktree isn't clean, is moved to the branch's head, in the box too. A failed fetch
     /// keeps the commit (logged). Never called within a chunk: its rounds see one commit.
     pub(crate) async fn refresh_peers(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
-        if ctx.peers.is_empty() { return Ok(()); }
+        if ctx.peers.is_empty() && !ctx.peers_stale { return Ok(()); }
         self.ensure_peer_checkouts(key, ctx).await?;
         for i in 0..ctx.peers.len() {
             let p = ctx.peers[i].clone();
@@ -4697,7 +4719,7 @@ mod tests {
         let own = ["package", "instructions", "lead_output", "issue", "repo", "acceptance", "fields", "answers", "brief", "plan",
             "feedback", "chunk_idx", "chunk_step", "chunk_repo", "existing_pr", "planning_rounds", "next_check", "inbox", "sticky", "note",
             "review", "self_review", "worker", "host", "host_choice", "host_wait", "worktree_intent", "remote_op", "stopped_op",
-            "put_back", "put_back_paths", "offline_since", "peers", "peers_fixed", "peers_green", "done_chunks"];
+            "put_back", "put_back_paths", "offline_since", "peers", "peers_fixed", "peers_green", "peers_stale", "done_chunks"];
         let repo = ["worktree", "source", "branch", "base_sha", "baseline_ok", "chunk_base", "synced_sha", "pushed_sha", "remote_tip",
             "publishing", "pr", "pr_body", "pr_title", "pr_commented", "pr_seen", "ci_since", "ci_seen", "ci_waived", "ci_fix", "linked", "merged", "closed"];
         let ctx = Ctx {
@@ -4708,6 +4730,7 @@ mod tests {
             peers: vec![Peer::default()],
             peers_fixed: true,
             peers_green: BTreeMap::from([("p".to_string(), "s".to_string())]),
+            peers_stale: true,
             main: RepoState {
                 worktree: Some("w".into()), source: Some("s".into()), branch: Some("b".into()), base_sha: Some("b".into()),
                 baseline_ok: Some(true), chunk_base: Some("c".into()), synced_sha: Some("s".into()), pushed_sha: Some("p".into()),
@@ -4830,6 +4853,9 @@ mod tests {
             let mut s = s;
             if s.agent.role != "manager" {
                 self.0.lock().unwrap().push(format!("job {} in {}", s.agent.role, s.worktree.as_deref().unwrap_or(Path::new("-")).display()));
+                if let Some(p) = s.peers.as_ref().filter(|p| !p.is_empty()) {
+                    self.0.lock().unwrap().push(format!("job_peers {}", p.join(",")));
+                }
                 // "findings" as the first entry: the reviewers find one major in `pr/f`, the verifier keeps it.
                 let finds = self.0.lock().unwrap().first().is_some_and(|f| f == "findings");
                 match s.agent.role.as_str() {
@@ -6040,6 +6066,32 @@ mod tests {
         assert_eq!(log(&rec), [format!("sync_code aym {added}"), format!("prepare_peer_worktrees aym@{added} keep=pr")]);
     }
 
+    /// A worker keeps its peer worktrees until told otherwise, and the runner mounts every one it
+    /// finds: a change that only drops peers (down to `peers: none`) still prunes them there,
+    /// once, even though no peer needs a new checkout.
+    #[tokio::test]
+    async fn dropping_a_peer_prunes_its_worktree_on_the_worker() {
+        let (tmp, app, _pr, rec) = peered_app();
+        rec.0.lock().unwrap().insert(0, "as worker".into());
+        let mut ctx = peered_ctx(tmp.path());
+        ctx.peers.push(crate::peers::Peer { repo: "aym".into(), ..Default::default() });
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        let keep = vec![ctx.peers[0].clone()];
+        app.set_peers("P-1", &mut ctx, keep).await.unwrap();
+        rec.0.lock().unwrap().truncate(1);
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        assert_eq!(log_of(&rec, "prepare_peer_worktrees"), ["prepare_peer_worktrees  keep=pr"], "aym's worktree goes, pr's stays");
+        rec.0.lock().unwrap().truncate(1);
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        assert!(log_of(&rec, "prepare_peer_worktrees").is_empty(), "once");
+        // `peers: none`: a refresh point with no peers left still prunes.
+        app.set_peers("P-1", &mut ctx, vec![]).await.unwrap();
+        rec.0.lock().unwrap().truncate(1);
+        app.refresh_peers("P-1", &mut ctx).await.unwrap();
+        assert_eq!(log_of(&rec, "prepare_peer_worktrees"), ["prepare_peer_worktrees  keep="]);
+        assert!(!ctx.peers_stale);
+    }
+
     /// `peered_ctx` after its checkout, with `pr` made writable on `feat/P-1`.
     async fn writable_peered(tmp: &Path, app: &App) -> Ctx {
         let mut ctx = peered_ctx(tmp);
@@ -6320,6 +6372,7 @@ mod tests {
         ctx.done_chunks = vec![json!({"id": "c1"})];
         assert_eq!(app.pr_draft("P-1", &mut ctx).await.unwrap(), IssueState::CiWait);
         assert_eq!(log_of(&rec, "pr_writer done_chunks"), [r#"pr_writer done_chunks [{"id":"c1"}]"#; 2], "each writer sees the done chunks, as a single-repo one does");
+        assert_eq!(log_of(&rec, "job_peers"), ["job_peers pr"; 2], "the runner mounts only the run's peers");
         let peer_wt = crate::peers::worktree(tmp.path(), "pr", "P-1");
         assert_eq!(log_of(&rec, "job pr_writer"), [format!("job pr_writer in {}", ctx.main.worktree.as_ref().unwrap().display()),
             format!("job pr_writer in {}", peer_wt.display())], "each repo's writer in its worktree");

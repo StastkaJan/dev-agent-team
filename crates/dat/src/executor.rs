@@ -62,6 +62,10 @@ pub struct JobSpec {
     /// This machine's view of the job's MCP access: key, servers and, for a worker job, the laptop's grant record. Never serialized: a worker gets `worker_mcp`.
     #[serde(skip)]
     pub mcp: Option<runner::McpJob>,
+    /// A run's peer repos (protocol 6): the runner mounts only their checkouts at /peers, never
+    /// one a dropped peer left on disk. `None`: a job outside a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<Vec<String>>,
 }
 
 /// A worker job's MCP access (run host spec §6.2): its key and the servers it may name. No grant
@@ -695,6 +699,7 @@ impl LocalExecutor {
             refs: &spec.refs,
             box_socket: shell.as_ref().map(BoxShell::sock),
             mcp: spec.mcp.as_ref(),
+            peers: spec.peers.as_deref(),
         };
         let out = runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await;
         let out = match shell {
