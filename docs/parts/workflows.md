@@ -114,6 +114,15 @@ Per chunk, saved after every sub-step so a restart resumes inside the chunk:
 5. `chunk_reviewer`, up to 3 rounds; nits are deferred and never block; unresolved blocking
    findings → `manager_tiebreak`. Then the chunk is committed on the run branch.
 
+**Proposed, [ADR 0021](../adr/0021-chunk-lead-at-escalation-points.md):** the order above stays.
+General rules, no model: replans get `done_chunks`; findings go to the role that owns the fix
+(`fix_by`, so a missing test goes to `test_author`); a tiebreak's instruction is re-reviewed; a
+member's answer buys one more planning round; setup failure blocks only before the baseline.
+Where the loop would escalate, a `chunk_lead` (with `chunk_lead: true`) picks one of `retry`,
+`route`, `reclassify` (refactor → behaviour), `request_replan` (the manager decides) or `escalate`.
+It can unblock a chunk but never pass one: a chunk still ends only on a green, reviewed head, and
+tests-first stays hard.
+
 `design-first` (later, from EGM) is a **package on the `team` engine**, not an engine: it sets
 `planning: design-first`, so Planning becomes brainstorm → draft spec → fresh-context review loop
 → resolve; PlanApprove approves the spec; a drift check runs before LocalReview.

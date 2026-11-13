@@ -47,6 +47,9 @@ Compared up to `main` at `5d5ecfb` (2026-11-11).
 | Triage with questions (`needs_info`) | kept | [workflows.md](parts/workflows.md#tracks-and-states) |
 | Planning; plan approval for big tickets (>3 chunks, >1 repo, schema/API change, label) | changed: `plan_approve` declared by the package | [workflows.md](parts/workflows.md#user-checks) |
 | Tests-first chunk loop, red check, dispute + manager tiebreak, gate fix rounds | kept | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
+| Findings routed to the role that owns the fix (`fix_by`); tiebreak instruction re-reviewed; an escalation answer buys a replan; setup blocks only before the baseline (`main`, 2026-11-13) | kept | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
+| `chunk_lead` at the loop's escalation points (`retry`, `route`, `reclassify`, `request_replan`, `escalate`) | new, proposed (ADR 0021) | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
+| Replans get `done_chunks`; finished chunks are never planned again (`main`, 2026-11-12) | kept | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
 | Implementer can't edit tests, test author can't edit src | kept | [runtimes.md](parts/runtimes.md#mounts-per-role) |
 | Self code review per lens + verifier | kept | [workflows.md](parts/workflows.md#engines), [review.md](parts/review.md) |
 | `VERIFY` (QA, pentest roles) | dropped: configured on `main` but never called; folded into `CodeReview` | [workflows.md](parts/workflows.md#tracks-and-states) |
