@@ -78,7 +78,7 @@ The lead (`chunk_lead`, sonnet, workspace `none`) gets the chunk, the failure, t
 |---|---|---|
 | `retry(step, note)` | rerun one step with the note added to its input | once per step per chunk |
 | `route(findings → role)` | send findings to another role, then resume the sequence | |
-| `reclassify(reason)` | a `refactor` chunk becomes a behaviour chunk; its tests must now fail first | only refactor → behaviour; shown in the review pack |
+| `reclassify(reason)` | a `refactor` chunk becomes a behaviour chunk; its tests must now fail first | only refactor → behaviour; no member approval, also after PlanReview; shown in the review pack |
 | `request_replan(merge_next \| split \| reorder, reason)` | to the manager with `done_chunks` and the chunk's partial diff since `chunk_base` | the manager decides; a plan with `plan_approve` goes back to PlanReview |
 | `escalate(reason)` | inbox | the answer returns to the lead with the chunk's state, not to Planning |
 
@@ -128,5 +128,5 @@ there (or on the run's package selection).
   lead. Default on when escalations drop by half, escapes don't rise, and cost rises at most 10%.
 
 ## Open questions
-1. May `reclassify` happen without the member when the plan was approved at PlanReview, or must it
-   go back there like a replan?
+- None. Decided 2026-11-13 (Jan Šťástka): `reclassify` happens without the member, even after
+  PlanReview; it shows in the local review pack with its reason.
