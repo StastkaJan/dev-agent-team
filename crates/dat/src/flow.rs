@@ -1686,7 +1686,8 @@ impl App {
                 return self.answer_peers(key, state, ctx, parsed?).await;
             }
         }
-        if state == PlanReview && ctx.review.is_none() {
+        // Where the refusals that ask for it reach the requester: the plan card and an escalation.
+        if matches!(state, PlanReview | Escalated) && ctx.review.is_none() && ctx.repo.is_some() && !ctx.peers.is_empty() {
             if let Some(repo) = peers::parse_readonly(a) {
                 return self.answer_readonly(key, ctx, &repo?);
             }
@@ -1750,7 +1751,7 @@ impl App {
         })
     }
 
-    /// `readonly: <repo>` at plan review (P16): the peer stays read-only for the rest of the run and
+    /// `readonly: <repo>` at plan review or an escalation (P16): the peer stays read-only for the rest of the run and
     /// the plan goes back to the manager. Refused for a peer that is writable already (it has
     /// commits of this run).
     fn answer_readonly(&self, key: &str, ctx: &mut Ctx, repo: &str) -> Result<IssueState> {
@@ -2177,7 +2178,7 @@ impl App {
                 bail!("manager produced no chunks: {}", out["summary"]);
             }
             let checked = check_plan_repos(ctx, &plan).and_then(|()| match self.writable_peers {
-                true => plan_repos(ctx, &plan).iter().filter(|r| Some(*r) != ctx.repo.as_ref()).try_for_each(|r| self.refuse_writable(ctx, r)),
+                true => switched(ctx, &plan).iter().try_for_each(|r| self.refuse_writable(ctx, r)),
                 false => reject_peer_chunks(ctx, &plan),
             });
             let Err(err) = checked else { break plan };
@@ -2256,9 +2257,12 @@ impl App {
 
     async fn chunks(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         // The switch is its own step before the first chunk: a crash in it reruns it.
-        let said = ctx.feedback.len();
         self.make_writable(key, ctx).await?;
-        if ctx.feedback.len() > said {
+        // A red peer baseline the manager hasn't planned with yet (its note is saved in `feedback`,
+        // which planning clears once it took a plan): back to planning, after a crash or a retry too.
+        let untold = |p: &peers::Peer| p.state.as_ref().is_some_and(|s| s.baseline_ok == Some(false) && !s.merged && !s.closed)
+            && ctx.feedback.contains(&red_baseline_note(&p.repo));
+        if ctx.chunk_idx == 0 && ctx.chunk_step.is_empty() && ctx.peers.iter().any(untold) {
             return Ok(IssueState::Planning);
         }
         let chunks: Vec<Value> = ctx.plan.as_ref().and_then(|p| p["chunks"].as_array().cloned()).unwrap_or_default();
@@ -2288,13 +2292,13 @@ impl App {
     /// The switch on plan approval (spec §4.3): each peer the plan targets, or pre-marked `:rw`,
     /// that has no `state` gets the run branch at its current `sha` (an existing branch only if
     /// that is an ancestor of it), its MR target in `ref`, and `state`, saved; then every writable
-    /// peer without a baseline runs its Setup gate and Tests baseline. A red baseline is feedback
-    /// naming the repo. Idempotent: rerun after a crash, it does what is left. Off until every
+    /// peer whose `baseline_ok` is `None` (not run yet, or reset by a peers change) runs its Setup
+    /// gate and Tests baseline. A red baseline is saved with a feedback note naming the repo. Idempotent: rerun after a crash, it does what is left. Off until every
     /// writable-peer step exists (`App.writable_peers`, P13).
     async fn make_writable(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
         if !self.writable_peers { return Ok(()); }
-        let targeted = plan_repos(ctx, ctx.plan.as_ref().unwrap_or(&Value::Null));
-        let want = |p: &peers::Peer| p.state.is_none() && !p.readonly && (p.rw || targeted.contains(&p.repo));
+        let want = switched(ctx, ctx.plan.as_ref().unwrap_or(&Value::Null));
+        let want = |p: &peers::Peer| want.contains(&p.repo);
         if ctx.peers.iter().any(want) {
             for p in ctx.peers.iter().filter(|p| want(p)) {
                 self.refuse_writable(ctx, &p.repo)?;
@@ -2346,8 +2350,8 @@ impl App {
             let ok = self.run_gate_in(key, ctx, &name, GateKind::Tests).await?.into_iter().next().is_none_or(|r| r.ok);
             if let Some(s) = ctx.peers[i].state.as_mut() { s.baseline_ok = Some(ok); }
             self.event_gate_in(key, ctx, &name, "baseline", ok)?;
-            if !ok {
-                ctx.feedback.push(format!("{name}'s tests already fail at the run's base, before any change (its Tests baseline is red); plan with that in mind"));
+            if !ok && !ctx.feedback.contains(&red_baseline_note(&name)) {
+                ctx.feedback.push(red_baseline_note(&name));
             }
             self.save_ctx(key, ctx)?;
         }
@@ -4082,6 +4086,18 @@ pub(crate) fn plan_repos(ctx: &Ctx, plan: &Value) -> Vec<String> {
         .filter(|r| hit.contains(r)).collect()
 }
 
+/// Peers the switch makes writable for `plan`: without `state`, not kept read-only by request,
+/// and targeted by the plan or pre-marked `:rw`.
+fn switched(ctx: &Ctx, plan: &Value) -> Vec<String> {
+    let targeted = plan_repos(ctx, plan);
+    ctx.peers.iter().filter(|p| p.state.is_none() && !p.readonly && (p.rw || targeted.contains(&p.repo))).map(|p| p.repo.clone()).collect()
+}
+
+/// The manager's note about writable peer `repo`'s red Tests baseline.
+fn red_baseline_note(repo: &str) -> String {
+    format!("{repo}'s tests already fail at the run's base, before any change (its Tests baseline is red); plan with that in mind")
+}
+
 /// A chunk in a peer is not supported yet (P13; Task 16 removes this).
 fn reject_peer_chunks(ctx: &Ctx, plan: &Value) -> Result<()> {
     for chunk in plan["chunks"].as_array().into_iter().flatten() {
@@ -5705,6 +5721,14 @@ mod tests {
         assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::Planning);
         assert_eq!(ctx.feedback, ["pr's tests already fail at the run's base, before any change (its Tests baseline is red); plan with that in mind"]);
         assert_eq!(ctx.peers[0].state.as_ref().unwrap().baseline_ok, Some(false));
+        // The step died after the red save, before PLANNING was: stepping again still goes there.
+        assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::Planning);
+        let (_tmp, app, rec, mut ctx) = switch_app().await;
+        rec.0.lock().unwrap().insert(0, "fail tests".into());
+        app.make_writable("P-1", &mut ctx).await.unwrap(); // saved red, then the crash
+        rec.0.lock().unwrap().remove(0);
+        assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::Planning);
+        assert_eq!(ctx.feedback.len(), 1, "told once");
         // Planned and approved again, the chunks run: a known red baseline doesn't bounce twice.
         ctx.feedback.clear();
         assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::CodeReview);
@@ -5837,6 +5861,33 @@ mod tests {
             |c| c.existing_pr = Some(json!({"id": 7, "branch": "feature/x"}))).await;
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(manager_inputs(&rec)[1]["feedback"], json!(["Plan rejected: this run continues an existing MR, so pr can't get one; answer `readonly: pr`"]));
+    }
+
+    #[tokio::test]
+    async fn an_rw_peer_on_an_existing_pr_run_is_refused_at_plan_check_and_readonly_recovers() {
+        let rw = crate::peers::Peer { repo: "pr".into(), rw: true, ..Default::default() };
+        let continues = |c: &mut Ctx| c.existing_pr = Some(json!({"id": 7, "branch": "feature/x"}));
+        let aym = || plan_of(json!([chunk("1", None)]));
+        // Not targeted, only pre-marked: still refused when the plan is checked; insisting escalates.
+        let (r, _, rec, _t) = plan_with_ctx(vec![rw.clone()], vec![aym(), aym()], true, continues).await;
+        let refusal = "this run continues an existing MR, so pr can't get one; answer `readonly: pr`";
+        assert_eq!(r.unwrap_err().to_string(), format!("manager's plan was rejected twice: {refusal}"));
+        assert_eq!(manager_inputs(&rec)[1]["feedback"], json!([format!("Plan rejected: {refusal}")]));
+        // `readonly: pr` answered at the escalation keeps it read-only; the next plan goes through.
+        let (_tmp, app, _rec, mut ctx) = switch_app().await;
+        continues(&mut ctx);
+        ctx.peers[0].rw = true;
+        ctx.inbox = Some(answered(&app, "P-1", "escalation", "readonly: pr"));
+        assert_eq!(app.waiting_for_me("P-1", IssueState::Escalated, &mut ctx).await.unwrap(), IssueState::Planning);
+        assert!(ctx.peers[0].readonly && !ctx.peers[0].rw);
+        let (r, ctx, _, _t) = plan_with_ctx(ctx.peers.clone(), vec![aym()], true, continues).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert!(ctx.peers[0].state.is_none());
+        // A single-repo run's `readonly:` text stays plan feedback.
+        let (_tmp, app, _rec, _) = switch_app().await;
+        let mut single = Ctx { repo: Some("aym".into()), host: Some(Host::Local), inbox: Some(answered(&app, "P-2", "plan_review", "readonly: pr")), ..Default::default() };
+        assert_eq!(app.waiting_for_me("P-2", IssueState::PlanReview, &mut single).await.unwrap(), IssueState::Planning);
+        assert_eq!(single.feedback, ["Requester's plan review: readonly: pr"]);
     }
 
     #[tokio::test]
