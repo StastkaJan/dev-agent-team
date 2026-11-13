@@ -103,7 +103,8 @@ pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shel
         on the first call: for `--timeout N`, set your Bash tool timeout to at least (N+120)*1000 ms (at most 1800000). "
     });
     if !peers.is_empty() {
-        note.push_str(&format!("`dat-box --repo <peer> …` runs in a peer's stack (its default service unless `--service`): {}. ", peers.join(", ")));
+        note.push_str(&format!("`dat-box --repo <peer> …` runs in a peer's stack (its default service unless `--service`): {}. \
+            Only this job's repository may change: whatever a call changes in another repository's checkout is put back after it. ", peers.join(", ")));
     }
     note.push_str("Files you may not edit are put back after each call.");
     let c = &repo.commands;
@@ -178,6 +179,9 @@ struct Ctx {
     /// The read-only paths at job start: every call and the shutdown restore against it, so a
     /// background writer that outlives its call is still caught.
     baseline: guard::Snapshot,
+    /// Every other checkout of the run's box (`others`), whole, at job start: restored with
+    /// `baseline`, so a job changes only its target's repo.
+    others: Vec<Other>,
     /// One call at a time, from its start through its restore. Lock order: this, then the key lock.
     turn: tokio::sync::Mutex<()>,
     /// The secrets the last call redacted with: the close's fallback.
@@ -188,8 +192,28 @@ struct Ctx {
     put_back: Mutex<std::collections::BTreeSet<String>>,
     /// Every call's secrets: the close redacts the job's names with these too (Round 6, M1).
     call_secrets: Mutex<std::collections::BTreeSet<String>>,
-    /// The worktree's (`worktree_turn`): held until this gateway is gone, closed or not.
-    _worktree: tokio::sync::OwnedMutexGuard<()>,
+    /// The worktrees' (`worktree_lock`), the target's and the others': held until this gateway
+    /// is gone, closed or not.
+    _worktrees: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// A checkout of the box that isn't the job's target: the primary's in a peer chunk, every
+/// other peer's. The box mounts it read-write and a call can reach it (`--repo`, or its path),
+/// but a chunk changes one repo (writable peers spec D3; a read-only peer, a frozen or
+/// requester-read-only repo never): its whole tree, tracked and untracked files, goes back to
+/// the job's start after each call and at the close, like the target's read-only paths.
+struct Other {
+    repo: String,
+    wt: PathBuf,
+    snap: guard::Snapshot,
+}
+
+/// The checkouts of `t`'s box besides `job_wt`, as (repo, worktree): those there on disk.
+fn other_checkouts(t: &Target, job_wt: &Path) -> Vec<(String, PathBuf)> {
+    std::iter::once((t.repo_name.clone(), t.wt.clone()))
+        .chain(t.peers.iter().map(|p| (p.repo_name.clone(), p.wt.clone())))
+        .filter(|(_, wt)| wt != job_wt && std::fs::symlink_metadata(wt).is_ok_and(|m| m.is_dir()))
+        .collect()
 }
 
 impl Drop for Ctx {
@@ -307,39 +331,62 @@ impl Gateway {
 
     pub async fn start_with(sock: &Path, job_id: String, target: Target, spec: ShellSpec, run: Runner, stop: Stopper) -> Result<Gateway> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-        // An earlier gateway on this worktree (a cancelled job's) may still be closing.
+        // An earlier gateway on these worktrees (a cancelled job's) may still be closing. Locked
+        // in path order: two gateways never wait on each other.
         let job_wt = target.job_wt()?;
-        let worktree = worktree_lock(&job_wt).lock_owned().await;
+        let others = other_checkouts(&target, &job_wt);
+        let mut all: Vec<&Path> = std::iter::once(job_wt.as_path()).chain(others.iter().map(|(_, w)| w.as_path())).collect();
+        all.sort();
+        let mut worktrees = vec![];
+        for wt in &all {
+            worktrees.push(worktree_lock(wt).lock_owned().await);
+        }
         // The baseline must never be taken from a failed job's tampered read-only paths, nor
-        // from a tree that a crashed box shell's leftovers may still be writing.
-        let crashed = std::fs::symlink_metadata(shell_marker(&job_wt)).is_ok();
-        if crashed || std::fs::symlink_metadata(taint_marker(&job_wt)).is_ok() {
+        // from a tree that a crashed box shell's leftovers may still be writing: that goes for
+        // every checkout a box shell guarded.
+        let marked: Vec<PathBuf> = all.iter().filter(|wt| [shell_marker(wt), taint_marker(wt)].iter().any(|m| std::fs::symlink_metadata(m).is_ok()))
+            .map(|wt| wt.to_path_buf()).collect();
+        if !marked.is_empty() {
             {
                 let _lock = stack::lock_key(&target.root, &target.key).await?;
                 stop(target.clone()).await.context("an earlier box shell on this worktree did not close, and its box can't be stopped: not starting")?;
             }
-            let wt = job_wt.clone();
-            tokio::task::spawn_blocking(move || discard_work(&wt)).await?.context(
-                "an earlier box shell could not put this worktree's read-only paths back, and resetting it to HEAD fails: not starting")?;
+            for wt in marked {
+                tokio::task::spawn_blocking(move || discard_work(&wt)).await?.context(
+                    "an earlier box shell could not put this worktree's read-only paths back, and resetting it to HEAD fails: not starting")?;
+            }
         }
         let (wt, s, store) = (job_wt.clone(), spec.clone(), guard_store(sock)?);
         let baseline = tokio::task::spawn_blocking(move || guard::take(&wt, &s.readonly, s.whole_ro, &s.writable, &store)).await?
             .context("recording read-only paths")?;
+        // After the baseline: its `take` makes the store afresh.
+        let store = guard_store(sock)?;
+        let others = tokio::task::spawn_blocking(move || others.into_iter().enumerate().map(|(i, (repo, wt))| {
+            let snap = guard::take(&wt, &[], true, &[], &store.join(format!("o{i}"))).with_context(|| format!("recording {repo}'s checkout"))?;
+            Ok(Other { repo, wt, snap })
+        }).collect::<Result<Vec<_>>>()).await??;
         if std::fs::symlink_metadata(sock).is_ok_and(|m| m.file_type().is_socket()) {
             std::fs::remove_file(sock).with_context(|| format!("removing stale {}", sock.display()))?;
         }
-        let marker = shell_marker(&job_wt);
-        std::fs::write(&marker, b"").with_context(|| marker.display().to_string())?;
+        // Each guarded checkout: a crash before the close leaves it to be reset.
+        let markers: Vec<PathBuf> = std::iter::once(&job_wt).chain(others.iter().map(|o| &o.wt)).map(|w| shell_marker(w)).collect();
+        let unmark = || for m in &markers { let _ = std::fs::remove_file(m); };
+        for m in &markers {
+            if let Err(e) = std::fs::write(m, b"") {
+                unmark();
+                return Err(e).with_context(|| m.display().to_string());
+            }
+        }
         let listener = match UnixListener::bind(sock) {
             Ok(l) => l,
             Err(e) => {
-                let _ = std::fs::remove_file(&marker);
+                unmark();
                 return Err(e).with_context(|| format!("binding {}", sock.display()));
             }
         };
         std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
         LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let ctx = Arc::new(Ctx { job_id, job_wt, target, run, stop, baseline, turn: Default::default(), secrets: Default::default(), called: Default::default(), put_back: Default::default(), call_secrets: Default::default(), _worktree: worktree });
+        let ctx = Arc::new(Ctx { job_id, job_wt, target, run, stop, baseline, others, turn: Default::default(), secrets: Default::default(), called: Default::default(), put_back: Default::default(), call_secrets: Default::default(), _worktrees: worktrees });
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
         let c = ctx.clone();
         let accept = tokio::spawn(async move {
@@ -427,7 +474,7 @@ impl Drop for Gateway {
                 // box shell on this worktree stops it and resets the worktree first.
                 let t = &ctx.target;
                 let failed = match stack::lock_key_blocking(&t.root, &t.key) {
-                    Ok(_lock) => ctx.baseline.restore(&ctx.job_wt).1.map(|e| format!("{e:#}")),
+                    Ok(_lock) => restore_now(&ctx).2.map(|e| format!("{e:#}")),
                     Err(e) => Some(format!("box lock: {e:#}; read-only paths not restored")),
                 };
                 if let Some(e) = failed {
@@ -441,23 +488,37 @@ impl Drop for Gateway {
 
 /// `close`; when it fails, none of the job's work may stay: the worktree goes back to HEAD
 /// (`discard_work`), or stays marked for the next use of it to retry.
+/// The other checkouts too: none of them holds work of its own between jobs (each job's is
+/// committed in its own worktree).
 async fn finish(ctx: &Arc<Ctx>) -> Result<Closed> {
     let e = match close(ctx).await {
         Ok(c) => return Ok(c),
         Err(e) => e,
     };
-    let wt = ctx.job_wt.clone();
-    Err(match tokio::task::spawn_blocking(move || discard_work(&wt)).await {
+    let c = ctx.clone();
+    Err(match tokio::task::spawn_blocking(move || discard_all(&c)).await {
         Ok(Ok(())) => e.context("the worktree was reset to HEAD"),
         Ok(Err(r)) => e.context(format!("resetting the worktree failed too: {r:#}")),
         Err(r) => e.context(format!("resetting the worktree failed too: {r}")),
     })
 }
 
+/// `discard_work` on the target's worktree and every other checkout; each one tried, the
+/// first failure returned.
+fn discard_all(ctx: &Ctx) -> Result<()> {
+    let mut first = None;
+    for wt in std::iter::once(&ctx.job_wt).chain(ctx.others.iter().map(|o| &o.wt)) {
+        if let Err(e) = discard_work(wt) {
+            first.get_or_insert(e.context(wt.display().to_string()));
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
 /// A dropped gateway (a cancelled or stopped job) whose read-only paths couldn't be put back:
-/// as after a failed close, the worktree goes back to HEAD, or stays marked for the next start.
+/// as after a failed close, the worktrees go back to HEAD, or stay marked for the next start.
 fn discard_after_drop(ctx: &Ctx) {
-    if let Err(e) = discard_work(&ctx.job_wt) {
+    if let Err(e) = discard_all(ctx) {
         eprintln!("box shell {}: {e:#}", ctx.job_id);
     }
 }
@@ -504,10 +565,12 @@ pub fn discard_work(wt: &Path) -> Result<()> {
 /// What `shutdown` did.
 #[derive(Debug)]
 pub struct Closed {
-    /// Read-only paths put back, as they are (the `box_shell_closed` event has them redacted).
+    /// Read-only paths put back, as they are (the `box_shell_closed` event has them redacted),
+    /// then other checkouts' paths as `<repo>:<path>`.
     #[allow(dead_code)]
     pub reverted: Vec<String>,
-    /// Every path put back during the job (each call's and the close's), counted once.
+    /// Every read-only path of the target put back during the job (each call's and the
+    /// close's), counted once.
     pub put_back: usize,
     /// Those paths as the events show them (redacted); empty when the names are withheld.
     pub put_back_names: Vec<String>,
@@ -522,11 +585,25 @@ fn guard_store(sock: &Path) -> Result<PathBuf> {
     Ok(dir.with_file_name(name))
 }
 
-/// `baseline.restore`, off the async runtime: it reads and writes files.
-async fn restore(ctx: &Arc<Ctx>) -> (Vec<String>, Option<anyhow::Error>) {
+/// `restore_now`, off the async runtime: it reads and writes files.
+async fn restore(ctx: &Arc<Ctx>) -> (Vec<String>, Vec<String>, Option<anyhow::Error>) {
     let c = ctx.clone();
-    tokio::task::spawn_blocking(move || c.baseline.restore(&c.job_wt)).await
-        .unwrap_or_else(|e| (vec![], Some(anyhow::anyhow!("restoring: {e}"))))
+    tokio::task::spawn_blocking(move || restore_now(&c)).await
+        .unwrap_or_else(|e| (vec![], vec![], Some(anyhow::anyhow!("restoring: {e}"))))
+}
+
+/// The target's read-only paths (`baseline`), then every other checkout whole. Returns the
+/// target's paths put back, the others' as `<repo>:<path>`, and the errors.
+fn restore_now(ctx: &Ctx) -> (Vec<String>, Vec<String>, Option<anyhow::Error>) {
+    let (own, err) = ctx.baseline.restore(&ctx.job_wt);
+    let mut errs: Vec<String> = err.into_iter().map(|e| format!("{e:#}")).collect();
+    let mut others = vec![];
+    for o in &ctx.others {
+        let (paths, err) = o.snap.restore(&o.wt);
+        others.extend(paths.into_iter().map(|p| format!("{}:{p}", o.repo)));
+        if let Some(e) = err { errs.push(format!("{}: {e:#}", o.repo)); }
+    }
+    (own, others, (!errs.is_empty()).then(|| anyhow::anyhow!("{}", errs.join("; "))))
 }
 
 /// `stack::box_secrets` for `t`, off the async runtime: it runs git.
@@ -570,7 +647,8 @@ async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
         (Err(e), _) => Some(Err(anyhow::anyhow!("box lock: {e:#}"))),
     };
     if let Some(Err(e)) = &stopped { errs.push(format!("stopping the box: {e:#}")); }
-    let (reverted, err) = restore(ctx).await;
+    let (own, others, err) = restore(ctx).await;
+    let reverted = [own.clone(), others].concat();
     drop(lock);
     if let Some(e) = err { errs.push(format!("restoring read-only paths: {e:#}")); }
     let shown = match &secrets {
@@ -579,8 +657,8 @@ async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
         None => vec![format!("{} paths (names withheld: the mounted files could not be read)", reverted.len())],
     };
     // The whole job's, for the role's next job (glob layouts spec §5.2): named as the events
-    // name them, or not at all.
-    let all: Vec<String> = { let mut a = ctx.put_back.lock().unwrap(); a.extend(reverted.iter().cloned()); a.iter().cloned().collect() };
+    // name them, or not at all. Its layout's paths only: another checkout's are not the role's.
+    let all: Vec<String> = { let mut a = ctx.put_back.lock().unwrap(); a.extend(own.iter().cloned()); a.iter().cloned().collect() };
     let put_back_names = secrets.as_ref().map(|s| shown_paths(&all, &every_secret(&ctx.call_secrets.lock().unwrap(), s))).unwrap_or_default();
     (t.sink)("box_shell_closed", json!({"job_id": ctx.job_id, "reverted": shown,
         "stopped": stopped.as_ref().map(Result::is_ok)}));
@@ -591,7 +669,9 @@ async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
     };
     anyhow::ensure!(errs.is_empty(), "closing the box shell: {errs}");
     // Closed cleanly: nothing of this shell runs any more.
-    let _ = std::fs::remove_file(shell_marker(&ctx.job_wt));
+    for wt in std::iter::once(&ctx.job_wt).chain(ctx.others.iter().map(|o| &o.wt)) {
+        let _ = std::fs::remove_file(shell_marker(wt));
+    }
     Ok(Closed { reverted, put_back: all.len(), put_back_names })
 }
 
@@ -784,11 +864,11 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemapho
             // A cancelled call frees the key lock only once it is killed: restore after that.
             let lock = stack::lock_key(&t.root, &t.key).await;
             if let Err(e) = &lock { add_error(&mut d, format!("box lock: {e:#}")); }
-            let (reverted, err) = restore(&ctx).await;
+            let (own, others, err) = restore(&ctx).await;
             drop(lock);
-            ctx.put_back.lock().unwrap().extend(reverted.iter().cloned());
+            ctx.put_back.lock().unwrap().extend(own.iter().cloned());
             ctx.call_secrets.lock().unwrap().extend(secrets_.iter().cloned());
-            d.reverted = shown_paths(&reverted, &secrets_);
+            d.reverted = shown_paths(&[own, others].concat(), &secrets_);
             if let Some(e) = err { add_error(&mut d, format!("restoring read-only paths: {e:#}")); }
         }
     }
@@ -1480,6 +1560,96 @@ mod tests {
         assert_eq!(box_exec(&events).last().unwrap()["repo"], "pr");
     }
 
+    /// A gateway whose target is peer `pr` (a chunk in a peer), beside the primary `r` and a
+    /// read-only peer `lib`: (gateway, socket, events, primary, pr, lib, socket dir).
+    async fn peer_chunk(run: Runner) -> (Gateway, PathBuf, Events, Wt, Wt, Wt, tempfile::TempDir) {
+        let (wt, pr, lib) = (repo(), repo(), repo());
+        let (mut t, events) = target(wt.path(), "");
+        let peer = |n: &str, w: &Wt| crate::stack::PeerTarget { repo_name: n.into(), repo: t.repo.clone(), wt: w.path().into(), files: vec![], sha: None };
+        t.peers = vec![peer("pr", &pr), peer("lib", &lib)];
+        t.target = Some("pr".into());
+        let mut sp = spec(&t, &["tests"]);
+        (sp.gate.peers, sp.gate.target) = (t.peers.clone(), t.target.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("box.sock");
+        let gw = Gateway::start_with(&sock, "job-1".into(), t, sp, run, no_stop()).await.unwrap();
+        (gw, sock, events, wt, pr, lib, dir)
+    }
+
+    /// Everything a call could do to a checkout: change and remove tracked files, add an
+    /// untracked one.
+    fn scribble(wt: &Path) {
+        std::fs::write(wt.join("src/b.php"), "changed").unwrap();
+        std::fs::remove_file(wt.join("tests/a.php")).unwrap();
+        std::fs::write(wt.join("new.txt"), "n").unwrap();
+    }
+
+    fn pristine(wt: &Path) -> bool {
+        std::fs::read_to_string(wt.join("src/b.php")).unwrap() == "B" && wt.join("tests/a.php").exists() && !wt.join("new.txt").exists()
+    }
+
+    /// The box mounts every checkout of the run read-write, and a call can reach any of them
+    /// (`--repo`, or a path): only the target's may change in a job. The others go back whole
+    /// after each call, and at the close for a writer that outlived its call.
+    #[tokio::test]
+    async fn a_call_cannot_change_another_checkout() {
+        let paths: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let p = paths.clone();
+        let run = runner(move |_| { let p = p.lock().unwrap().clone(); Box::pin(async move {
+            for w in &p { scribble(w); }
+            // The target's own work, outside its read-only paths.
+            std::fs::write(p[1].join("src/b.php"), "mine").unwrap();
+            ok(0)
+        }) });
+        let (gw, sock, events, wt, pr, lib, _d) = peer_chunk(run).await;
+        *paths.lock().unwrap() = vec![wt.path().into(), pr.path().into(), lib.path().into()];
+        assert!(shell_marker(wt.path()).exists() && shell_marker(lib.path()).exists(), "a crash leaves every guarded checkout marked");
+        let last = call(&sock, json!({"command": "edit", "repo": "r"})).await.pop().unwrap();
+        assert!(pristine(wt.path()) && pristine(lib.path()), "the primary and the other peer are as they were");
+        assert_eq!(std::fs::read_to_string(pr.path().join("src/b.php")).unwrap(), "mine", "the target's edit stays");
+        assert!(pr.path().join("new.txt").exists(), "and its new file");
+        assert!(pr.path().join("tests/a.php").exists(), "its read-only paths are still guarded");
+        let reverted: Vec<&str> = last["reverted"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        for want in ["tests/a.php", "r:src/b.php", "r:new.txt", "r:tests/a.php", "lib:src/b.php"] {
+            assert!(reverted.contains(&want), "{want}: {reverted:?}");
+        }
+        assert_eq!(box_exec(&events)[0]["reverted"], last["reverted"]);
+        // A writer that outlived its call: the close puts the checkout back too.
+        scribble(wt.path());
+        let closed = gw.shutdown().await.unwrap();
+        assert!(pristine(wt.path()), "restored at the close");
+        assert!(closed.reverted.iter().any(|r| r == "r:src/b.php"), "{:?}", closed.reverted);
+        assert_eq!(closed.put_back, 1, "only the target's read-only path counts for the role");
+        assert_eq!(std::fs::read_to_string(pr.path().join("src/b.php")).unwrap(), "mine");
+        for w in [wt.path(), pr.path(), lib.path()] { assert!(!shell_marker(w).exists(), "{}", w.display()); }
+    }
+
+    /// A box shell that never closed (dat died) may have changed any checkout it guarded, and
+    /// left it marked: the next one on the run stops the box and resets each marked checkout
+    /// before it records it.
+    #[tokio::test]
+    async fn a_crashed_shell_leaves_no_change_in_another_checkout() {
+        let stops = Arc::new(Mutex::new(0));
+        let n = stops.clone();
+        let stop: Stopper = Arc::new(move |_| { *n.lock().unwrap() += 1; Box::pin(async { Ok(()) }) });
+        let (wt, pr, lib) = (repo(), repo(), repo());
+        // What a dead gateway targeting `lib` left: its markers, and a change in the primary.
+        for w in [wt.path(), lib.path()] { std::fs::write(shell_marker(w), b"").unwrap(); }
+        scribble(wt.path());
+        let (mut t, _ev) = target(wt.path(), "");
+        let peer = |n: &str, w: &Wt| crate::stack::PeerTarget { repo_name: n.into(), repo: t.repo.clone(), wt: w.path().into(), files: vec![], sha: None };
+        t.peers = vec![peer("pr", &pr), peer("lib", &lib)];
+        t.target = Some("pr".into());
+        let mut sp = spec(&t, &[]);
+        (sp.gate.peers, sp.gate.target) = (t.peers.clone(), t.target.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let gw = Gateway::start_with(&dir.path().join("box.sock"), "job-2".into(), t, sp, runner(|_| Box::pin(async { ok(0) })), stop).await.unwrap();
+        assert!(pristine(wt.path()), "the crashed shell's change in another checkout is gone before anything uses it");
+        assert_eq!(*stops.lock().unwrap(), 1, "the box is stopped once");
+        gw.shutdown().await.unwrap();
+        for w in [wt.path(), pr.path(), lib.path()] { assert!(!shell_marker(w).exists(), "{}", w.display()); }
+    }
+
     /// P11: `dat-box` sends its folder; `/work/<rel>` runs from that folder of the call's
     /// checkout (a peer chunk's target is its peer); any other folder, or an old client
     /// without one, runs from the checkout's mount as before.
@@ -1524,6 +1694,7 @@ mod tests {
         assert!(on.contains("dat-box --repo <peer>") && on.contains("pr, lib"), "{on}");
         assert!(on.contains("on the first call: for `--timeout N`, set your Bash tool timeout to at least (N+120)*1000 ms (at most 1800000). \
             `dat-box --repo <peer> …` runs in a peer's stack (its default service unless `--service`): pr, lib. \
+            Only this job's repository may change: whatever a call changes in another repository's checkout is put back after it. \
             Files you may not edit are put back after each call. Run the checks"), "{on}");
         let one = stack_note(&aym(true), None, true, false, &[]);
         // Byte for byte the single-repo note before peers (5d5ecfb).
