@@ -3723,7 +3723,7 @@ impl App {
                 let (diff_stat, diff) = (exec.diff(&wt, &base, true).await?, exec.diff(&wt, &base, false).await?);
                 // The writer works in this repo (its `repo` input, its worktree).
                 set_chunk_repo(ctx, Some(name.clone()).filter(|n| Some(n) != ctx.repo.as_ref()));
-                let out = self.agent(key, ctx, "pr_writer", json!({"issue": ctx.issue, "plan": ctx.plan,
+                let out = self.agent(key, ctx, "pr_writer", json!({"issue": ctx.issue, "plan": ctx.plan, "done_chunks": ctx.done_chunks,
                     "diff_stat": diff_stat, "diff": diff, "required_sections": repo.pr.required_sections, "fields": ctx.fields})).await;
                 set_chunk_repo(ctx, None);
                 let out = out?;
@@ -4829,8 +4829,11 @@ mod tests {
                 // "findings" as the first entry: the reviewers find one major in `pr/f`, the verifier keeps it.
                 let finds = self.0.lock().unwrap().first().is_some_and(|f| f == "findings");
                 match s.agent.role.as_str() {
-                    "pr_writer" => s.input["output"] = json!({"status": "done", "summary": "s", "payload": {
-                        "title": format!("T {}", s.input["repo"].as_str().unwrap_or("-")), "summary": "S", "changes": "C", "testing": "T"}}),
+                    "pr_writer" => {
+                        self.0.lock().unwrap().push(format!("pr_writer done_chunks {}", s.input["done_chunks"]));
+                        s.input["output"] = json!({"status": "done", "summary": "s", "payload": {
+                            "title": format!("T {}", s.input["repo"].as_str().unwrap_or("-")), "summary": "S", "changes": "C", "testing": "T"}})
+                    }
                     "code_reviewer" if finds => s.input["output"] = json!({"status": "done", "summary": "s", "payload": {"findings": [
                         {"claim": "f can overflow", "file": "pr/f", "line": 1, "severity": "major", "evidence": "e", "suggestion": "s"}]}}),
                     "verifier" if finds => s.input["output"] = json!({"status": "done", "summary": "s", "payload": {
@@ -6303,7 +6306,9 @@ mod tests {
     #[tokio::test]
     async fn publish_opens_one_linked_mr_per_repo() {
         let (tmp, app, rec, mut ctx) = publish_app().await;
+        ctx.done_chunks = vec![json!({"id": "c1"})];
         assert_eq!(app.pr_draft("P-1", &mut ctx).await.unwrap(), IssueState::CiWait);
+        assert_eq!(log_of(&rec, "pr_writer done_chunks"), [r#"pr_writer done_chunks [{"id":"c1"}]"#; 2], "each writer sees the done chunks, as a single-repo one does");
         let peer_wt = crate::peers::worktree(tmp.path(), "pr", "P-1");
         assert_eq!(log_of(&rec, "job pr_writer"), [format!("job pr_writer in {}", ctx.main.worktree.as_ref().unwrap().display()),
             format!("job pr_writer in {}", peer_wt.display())], "each repo's writer in its worktree");
