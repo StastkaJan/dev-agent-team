@@ -36,6 +36,7 @@ flowchart LR
 - **Selection** — the package id + version + reviewer flags pinned into a run's context; a version change blocks resume.
 - **Workspace mode** — `rw`, `ro` or `none`; how the run's worktree is mounted at `/work`, plus `readonly` / `writable` sub-path overlays.
 - **refs** — read-only git dirs of every profile repository mounted at `/refs/<repo>`.
+- **peers** — a peered run's peer checkouts beside the job's worktree, read-only at `/peers/<repo>`, so roles without Bash can read a peer's code (`peer_checkouts` in [runner.rs](../../crates/dat/src/runner.rs)).
 - **Egress allowlist** — hosts a job may reach through `dat-proxy`, one per line in `data/proxy/allow/<proxy key>`; `*.example.com` matches subdomains only.
 - **Proxy key** — random 32-hex string, used as proxy username; names the allowlist file.
 - **stream-json** — `claude -p --output-format stream-json --verbose` line protocol; Codex equivalent is `codex exec --json`.
@@ -540,7 +541,7 @@ End-to-end on the local sandbox: the `dat-sandbox-e2e` skill (profile `e2e`, Hai
 
 ## Doc drift
 
-- `docs/ARCHITECTURE.md` §4.1 lists mounts `kb/` at `/kb` and the profile at `/profile`; code mounts only `/job`, `/work`, the worktree's common git dir, `/refs/<repo>` and `/run/dat`.
+- `docs/ARCHITECTURE.md` §4.1 lists mounts `kb/` at `/kb` and the profile at `/profile`; code mounts only `/job`, `/work`, the worktree's common git dir, `/refs/<repo>`, `/peers/<repo>` and `/run/dat`.
 - §4.1 uses `timeout: 20m`; the real key is `timeout_secs` (default 1200). Its `defaults.image` comment says "php, common toolchains"; `dat/agent-base` has node, git, ripgrep, procps, claude and codex only.
 - §4.2 says invalid output gets "one retry with the validation error". The code does not validate on the host. A run that ends in prose gets one tool-less finalize call instead.
 - §4.2 shows an input envelope (`job_id`, `role`, `task`, `context`) and severities `minor` and `{finding_id, real, relevant, reason}` for the verifier. The real inputs are flat, role-specific objects, severities are `blocker`/`major`/`nit`, and the verifier payload also has `duplicate_of`, `severity`, `file`, `line` and `comment`.

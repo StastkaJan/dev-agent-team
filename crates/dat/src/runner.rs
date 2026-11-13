@@ -112,6 +112,22 @@ pub(crate) fn worktree_git_dir(wt: &Path) -> Option<PathBuf> {
     (dir.file_name()? == "worktrees").then(|| dir.parent().map(Path::to_path_buf)).flatten()
 }
 
+/// The run's peer checkouts beside the job's worktree (`peers::worktree_beside`, on a laptop or
+/// a worker alike), as (repo, dir): read-only /peers/<repo> mounts, so roles without Bash can
+/// read a peer's code. From a peer's own worktree (`.../peers/<repo>/<key>`) the others.
+fn peer_checkouts(wt: &Path) -> Vec<(String, PathBuf)> {
+    let (Some(key), Some(parent)) = (wt.file_name(), wt.parent()) else { return vec![] };
+    let in_peer = parent.parent().filter(|p| p.file_name().is_some_and(|n| n == "peers"));
+    let peers = in_peer.map_or_else(|| parent.join("peers"), Path::to_path_buf);
+    let Ok(entries) = std::fs::read_dir(&peers) else { return vec![] };
+    let mut out: Vec<(String, PathBuf)> = entries.flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().join(key)))
+        .filter(|(_, dir)| dir != wt && dir.is_dir())
+        .collect();
+    out.sort();
+    out
+}
+
 /// System-prompt note on how to read the /refs mounts.
 pub fn refs_note(refs: &[(String, PathBuf)]) -> String {
     let names: Vec<&str> = refs.iter().map(|(n, _)| n.as_str()).collect();
@@ -183,6 +199,11 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     // at the same path so git (log, diff against the base) works in /work.
     if let (Some(common), true) = (job.worktree.and_then(worktree_git_dir), a.workspace.mode != "none") {
         args.extend(mount(&common, &common.display().to_string(), "ro"));
+    }
+    if let (Some(wt), true) = (job.worktree, a.workspace.mode != "none") {
+        for (name, dir) in peer_checkouts(wt) {
+            args.extend(mount(&dir, &format!("/peers/{name}"), "ro"));
+        }
     }
     let refs = if a.workspace.mode == "none" { &[][..] } else { job.refs };
     for (name, dir) in refs {
@@ -1433,6 +1454,29 @@ mod tests {
         assert!(s.contains("--network dat-agents"));
         assert!(s.contains("HTTPS_PROXY=http://k1:x@dat-proxy:3128"));
         assert!(s.contains("-e CLAUDE_CODE_OAUTH_TOKEN ") && !s.contains("secret-value"));
+    }
+
+    #[test]
+    fn docker_args_mount_the_runs_peer_checkouts_read_only() {
+        let d = tempfile::tempdir().unwrap();
+        let wt = d.path().join("K-1");
+        for p in [wt.clone(), d.path().join("peers/pr/K-1"), d.path().join("peers/lib/K-1"), d.path().join("peers/lib/K-2")] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let token = ("T".to_string(), "v".to_string());
+        let job = |a, wt| Job { id: "j1", agent: a, worktree: Some(wt), job_dir: Path::new("/d/jobs/j1"),
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None };
+        let peer = |repo: &str| d.path().join("peers").join(repo).join("K-1").display().to_string();
+        let a = agent("ro", &[], &[]);
+        let s = docker_args(&job(&a, &wt), "1000:1000", "{}", "role").join(" ");
+        assert!(s.contains(&format!("-v {}:/peers/pr:ro", peer("pr"))) && s.contains(&format!("-v {}:/peers/lib:ro", peer("lib"))), "{s}");
+        assert!(!s.contains("K-2"), "another run's peer: {s}");
+        // A chunk in a peer: /work is that peer, the other peers are still beside it.
+        let pr_wt = d.path().join("peers/pr/K-1");
+        let s = docker_args(&job(&a, &pr_wt), "1000:1000", "{}", "role").join(" ");
+        assert!(s.contains(&format!("-v {}:/peers/lib:ro", peer("lib"))) && !s.contains("/peers/pr:"), "{s}");
+        let none = agent("none", &[], &[]);
+        assert!(!docker_args(&job(&none, &wt), "1000:1000", "{}", "role").join(" ").contains("/peers/"));
     }
 
     #[test]
