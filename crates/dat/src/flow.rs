@@ -2129,12 +2129,12 @@ impl App {
     }
 
     async fn planning(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        // The manager and the scout work in the primary (P2).
+        set_chunk_repo(ctx, None);
         ctx.planning_rounds += 1;
         if ctx.planning_rounds > MAX_PLANNING_ROUNDS {
             bail!("planning re-entered {MAX_PLANNING_ROUNDS} times; something keeps failing");
         }
-        // The manager and the scout work in the primary (P2).
-        ctx.chunk_repo = None;
         self.ensure_worktree(key, ctx).await?;
         if ctx.brief.is_none() {
             let out = self.agent(key, ctx, "scout", Self::issue_json(ctx)).await?;
@@ -2231,7 +2231,7 @@ impl App {
             ctx.chunk_step.clear();
             self.save_ctx(key, ctx)?;
         }
-        ctx.chunk_repo = None;
+        set_chunk_repo(ctx, None);
         Ok(IssueState::CodeReview)
     }
 
@@ -3889,9 +3889,15 @@ fn add_peer_context(input: &mut Value, ctx: &Ctx) {
 }
 
 /// A chunk's jobs and gates work in its repo from its start (P2): `ctx.chunk_repo`, `None` for
-/// the primary. A put-back note about another repo's files means nothing there: it goes.
+/// the primary.
 fn enter_chunk_repo(ctx: &mut Ctx, chunk: &Value) {
     let repo = Some(chunk_repo_of(ctx, chunk)).filter(|r| Some(r) != ctx.repo.as_ref());
+    set_chunk_repo(ctx, repo);
+}
+
+/// The only writer of `ctx.chunk_repo`: a put-back note about another repo's files means
+/// nothing in the new one, so it goes when the repo changes (P2).
+fn set_chunk_repo(ctx: &mut Ctx, repo: Option<String>) {
     if repo != ctx.chunk_repo {
         ctx.put_back.clear();
         ctx.put_back_paths.clear();
@@ -5359,6 +5365,30 @@ mod tests {
         assert_eq!(ctx.put_back.len(), 1);
         enter_chunk_repo(&mut ctx, &chunk("4", Some("aym")));
         assert_eq!((ctx.chunk_repo.clone(), ctx.put_back.len()), (None, 0), "the primary by name is the primary");
+    }
+
+    /// A peer chunk's put-back note never reaches the next primary job: not after CHUNKS ends,
+    /// not after a replan. A single-repo run keeps its notes as before.
+    #[tokio::test]
+    async fn a_peer_chunks_put_back_note_stays_in_the_peer() {
+        let (_tmp, app, _rec, mut ctx) = peer_chunk_app().await;
+        let noted = |ctx: &mut Ctx| ctx.put_back = BTreeMap::from([("implementer".to_string(), 2)]);
+        // CHUNKS ends inside a peer chunk's repo.
+        ctx.chunk_repo = Some("pr".into());
+        noted(&mut ctx);
+        ctx.plan = Some(json!({"chunks": []}));
+        assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::CodeReview);
+        assert!(ctx.chunk_repo.is_none() && ctx.put_back.is_empty());
+        // A replan from a peer chunk.
+        ctx.chunk_repo = Some("pr".into());
+        noted(&mut ctx);
+        ctx.planning_rounds = MAX_PLANNING_ROUNDS; // the next round bails right after clearing
+        assert!(app.planning("P-1", &mut ctx).await.is_err());
+        assert!(ctx.chunk_repo.is_none() && ctx.put_back.is_empty());
+        // Single-repo: the note stays.
+        noted(&mut ctx);
+        assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::CodeReview);
+        assert_eq!(ctx.put_back.len(), 1);
     }
 
     #[tokio::test]

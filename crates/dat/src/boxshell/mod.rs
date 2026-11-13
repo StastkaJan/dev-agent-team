@@ -146,14 +146,12 @@ struct Request {
 }
 
 /// The box folder for a call from `cwd` (P11): `/work` or `/work/<rel>` is `<mount>/<rel>` of
-/// the call's checkout; anything else is refused. No `cwd` (an old `dat-box`): the mount.
-fn work_dir(cwd: Option<&str>, mount: &str) -> std::result::Result<String, String> {
-    let Some(cwd) = cwd else { return Ok(mount.into()) };
-    let refused = || "run it under /work".to_string();
-    let rel = Path::new(cwd).strip_prefix("/work").map_err(|_| refused())?;
-    if !rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) { return Err(refused()); }
-    let rel = rel.to_str().ok_or_else(refused)?;
-    Ok(if rel.is_empty() { mount.into() } else { format!("{mount}/{rel}") })
+/// the call's checkout. Anything else, or no `cwd` (an old `dat-box`): the mount, as before.
+fn work_dir(cwd: Option<&str>, mount: &str) -> String {
+    let rel = cwd.and_then(|c| Path::new(c).strip_prefix("/work").ok())
+        .filter(|r| r.components().all(|c| matches!(c, std::path::Component::Normal(_))))
+        .and_then(Path::to_str).filter(|r| !r.is_empty());
+    rel.map_or_else(|| mount.into(), |r| format!("{mount}/{r}"))
 }
 
 /// Stops everything in the box that can write the worktree, then sweeps the worktree
@@ -728,7 +726,7 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemapho
             Some(n) => ctx.target.peers.iter().find(|p| p.repo_name == n).and_then(|p| p.repo.stack.as_ref()),
             None => ctx.target.repo.stack.as_ref(),
         };
-        let workdir = work_dir(r.cwd.as_deref(), &peer.map_or_else(|| "/work".to_string(), stack::peer_mount))?;
+        let workdir = work_dir(r.cwd.as_deref(), &peer.map_or_else(|| "/work".to_string(), stack::peer_mount));
         let default = stack.and_then(|s| s.service.clone());
         Ok((call_service(r.service.as_deref(), default.as_deref())?, default, workdir, r))
     });
@@ -1070,11 +1068,10 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [("echo hi".to_string(), Some("db".to_string()), Duration::from_secs(5)),
             ("echo x > tests/a.php".to_string(), None, Duration::from_secs(480))]);
         assert_eq!(box_exec(&events).len(), 2);
-        // It sends its folder: run anywhere but under /work, the call is refused.
+        // Run outside /work, the call still runs (from the checkout's mount).
         let out = tokio::process::Command::new("node").arg(client).args(["--", "true"]).current_dir("/").env("DAT_BOX_SOCK", &sock).output().await.unwrap();
-        assert_eq!(String::from_utf8_lossy(&out.stderr), "dat-box: run it under /work\n");
-        assert_eq!(out.status.code(), Some(125));
-        assert_eq!(box_exec(&events).len(), 2, "nothing ran");
+        assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(box_exec(&events).len(), 3);
         gw.shutdown().await.unwrap();
         let out = dat_box(&["--", "true"]).await.unwrap();
         assert_eq!(out.status.code(), Some(2));
@@ -1484,8 +1481,8 @@ mod tests {
     }
 
     /// P11: `dat-box` sends its folder; `/work/<rel>` runs from that folder of the call's
-    /// checkout (a peer chunk's target is its peer), anything else is refused, and an old
-    /// client without a folder runs from the checkout's mount as before.
+    /// checkout (a peer chunk's target is its peer); any other folder, or an old client
+    /// without one, runs from the checkout's mount as before.
     #[tokio::test]
     async fn dat_box_maps_work_paths_into_the_checkout() {
         let (wt, peer) = (repo(), repo());
@@ -1504,12 +1501,14 @@ mod tests {
         call(&sock, json!({"command": "ls", "cwd": "/work"})).await;
         call(&sock, json!({"command": "ls"})).await;
         call(&sock, json!({"command": "ls", "cwd": "/work/src", "repo": "r"})).await;
-        for bad in ["/etc", "/workx", "/work/../etc", "work/src"] {
-            let lines = call(&sock, json!({"command": "ls", "cwd": bad})).await;
-            assert_eq!(lines.last().unwrap()["error"], "run it under /work", "{bad}");
+        // Outside /work: from the mount, as an old client (never refused).
+        for other in ["/etc", "/workx", "/work/../etc", "work/src"] {
+            let lines = call(&sock, json!({"command": "ls", "cwd": other})).await;
+            assert_eq!(lines.last().unwrap()["error"], Value::Null, "{other}");
         }
         let at = |w: &str| Some(w.to_string());
-        assert_eq!(*seen.lock().unwrap(), [at("/peers/pr/src"), at("/peers/pr"), at("/peers/pr"), at("/work/src")]);
+        assert_eq!(*seen.lock().unwrap(), [at("/peers/pr/src"), at("/peers/pr"), at("/peers/pr"), at("/work/src"),
+            at("/peers/pr"), at("/peers/pr"), at("/peers/pr"), at("/peers/pr")]);
         // The folder is where compose runs in the box; its file then goes by its full path.
         let stack: crate::profile::Stack = serde_yaml::from_str("{compose: c.yml, service: app}").unwrap();
         let c = crate::stack::Checkout::peer("pr", peer.path(), &stack);
