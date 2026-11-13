@@ -2274,6 +2274,12 @@ impl App {
             self.save_ctx(key, ctx)?;
         }
         set_chunk_repo(ctx, None);
+        // P4: only a run with writable peers is green in every repo before review.
+        if ctx.has_writable_peers() {
+            if let Some(next) = self.green_everywhere(key, ctx, "Before code review").await? {
+                return Ok(next);
+            }
+        }
         Ok(IssueState::CodeReview)
     }
 
@@ -3431,44 +3437,81 @@ impl App {
 
     // ---------- PR ----------
 
-    /// The run's commits on the newest tip of the branch it started from, green there too, so
-    /// the push neither conflicts nor fails CI over a base that moved. Planning again when the
-    /// gates fail on the new base; a conflict needs a human.
-    async fn rebase(&self, key: &str, ctx: &mut Ctx) -> Result<Option<IssueState>> {
-        let name = ctx.repo.clone().context("repo")?;
-        let repo = self.repo(ctx)?.clone();
-        let wt = Self::wt(ctx)?;
-        let from = ctx.main.base_sha.clone().context("base_sha")?;
-        let target = match ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()) {
-            Some(b) => b.to_string(),
-            None => repo.base_branch()?,
-        };
-        let exec = self.executor(ctx)?;
-        let onto = match exec.worker() {
-            Some(_) => self.start_point(&*exec, &name, &repo, &target).await?,
-            None => git::fresh_start(&repo.source_path().context("repository checkout")?, &target)?,
-        };
-        if onto == from {
-            return Ok(None);
-        }
-        let conflicts = exec.rebase(&wt, &from, &onto).await?;
-        if !conflicts.is_empty() {
-            bail!("{target} moved and conflicts with this run's changes in: {}. Rebase {} onto {target}, \
-                resolve, then `retry`.", conflicts.join(", "), ctx.main.branch.clone().unwrap_or_default());
-        }
-        rebased(&mut ctx.main, &onto, ctx.existing_pr.is_some());
-        self.event(key, "rebased", json!({"onto": onto, "branch": target}))?;
-        self.save_ctx(key, ctx)?;
+    /// Green gate in every writable, not-merged repo. A red one adds feedback naming it (one entry
+    /// per red repo) and the run plans again. `why` leads a single-repo run's feedback line.
+    async fn green_everywhere(&self, key: &str, ctx: &mut Ctx, why: &str) -> Result<Option<IssueState>> {
+        let names: Vec<String> = ctx.active_repos().into_iter().map(|(n, _)| n.to_string()).collect();
+        let multi = ctx.has_writable_peers();
         let mut failed = false;
-        self.refresh_peers(key, ctx).await?;
-        for r in self.run_gate(key, ctx, GateKind::Green).await? {
-            self.gate_event(key, ctx, &r)?;
-            if !r.ok {
-                failed = true;
-                ctx.feedback.push(format!("After rebasing onto the newest {target}, {} failed:\n{}", r.name, r.output));
+        for name in &names {
+            for r in self.run_gate_in(key, ctx, name, GateKind::Green).await? {
+                self.gate_event_in(key, ctx, name, &r)?;
+                if !r.ok {
+                    failed = true;
+                    ctx.feedback.push(match multi {
+                        true => format!("[{name}] {} failed:\n{}", r.name, r.output),
+                        false => format!("{why}, {} failed:\n{}", r.name, r.output),
+                    });
+                }
             }
         }
         Ok(failed.then_some(IssueState::Planning))
+    }
+
+    /// The run's commits on the newest tip of the branch each writable repo started from (its MR
+    /// target), green there too, so the push neither conflicts nor fails CI over a base that moved.
+    /// Planning again when the gates fail on the new base; a conflict or a vanished target needs a human.
+    async fn rebase(&self, key: &str, ctx: &mut Ctx) -> Result<Option<IssueState>> {
+        let multi = ctx.has_writable_peers();
+        let primary = ctx.repo.clone().context("repo")?;
+        let names: Vec<String> = ctx.active_repos().into_iter().map(|(n, _)| n.to_string()).collect();
+        let exec = self.executor(ctx)?;
+        let mut moved: Option<String> = None;
+        for name in &names {
+            let repo = self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))?.clone();
+            let st = ctx.repo_state(name).context("repo state")?;
+            let (wt, from, branch) = (st.worktree.clone().context("no worktree")?, st.base_sha.clone().context("base_sha")?,
+                st.branch.clone().unwrap_or_default());
+            let is_primary = *name == primary;
+            let target = if is_primary {
+                match ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()) {
+                    Some(b) => b.to_string(),
+                    None => repo.base_branch()?,
+                }
+            } else {
+                ctx.peers.iter().find(|p| p.repo == *name).context("peer")?.r#ref.clone()
+            };
+            if !is_primary && git::origin_lacks_branch(&repo.source_path().context("repository checkout")?, &target)? {
+                bail!("{name}: its MR target {target} no longer exists; give the run a new target or close its MR there, then `retry`.");
+            }
+            let onto = match exec.worker() {
+                Some(_) => self.start_point(&*exec, name, &repo, &target).await?,
+                None => git::fresh_start(&repo.source_path().context("repository checkout")?, &target)?,
+            };
+            if onto == from {
+                continue;
+            }
+            let conflicts = exec.rebase(&wt, &from, &onto).await?;
+            if !conflicts.is_empty() {
+                let files = conflicts.join(", ");
+                bail!("{}", match multi {
+                    true => format!("{name}: {target} moved and conflicts with this run's changes in: {files}. \
+                        Resolve in {} (branch {branch}), then `retry`.", wt.display()),
+                    false => format!("{target} moved and conflicts with this run's changes in: {files}. Rebase {branch} onto {target}, \
+                        resolve, then `retry`."),
+                });
+            }
+            let continues = is_primary && ctx.existing_pr.is_some();
+            rebased(ctx.repo_state_mut(name).context("repo state")?, &onto, continues);
+            let mut e = json!({"onto": onto, "branch": target});
+            if multi { e["repo"] = json!(name); }
+            self.event(key, "rebased", e)?;
+            self.save_ctx(key, ctx)?;
+            moved.get_or_insert(target);
+        }
+        let Some(target) = moved else { return Ok(None) };
+        self.refresh_peers(key, ctx).await?;
+        self.green_everywhere(key, ctx, &format!("After rebasing onto the newest {target}")).await
     }
 
     async fn pr_draft(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
@@ -4362,6 +4405,9 @@ mod tests {
             };
             self.0.lock().unwrap().push(format!("git {op:?}{at}"));
             if fail { return Box::pin(async { anyhow::bail!("git checkout of 1 read-only paths failed") }); }
+            if matches!(op, crate::executor::GitOp::Rebase { .. }) && self.0.lock().unwrap().first().is_some_and(|f| f == "conflict rebase") {
+                return Box::pin(async { Ok(crate::executor::GitOut::Text("a.txt\nb.txt".into())) });
+            }
             // The peer worktrees of these tests are real directories: ask git, as a laptop would.
             if matches!(op, crate::executor::GitOp::IsClean) && !self.as_worker() {
                 return Box::pin(async move { Ok(crate::executor::GitOut::Bool(git::is_clean(w)?)) });
@@ -5708,6 +5754,88 @@ mod tests {
         rec.0.lock().unwrap().clear();
         app.make_writable("P-1", &mut ctx).await.unwrap();
         assert!(rec.0.lock().unwrap().is_empty(), "{:?}", rec.0.lock().unwrap());
+    }
+
+    /// `switch_app` after the switch: `pr` writable, both repos with a worktree and a base that is
+    /// one commit behind their source's `master` (so a rebase has somewhere to go).
+    async fn rebase_app() -> (tempfile::TempDir, App, Arc<Recording>, Ctx) {
+        let (tmp, app, rec, mut ctx) = switch_app().await;
+        app.chunks("P-1", &mut ctx).await.unwrap();
+        for (name, st) in [("aym", &mut ctx.main), ("pr", ctx.peers[0].state.as_mut().unwrap())] {
+            let src = tmp.path().join(name);
+            st.base_sha = Some(sh_git(&src, &["rev-parse", "HEAD~1"]));
+            st.worktree.get_or_insert_with(|| tmp.path().join("data/worktrees").join(name));
+            st.branch.get_or_insert("feat/P-1".into());
+        }
+        rec.0.lock().unwrap().clear();
+        (tmp, app, rec, ctx)
+    }
+
+    #[tokio::test]
+    async fn a_red_peer_gate_before_review_replans_naming_it() {
+        let (_tmp, app, rec, mut ctx) = switch_app().await;
+        app.make_writable("P-1", &mut ctx).await.unwrap();
+        rec.0.lock().unwrap().clear();
+        assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::CodeReview);
+        let greens = log_of(&rec, "gate Green");
+        assert_eq!(greens[greens.len() - 2..], ["gate Green target=-", "gate Green target=pr"], "every writable repo, primary first, at the end");
+        // Every chunk is done; both repos' gates are red.
+        rec.0.lock().unwrap().insert(0, "fail gate".into());
+        assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::Planning);
+        assert_eq!(ctx.feedback, ["[aym] green failed:\nboom", "[pr] green failed:\nboom"], "one entry per red repo");
+    }
+
+    #[tokio::test]
+    async fn a_peer_conflict_at_rebase_names_the_repo_and_worktree() {
+        let (tmp, app, rec, mut ctx) = rebase_app().await;
+        rec.0.lock().unwrap().insert(0, "conflict rebase".into());
+        let e = app.rebase("P-1", &mut ctx).await.unwrap_err().to_string();
+        assert_eq!(e, format!("aym: master moved and conflicts with this run's changes in: a.txt, b.txt. Resolve in {} (branch {}), then `retry`.",
+            ctx.main.worktree.as_ref().unwrap().display(), ctx.main.branch.as_ref().unwrap()));
+        // The primary is up to date; only the peer conflicts.
+        ctx.main.base_sha = Some(sh_git(&tmp.path().join("aym"), &["rev-parse", "HEAD"]));
+        let e = app.rebase("P-1", &mut ctx).await.unwrap_err().to_string();
+        assert!(e.starts_with("pr: master moved and conflicts with this run's changes in: a.txt, b.txt. Resolve in "), "{e}");
+        let st = ctx.peers[0].state.as_ref().unwrap();
+        assert!(e.ends_with(&format!("{} (branch {}), then `retry`.", st.worktree.as_ref().unwrap().display(), st.branch.as_ref().unwrap())), "{e}");
+    }
+
+    #[tokio::test]
+    async fn a_gone_peer_target_escalates() {
+        let (tmp, app, _rec, mut ctx) = rebase_app().await;
+        let origin = tmp.path().join("pr-origin.git");
+        sh_git(tmp.path(), &["clone", "-q", "--bare", "pr", origin.to_str().unwrap()]);
+        sh_git(&tmp.path().join("pr"), &["remote", "add", "origin", origin.to_str().unwrap()]);
+        ctx.peers[0].r#ref = "gone".into();
+        let e = app.rebase("P-1", &mut ctx).await.unwrap_err().to_string();
+        assert!(e.starts_with("pr: its MR target gone no longer exists;"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn rebase_moves_every_writable_repo_then_runs_every_gate() {
+        let (tmp, app, rec, mut ctx) = rebase_app().await;
+        assert_eq!(app.rebase("P-1", &mut ctx).await.unwrap(), None);
+        for (name, st) in [("aym", &ctx.main), ("pr", ctx.peers[0].state.as_ref().unwrap())] {
+            assert_eq!(st.base_sha, Some(sh_git(&tmp.path().join(name), &["rev-parse", "HEAD"])), "{name}");
+        }
+        assert_eq!(log_of(&rec, "gate Green"), ["gate Green target=-", "gate Green target=pr"]);
+        // Up to date everywhere: nothing to do, no gate.
+        rec.0.lock().unwrap().clear();
+        assert_eq!(app.rebase("P-1", &mut ctx).await.unwrap(), None);
+        assert!(log_of(&rec, "gate").is_empty());
+    }
+
+    #[tokio::test]
+    async fn single_repo_rebase_text_is_unchanged() {
+        let (tmp, app, rec, mut ctx) = rebase_app().await;
+        ctx.peers.clear();
+        rec.0.lock().unwrap().insert(0, "conflict rebase".into());
+        let e = app.rebase("P-1", &mut ctx).await.unwrap_err().to_string();
+        assert_eq!(e, format!("master moved and conflicts with this run's changes in: a.txt, b.txt. Rebase {} onto master, resolve, then `retry`.", ctx.main.branch.as_ref().unwrap()));
+        rec.0.lock().unwrap()[0] = "fail gate".into();
+        assert_eq!(app.rebase("P-1", &mut ctx).await.unwrap(), Some(IssueState::Planning));
+        assert_eq!(ctx.feedback, ["After rebasing onto the newest master, green failed:\nboom"]);
+        let _ = tmp;
     }
 
     #[tokio::test]
