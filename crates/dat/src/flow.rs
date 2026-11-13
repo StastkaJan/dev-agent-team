@@ -506,6 +506,28 @@ fn route_findings<'a>(findings: &[Value], author: &'a str) -> Vec<(&'a str, Vec<
     [("test_author", tests), (author, rest)].into_iter().filter(|(_, f)| !f.is_empty()).collect()
 }
 
+/// Writable peers' local run branches, on this machine (P8): deleted when the remote has them
+/// (head at `pushed_sha`/`remote_tip`) or the MR is merged or closed, after a worktree still on
+/// the branch is detached; one with unpushed work (a run DONE by `stop`) is kept and returned
+/// as (repo, branch). A worker run's branches live on the worker: nothing here.
+fn drop_safe_peer_branches(peers: &[peers::Peer]) -> Result<Vec<(String, String)>> {
+    let mut kept = vec![];
+    for p in peers {
+        let Some(st) = &p.state else { continue };
+        let (Some(src), Some(branch)) = (&st.source, &st.branch) else { continue };
+        let Ok(head) = git::rev_parse(src, &format!("refs/heads/{branch}")) else { continue };
+        if st.merged || st.closed || [&st.pushed_sha, &st.remote_tip].into_iter().any(|s| s.as_deref() == Some(head.as_str())) {
+            if let Some(wt) = &st.worktree {
+                git::detach_from(src, wt, branch)?;
+            }
+            git::delete_branch(src, branch)?;
+        } else {
+            kept.push((p.repo.clone(), branch.clone()));
+        }
+    }
+    Ok(kept)
+}
+
 /// Put an issue in front of the team: new → DETECTED; finished → fresh run.
 /// Active issues are left alone.
 pub fn enqueue(c: &Connection, issue: &Issue, via: &str) -> Result<()> {
@@ -514,10 +536,20 @@ pub fn enqueue(c: &Connection, issue: &Issue, via: &str) -> Result<()> {
 
 pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: Option<crate::packages::Selection>,
     instructions: Option<String>, choice: &HostChoice, peers: Option<Vec<crate::peers::PeerArg>>) -> Result<()> {
-    let state: Option<String> =
-        c.query_row("SELECT state FROM issues WHERE key = ?1", [&issue.key], |r| r.get(0)).optional()?;
-    match state.as_deref() {
+    let row: Option<(String, Option<String>)> =
+        c.query_row("SELECT state, ctx FROM issues WHERE key = ?1", [&issue.key], |r| Ok((r.get(0)?, r.get(1)?))).optional()?;
+    match row.as_ref().map(|(s, _)| s.as_str()) {
         Some("DONE") | None => {
+            // The new ctx forgets the old run's peer branches; one left behind would stop this
+            // run's switch (its base moved past it). Failing to drop one doesn't stop the run:
+            // the switch then says which branch is in the way.
+            let old: Option<Ctx> = row.and_then(|(_, j)| j).and_then(|j| serde_json::from_str(&j).ok());
+            match old.map_or(Ok(vec![]), |o| drop_safe_peer_branches(&o.peers)) {
+                Ok(kept) => for (repo, branch) in kept {
+                    db::event(c, Some(&issue.key), None, "peer_branch_kept", &json!({"repo": repo, "branch": branch}))?;
+                },
+                Err(e) => eprintln!("{}: dropping the last run's peer branches: {e:#}", issue.key),
+            }
             c.execute("DELETE FROM stop_requests WHERE key=?1", [&issue.key])?;
             c.execute("DELETE FROM move_requests WHERE key=?1", [&issue.key])?;
             let mut ctx = Ctx { issue: Some(issue.clone()), package, instructions, ..Default::default() };
@@ -869,15 +901,8 @@ impl App {
         let done = self.db(|c| Ok(c.query_row("SELECT state = 'DONE' FROM issues WHERE key = ?1", [key], |r| r.get::<_, bool>(0)).optional()?))?;
         if done != Some(true) { return Ok(()) }
         let (_, _, ctx) = self.load(key)?;
-        for p in &ctx.peers {
-            let Some(st) = &p.state else { continue };
-            let (Some(src), Some(branch)) = (&st.source, &st.branch) else { continue };
-            let Ok(head) = git::rev_parse(src, &format!("refs/heads/{branch}")) else { continue };
-            if st.merged || st.closed || [&st.pushed_sha, &st.remote_tip].into_iter().any(|s| s.as_deref() == Some(head.as_str())) {
-                git::delete_branch(src, branch)?;
-            } else {
-                self.event(key, "peer_branch_kept", json!({"repo": p.repo, "branch": branch}))?;
-            }
+        for (repo, branch) in drop_safe_peer_branches(&ctx.peers)? {
+            self.event(key, "peer_branch_kept", json!({"repo": repo, "branch": branch}))?;
         }
         Ok(())
     }
@@ -6483,6 +6508,51 @@ mod tests {
         cleanup();
         app.finish_cleanups("P-1", Some(&Host::Local)).await.unwrap();
         assert!(has(&branch) && kept(&app) == 1);
+    }
+
+    #[tokio::test]
+    async fn a_rerun_after_a_squash_merged_peer_mr_switches_again() {
+        let (tmp, app, _rec, mut ctx) = switch_app().await;
+        app.make_writable("P-1", &mut ctx).await.unwrap();
+        let (src, wt, branch) = (tmp.path().join("pr"), crate::peers::worktree(tmp.path(), "pr", "P-1"), app.profile.branch("P-1"));
+        // Run 1's commit in pr, pushed, then squash-merged into master: the branch is not on master's history.
+        std::fs::write(wt.join("g"), "run 1").unwrap();
+        sh_git(&wt, &["add", "g"]);
+        sh_git(&wt, &["commit", "-qm", "run 1"]);
+        sh_git(&src, &["merge", "-q", "--squash", &branch]);
+        sh_git(&src, &["commit", "-qm", "squashed"]);
+        let st = ctx.peers[0].state.as_mut().unwrap();
+        (st.pushed_sha, st.merged) = (Some(sh_git(&wt, &["rev-parse", "HEAD"])), true);
+        let done = serde_json::to_string(&ctx).unwrap();
+        app.db(|c| { c.execute("INSERT OR REPLACE INTO issues (key, state, content_hash, ctx, created_at, updated_at) VALUES ('P-1','DONE','h',?1,0,0)", [&done])?; Ok(()) }).unwrap();
+        // The key comes back: the old peer branch goes (the worktree on it is detached first).
+        let issue: Issue = serde_json::from_str(r#"{"key":"P-1","summary":"again"}"#).unwrap();
+        app.db(|c| enqueue(c, &issue, "test")).unwrap();
+        assert!(git::rev_parse(&src, &format!("refs/heads/{branch}")).is_err());
+        // Run 2 reads pr at the new master and its plan approval switches it.
+        let mut ctx2 = ctx.clone();
+        (ctx2.peers[0].state, ctx2.peers[0].sha) = (None, None);
+        app.make_writable("P-1", &mut ctx2).await.unwrap();
+        let master = sh_git(&src, &["rev-parse", "master"]);
+        assert_eq!(ctx2.peers[0].state.as_ref().unwrap().base_sha.as_deref(), Some(master.as_str()));
+        assert_eq!(sh_git(&wt, &["symbolic-ref", "--short", "HEAD"]), branch);
+    }
+
+    #[tokio::test]
+    async fn a_rerun_keeps_a_peer_branch_with_unpushed_work() {
+        let (tmp, app, _rec, mut ctx) = switch_app().await;
+        app.make_writable("P-1", &mut ctx).await.unwrap();
+        let (src, wt, branch) = (tmp.path().join("pr"), crate::peers::worktree(tmp.path(), "pr", "P-1"), app.profile.branch("P-1"));
+        std::fs::write(wt.join("g"), "wip").unwrap();
+        sh_git(&wt, &["add", "g"]);
+        sh_git(&wt, &["commit", "-qm", "wip"]);
+        let done = serde_json::to_string(&ctx).unwrap();
+        app.db(|c| { c.execute("INSERT OR REPLACE INTO issues (key, state, content_hash, ctx, created_at, updated_at) VALUES ('P-1','DONE','h',?1,0,0)", [&done])?; Ok(()) }).unwrap();
+        let issue: Issue = serde_json::from_str(r#"{"key":"P-1","summary":"again"}"#).unwrap();
+        app.db(|c| enqueue(c, &issue, "test")).unwrap();
+        assert!(git::rev_parse(&src, &format!("refs/heads/{branch}")).is_ok(), "unpushed work stays");
+        let kept: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='peer_branch_kept'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(kept, 1);
     }
 
     #[tokio::test]

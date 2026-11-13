@@ -676,6 +676,18 @@ pub fn delete_branch(source: &Path, branch: &str) -> Result<()> {
     git(source, &["branch", "-D", branch]).map(drop)
 }
 
+/// Detaches `wt` at its commit (files untouched) when it is a worktree of `source` on `branch`,
+/// so the branch can be deleted. Anything else (gone, another repository's) is left alone.
+pub fn detach_from(source: &Path, wt: &Path, branch: &str) -> Result<()> {
+    if std::fs::symlink_metadata(wt).is_err() || common_dir(wt).ok() != Some(common_dir(source)?) {
+        return Ok(());
+    }
+    if git(wt, &["symbolic-ref", "-q", "HEAD"]).ok() == Some(format!("refs/heads/{branch}")) {
+        git(wt, &["checkout", "-q", "--detach"])?;
+    }
+    Ok(())
+}
+
 pub fn delete_ref(dir: &Path, name: &str) -> Result<()> {
     check_own_ref(name)?;
     git(dir, &["update-ref", "-d", name]).map(drop)
