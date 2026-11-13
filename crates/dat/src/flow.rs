@@ -257,6 +257,9 @@ pub struct RepoState {
     pub ci_since: i64,
     /// Once a status was reported for the published commit, missing statuses cannot waive CI.
     pub ci_seen: bool,
+    /// Runs with writable peers: no CI reported in time, waived (logged once) until the next push.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub ci_waived: bool,
     /// Commit and CI execution already sent for repair; the same failure waits for new evidence.
     pub ci_fix: Option<(String, String)>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -1835,12 +1838,25 @@ impl App {
     }
 
     /// `readonly: <repo>` at plan review or an escalation (P16): the peer stays read-only for the rest of the run and
-    /// the plan goes back to the manager. Refused for a peer that is writable already (it has
-    /// commits of this run).
+    /// the plan goes back to the manager. Refused for a peer that has commits of this run. One
+    /// switched with none yet (a red Setup at the switch) goes back to its base, detached.
     fn answer_readonly(&self, key: &str, ctx: &mut Ctx, repo: &str) -> Result<IssueState> {
+        let remote = self.executor(ctx)?.worker().is_some();
         let p = ctx.peers.iter_mut().find(|p| p.repo == repo).with_context(|| format!("{repo} is not a peer of this run"))?;
-        if peers::is_writable(p) {
-            bail!("{}", peers::cant_drop(repo));
+        if let Some(st) = &p.state {
+            let wt = st.worktree.as_deref().context("no worktree")?;
+            // On a worker the laptop knows the branch's head as its last synced commit.
+            let head = match remote {
+                true => st.synced_sha.clone(),
+                false => git::head(wt).ok(),
+            };
+            if st.pr.is_some() || head.is_none() || head != st.base_sha {
+                bail!("{}", peers::cant_drop(repo));
+            }
+            if !remote {
+                git::detach_from(st.source.as_deref().context("no source")?, wt, st.branch.as_deref().unwrap_or_default())?;
+            }
+            p.state = None;
         }
         (p.readonly, p.rw) = (true, false);
         self.event(key, "peer_readonly", json!({"repo": repo}))?;
@@ -1853,8 +1869,13 @@ impl App {
     /// down the box with the old peers and runs the baseline again (D1). Applied to `ctx` only once
     /// accepted: a refusal changes nothing.
     async fn set_peers(&self, key: &str, ctx: &mut Ctx, want: Vec<peers::Peer>) -> Result<()> {
+        // A kept peer keeps its checkout; a `:rw` asked for it now pre-marks it (P9).
         let want: Vec<peers::Peer> = want.into_iter()
-            .map(|p| ctx.peers.iter().find(|c| c.repo == p.repo && self.same_ref(c, &p.r#ref)).cloned().unwrap_or(p))
+            .map(|p| match ctx.peers.iter().find(|c| c.repo == p.repo && self.same_ref(c, &p.r#ref)) {
+                Some(c) if p.rw => peers::Peer { rw: true, readonly: false, ..c.clone() },
+                Some(c) => c.clone(),
+                None => p,
+            })
             .collect();
         // Writable peers hold commits of this run: they stay, on their branch (spec §4.2).
         for p in ctx.peers.iter().filter(|p| peers::is_writable(p)) {
@@ -1863,7 +1884,9 @@ impl App {
             }
         }
         let mut next = ctx.clone();
-        let changed = next.peers != want;
+        // Only a different set of checkouts takes the box down; a pre-mark moves nothing.
+        let marks = |v: &[peers::Peer]| v.iter().map(|p| peers::Peer { rw: false, readonly: false, ..p.clone() }).collect::<Vec<_>>();
+        let changed = marks(&next.peers) != marks(&want);
         next.peers = want;
         if changed {
             if next.main.worktree.is_some() {
@@ -3759,7 +3782,7 @@ impl App {
         self.publish(key, ctx, repo, &profile_repo, &*exec).await?;
         let head = exec.head(&wt).await?;
         let st = ctx.repo_state_mut(repo).context("repo state")?;
-        (st.pushed_sha, st.ci_since, st.ci_seen) = (Some(head), db::now(), false);
+        (st.pushed_sha, st.ci_since, st.ci_seen, st.ci_waived) = (Some(head), db::now(), false, false);
         self.save_ctx(key, ctx)
     }
 
@@ -3861,17 +3884,26 @@ impl App {
     async fn ci_wait_all(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         let names: Vec<String> = ctx.active_repos().into_iter().filter(|(_, s)| s.pr.is_some()).map(|(n, _)| n.to_string()).collect();
         let (mut pending, mut failed): (bool, Vec<CiRed>) = (false, vec![]);
+        let exec = self.executor(ctx)?;
         for name in &names {
             let repo = self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))?.clone();
             let vcs = Vcs::for_repo(&self.root, &repo)?;
-            let head = ctx.repo_state(name).and_then(|s| s.pushed_sha.clone()).context("pushed_sha")?;
+            // As `ci_wait`: the published commit; after a rebase cleared it, what the branch holds.
+            let st = ctx.repo_state(name).context("repo state")?;
+            let head = match (&st.pushed_sha, exec.worker()) {
+                (Some(sha), _) => sha.clone(),
+                (None, Some(_)) => st.synced_sha.clone().context("synced_sha")?,
+                (None, None) => exec.head(st.worktree.as_deref().context("no worktree")?).await?,
+            };
             let ci = vcs.ci(&repo, name, &head).await?;
             let unanswered = ctx.inbox.is_none();
             let st = ctx.repo_state_mut(name).context("repo state")?;
             st.ci_seen |= ci != Ci::None;
             match ci {
                 Ci::Success => st.ci_fix = None,
+                Ci::None if st.ci_waived => {}
                 Ci::None if !st.ci_seen && unanswered && st.ci_fix.is_none() && db::now() - st.ci_since > NO_CI_AFTER_SECS => {
+                    st.ci_waived = true;
                     self.event(key, "ci", json!({"repo": name, "status": "none reported, continuing"}))?;
                 }
                 Ci::None | Ci::Pending => pending = true,
@@ -3986,7 +4018,8 @@ impl App {
                 text += &format!("Merge order: {}{}\n", order.join(" → "), if reason.is_empty() { String::new() } else { format!(" ({reason})") });
             }
             text += ctx.plan.as_ref().and_then(|p| p["approach"].as_str()).unwrap_or("");
-            self.tracker.comment(key, &with_tested_with(&text, &ctx.peers, &ctx.peers_green)).await?;
+            let readonly: Vec<peers::Peer> = ctx.peers.iter().filter(|p| p.state.is_none()).cloned().collect();
+            self.tracker.comment(key, &with_tested_with(&text, &readonly, &ctx.peers_green)).await?;
             ctx.main.pr_commented = true;
             self.save_ctx(key, ctx)?;
         }
@@ -4661,7 +4694,7 @@ mod tests {
             "review", "self_review", "worker", "host", "host_choice", "host_wait", "worktree_intent", "remote_op", "stopped_op",
             "put_back", "put_back_paths", "offline_since", "peers", "peers_fixed", "peers_green", "done_chunks"];
         let repo = ["worktree", "source", "branch", "base_sha", "baseline_ok", "chunk_base", "synced_sha", "pushed_sha", "remote_tip",
-            "publishing", "pr", "pr_body", "pr_title", "pr_commented", "pr_seen", "ci_since", "ci_seen", "ci_fix", "linked", "merged", "closed"];
+            "publishing", "pr", "pr_body", "pr_title", "pr_commented", "pr_seen", "ci_since", "ci_seen", "ci_waived", "ci_fix", "linked", "merged", "closed"];
         let ctx = Ctx {
             chunk_repo: Some("pr".into()),
             stopped_op: Some(StoppedOp::default()),
@@ -4674,7 +4707,7 @@ mod tests {
                 worktree: Some("w".into()), source: Some("s".into()), branch: Some("b".into()), base_sha: Some("b".into()),
                 baseline_ok: Some(true), chunk_base: Some("c".into()), synced_sha: Some("s".into()), pushed_sha: Some("p".into()),
                 remote_tip: Some("r".into()), publishing: Some("p".into()), pr: Some(Pr { id: 1, url: "u".into() }),
-                pr_body: Some("b".into()), pr_title: Some("t".into()), pr_commented: true, pr_seen: vec!["c".into()], ci_since: 1, ci_seen: true,
+                pr_body: Some("b".into()), pr_title: Some("t".into()), pr_commented: true, pr_seen: vec!["c".into()], ci_since: 1, ci_seen: true, ci_waived: true,
                 ci_fix: Some(("a".into(), "b".into())), linked: true, merged: true, closed: true,
             },
             ..Default::default()
@@ -6382,6 +6415,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_waived_repo_is_logged_once() {
+        let (tmp, app, _rec, mut ctx) = ci_app().await;
+        ci(tmp.path(), &ctx, "aym", "none");
+        ci(tmp.path(), &ctx, "pr", "pending");
+        ctx.main.ci_since = 1;
+        for _ in 0..3 {
+            ctx.next_check = 0;
+            assert_eq!(app.ci_wait("P-1", &mut ctx).await.unwrap(), IssueState::CiWait, "pr still pends");
+        }
+        let waived: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='ci' AND json LIKE '%none reported%'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(waived, 1);
+        ci(tmp.path(), &ctx, "pr", "success");
+        ctx.next_check = 0;
+        assert_eq!(app.ci_wait("P-1", &mut ctx).await.unwrap(), IssueState::Uat, "aym stays waived");
+    }
+
+    #[tokio::test]
+    async fn ci_without_a_pushed_sha_checks_the_branch_head() {
+        let (tmp, app, rec, mut ctx) = ci_app().await;
+        rec.0.lock().unwrap().insert(0, "real head".into());
+        // A rebase cleared pr's pushed_sha, and the branch now equals its base: nothing was published.
+        ctx.peers[0].state.as_mut().unwrap().pushed_sha = None;
+        let head = git::head(&crate::peers::worktree(tmp.path(), "pr", "P-1")).unwrap();
+        std::fs::write(tmp.path().join("data/local/prs/pr/ci.json"), json!({&head: "pending"}).to_string()).unwrap();
+        assert_eq!(app.ci_wait("P-1", &mut ctx).await.unwrap(), IssueState::CiWait);
+        std::fs::write(tmp.path().join("data/local/prs/pr/ci.json"), json!({&head: "success"}).to_string()).unwrap();
+        ctx.next_check = 0;
+        assert_eq!(app.ci_wait("P-1", &mut ctx).await.unwrap(), IssueState::Uat);
+    }
+
+    #[tokio::test]
     async fn pr_ready_marks_every_mr_and_comments_once() {
         let (tmp, mut app, _rec, mut ctx) = ci_app().await;
         app.profile.tracker.comment_on_pr = true;
@@ -6390,6 +6454,7 @@ mod tests {
         let log = std::fs::read_to_string(tmp.path().join("P-1.comments.log")).unwrap();
         let approach = ctx.plan.as_ref().and_then(|p| p["approach"].as_str()).unwrap_or("");
         assert!(log.starts_with(&format!("MRs ready for review:\n- aym: local://aym/pr/1\n- pr: local://pr/pr/1\nMerge order: pr → aym (pr's API goes first.)\n{approach}")), "{log}");
+        assert!(!log.contains("Tested with"), "the writable pr is not a peer it was tested with: {log}");
         // A retry of the step: no second comment, a second item only because the step ran again.
         app.pr_ready("P-1", &mut ctx).await.unwrap();
         assert_eq!(std::fs::read_to_string(tmp.path().join("P-1.comments.log")).unwrap().matches("MRs ready for review").count(), 1);
@@ -6478,6 +6543,16 @@ mod tests {
         assert_eq!(events.iter().filter(|(k, _)| k == "done").map(|(_, v)| v.clone()).collect::<Vec<_>>(),
             [json!({"merged": ["aym"], "closed": ["pr"]})], "once");
         assert!(events.contains(&("pr_closed".into(), json!({"repo": "pr"}))));
+    }
+
+    #[tokio::test]
+    async fn a_single_repo_done_writes_no_done_event() {
+        let (_tmp, app, _rec, mut ctx) = ci_app().await;
+        ctx.peers.clear();
+        app.save("P-1", IssueState::PrMonitor, IssueState::Done, Some(IssueState::PrMonitor), &ctx).unwrap();
+        let count = |kind: &str| app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind=?1", [kind], |r| r.get::<_, i64>(0))?)).unwrap();
+        assert!(count("state") > 0);
+        assert_eq!(count("done"), 0);
     }
 
     #[tokio::test]
@@ -6719,12 +6794,45 @@ mod tests {
 
     #[tokio::test]
     async fn readonly_is_refused_for_a_peer_with_commits() {
-        let (_tmp, app, _rec, mut ctx) = switch_app().await;
+        let (tmp, app, _rec, mut ctx) = switch_app().await;
         app.make_writable("P-1", &mut ctx).await.unwrap();
+        let wt = crate::peers::worktree(tmp.path(), "pr", "P-1");
+        std::fs::write(wt.join("g"), "work").unwrap();
+        sh_git(&wt, &["add", "g"]);
+        sh_git(&wt, &["commit", "-qm", "work"]);
         ctx.inbox = Some(answered(&app, "P-1", "plan_review", "readonly: pr"));
         let e = app.waiting_for_me("P-1", IssueState::PlanReview, &mut ctx).await.unwrap_err().to_string();
         assert_eq!(e, crate::peers::cant_drop("pr"));
         assert!(!ctx.peers[0].readonly && ctx.peers[0].state.is_some());
+    }
+
+    #[tokio::test]
+    async fn readonly_after_a_red_setup_at_the_switch_detaches_the_peer() {
+        let (tmp, app, rec, mut ctx) = switch_app().await;
+        let (sha, wt) = (ctx.peers[0].sha.clone().unwrap(), crate::peers::worktree(tmp.path(), "pr", "P-1"));
+        rec.0.lock().unwrap().insert(0, "fail gate".into());
+        assert!(app.make_writable("P-1", &mut ctx).await.unwrap_err().to_string().starts_with("pr: setup failed:"));
+        assert!(ctx.peers[0].state.is_some(), "switched, no commits yet");
+        ctx.inbox = Some(answered(&app, "P-1", "escalation", "readonly: pr"));
+        assert_eq!(app.waiting_for_me("P-1", IssueState::Escalated, &mut ctx).await.unwrap(), IssueState::Planning);
+        assert!(ctx.peers[0].readonly && ctx.peers[0].state.is_none());
+        assert_eq!(ctx.peers[0].sha.as_deref(), Some(sha.as_str()));
+        assert_eq!(sh_git(&wt, &["rev-parse", "HEAD"]), sha);
+        assert!(std::process::Command::new("git").arg("-C").arg(&wt).args(["symbolic-ref", "-q", "HEAD"]).status().unwrap().code() == Some(1), "detached");
+    }
+
+    #[tokio::test]
+    async fn peers_rw_marks_a_peer_the_run_already_has() {
+        let (tmp, app, _pr, rec) = peered_app();
+        let mut ctx = peered_ctx(tmp.path());
+        app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
+        let sha = ctx.peers[0].sha.clone();
+        rec.0.lock().unwrap().clear();
+        ctx.inbox = Some(answered(&app, "P-1", "plan_review", "peers: pr:rw"));
+        app.waiting_for_me("P-1", IssueState::PlanReview, &mut ctx).await.unwrap();
+        assert!(ctx.peers[0].rw && !ctx.peers[0].readonly);
+        assert_eq!(ctx.peers[0].sha, sha, "its checkout is kept");
+        assert!(log_of(&rec, "teardown").is_empty(), "a pre-mark moves nothing");
     }
 
     #[tokio::test]
