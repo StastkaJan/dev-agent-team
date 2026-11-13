@@ -348,13 +348,20 @@ pub fn reset_to(wt: &Path, sha: &str) -> Result<()> {
 
 /// Every diff of an agent-written tree passes `--no-ext-diff --no-textconv`: its
 /// `.gitattributes` could otherwise pick any diff driver the host user's git config defines.
-pub fn diff(wt: &Path, base: &str, stat: bool) -> Result<String> {
+/// With a `prefix`, every path sits under it (`a/<prefix>/…`, `b/<prefix>/…`): the repo's name
+/// in a multi-repo run, so a file is unique across repos.
+pub fn diff(wt: &Path, base: &str, stat: bool, prefix: Option<&str>) -> Result<String> {
     let range = format!("{base}...HEAD");
+    let mut args = vec!["diff".to_string(), "--no-ext-diff".into(), "--no-textconv".into()];
     if stat {
-        git(wt, &["diff", "--no-ext-diff", "--no-textconv", "--stat", &range])
-    } else {
-        git(wt, &["diff", "--no-ext-diff", "--no-textconv", &range])
+        args.push("--stat".into());
     }
+    if let Some(p) = prefix {
+        args.push(format!("--src-prefix=a/{p}/"));
+        args.push(format!("--dst-prefix=b/{p}/"));
+    }
+    args.push(range);
+    git(wt, &args.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 /// Diff of `branch` against its merge base with `base`, from any checkout of the repo.
@@ -1136,8 +1143,9 @@ mod tests {
         std::fs::write(repo.join(".gitattributes"), "* diff=evil\n").unwrap();
         std::fs::write(repo.join("f"), "2").unwrap();
         commit_all(&repo, "agent").unwrap();
-        assert!(diff(&repo, &base, false).unwrap().contains("+2"));
-        diff(&repo, &base, true).unwrap();
+        assert!(diff(&repo, &base, false, None).unwrap().contains("+2"));
+        diff(&repo, &base, true, None).unwrap();
+        assert!(diff(&repo, &base, false, Some("r")).unwrap().contains("+++ b/r/"));
         diff_refs(&repo, &base, "HEAD").unwrap();
         changed_files(&repo, &base).unwrap();
         assert!(path_changed(&repo, &base, "f").unwrap());
@@ -1425,7 +1433,7 @@ mod tests {
         std::fs::write(wt.join("b.txt"), "2").unwrap();
         let c = commit_all(&wt, "add b").unwrap().unwrap();
         assert_eq!(rev_parse(&src, "dat-K-1").unwrap(), c, "the commit landed in the real repository");
-        assert!(diff(&wt, &real_head, true).unwrap().contains("b.txt"));
+        assert!(diff(&wt, &real_head, true, None).unwrap().contains("b.txt"));
         assert!(!path_dirty(&wt, "b.txt").unwrap());
         assert!(!marker.exists(), "pinned git never read the planted config");
     }

@@ -3374,7 +3374,7 @@ impl App {
                     "INSERT OR IGNORE INTO findings (id, team_id, repo, source_role, json, verdict_severity, status)
                      VALUES (?1, ?2, ?3, ?4, ?5, 'nit', 'deferred')",
                     params![format!("{key}-{role}-{}-{}", ctx.chunk_idx, f["id"].as_str().unwrap_or("?")),
-                            key, ctx.repo, role, f.to_string()],
+                            key, ctx.chunk_repo.as_ref().or(ctx.repo.as_ref()), role, f.to_string()],
                 )?;
             }
             Ok(())
@@ -4387,6 +4387,15 @@ mod tests {
             let mut s = s;
             if s.agent.role != "manager" {
                 self.0.lock().unwrap().push(format!("job {} in {}", s.agent.role, s.worktree.as_deref().unwrap_or(Path::new("-")).display()));
+                // "findings" as the first entry: the reviewers find one major in `pr/f`, the verifier keeps it.
+                let finds = self.0.lock().unwrap().first().is_some_and(|f| f == "findings");
+                match s.agent.role.as_str() {
+                    "code_reviewer" if finds => s.input["output"] = json!({"status": "done", "summary": "s", "payload": {"findings": [
+                        {"claim": "f can overflow", "file": "pr/f", "line": 1, "severity": "major", "evidence": "e", "suggestion": "s"}]}}),
+                    "verifier" if finds => s.input["output"] = json!({"status": "done", "summary": "s", "payload": {
+                        "real": true, "relevant": true, "severity": "major", "comment": "f can overflow", "reason": "checked"}}),
+                    _ => {}
+                }
                 if s.input["output"].is_null() {
                     s.input["output"] = json!({"status": "done", "summary": "s", "payload": {"verdict": "approve", "findings": []}});
                 }
@@ -5794,6 +5803,76 @@ mod tests {
         rec.0.lock().unwrap().insert(0, "fail gate".into());
         assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::Planning);
         assert_eq!(ctx.feedback, ["[aym] Before code review, green failed:\nboom", "[pr] Before code review, green failed:\nboom"], "one entry per red repo");
+    }
+
+    /// A run after its chunks, ready for self-review: both repos writable, one commit past their base.
+    async fn review_app(findings: bool) -> (tempfile::TempDir, App, Arc<Recording>, Ctx) {
+        let (tmp, mut app, rec, ctx) = rebase_app().await;
+        let top = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        for role in ["code_reviewer", "verifier"] {
+            let mut a = crate::worker::testing::agent();
+            a.role = role.into();
+            (a.prompt, a.output_schema) = (top.join(format!("prompts/{role}.md")), top.join(format!("schemas/{role}.json")));
+            app.agents.insert(role.into(), a);
+        }
+        if findings { rec.0.lock().unwrap().push("findings".into()); }
+        (tmp, app, rec, ctx)
+    }
+
+    fn reviewer_input(tmp: &Path, app: &App) -> Value {
+        let job = app.db(|c| Ok(c.query_row("SELECT job_id FROM events WHERE kind='job_started' AND json_extract(json,'$.role')='code_reviewer' LIMIT 1", [], |r| r.get::<_, String>(0))?)).unwrap();
+        serde_json::from_str(&std::fs::read_to_string(tmp.join("data/jobs").join(job).join("input.json")).unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn self_review_sees_every_writable_repo_labelled() {
+        let (tmp, app, rec, mut ctx) = review_app(false).await;
+        assert_eq!(app.self_review("P-1", &mut ctx).await.unwrap(), IssueState::LocalReview);
+        let diffs = log_of(&rec, "git Diff");
+        assert!(diffs[0].contains(r#"prefix: Some("aym")"#) && diffs[1].contains(r#"prefix: Some("pr")"#), "{diffs:?}");
+        let input = reviewer_input(tmp.path(), &app);
+        assert_eq!(input["diff"], "=== aym ===\ndiff\n=== pr ===\ndiff");
+        assert_eq!(input["changed_files"], json!(["aym/a.txt", "pr/a.txt"]));
+        assert_eq!(ctx.self_review.unwrap().head, "aym=f00d,pr=f00d");
+    }
+
+    #[tokio::test]
+    async fn a_peer_blocker_replans_naming_the_repo() {
+        let (_tmp, app, _rec, mut ctx) = review_app(true).await;
+        assert_eq!(app.self_review("P-1", &mut ctx).await.unwrap(), IssueState::Planning);
+        let f = ctx.self_review.as_ref().unwrap().findings[0].clone();
+        assert_eq!((f["id"].as_str(), f["repo"].as_str(), f["file"].as_str()), (Some("pr:self-1"), Some("pr"), Some("f")));
+        assert_eq!(ctx.feedback, ["Review of your branch found problems; fix them:\n- [pr] f:1: f can overflow"]);
+    }
+
+    #[tokio::test]
+    async fn single_repo_finding_ids_are_unchanged() {
+        let (_tmp, app, _rec, mut ctx) = review_app(true).await;
+        ctx.peers.clear();
+        assert_eq!(app.self_review("P-1", &mut ctx).await.unwrap(), IssueState::Planning);
+        let f = ctx.self_review.as_ref().unwrap().findings[0].clone();
+        assert_eq!((f["id"].as_str(), f["repo"].is_null(), f["file"].as_str()), (Some("self-1"), true, Some("pr/f")));
+        assert_eq!(ctx.feedback, ["Review of your branch found problems; fix them:\n- pr/f:1: f can overflow"]);
+    }
+
+    #[tokio::test]
+    async fn a_round_that_changes_only_a_peer_is_reviewed_again() {
+        let (_tmp, app, rec, mut ctx) = review_app(false).await;
+        ctx.self_review = Some(crate::review::SelfReview { head: "aym=f00d,pr=f00d".into(), done: true, ..Default::default() });
+        app.self_review("P-1", &mut ctx).await.unwrap();
+        assert!(log_of(&rec, "job code_reviewer").is_empty(), "same heads, already reviewed");
+        ctx.self_review = Some(crate::review::SelfReview { head: "aym=f00d,pr=0ld".into(), done: true, ..Default::default() });
+        app.self_review("P-1", &mut ctx).await.unwrap();
+        assert!(!log_of(&rec, "job code_reviewer").is_empty(), "the peer moved");
+    }
+
+    #[tokio::test]
+    async fn deferred_nits_record_the_chunk_repo() {
+        let (_tmp, app, _rec, mut ctx) = review_app(false).await;
+        ctx.chunk_repo = Some("pr".into());
+        app.defer_nits("P-1", &ctx, "reviewer", &[json!({"id": "n", "severity": "nit"})]).unwrap();
+        let repo: String = app.db(|c| Ok(c.query_row("SELECT repo FROM findings", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(repo, "pr");
     }
 
     #[tokio::test]

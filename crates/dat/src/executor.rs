@@ -158,7 +158,8 @@ pub enum GateKind {
 #[serde(rename_all = "snake_case")]
 pub enum GitOp {
     Head,
-    Diff { base: String, stat: bool },
+    /// `prefix`: the repo's name, put in front of every path (multi-repo runs).
+    Diff { base: String, stat: bool, #[serde(default, skip_serializing_if = "Option::is_none")] prefix: Option<String> },
     CommitAll { message: String },
     ResetTo { sha: String },
     Squash { base: String, message: String },
@@ -312,7 +313,11 @@ impl<'e> dyn Executor + 'e {
     }
 
     pub async fn diff(&self, wt: &Path, base: &str, stat: bool) -> Result<String> {
-        self.git(wt, GitOp::Diff { base: base.into(), stat }).await?.text()
+        self.git(wt, GitOp::Diff { base: base.into(), stat, prefix: None }).await?.text()
+    }
+
+    pub async fn diff_prefixed(&self, wt: &Path, base: &str, prefix: &str) -> Result<String> {
+        self.git(wt, GitOp::Diff { base: base.into(), stat: false, prefix: Some(prefix.into()) }).await?.text()
     }
 
     pub async fn changed_files(&self, wt: &Path, base: &str) -> Result<Vec<String>> {
@@ -547,7 +552,7 @@ fn key_of(spec: &JobSpec) -> String {
 fn git_op(wt: &Path, op: GitOp) -> Result<GitOut> {
     Ok(match op {
         GitOp::Head => GitOut::Text(git::head(wt)?),
-        GitOp::Diff { base, stat } => GitOut::Text(git::diff(wt, &base, stat)?),
+        GitOp::Diff { base, stat, prefix } => GitOut::Text(git::diff(wt, &base, stat, prefix.as_deref())?),
         GitOp::CommitAll { message } => GitOut::Commit(git::commit_all(wt, &message)?),
         GitOp::ResetTo { sha } => {
             git::reset_to(wt, &sha)?;
@@ -907,7 +912,7 @@ mod tests {
 
     #[test]
     fn git_ops_round_trip_as_json() {
-        for op in [GitOp::Head, GitOp::Diff { base: "b".into(), stat: true },
+        for op in [GitOp::Head, GitOp::Diff { base: "b".into(), stat: true, prefix: Some("r".into()) },
             GitOp::CommitAll { message: "m".into() }, GitOp::ResetTo { sha: "s".into() }, GitOp::Squash { base: "b".into(), message: "m".into() },
             GitOp::ChangedFiles { base: "b".into() }] {
             let back: GitOp = serde_json::from_value(serde_json::to_value(&op).unwrap()).unwrap();

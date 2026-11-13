@@ -228,11 +228,30 @@ pub fn stop_after(round: u32, min: u32, max: u32, new: usize, unread: usize) -> 
 
 fn same_claim(a: &Value, b: &Value) -> bool {
     let norm = |v: &Value| v["claim"].as_str().unwrap_or("").trim().to_lowercase();
-    a["file"] == b["file"] && norm(a) == norm(b)
+    a["file"] == b["file"] && a["repo"] == b["repo"] && norm(a) == norm(b)
+}
+
+/// A candidate's `file` is `<repo>/<path>` in a multi-repo run (the diff's paths): the repo
+/// goes to `repo`, the path stays. The longest matching repo name wins.
+fn split_repo(repos: &[String], primary: &str, f: &mut Value) {
+    let file = f["file"].as_str().unwrap_or_default().to_string();
+    let hit = repos.iter().filter(|r| file.strip_prefix(r.as_str()).is_some_and(|x| x.starts_with('/'))).max_by_key(|r| r.len());
+    if let Some(r) = hit {
+        f["file"] = json!(file[r.len() + 1..]);
+        f["repo"] = json!(r);
+    } else if f["repo"].is_null() {
+        f["repo"] = json!(primary);
+    }
+}
+
+/// The path as the diff names it: `<repo>/<file>` when the finding has a repo.
+fn prefixed(f: &Value) -> String {
+    let file = f["file"].as_str().unwrap_or_default();
+    f["repo"].as_str().map_or(file.to_string(), |r| format!("{r}/{file}"))
 }
 
 fn brief(f: &Value) -> Value {
-    json!({"id": f["id"], "file": f["file"], "line": f["line"], "severity": f["severity"],
+    json!({"id": f["id"], "file": prefixed(f), "line": f["line"], "severity": f["severity"],
            "claim": f["claim"], "reason": f["reason"]})
 }
 
@@ -265,16 +284,38 @@ impl App {
         }
         // Reviewers may use the box shell: on the peers' newest commits (spec §6.5).
         self.refresh_peers(key, ctx).await?;
-        let wt = Self::wt(ctx)?;
+        Self::wt(ctx)?;
         // After a push, only what came since it, as in the Code review tab.
-        let Some(base) = ctx.main.pushed_sha.clone().or(ctx.main.base_sha.clone()) else {
+        if ctx.main.pushed_sha.clone().or(ctx.main.base_sha.clone()).is_none() {
             return self.before_pr(key, ctx);
-        };
+        }
+        // One review for the run: with writable peers, every writable repo's diff, labelled,
+        // its paths under the repo's name (spec §5.4).
+        let multi = ctx.has_writable_peers();
+        let primary = ctx.repo.clone().unwrap_or_default();
+        let repos: Vec<String> = ctx.active_repos().into_iter().map(|(n, _)| n.to_string()).collect();
         // Every read first, on the machine that has the worktree: a failed RPC loses no state.
         let exec = self.executor(ctx)?;
-        let head = exec.head(&wt).await?;
-        let diff = exec.diff(&wt, &base, false).await?;
-        let changed: Vec<String> = exec.changed_files(&wt, &base).await?.into_iter().filter(|f| !ignored(f)).collect();
+        let (mut diff, mut changed, mut heads) = (String::new(), vec![], vec![]);
+        for name in &repos {
+            let st = ctx.repo_state(name).context("repo state")?;
+            let (Some(rwt), Some(base)) = (st.worktree.clone(), st.pushed_sha.clone().or(st.base_sha.clone())) else { continue };
+            let head = exec.head(&rwt).await?;
+            if !multi {
+                diff = exec.diff(&rwt, &base, false).await?;
+                changed = exec.changed_files(&rwt, &base).await?.into_iter().filter(|f| !ignored(f)).collect();
+                heads.push(head);
+                continue;
+            }
+            let d = exec.diff_prefixed(&rwt, &base, name).await?;
+            if !d.trim().is_empty() {
+                if !diff.is_empty() { diff.push('\n'); }
+                diff.push_str(&format!("=== {name} ===\n{d}"));
+            }
+            changed.extend(exec.changed_files(&rwt, &base).await?.into_iter().filter(|f| !ignored(f)).map(|f| format!("{name}/{f}")));
+            heads.push(format!("{name}={head}"));
+        }
+        let head = heads.join(",");
         let mut sr = ctx.self_review.take().unwrap_or_default();
         if sr.head != head {
             sr = SelfReview { head: head.clone(), auto_fixes: sr.auto_fixes, ..Default::default() };
@@ -301,6 +342,7 @@ impl App {
             let out = self.agent(key, ctx, "code_reviewer", input).await?;
             for mut f in out["payload"]["findings"].as_array().cloned().unwrap_or_default() {
                 f["source"] = json!(lens);
+                if multi { split_repo(&repos, &primary, &mut f); }
                 sr.candidates.push(f);
             }
             sr.job_idx = i + 1;
@@ -315,9 +357,13 @@ impl App {
                 sr.candidates.remove(0);
                 continue;
             }
-            let fid = format!("self-{}", sr.findings.len() + sr.rejected.len() + 1);
+            let n = sr.findings.len() + sr.rejected.len() + 1;
+            let fid = match c["repo"].as_str().filter(|_| multi) {
+                Some(r) => format!("{r}:self-{n}"),
+                None => format!("self-{n}"),
+            };
             let input = json!({
-                "finding": {"claim": c["claim"], "file": c["file"], "line": c["line"], "evidence": c["evidence"],
+                "finding": {"claim": c["claim"], "file": prefixed(&c), "line": c["line"], "evidence": c["evidence"],
                             "suggestion": c["suggestion"], "severity": c["severity"]},
                 "pr": pr, "ticket": ticket, "diff": diff,
                 "known": sr.findings.iter().map(brief).collect::<Vec<_>>(),
@@ -333,8 +379,9 @@ impl App {
             if let Some(file) = v["file"].as_str().filter(|s| !s.is_empty()) {
                 f["file"] = json!(file);
                 f["line"] = v["line"].clone();
+                if multi { split_repo(&repos, &primary, &mut f); }
             }
-            f["anchor"] = json!(match anchors.get(f["file"].as_str().unwrap_or_default()) {
+            f["anchor"] = json!(match anchors.get(&prefixed(&f)) {
                 None => "outside_diff",
                 Some(lines) if f["line"].as_u64().is_some_and(|l| lines.contains(&l)) => "line",
                 Some(_) => "file",
@@ -358,13 +405,15 @@ impl App {
     }
 
     fn after_self_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let multi = ctx.has_writable_peers();
         let sr = ctx.self_review.as_mut().context("no self review")?;
         let must: Vec<&Value> = sr.findings.iter().filter(|f| blocks(f)).collect();
         // ponytail: one automatic fix round per run; after that the findings are mine to judge.
         if !must.is_empty() && sr.auto_fixes < 1 {
             let mut text = "Review of your branch found problems; fix them:".to_string();
             for f in &must {
-                text.push_str(&format!("\n- {}:{}: {}", f["file"].as_str().unwrap_or("?"),
+                let repo = f["repo"].as_str().filter(|_| multi).map(|r| format!("[{r}] ")).unwrap_or_default();
+                text.push_str(&format!("\n- {repo}{}:{}: {}", f["file"].as_str().unwrap_or("?"),
                     f["line"].as_u64().map_or("?".into(), |l| l.to_string()), f["comment"].as_str().unwrap_or_default()));
             }
             sr.auto_fixes += 1;
