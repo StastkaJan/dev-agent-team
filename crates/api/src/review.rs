@@ -14,6 +14,9 @@ pub struct RepoReview {
     pub pr_url: Option<String>,
     /// Set after a push: the diff is only what came after it.
     pub since: Option<String>,
+    /// Why this repo's diff couldn't be built (`diff` is empty); the rest of the review stands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Serialize, Debug)]
@@ -59,16 +62,20 @@ impl Host {
                 .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))?;
             let (diff, scope) = diff_of(&ctx, &ctx)?;
             let peers = writable_peers(&ctx).map(|(repo, state)| {
-                let (diff, _) = diff_of(state, &ctx).map_err(|e| format!("{repo}: {e}"))?;
-                Ok(RepoReview {
+                let (diff, error) = match diff_of(state, &ctx) {
+                    Ok((d, _)) => (d, None),
+                    Err(e) => (String::new(), Some(e)),
+                };
+                RepoReview {
                     repo: repo.to_string(),
                     diff,
+                    error,
                     base: since(state).unwrap_or_default().to_string(),
                     branch: state["branch"].as_str().map(String::from),
                     pr_url: state["pr"]["url"].as_str().map(String::from),
                     since: state["pushed_sha"].as_str().map(String::from),
-                })
-            }).collect::<Result<_, String>>()?;
+                }
+            }).collect();
             Ok((ctx, diff, scope, peers))
         }).await.map_err(|e| e.to_string())??;
         let r = &ctx["review"];
@@ -337,6 +344,19 @@ mod tests {
         assert!(p.diff.contains("-x\n+y\n") && !p.diff.contains("one"), "{}", p.diff);
         assert_eq!((p.repo.as_str(), p.base.as_str(), p.branch.as_deref(), p.pr_url.as_deref(), p.since.as_deref()),
             ("lib", base.as_str(), Some("feature"), Some("http://pr/9"), None));
+    }
+
+    #[tokio::test]
+    async fn a_peer_with_no_diff_does_not_fail_the_review() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let mut ctx: Value = serde_json::from_str(&repo_with_branch(&t, "two\n")).unwrap();
+        ctx["peers"] = serde_json::json!([{"repo": "lib", "ref": "main", "state": {"branch": "feature"}}]);
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, ?1)", [ctx.to_string()]).unwrap();
+        let r = t.host.review("T-1".into()).await.unwrap();
+        assert!(r.diff.contains("-one\n+two\n"), "{}", r.diff);
+        assert_eq!((r.peers[0].repo.as_str(), r.peers[0].diff.as_str()), ("lib", ""));
+        assert!(r.peers[0].error.as_deref().unwrap().starts_with("no code yet"), "{:?}", r.peers[0].error);
     }
 
     #[tokio::test]

@@ -4,7 +4,7 @@ import { parseDiff, searchDiff, type DiffFile, type DiffLine, type DiffMatch } f
 import { Link, useNarrow } from "./util";
 
 /// A writable peer's diff in a multi-repo run.
-interface RepoReview { repo: string; diff: string; base: string; branch: string | null; pr_url: string | null; since?: string | null }
+interface RepoReview { repo: string; diff: string; base: string; branch: string | null; pr_url: string | null; since?: string | null; error?: string }
 interface Review {
   diff: string;
   base: string;
@@ -237,7 +237,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
         <button aria-label="Next match" title="Next match (Enter)" disabled={!matches.length} onClick={() => moveMatch(1)}>↓</button>
       </div>
       {review.pr_review && <OutsideDiff drafts={review.drafts} />}
-      {files.length === 0 && <p className="muted">No changes on the branch yet.</p>}
+      {active?.error && <p className="error" role="alert">{active.repo}: {active.error}</p>}
+      {files.length === 0 && !active?.error && <p className="muted">No changes on the branch yet.</p>}
       {files.map((f, fi) => (
         <FileDiff
           key={f.path}
@@ -285,7 +286,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
           {ordered.length === 0
             ? <p className="muted small">No comments yet. Tap a line in the diff to comment on it.</p>
             : ordered.map((c, i) => (
-              <CommentRow key={i} c={c} where onShow={() => { setFocus(c); setSheet(false); }}
+              <CommentRow key={i} c={c} where onShow={() => { setPicked(c.repo && c.repo !== review.repo ? c.repo : null); setFocus(c); setSheet(false); }}
                 onEdit={() => editComment(c)}
                 onDelete={() => setComments(comments.filter((x) => x !== c))} />
             ))}
