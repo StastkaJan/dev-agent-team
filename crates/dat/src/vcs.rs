@@ -235,8 +235,17 @@ impl Vcs {
     pub async fn ci(&self, repo: &Repo, name: &str, commit: &str) -> Result<Ci> {
         match self {
             Vcs::Hosted(v) => v.ci(repo, name, commit).await,
-            // Local repos have no CI; gates already ran.
-            Vcs::Local { .. } => Ok(Ci::Success),
+            // Local repos have no CI; gates already ran. Tests may script one per commit in
+            // `<repo>/ci.json`: `{commit: "success" | "pending" | "none" | <failed url>}`.
+            Vcs::Local { dir } => Ok(std::fs::read(dir.join(name).join("ci.json")).ok()
+                .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+                .and_then(|v| v[commit].as_str().map(str::to_string))
+                .map_or(Ci::Success, |s| match s.as_str() {
+                    "success" => Ci::Success,
+                    "pending" => Ci::Pending,
+                    "none" => Ci::None,
+                    url => Ci::Failed { url: url.to_string() },
+                })),
             Vcs::Bitbucket { .. } => {
                 let url = format!("{API}/{}/commit/{commit}/statuses?pagelen=50", repo.remote(name));
                 let v = self.bb(reqwest::Method::GET, url, None).await?;

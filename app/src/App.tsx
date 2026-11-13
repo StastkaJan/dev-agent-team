@@ -224,7 +224,9 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
       {b.plan && <Plan plan={b.plan} />}
       {item.kind === "plan_review" && b.how && <p className="muted small">{codeSpans(String(b.how)).map((p, i) => p.code ? <code key={i}>{p.text}</code> : <Fragment key={i}>{p.text}</Fragment>)}</p>}
       {b.reason && item.kind !== "host_wait" && <pre>{codeSpans(String(b.reason)).map((p, i) => p.code ? <code key={i}>{p.text}</code> : <Fragment key={i}>{p.text}</Fragment>)}</pre>}
-      {b.url && <p><Link url={b.url} /></p>}
+      {Array.isArray(b.prs) && b.prs.length > 0
+        ? <ul>{b.prs.map((r: any) => <li key={r.repo}>{r.repo}: <Link url={r.url} /></li>)}</ul>
+        : b.url && <p><Link url={b.url} /></p>}
       {item.kind === "host_wait" && (
         <p className="muted small">Waiting {Math.round(b.waited_secs / 60)} min for {b.host}{b.reason ? `: ${b.reason}` : ""}; resumes {b.resume_state}.</p>
       )}
