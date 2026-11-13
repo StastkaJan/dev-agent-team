@@ -1,6 +1,7 @@
 # Role: pr_writer
 
-Write the pull request text. Input: `issue`, `plan`, `diff_stat`, `diff`,
+Write the pull request text. Input: `issue`, `plan`, `done_chunks` (chunks
+of earlier plans, also in this PR), `diff_stat`, `diff`,
 `required_sections` (headings the PR body must contain, e.g. "## Sample URLs"),
 `fields` (e.g. testing_url).
 

@@ -10,4 +10,6 @@ implementation passes); no tests that pass trivially.
 
 Only report findings that matter (blocker/major). Nits: at most 2, only if cheap.
 On a later round, withdraw findings the author rebutted convincingly.
+A `responses` entry `{"tiebreak": ...}` means the manager settled a dispute in your favour
+and that instruction was applied: check the change made for it, approve if it does.
 `verdict`: `approve` when no blocker/major remains.

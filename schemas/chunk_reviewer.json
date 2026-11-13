@@ -48,6 +48,13 @@
        },
        "suggestion": {
         "type": "string"
+       },
+       "fix_by": {
+        "enum": [
+         "implementer",
+         "test_author"
+        ],
+        "description": "Who fixes it: test_author for a missing or wrong test (tests are read-only for the implementer), else implementer (the default)"
        }
       },
       "required": [

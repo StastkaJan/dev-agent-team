@@ -115,6 +115,9 @@ pub struct Ctx {
     pub answers: Vec<String>,
     pub brief: Option<Value>,
     pub plan: Option<Value>,
+    /// Chunks of earlier plans already built and committed in the worktree. A replan gets them
+    /// so the manager plans only the remaining work (it restarts at `chunk_idx` 0).
+    pub done_chunks: Vec<Value>,
     pub feedback: Vec<String>,
     pub chunk_idx: usize,
     pub chunk_step: String,
@@ -387,6 +390,14 @@ pub fn review_feedback(review: &Value) -> String {
 
 fn finding_blocks(f: &Value) -> bool {
     f["severity"] != "nit"
+}
+
+/// Who answers which review findings: the ones marked `fix_by: test_author` (a missing or wrong
+/// test; tests are read-only for the implementer) go to the test author first, the rest to `author`.
+fn route_findings<'a>(findings: &[Value], author: &'a str) -> Vec<(&'a str, Vec<Value>)> {
+    let (tests, rest): (Vec<Value>, Vec<Value>) = findings.iter().cloned()
+        .partition(|f| author != "test_author" && f["fix_by"] == "test_author");
+    [("test_author", tests), (author, rest)].into_iter().filter(|(_, f)| !f.is_empty()).collect()
 }
 
 /// Put an issue in front of the team: new → DETECTED; finished → fresh run.
@@ -1552,8 +1563,13 @@ impl App {
         };
         ctx.inbox = None;
         let a = answer.trim();
-        if state == Escalated && ctx.package.as_ref().is_some_and(|p| p.id != "team") {
-            ctx.planning_rounds = 0; // An explicit retry/direction grants another bounded attempt.
+        if state == Escalated {
+            // An explicit retry/direction grants another bounded attempt: a fresh budget for a
+            // lead, one more replan for the team (its rounds also catch replan loops). A run
+            // escalated by the cap holds MAX + 1 (planning() counts before it checks).
+            ctx.planning_rounds = if ctx.package.as_ref().is_some_and(|p| p.id != "team") {
+                0
+            } else { ctx.planning_rounds.min(MAX_PLANNING_ROUNDS).saturating_sub(1) };
         }
         Ok(match state {
             NeedsInfo => {
@@ -1731,7 +1747,10 @@ impl App {
         }
         if let Some(r) = self.run_gate(key, ctx, GateKind::Setup).await?.into_iter().next() {
             self.event(key, "gate", json!({"name": r.name, "ok": r.ok}))?;
-            if !r.ok {
+            // Before any work the environment itself is broken: a person must look. Once work has
+            // started, the run's own changes broke it (e.g. a bad package.json); planning goes on
+            // and the gates, which rerun setup, hand the failure to the agents who can fix it.
+            if !r.ok && ctx.baseline_ok.is_none() {
                 bail!("setup failed:\n{}", r.output);
             }
         }
@@ -1759,6 +1778,8 @@ impl App {
         input["brief"] = ctx.brief.clone().unwrap_or_default();
         input["feedback"] = json!(ctx.feedback);
         input["previous_plan"] = ctx.plan.clone().unwrap_or_default();
+        let done = done_chunks(ctx);
+        input["done_chunks"] = json!(done);
         let out = self.agent(key, ctx, "manager", input).await?;
         let plan = out["payload"].clone();
         let chunks = plan["chunks"].as_array().map_or(0, Vec::len);
@@ -1766,6 +1787,7 @@ impl App {
             bail!("manager produced no chunks: {}", out["summary"]);
         }
         ctx.plan = Some(plan.clone());
+        ctx.done_chunks = done;
         ctx.feedback.clear();
         ctx.chunk_idx = 0;
         ctx.chunk_step.clear();
@@ -2647,7 +2669,7 @@ impl App {
         bail!("implementer kept disputing the tests")
     }
 
-    async fn green_fix(&self, key: &str, ctx: &mut Ctx, chunk: &Value, _repo: &profile::Repo) -> Result<()> {
+    async fn green_fix(&self, key: &str, ctx: &mut Ctx, chunk: &Value, repo: &profile::Repo) -> Result<()> {
         for attempt in 0..=MAX_GATE_FIXES {
             let results = self.run_gate(key, ctx, GateKind::Green).await?;
             for r in &results {
@@ -2657,8 +2679,16 @@ impl App {
             if attempt == MAX_GATE_FIXES {
                 bail!("{} still failing after {MAX_GATE_FIXES} fixes:\n{}", failed.name, failed.output);
             }
-            self.agent(key, ctx, "implementer", json!({"chunk": chunk, "brief": ctx.brief,
+            let out = self.agent(key, ctx, "implementer", json!({"chunk": chunk, "brief": ctx.brief,
                 "gate_failure": {"gate": failed.name, "output": failed.output}})).await?;
+            // The failure is in a test file the implementer can't edit (e.g. a lint error that
+            // only shows once the code the test imports exists): the test author fixes it.
+            if out["status"] == "dispute" {
+                let d = &out["payload"]["dispute"];
+                self.agent(key, ctx, "test_author", json!({"chunk": chunk, "brief": ctx.brief, "layout": layout_json(repo),
+                    "findings": [{"id": "gate", "severity": "blocker", "file": d["test"], "claim": d["reason"],
+                                  "suggestion": format!("Fix this {} failure in the tests; keep what they assert:\n{}", failed.name, failed.output)}]})).await?;
+            }
         }
         Ok(())
     }
@@ -2694,8 +2724,13 @@ impl App {
             if r["payload"]["verdict"] == "approve" || open.is_empty() {
                 return Ok(());
             }
-            let a = self.agent(key, ctx, author, json!({"chunk": chunk, "brief": ctx.brief, "findings": open})).await?;
-            responses = a["payload"]["responses"].clone();
+            let mut replies = vec![];
+            for (role, findings) in route_findings(&open, author) {
+                let a = self.agent(key, ctx, role, json!({"chunk": chunk, "brief": ctx.brief, "layout": layout_json(&repo),
+                    "findings": findings})).await?;
+                replies.extend(a["payload"]["responses"].as_array().cloned().unwrap_or_default());
+            }
+            responses = json!(replies);
             if green {
                 self.green_fix(key, ctx, chunk, &repo).await?;
             }
@@ -2704,9 +2739,24 @@ impl App {
             "dispute": {"findings": open, "responses": responses, "diff": exec.diff(&wt, &since, false).await?},
             "kind": format!("{reviewer} vs {author}")})).await?;
         if t["payload"]["decision"] == "reviewer" {
-            self.agent(key, ctx, author, json!({"chunk": chunk, "brief": ctx.brief, "instruction": t["payload"]["instruction"]})).await?;
+            for (role, _) in route_findings(&open, author) {
+                self.agent(key, ctx, role, json!({"chunk": chunk, "brief": ctx.brief, "layout": layout_json(&repo),
+                    "instruction": t["payload"]["instruction"]})).await?;
+            }
             if green {
                 self.green_fix(key, ctx, chunk, &repo).await?;
+            }
+            // The tiebreak judged the findings, not the change made for them: the reviewer
+            // checks that change once; still blocking → a person decides.
+            let diff = exec.diff(&wt, &since, false).await?;
+            let r = self.agent(key, ctx, reviewer, json!({"chunk": chunk, "diff": diff,
+                "responses": [{"tiebreak": t["payload"]["instruction"]}]})).await?;
+            let findings: Vec<Value> = r["payload"]["findings"].as_array().cloned().unwrap_or_default();
+            self.defer_nits(key, ctx, reviewer, &findings)?;
+            let left: Vec<String> = findings.iter().filter(|f| finding_blocks(f))
+                .map(|f| format!("- {}: {}", f["file"].as_str().unwrap_or("?"), f["claim"].as_str().unwrap_or(""))).collect();
+            if r["payload"]["verdict"] != "approve" && !left.is_empty() {
+                bail!("{reviewer} still finds blocking issues after the tiebreak's instruction was applied:\n{}", left.join("\n"));
             }
         }
         Ok(())
@@ -2764,7 +2814,7 @@ impl App {
         let exec = self.executor(ctx)?;
         let out = if self.is_light(ctx)? {
             ctx.lead_output.clone().context("lead has not prepared a PR")?
-        } else { self.agent(key, ctx, "pr_writer", json!({"issue": ctx.issue, "plan": ctx.plan,
+        } else { self.agent(key, ctx, "pr_writer", json!({"issue": ctx.issue, "plan": ctx.plan, "done_chunks": ctx.done_chunks,
             "diff_stat": exec.diff(&wt, &base, true).await?, "diff": exec.diff(&wt, &base, false).await?,
             "required_sections": repo.pr.required_sections, "fields": ctx.fields})).await? };
         let p = &out["payload"];
@@ -3229,6 +3279,13 @@ fn push_lease(ctx: &Ctx) -> Option<String> {
 
 /// What a gate finding about the tests names as its file: the tests directory, or `tests` on
 /// a glob layout (the glob is no file).
+/// Earlier plans' finished chunks plus the current plan's chunks before `chunk_idx` (built and
+/// committed; `chunks` advances `chunk_idx` only after a chunk is approved).
+fn done_chunks(ctx: &Ctx) -> Vec<Value> {
+    let current = ctx.plan.as_ref().and_then(|p| p["chunks"].as_array()).into_iter().flatten();
+    ctx.done_chunks.iter().cloned().chain(current.take(ctx.chunk_idx).cloned()).collect()
+}
+
 fn tests_file(repo: &profile::Repo) -> &str {
     if repo.layout.tests_glob().is_some() { "tests" } else { &repo.layout.tests }
 }
@@ -3320,6 +3377,32 @@ fn host_wait_title(key: &str, host: &str, why: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn missing_tests_go_to_the_test_author() {
+        use serde_json::json;
+        let fs = [json!({"id": "a", "fix_by": "test_author"}), json!({"id": "b"}), json!({"id": "c", "fix_by": "implementer"})];
+        let ids = |r: Vec<(&str, Vec<serde_json::Value>)>| r.into_iter()
+            .map(|(role, f)| (role.to_string(), f.iter().map(|f| f["id"].as_str().unwrap().to_string()).collect::<Vec<_>>()))
+            .collect::<Vec<_>>();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        assert_eq!(ids(super::route_findings(&fs, "implementer")),
+            [("test_author".to_string(), s(&["a"])), ("implementer".to_string(), s(&["b", "c"]))]);
+        // The test review loop: everything is already the test author's, in one job.
+        assert_eq!(ids(super::route_findings(&fs, "test_author")), [("test_author".to_string(), s(&["a", "b", "c"]))]);
+        assert!(super::route_findings(&fs[1..], "implementer").iter().all(|(r, _)| *r == "implementer"));
+    }
+
+    #[test]
+    fn replan_carries_finished_chunks() {
+        let mut ctx = super::Ctx { chunk_idx: 2, ..Default::default() };
+        ctx.plan = Some(serde_json::json!({"chunks": [{"id": "c1"}, {"id": "c2"}, {"id": "c3"}]}));
+        ctx.done_chunks = vec![serde_json::json!({"id": "old"})];
+        let ids: Vec<_> = super::done_chunks(&ctx).iter().map(|c| c["id"].to_string()).collect();
+        assert_eq!(ids, ["\"old\"", "\"c1\"", "\"c2\""]);
+        ctx.chunk_idx = 0; // plan-review corrections: nothing built yet
+        assert_eq!(super::done_chunks(&ctx).len(), 1);
+    }
+
     #[test]
     fn done_closes_the_current_inbox_card_too() {
         let c = rusqlite::Connection::open_in_memory().unwrap();
@@ -4691,6 +4774,23 @@ mod tests {
         std::fs::write(tmp.join("config/local/t/repos.yaml"), "aym: {run_on: lab}\n").unwrap();
         let conn = db::open(&tmp.join("data/state.db")).unwrap();
         test_app(tmp, profile::load(tmp, "t").unwrap(), conn)
+    }
+
+    #[test]
+    fn a_direction_to_an_escalated_team_run_buys_one_more_replan() {
+        let tmp = tempfile::tempdir().unwrap();
+        let app = two_worker_app(tmp.path());
+        let answer = |id: &str| app.db(|c| {
+            c.execute("INSERT INTO inbox (id, team_id, kind, state, answer_json, created_at) VALUES (?1, 'K-1', 'escalation', 'answered', 'redo c3', 0)", [id])?;
+            Ok(())
+        }).unwrap();
+        // Built work (a PR), so the direction goes to the manager, not back to triage.
+        let pr = Some(Pr { id: 1, url: "u".into() });
+        let mut ctx = Ctx { repo: Some("calc".into()), pr, planning_rounds: MAX_PLANNING_ROUNDS + 1, ..Default::default() };
+        ctx.inbox = Some("e1".into());
+        answer("e1");
+        assert_eq!(app.waiting_for_me("K-1", IssueState::Escalated, &mut ctx).unwrap(), IssueState::Planning);
+        assert_eq!(ctx.planning_rounds, MAX_PLANNING_ROUNDS - 1, "planning() may run once more");
     }
 
     #[tokio::test]

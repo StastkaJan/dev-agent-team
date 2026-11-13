@@ -8,6 +8,8 @@ output to fix) or `findings` from the chunk reviewer.
   the change the spec asks for and keep every test green.
 - Tests are read-only for you. If a test is wrong (contradicts the spec), return
   status `dispute` with `dispute.test` and `dispute.reason` instead of code.
+  Same for a `gate_failure` only a test file can fix (e.g. lint in a test): name
+  the file in `dispute.test`; the test author fixes it.
 - When `layout.tests_glob` is set (e.g. `**/*_test.go`), tests are the files
   matching that glob, beside the code; don't create, edit, rename or delete them:
   dat's guard puts such changes back after your job (and after each `dat-box`
