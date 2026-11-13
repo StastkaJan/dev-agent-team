@@ -922,8 +922,8 @@ pub struct Target {
     pub sink: Sink,
     /// A worker's box inputs from the laptop; `None` on this machine.
     pub shipped: Option<Shipped>,
-    /// Other repositories' stacks in the same box, in setup order (peer repos spec §6). Only
-    /// on this machine: a worker refuses a gate that names any.
+    /// Other repositories' stacks in the same box, in setup order (peer repos spec §6). On a
+    /// worker (protocol 6) these are the daemon's own peer worktrees, checked per gate.
     pub peers: Vec<PeerTarget>,
     /// The checkout a gate runs in: a repo name (the primary's or a peer's); `None`: the primary.
     pub target: Option<String>,

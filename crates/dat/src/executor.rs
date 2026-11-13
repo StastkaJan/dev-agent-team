@@ -121,7 +121,8 @@ pub struct GateSpec {
     /// `RemoteExecutor::gate` ships the contents first. Empty for runs on this machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ShippedFile>,
-    /// Other repositories' stacks in the run's box (peer repos spec §6); runs here only.
+    /// Other repositories' stacks in the run's box (peer repos spec §6). Since protocol 6 a
+    /// worker gate carries them too; the daemon checks each against its own peer worktrees.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<crate::stack::PeerTarget>,
     /// The checkout the gate runs in: a repo name (the primary's or a peer's); `None`: the primary.
