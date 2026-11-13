@@ -39,12 +39,13 @@ those steps don't catch.
 | With a glob layout, check whether the tests need fixtures that don't match the glob (`testdata/`, a config file `init()` reads, like prebid-server's `pbs.r2b2.yml`) | the test author can't write them; the manager must give them to the implementer, and a fixture that `.gitignore` covers needs a negation the implementer adds |
 
 ## Peer repos
-A ticket can run another repo's stack next to the primary's in the same box (chosen by the refiner, `dat start --peer <repo>` / `--no-peers`, a `peers:` answer, or the app start dialog). Local runs only; workers refuse peers. To serve as a peer, a repo needs nothing beyond a working `stack:` block with `compose`:
+A ticket can run another repo's stack next to the primary's in the same box (chosen by the refiner, `dat start --peer <repo>` / `--no-peers`, a `peers:` answer, or the app start dialog). A plan chunk may also name a peer `repo`: approving the plan makes that peer writable (own run branch, MR, state), see below. Peers, read-only and writable, run on workers too (wire protocol 6; a worker on protocol 4 shows as incompatible until `dat worker setup` updates it). To serve as a peer, a repo needs nothing beyond a working `stack:` block with `compose`:
 - Peer worktrees live under `data/worktrees/peers/<repo>/<key>`, inside the existing `data/worktrees` mount: no second mount, nothing to set up.
 - `prepare` must write cache dirs under `$DAT_CACHE` (`"${DAT_CACHE:-/var/lib/docker/dat-cache}/<svc>/$i"`), not a hard-coded path: a peer's cache root is `dat-cache/<repo>`. See `docs/stacks/prebid-server.yaml`.
 - The repo name must be a valid compose project name (lowercase letters, digits, `-`, `_`): it becomes `docker compose -p <repo>`.
 - A peer's `memory` and `cpus` add to the box, so check `boxes.memory_budget` can hold the sum.
-- After changing `images/agent-base`, rebuild it: agents reach a peer with `dat-box --repo <peer>`. An old serve ignores `--repo` and runs in the primary.
+- After changing `images/agent-base`, rebuild it: agents reach a peer with `dat-box --repo <peer>`, and `dat-box` sends its cwd so a command runs in the right checkout (`/work`, `/peers/<repo>`). An old serve ignores `--repo` and runs in the primary.
+- Writable peers: the repo needs a `vcs` entry and a push target like any repo. The plan card shows `MRs in: <repo>, … · running only: …`; answer `readonly: <repo>` to keep one read-only, or start with `--peer <repo>:rw` to pre-mark it. One MR per repo with commits, bodies carry `Related MRs`, `Merge order`, `Tested with`; CI waits for every MR; one tracker comment lists them. Light (single-agent) packages and `existing_pr` runs refuse writable peers.
 
 ## Machine and worker checks
 - After changing `images/agent-base`, run `dat worker setup` on each worker. Package agents

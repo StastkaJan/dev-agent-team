@@ -164,6 +164,22 @@ DAT_PROFILE=e2e target/debug/dat stack gate calcstack2 test --worktree data/work
    - `dat start CALC-<n> --no-peers` on `calcstack`: no `peers`/`peer_checked_out` events, no
      `peers` key in `gate` events, no `Tested with` in the MR body, no plan card for a small
      plan (ctx gets `peers_fixed: true` from `--no-peers`).
+   - Writable peer (spec 2026-11-11-writable-peers): `dat start WP-1` on `calcstack2` with a
+     ticket whose plan needs a change in both repos (a small `calc.js` in calcstack2 that calls a
+     new `echo-client.js`-style helper, and a change to `echo.js` in calcpeer), serve `--model
+     haiku`, no `--peer` flag needed (the refiner picks calcpeer) or `--peer calcpeer:rw` to
+     pre-mark it. Expect the `plan_review` card line `MRs in: calcstack2, calcpeer · running
+     only: …`; approve it (`readonly: calcpeer` would keep the peer read-only). Then: a peer run
+     branch at the peer's sha, chunks working in their repo, every writable repo green before
+     code review, and at publish two local MRs `data/local/prs/calcstack2/<id>.json` and
+     `data/local/prs/calcpeer/<id>.json`. Each body has `Related MRs` (links the other),
+     `Merge order` and `Tested with`; one tracker comment lists both MRs (merge order in it) and
+     there is one `pr_ready` inbox item with `prs`. Set both PR records `state: MERGED`/`CLOSED`:
+     the run reaches DONE with a `done {merged, closed}` event. The peer MR needs `calcpeer` to
+     have a remote-less local VCS like calcstack2; agents commit there, so give it
+     `git config user.name/user.email`. Needs `dat/agent-base` rebuilt (`dat-box` sends its
+     cwd, so a command reaches the peer's checkout): `docker build -t dat/agent-base
+     images/agent-base`, which retags the image the app's serve uses; tell the owner.
    Steering a team run by answers is costly: each direction re-plans, and after 4 planning rounds
    the run escalates `planning re-entered 4 times` again on every answer (team runs don't reset the
    count); `stop` it and start a new key with a better ticket.

@@ -270,7 +270,7 @@ Operator procedure: run the project by hand, apply the block with `setup-stack.s
 
 ### Peer repos
 
-A run can carry peer repos, chosen per ticket (refiner, `dat start --peer/--no-peers`, `peers:` answers, the app start dialog). Workers refuse them. Design: [peer repos spec](../superpowers/specs/2026-11-11-peer-repos-design.md).
+A run can carry peer repos, chosen per ticket (refiner, `dat start --peer/--no-peers`, `peers:` answers, the app start dialog). Peers run on workers too (wire protocol 6). Design: [peer repos spec](../superpowers/specs/2026-11-11-peer-repos-design.md), writable peers: [writable peers spec](../superpowers/specs/2026-11-11-writable-peers-design.md).
 
 - One box, one inner dockerd, one `Checkout` per repo. Peer names must be valid compose project names (they become `-p <repo>`).
 - Mounts: primary `/work`, peer `/peers/<repo>`; a peer's `files:` mount read-only at `/peers/<repo>/<rel>`.
@@ -282,7 +282,17 @@ A run can carry peer repos, chosen per ticket (refiner, `dat start --peer/--no-p
 - Health check: before each gate `check_peers` ([stack.rs:1331](../../crates/dat/src/stack.rs#L1331)) looks at every peer project: the stack's own `service` is down unless `running`, any other service when restarting, dead or exited non-zero (one-shots exit 0). A down service gets one `up -d`; still down, or a failed `up -d`, fails with `peer <repo>: <service> is down` (plus `(up -d failed: …)`) and escalates.
 - Refresh: at chunk start, light rounds, self-review and rebase the flow calls `refresh_peer` ([stack.rs:1377](../../crates/dat/src/stack.rs#L1377)) when a peer's sha moved: `compose -p <repo> stop`, sweep `/peers/<repo>`, `git checkout --force --detach <sha>` + `git clean -fd`, `compose -p <repo> build`, `compose -p <repo> up -d --force-recreate`, event `peer_updated {repo, from, to}`. A failed step reads `peer <repo>: <step> failed: ...`.
 - MR: the description gets a "Tested with" list, one line `<repo> @ <ref> (<sha>)` per peer; a peer that moved since the last green gate adds a note `<repo> moved <from>→<to> since the last green gate`.
-- Agents: `dat-box --repo <peer>` runs in that peer's stack ([mod.rs:106](../../crates/dat/src/boxshell/mod.rs#L106)). The `dat/agent-base` image must be rebuilt for the flag to exist, and an old serve ignores `--repo` and runs the command in the primary.
+- Agents: `dat-box --repo <peer>` runs in that peer's stack ([mod.rs:106](../../crates/dat/src/boxshell/mod.rs#L106)). The `dat/agent-base` image must be rebuilt for the flag to exist, and an old serve ignores `--repo` and runs the command in the primary. `dat-box` also sends its cwd: the gateway maps `/work[/<rel>]` to the checkout mount for `docker exec -w` and refuses a cwd outside `/work`; with no cwd (old image) it uses the checkout mount.
+
+#### Writable peers
+
+A plan chunk may name a peer `repo`. Approving the plan makes that peer writable ([flow.rs:2312](../../crates/dat/src/flow.rs#L2312) `make_writable`; the plan is checked by [flow.rs:4416](../../crates/dat/src/flow.rs#L4416) `check_plan_repos`): a run branch `profile.branch(key)` at the peer's sha and its own state. The plan card shows `MRs in: <repo>, … · running only: <repo>, …`. `readonly: <repo>` keeps a peer read-only (refused once it has commits); `--peer <repo>:rw` pre-marks it. Light packages and `existing_pr` runs refuse writable peers.
+
+- Chunks work in their repo (`Ctx.chunk_repo`, `None` = primary). Every writable repo's Green gate passes before code review and before the push; each repo is rebased onto its own MR target ([flow.rs:3470](../../crates/dat/src/flow.rs#L3470)). Feedback lines name their repo (`[<repo>] file:line: …`).
+- Publish ([flow.rs:3601](../../crates/dat/src/flow.rs#L3601) `publish_all`, [flow.rs:3669](../../crates/dat/src/flow.rs#L3669) `publish_repo`) is resumable: it looks up an existing MR by source branch before `create_pr`, opens one MR per repo with commits (a repo with none is skipped), and bodies carry `Related MRs`, `Merge order` and `Tested with`. CI waits for every MR.
+- `pr_ready_all` ([flow.rs:3885](../../crates/dat/src/flow.rs#L3885)): one tracker comment lists every MR, one `pr_ready` inbox item with `prs`.
+- Monitoring: each MR is watched; a merged or closed repo is frozen. The run is DONE when every MR is closed and a multi-repo run writes `done {merged, closed}`. Cleanup deletes the writable peers' local run branches.
+- Single-repo runs and read-only peers behave as before.
 
 ### Box lifecycle
 
