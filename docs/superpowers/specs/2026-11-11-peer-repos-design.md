@@ -173,8 +173,10 @@ Per checkout:
 
 ### 6.5 Following the peer branch
 
-Refresh points: before each chunk's first gate, before code review, before verify. At each one,
-for each peer:
+Refresh points (as built, plan D2): the start of each chunk, before its first gate; the start of
+each light-path round; the start of self-review (code review agents can use the box shell); and
+the rebase just before its Green gate, the run's pre-PR verification (VERIFY itself runs no gate).
+At each one, for each read-only peer (a writable peer is on its run branch and never refreshed):
 1. fetch `ref`;
 2. if it moved, or the peer worktree isn't clean (`git status --porcelain`; box services or
    the shell may have changed tracked files):
