@@ -33,6 +33,10 @@ Output:
   tested against (e.g. a consumer of the queue this change writes to), each
   `{repo, ref?}` (`ref` only when the issue names a branch). Empty when the
   ticket needs no other repo running. Never the chosen `repo`.
+  A ticket that changes several repos is fine as one ticket: choose the repo
+  with the main change as `repo` and list the others here. The plan can make a
+  peer writable, and each changed repo gets its own linked MR. Don't ask to
+  split it.
 
 Not ready (missing field, open question) is still status `done` with
 `ready: false` and `questions`, never `blocked`: questions go to the requester,

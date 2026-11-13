@@ -2298,6 +2298,7 @@ impl App {
             "role": role(&p.repo, match (peers::is_writable(p), p.readonly) {
                 (true, _) => "peer (writable)",
                 (false, true) => "peer (read-only, by request)",
+                (false, false) if p.rw => "peer (writable once the plan is approved)",
                 (false, false) => "peer (read-only)",
             })})));
         json!(repos)
@@ -5977,6 +5978,10 @@ mod tests {
         let (r, _, rec, _t) = plan_with(vec![], vec![plan_of(json!([chunk("1", None)]))]).await;
         assert!(r.is_ok(), "{r:?}");
         assert!(manager_inputs(&rec)[0].get("repos").is_none());
+        // `--peer pr:rw` before the switch: not read-only to the manager.
+        let rw = crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), rw: true, ..Default::default() };
+        let (_, _, rec, _t) = plan_with(vec![rw], vec![plan_of(json!([chunk("1", None)]))]).await;
+        assert_eq!(manager_inputs(&rec)[0]["repos"][1]["role"], "peer (writable once the plan is approved)");
         // A frozen repo says so in its role.
         let frozen = |merged, closed| crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), state: Some(RepoState { merged, closed, ..Default::default() }), ..Default::default() };
         let (_, _, rec, _t) = plan_with(vec![frozen(true, false)], vec![plan_of(json!([chunk("1", None)]))]).await;
