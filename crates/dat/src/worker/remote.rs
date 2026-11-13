@@ -774,28 +774,6 @@ impl Drop for CancelGuard<'_> {
     }
 }
 
-/// Whether a peered run may be placed on a worker: not before the wire carries peers (protocol 6).
-/// The flow keeps piece 2's placement rules while this is false (peers stay on this machine).
-/// Task 17 deletes it, with `RemoteExecutor::refuse_peers`.
-pub(crate) fn peers_on_workers() -> bool {
-    #[cfg(test)]
-    if PEERS_ON_WORKERS.with(std::cell::Cell::get) {
-        return true;
-    }
-    proto::VERSION >= 6
-}
-
-#[cfg(test)]
-thread_local! {
-    static PEERS_ON_WORKERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-}
-
-/// Tests: peered runs may be placed on workers, on this thread (a `#[tokio::test]` runs on one).
-#[cfg(test)]
-pub(crate) fn allow_peers_on_workers() {
-    PEERS_ON_WORKERS.with(|c| c.set(true));
-}
-
 /// What a `/refs` sync sent: the branch map and the extra (peer) commits.
 type RefsSent = (BTreeMap<String, String>, Vec<String>);
 
@@ -827,8 +805,6 @@ pub struct RemoteExecutor {
     /// Tests: runs once, on a new connection, right before it becomes `current`.
     #[cfg(test)]
     before_publish: Mutex<Option<Box<dyn FnOnce(&RemoteExecutor) + Send>>>,
-    #[cfg(test)]
-    peers_ok: AtomicBool,
 }
 
 impl Drop for RemoteExecutor {
@@ -849,8 +825,6 @@ impl RemoteExecutor {
             relay: Arc::new(mcp_relay::Relay::new(root, name, crate::mcp::agent_endpoint())),
             #[cfg(test)]
             before_publish: Mutex::new(None),
-            #[cfg(test)]
-            peers_ok: AtomicBool::new(false),
         })
     }
 
@@ -1537,23 +1511,6 @@ impl RemoteExecutor {
         }
     }
 
-    /// A worker on protocol 4 would drop `GateSpec.peers` unseen and run without them, so
-    /// nothing with peers goes to one. Task 17 removes this when `proto::VERSION` becomes 6.
-    fn refuse_peers(&self, peers: usize) -> Result<()> {
-        #[cfg(test)]
-        if self.peers_ok.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        ensure!(peers == 0 || proto::VERSION >= 6, "{} (needs worker protocol 6)", crate::executor::PEERS_HERE_ONLY);
-        Ok(())
-    }
-
-    /// Tests: lets peers through the protocol check, to drive the daemon's own ops.
-    #[cfg(test)]
-    pub fn allow_peers(&self) {
-        self.peers_ok.store(true, Ordering::SeqCst);
-    }
-
     /// `files:` contents to the worker as chunks of one `box_files` op (spec §6.1); the op's
     /// arguments carry only names and sizes. Chunks never resume: a dropped connection is a
     /// new attempt, as with code sync.
@@ -1845,7 +1802,6 @@ impl Executor for RemoteExecutor {
 
     fn prepare_peer_worktrees<'a>(&'a self, spec: &'a crate::executor::PeerWorktreeSpec) -> BoxFut<'a, Vec<(String, PathBuf)>> {
         Box::pin(async move {
-            self.refuse_peers(spec.peers.len())?;
             self.simple("prepare_peer_worktrees", serde_json::to_value(spec)?).await
         })
     }
@@ -1854,7 +1810,6 @@ impl Executor for RemoteExecutor {
     /// worker stops its box if it runs, moves the checkout and rebuilds a ready box.
     fn refresh_peer<'a>(&'a self, spec: &'a GateSpec, repo: &'a str, sha: &'a str, sink: crate::stack::Sink) -> BoxFut<'a, ()> {
         Box::pin(async move {
-            self.refuse_peers(spec.peers.len())?;
             let mut spec = spec.clone();
             self.ship_gate_files(&mut spec).await?;
             let id = runner::random_key()?;
@@ -1880,7 +1835,6 @@ impl Executor for RemoteExecutor {
             // The box a shell call makes takes the `files:` staged by then: they go first, as
             // for a gate, and the shell's gate names the manifest of the bytes shipped.
             if let Some(shell) = spec.shell.as_mut() {
-                self.refuse_peers(shell.gate.peers.len())?;
                 // Before `op`'s start: a drain's refusal names `op` (never created either).
                 self.ship_gate_files(&mut shell.gate).await.map_err(|e| retag(e, op))?;
             }
@@ -1932,7 +1886,6 @@ impl Executor for RemoteExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
-            self.refuse_peers(spec.peers.len())?;
             // Read once: the manifest the gate names is that of the bytes shipped.
             let mut spec = spec.clone();
             self.ship_gate_files(&mut spec).await?;
@@ -2286,6 +2239,29 @@ mod tests {
         assert!(e.to_string().starts_with("update dat on old"), "{e}");
         assert!(started.elapsed() < Duration::from_secs(2));
         assert!(!crate::worker::settled_err(&e));
+    }
+
+    /// A worker still on protocol 4 would drop the peers unseen: its hello is refused, naming 6.
+    #[tokio::test]
+    async fn an_old_worker_is_refused_a_peered_run() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("old.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        tokio::spawn(async move {
+            loop {
+                let (s, _) = listener.accept().await.unwrap();
+                let (r, mut w) = s.into_split();
+                let _ = BufReader::new(r).lines().next_line().await;
+                proto::write_msg(&mut w, &Msg::Ok(json!({"version": 4, "worker": "old"}))).await.unwrap();
+            }
+        });
+        let r = RemoteExecutor::new("old", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
+        let exec: &dyn Executor = &r;
+        let spec = crate::executor::PeerWorktreeSpec { key: "K-1".into(), keep: vec![],
+            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: "a".repeat(40), branch: None }] };
+        let e = exec.prepare_peer_worktrees(&spec).await.unwrap_err();
+        assert!(e.downcast_ref::<crate::worker::VersionMismatch>().is_some(), "{e:#}");
+        assert_eq!(e.to_string(), "update dat on old: it speaks protocol 4, this dat speaks 6");
     }
 
     fn unreachable(tmp: &Path, give_up_ms: u64) -> RemoteExecutor {
@@ -2743,7 +2719,6 @@ mod tests {
         let _d = daemon::spawn(worker.path(), "w", Arc::new(local), dat.clone()).await.unwrap();
         let r = RemoteExecutor::new("w", laptop.path(), Transport::Unix(socket_path(worker.path())), 1).unwrap()
             .with_timing(fast()).with_pipe_exe(dat);
-        r.allow_peers();
         let exec: &dyn Executor = &r;
         for (repo, src, want) in [("pa", &a, &a2), ("pb", &b, &b1)] {
             exec.sync_code(&SyncSpec { repo: repo.into(), wants: vec![want.clone()], depth: 20, author_name: None, author_email: None,
@@ -2762,6 +2737,15 @@ mod tests {
         assert_eq!(again, [("pa".to_string(), wa.clone())], "the same path");
         assert_eq!(git(&wa, &["rev-parse", "HEAD"]), a2);
         assert!(!wb.exists(), "a dropped peer's worktree is removed");
+        // A writable peer gets its run branch at the commit, checked out; asked again, it is reused.
+        let branched = |sha: &str| PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "pa".into(), sha: sha.into(), branch: Some("feat/K-1".into()) }], keep: vec![] };
+        for _ in 0..2 {
+            exec.prepare_peer_worktrees(&branched(&a2)).await.unwrap();
+            assert_eq!(git(&wa, &["symbolic-ref", "--short", "HEAD"]), "feat/K-1", "on the branch, not detached");
+            assert_eq!(git(&wa, &["rev-parse", "HEAD"]), a2);
+        }
+        let e = exec.prepare_peer_worktrees(&branched(&a1)).await.unwrap_err().to_string();
+        assert!(e.contains(&format!("branch feat/K-1 already exists in pa at {a2}")), "{e}");
         // Bad names and ids never reach git.
         let bad = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "../x".into(), sha: a1.clone(), branch: None }], keep: vec![] };
         assert!(exec.prepare_peer_worktrees(&bad).await.is_err());
@@ -3180,32 +3164,6 @@ mod tests {
         assert!(r.sync_code(&bad).await.is_err());
     }
 
-    /// A worker that speaks protocol 4 would drop `peers` unseen: nothing with peers goes to
-    /// it. Task 17 removes this with the check.
-    #[tokio::test]
-    async fn nothing_with_peers_goes_to_a_protocol_4_worker() {
-        let tmp = tempfile::tempdir().unwrap();
-        let r = unreachable(tmp.path(), 100);
-        let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local").unwrap();
-        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: repo.clone(), wt: tmp.path().join("peer"), files: vec![], sha: None };
-        let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt: tmp.path().join("wt"), base_sha: None, managed: true, files: vec![], peers: vec![peer] };
-        let want = format!("{} (needs worker protocol 6)", crate::executor::PEERS_HERE_ONLY);
-        let exec: &dyn Executor = &r;
-        let e = exec.gate(&spec, GateKind::Green, crate::stack::noop_sink()).await.unwrap_err();
-        assert_eq!(e.to_string(), want);
-        let e = exec.refresh_peer(&spec, "pr", &"a".repeat(40), crate::stack::noop_sink()).await.unwrap_err();
-        assert_eq!(e.to_string(), want);
-        let e = exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: "K-1".into(),
-            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: "a".repeat(40), branch: None }], keep: vec![] }).await.unwrap_err();
-        assert_eq!(e.to_string(), want);
-        // A box shell's gate is a spec too.
-        let mut job = crate::worker::testing::fake_job(&[], 0);
-        job.worktree = Some(spec.wt.clone());
-        job.shell = Some(crate::boxshell::ShellSpec { gate: spec.clone(), readonly: vec![], whole_ro: false, writable: vec![] });
-        let e = exec.agent_job(job, "op-1", &mut |_: &str, _: &Signal| {}, crate::stack::noop_sink()).await.unwrap_err();
-        assert_eq!(e.to_string(), want);
-    }
-
     /// The laptop skips an unchanged branch map, but a worker that lost its copy says so, and
     /// gets it again on the next sync.
     #[tokio::test]
@@ -3394,7 +3352,6 @@ exit 0
         let argv = vec!["env".into(), format!("PATH={}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default()),
             dat.display().to_string(), "--root".into(), worker.path().display().to_string(), "worker".into(), "rpc".into()];
         let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_pipe_exe(dat);
-        r.allow_peers();
         let exec: &dyn Executor = &r;
         let mut shas = BTreeMap::new();
         for name in ["aym", "pr"] {
@@ -3473,7 +3430,6 @@ exit 0
         let argv = vec!["env".into(), format!("PATH={}:{}", bin.path().display(), std::env::var("PATH").unwrap_or_default()),
             dat.display().to_string(), "--root".into(), worker.path().display().to_string(), "worker".into(), "rpc".into()];
         let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_pipe_exe(dat);
-        r.allow_peers();
         let exec: &dyn Executor = &r;
         let sync = |name: &str, sha: String| {
             let src = laptop.path().join(name);

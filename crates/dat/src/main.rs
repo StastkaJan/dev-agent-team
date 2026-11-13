@@ -1165,23 +1165,15 @@ async fn main() -> Result<()> {
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
             let choice = host::HostChoice::from_on(on.as_deref());
             let light = selection.package(&root)?.engine == packages::Engine::SingleAgent;
-            let peers = start_peers(&profile, &peer, no_peers, &choice, light)?;
+            let peers = start_peers(&profile, &peer, no_peers, light)?;
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
             let instructions = instructions.filter(|s| !s.trim().is_empty());
-            let peered = peers.as_ref().is_some_and(|p| !p.is_empty());
             flow::start_run(&root, &profile.name, &conn, &choice, |c| {
                 flow::enqueue_with_package(c, &issue, "manual", Some(selection), instructions, &choice, peers)?;
                 Ok(issue.key.clone())
             })?;
             println!("{key} handed to the team{}; `dat serve` picks it up within seconds", placement(&choice));
-            if peered
-                && !worker::remote::peers_on_workers()
-                && choice == host::HostChoice::Default
-                && host::default_for(&profile, None).0.worker().is_some()
-            {
-                println!("The profile default is a worker, but peers run on this machine: this run stays here.");
-            }
         }
         Cmd::StartChat { summary, package, subagents, instructions, on } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
@@ -1529,14 +1521,13 @@ fn gate_peers(profile: &profile::Profile, primary: &str, peer: &[String]) -> Res
 }
 
 /// `dat start`'s peers: `None` = the refiner chooses, `Some(v)` = fixed (empty = `--no-peers`).
-/// An invalid, unknown or repeated `--peer`, or one with `--on <worker>` (while peers can't go to
-/// a worker), is a start error; so is `:rw` with a light (single-agent) package (P12).
-fn start_peers(profile: &profile::Profile, peer: &[String], no_peers: bool, choice: &host::HostChoice, light: bool) -> Result<Option<Vec<peers::PeerArg>>> {
+/// An invalid, unknown or repeated `--peer` is a start error; so is `:rw` with a light
+/// (single-agent) package (P12).
+fn start_peers(profile: &profile::Profile, peer: &[String], no_peers: bool, light: bool) -> Result<Option<Vec<peers::PeerArg>>> {
     let peers = if no_peers { Some(vec![]) } else if peer.is_empty() { None }
         else { Some(peer.iter().map(|s| peers::parse_arg(s)).collect::<Result<Vec<_>>>()?) };
     if let Some(p) = &peers {
         peers::check_known(profile, p)?;
-        peers::check_host(choice, p)?;
         if let (Some(rw), true) = (p.iter().find(|a| a.rw), light) {
             anyhow::bail!("writable peers need a team package: drop `:rw` from --peer {}", rw.repo);
         }
@@ -1586,25 +1577,18 @@ mod tests {
         profile::test_bundle(tmp.path(), "{}\n", "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
         let p = profile::load(tmp.path(), "t").unwrap();
         let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
-        let d = host::HostChoice::Default;
-        let err = |v: &[&str]| start_peers(&p, &s(v), false, &d, false).unwrap_err().to_string();
+        let err = |v: &[&str]| start_peers(&p, &s(v), false, false).unwrap_err().to_string();
         assert!(err(&["nope"]).contains("not a configured repository"));
         assert!(err(&["pr", "pr@x"]).contains("listed twice"));
         assert!(err(&["@x"]).contains("invalid peer"));
-        assert_eq!(start_peers(&p, &s(&["pr"]), false, &d, false).unwrap().unwrap().len(), 1);
-        assert_eq!(start_peers(&p, &[], true, &d, false).unwrap(), Some(vec![]));
-        assert_eq!(start_peers(&p, &[], false, &d, false).unwrap(), None);
+        assert_eq!(start_peers(&p, &s(&["pr"]), false, false).unwrap().unwrap().len(), 1);
+        assert_eq!(start_peers(&p, &[], true, false).unwrap(), Some(vec![]));
+        assert_eq!(start_peers(&p, &[], false, false).unwrap(), None);
         // `:rw` needs a team package (P12); a plain peer doesn't.
-        assert!(start_peers(&p, &s(&["pr:rw"]), false, &d, false).unwrap().unwrap()[0].rw);
-        let e = start_peers(&p, &s(&["pr@x:rw"]), false, &d, true).unwrap_err().to_string();
+        assert!(start_peers(&p, &s(&["pr:rw"]), false, false).unwrap().unwrap()[0].rw);
+        let e = start_peers(&p, &s(&["pr@x:rw"]), false, true).unwrap_err().to_string();
         assert_eq!(e, "writable peers need a team package: drop `:rw` from --peer pr");
-        assert!(start_peers(&p, &s(&["pr"]), false, &d, true).is_ok());
-        // Until peers can go to a worker, `--on <worker>` with a peer is refused at start.
-        let desk = host::HostChoice::Explicit(host::Host::Worker("desk".into()));
-        assert!(start_peers(&p, &s(&["pr"]), false, &desk, false).unwrap_err().to_string().contains("drop --on desk"));
-        assert_eq!(start_peers(&p, &[], true, &desk, false).unwrap(), Some(vec![]));
-        worker::remote::allow_peers_on_workers();
-        assert_eq!(start_peers(&p, &s(&["pr"]), false, &desk, false).unwrap().unwrap().len(), 1);
+        assert!(start_peers(&p, &s(&["pr"]), false, true).is_ok());
     }
 
     #[test]

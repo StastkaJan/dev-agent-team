@@ -86,11 +86,13 @@ impl std::fmt::Debug for WorkerMcp {
 pub struct PeerCheckout {
     pub repo: String,
     pub sha: String,
+    /// A writable peer's run branch: made (or reused, `git::start_run_branch`) at `sha` in the
+    /// worker's clone of the repo, and checked out. `None`: a detached checkout.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub branch: Option<String>, // Task 17
+    pub branch: Option<String>,
 }
 
-/// Run `key`'s peer worktrees: one detached checkout per peer, at its `sha`.
+/// Run `key`'s peer worktrees: one checkout per peer at its `sha`, detached unless it names a branch.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PeerWorktreeSpec {
     pub key: String,
@@ -100,8 +102,6 @@ pub struct PeerWorktreeSpec {
     pub keep: Vec<String>,
 }
 
-/// Why `refresh_peer` is refused by an executor that has no peers.
-pub const PEERS_HERE_ONLY: &str = "peers run only on this machine (peer repos spec §3)";
 
 /// A gate run's inputs; the executor adds its own root, box limits and event sink.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -303,7 +303,7 @@ pub trait Executor: Send + Sync {
     /// Moves peer `repo` of `spec`'s run to `sha`, in its box too (peer repos spec §6.5).
     /// Only an executor with a stack has peers: every other one refuses.
     fn refresh_peer<'a>(&'a self, _spec: &'a GateSpec, _repo: &'a str, _sha: &'a str, _sink: stack::Sink) -> BoxFut<'a, ()> {
-        Box::pin(async { bail!("{PEERS_HERE_ONLY}") })
+        Box::pin(async { bail!("peer refreshes are not available through this executor") })
     }
 }
 
@@ -774,11 +774,17 @@ impl Executor for LocalExecutor {
                 let bare = self.bare_repo(&p.repo)?;
                 ensure!(bare.join("HEAD").is_file(), "repository {} was never synced to this worker", p.repo);
                 let wt = crate::peers::worktree(&self.root, &p.repo, &spec.key);
-                // An old checkout moves under a running box (its services write as root): the box goes first.
-                if std::fs::symlink_metadata(&wt).is_ok() && self.has_box(&spec.key) {
-                    stack::teardown(&self.root, &spec.key).await?;
+                // A checkout already at `sha` that only gets its branch moves no file: its box stays.
+                if !(p.branch.is_some() && git::head(&wt).is_ok_and(|h| h == p.sha)) {
+                    // An old checkout moves under a running box (its services write as root): the box goes first.
+                    if std::fs::symlink_metadata(&wt).is_ok() && self.has_box(&spec.key) {
+                        stack::teardown(&self.root, &spec.key).await?;
+                    }
+                    git::prepare_detached(&git::common_dir(&bare)?, &wt, &p.sha)?;
                 }
-                git::prepare_detached(&git::common_dir(&bare)?, &wt, &p.sha)?;
+                if let Some(branch) = &p.branch {
+                    git::start_run_branch(&wt, branch, &p.sha)?;
+                }
                 out.push((p.repo.clone(), wt));
             }
             Ok(out)
@@ -1067,12 +1073,12 @@ mod tests {
         assert_eq!((back.peers[0].repo_name.as_str(), back.peers[0].wt.as_path()), ("pr", Path::new("/r/data/worktrees/peers/pr/K-1")));
     }
 
-    /// The trait default (every executor but `LocalExecutor`, so every worker's) refuses.
+    /// The trait default (an executor without boxes, as tests' fakes) refuses.
     #[tokio::test]
     async fn the_trait_default_refuses_peer_refreshes() {
         let spec = shell_spec(Path::new("/wt/K-1")).gate;
         let e = crate::worker::testing::FakeExecutor.refresh_peer(&spec, "pr", "abc", crate::stack::noop_sink()).await.unwrap_err();
-        assert!(e.to_string().contains("peers run only on this machine"), "{e}");
+        assert!(e.to_string().contains("not available through this executor"), "{e}");
     }
 
     /// A worker daemon's `LocalExecutor` no longer refuses a peered spec up front: it checks the peer itself.

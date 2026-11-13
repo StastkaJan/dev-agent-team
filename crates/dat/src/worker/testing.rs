@@ -336,6 +336,15 @@ impl Executor for ScriptedExecutor {
     fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> {
         self.0.reap(keep)
     }
+
+    fn prepare_peer_worktrees<'a>(&'a self, spec: &'a crate::executor::PeerWorktreeSpec) -> BoxFut<'a, Vec<(String, PathBuf)>> {
+        self.0.prepare_peer_worktrees(spec)
+    }
+
+    /// No box runs here: a peer's checkout is already at `sha` when the flow asks.
+    fn refresh_peer<'a>(&'a self, _spec: &'a GateSpec, _repo: &'a str, _sha: &'a str, _sink: crate::stack::Sink) -> BoxFut<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
 }
 
 /// Speaks the protocol line by line, for daemon tests.

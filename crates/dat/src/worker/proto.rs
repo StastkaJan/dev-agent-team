@@ -12,7 +12,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 /// over `BLOB_INLINE_MAX` as `{"$blob": …}`), `GitOp::ChangedFiles`, detached `prepare_worktree`.
 /// 3: MCP calls (`mcp_call`, `mcp_reply`), `blob_get` of a stored blob, `mcp_probe`.
 /// 4: the connector's `via` principal, op owners, `forbidden:`, `updating:`, `admin` (relay spec §5.3).
-pub const VERSION: u32 = 4;
+/// 6: peer worktrees, `refresh_peer`, peer files, `GateSpec.target`, `SyncSpec.extra`, dat-box cwd.
+pub const VERSION: u32 = 6;
 /// A refusal that is an escalation, never a retry (spec §5.3).
 pub const FORBIDDEN: &str = "forbidden:";
 /// A `start` refused while the daemon drains for an update (spec §5.3): a wait.
@@ -391,7 +392,7 @@ mod tests {
         (3, Row::Implemented), // MCP on LAN workers (PR #29): mcp_call, mcp_reply, stored blob_get, mcp_probe
         (4, Row::Implemented), // spec A R1: via principal, op owner, forbidden:, updating:, admin
         (5, Row::Reserved),    // spec B B2b: content_have/put, JobSpec.skills, content_missing:
-        (6, Row::Reserved),    // peer repos (PR #37)
+        (6, Row::Implemented), // peer repos (PR #37): peer worktrees, refresh_peer, peer files, GateSpec.target, SyncSpec.extra, dat-box cwd
     ];
 
     #[test]
@@ -471,7 +472,7 @@ mod tests {
             r#"{"admin":{"drain":{"to":"0.1.0-alpha.7","if_idle":true}}}"#);
         wire(&Msg::Running(2), r#"{"running":2}"#);
         wire(&Msg::Drained(true), r#"{"drained":true}"#);
-        assert_eq!(VERSION, 4);
+        const { assert!(VERSION >= 4, "the preamble, admin and drain messages came in 4") };
     }
 
     #[test]
