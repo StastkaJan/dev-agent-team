@@ -4473,9 +4473,11 @@ fn note_put_back(ctx: &mut Ctx, role: &str, back: usize, names: &[String]) -> bo
 /// Names a put-back note lists; the rest are counted.
 const PUT_BACK_NAMES: usize = 20;
 
-/// Where an agent reads each other repo of the run: every configured repo is at `/refs/<repo>`
-/// already. A peer chunk's `/work` is its peer; the primary is listed then, at its run branch, so
-/// the job reads the primary's changes so far. On a worker (`remote`) a writable repo's branch
+/// Where an agent reads each other repo of the run: each peer's checkout is mounted read-only at
+/// `/peers/<repo>` (`runner::peer_checkouts`), its `path`; every configured repo's git data is at
+/// `/refs/<repo>` too, so a peer's `read` command shows a file at its committed revision. A peer
+/// chunk's `/work` is its peer; the primary is listed then (no `/peers` checkout, only `read`), at
+/// its run branch, so the job reads the primary's changes so far. On a worker (`remote`) a writable repo's branch
 /// is the worker's own: it is read at its last fetched-back commit (`synced_sha`, which
 /// `sync_refs` sends to `/refs`).
 fn add_peer_context(input: &mut Value, ctx: &Ctx, remote: bool) {
@@ -4492,14 +4494,16 @@ fn add_peer_context(input: &mut Value, ctx: &Ctx, remote: bool) {
     let list: Vec<Value> = primary.into_iter().chain(ctx.peers.iter().filter(|p| p.repo != work).filter_map(|p| {
         // A writable peer moves with the run's commits: read it at its branch, not a pinned sha.
         if let Some(at) = p.state.as_ref().filter(|s| s.branch.is_some()).and_then(at) {
-            return Some(json!({"repo": p.repo, "ref": p.r#ref, "sha": p.sha, "read": format!("git -C /refs/{} show {at}:<path>", p.repo)}));
+            return Some(json!({"repo": p.repo, "ref": p.r#ref, "sha": p.sha, "path": format!("/peers/{}", p.repo), "read": format!("git -C /refs/{} show {at}:<path>", p.repo)}));
         }
         let sha = p.sha.as_deref()?;
-        Some(json!({"repo": p.repo, "ref": p.r#ref, "sha": sha, "read": format!("git -C /refs/{} show {sha}:<path>", p.repo)}))
+        Some(json!({"repo": p.repo, "ref": p.r#ref, "sha": sha, "path": format!("/peers/{}", p.repo), "read": format!("git -C /refs/{} show {sha}:<path>", p.repo)}))
     })).collect();
     if list.is_empty() { return; }
     obj.insert("peers".into(), json!(list));
-    obj.insert("peers_note".into(), json!("Peer repos run in the same box beside /work; read their code with each peer's `read` command (no new mount). Their stacks are not yours to change."));
+    obj.insert("peers_note".into(), json!("Peer repos run in the same box beside /work. Read a peer's files at its `path` (/peers/<repo>, read-only). \
+        A repo listed without `path` (the primary, in a chunk in a peer) has no checkout here: use its `read` command, which shows a file at its committed revision \
+        (with Bash, `read` works for any listed repo). Their stacks are not yours to change."));
 }
 
 /// A chunk's jobs and gates work in its repo from its start (P2): `ctx.chunk_repo`, `None` for
@@ -5736,8 +5740,15 @@ mod tests {
         let ctx = Ctx { peers: vec![crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), sha: Some(sha.clone()), ..Default::default() }], ..Default::default() };
         let mut input = json!({"chunk": 1});
         add_peer_context(&mut input, &ctx, false);
-        assert_eq!(input["peers"], json!([{"repo": "pr", "ref": "master", "sha": sha, "read": format!("git -C /refs/pr show {sha}:<path>")}]));
-        assert!(input["peers_note"].as_str().unwrap().contains("beside /work"));
+        assert_eq!(input["peers"], json!([{"repo": "pr", "ref": "master", "sha": sha, "path": "/peers/pr", "read": format!("git -C /refs/pr show {sha}:<path>")}]));
+        let note = input["peers_note"].as_str().unwrap();
+        assert!(note.contains("`path` (/peers/<repo>, read-only)") && note.contains("committed") && !note.contains("no new mount"), "{note}");
+        // In a peer chunk the primary has no /peers checkout: only its `read` command.
+        let ctx = Ctx { repo: Some("aym".into()), chunk_repo: Some("pr".into()),
+            main: RepoState { branch: Some("dat/P-1".into()), ..Default::default() }, ..ctx };
+        let mut input = json!({"chunk": 1});
+        add_peer_context(&mut input, &ctx, false);
+        assert_eq!(input["peers"], json!([{"repo": "aym", "branch": "dat/P-1", "read": "git -C /refs/aym show dat/P-1:<path>"}]));
         let mut plain = json!({"chunk": 1});
         add_peer_context(&mut plain, &Ctx::default(), false);
         assert_eq!(plain, json!({"chunk": 1}), "a run without peers gets nothing new");
