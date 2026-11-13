@@ -3438,7 +3438,7 @@ impl App {
     // ---------- PR ----------
 
     /// Green gate in every writable, not-merged repo. A red one adds feedback naming it (one entry
-    /// per red repo) and the run plans again. `why` leads a single-repo run's feedback line.
+    /// per red repo) and the run plans again. `why` leads every feedback line.
     async fn green_everywhere(&self, key: &str, ctx: &mut Ctx, why: &str) -> Result<Option<IssueState>> {
         let names: Vec<String> = ctx.active_repos().into_iter().map(|(n, _)| n.to_string()).collect();
         let multi = ctx.has_writable_peers();
@@ -3449,7 +3449,7 @@ impl App {
                 if !r.ok {
                     failed = true;
                     ctx.feedback.push(match multi {
-                        true => format!("[{name}] {} failed:\n{}", r.name, r.output),
+                        true => format!("[{name}] {why}, {} failed:\n{}", r.name, r.output),
                         false => format!("{why}, {} failed:\n{}", r.name, r.output),
                     });
                 }
@@ -3466,6 +3466,14 @@ impl App {
         let primary = ctx.repo.clone().context("repo")?;
         let names: Vec<String> = ctx.active_repos().into_iter().map(|(n, _)| n.to_string()).collect();
         let exec = self.executor(ctx)?;
+        // A vanished peer target escalates before any repo is touched.
+        for p in ctx.peers.iter().filter(|p| names.contains(&p.repo)) {
+            let source = self.profile.repos.get(&p.repo).with_context(|| format!("repo {} not in profile", p.repo))?
+                .source_path().context("repository checkout")?;
+            if git::origin_lacks_branch(&source, &p.r#ref)? {
+                bail!("{}: its MR target {} no longer exists; give the run a new target or close its MR there, then `retry`.", p.repo, p.r#ref);
+            }
+        }
         let mut moved: Option<String> = None;
         for name in &names {
             let repo = self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))?.clone();
@@ -3481,9 +3489,6 @@ impl App {
             } else {
                 ctx.peers.iter().find(|p| p.repo == *name).context("peer")?.r#ref.clone()
             };
-            if !is_primary && git::origin_lacks_branch(&repo.source_path().context("repository checkout")?, &target)? {
-                bail!("{name}: its MR target {target} no longer exists; give the run a new target or close its MR there, then `retry`.");
-            }
             let onto = match exec.worker() {
                 Some(_) => self.start_point(&*exec, name, &repo, &target).await?,
                 None => git::fresh_start(&repo.source_path().context("repository checkout")?, &target)?,
@@ -3509,7 +3514,13 @@ impl App {
             self.save_ctx(key, ctx)?;
             moved.get_or_insert(target);
         }
-        let Some(target) = moved else { return Ok(None) };
+        // A run with writable peers is green everywhere before the push, also on a `retry` after a
+        // conflict in another repo that left nothing to move this time.
+        let target = match moved {
+            Some(t) => t,
+            None if multi => "base".into(),
+            None => return Ok(None),
+        };
         self.refresh_peers(key, ctx).await?;
         self.green_everywhere(key, ctx, &format!("After rebasing onto the newest {target}")).await
     }
@@ -5782,7 +5793,7 @@ mod tests {
         // Every chunk is done; both repos' gates are red.
         rec.0.lock().unwrap().insert(0, "fail gate".into());
         assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::Planning);
-        assert_eq!(ctx.feedback, ["[aym] green failed:\nboom", "[pr] green failed:\nboom"], "one entry per red repo");
+        assert_eq!(ctx.feedback, ["[aym] Before code review, green failed:\nboom", "[pr] Before code review, green failed:\nboom"], "one entry per red repo");
     }
 
     #[tokio::test]
@@ -5819,10 +5830,39 @@ mod tests {
             assert_eq!(st.base_sha, Some(sh_git(&tmp.path().join(name), &["rev-parse", "HEAD"])), "{name}");
         }
         assert_eq!(log_of(&rec, "gate Green"), ["gate Green target=-", "gate Green target=pr"]);
-        // Up to date everywhere: nothing to do, no gate.
+        // Nothing moves on a retry: still green everywhere, and a red gate plans again.
         rec.0.lock().unwrap().clear();
         assert_eq!(app.rebase("P-1", &mut ctx).await.unwrap(), None);
-        assert!(log_of(&rec, "gate").is_empty());
+        assert_eq!(log_of(&rec, "gate Green"), ["gate Green target=-", "gate Green target=pr"]);
+    }
+
+    #[tokio::test]
+    async fn a_retry_after_a_peer_conflict_is_green_before_the_push() {
+        let (tmp, app, rec, mut ctx) = rebase_app().await;
+        // The primary is rebased, then the peer conflicts.
+        ctx.peers[0].state.as_mut().unwrap().base_sha = Some(sh_git(&tmp.path().join("pr"), &["rev-parse", "HEAD~1"]));
+        rec.0.lock().unwrap().insert(0, "conflict rebase".into());
+        // Conflicts hit the primary first in the mock; make it current so only the peer conflicts.
+        ctx.main.base_sha = Some(sh_git(&tmp.path().join("aym"), &["rev-parse", "HEAD"]));
+        app.rebase("P-1", &mut ctx).await.unwrap_err();
+        // Resolved; on retry nothing moves, yet the gate runs, and red goes to planning.
+        ctx.peers[0].state.as_mut().unwrap().base_sha = Some(sh_git(&tmp.path().join("pr"), &["rev-parse", "HEAD"]));
+        rec.0.lock().unwrap()[0] = "fail gate".into();
+        assert_eq!(app.rebase("P-1", &mut ctx).await.unwrap(), Some(IssueState::Planning));
+        assert_eq!(ctx.feedback.len(), 2, "{:?}", ctx.feedback);
+        assert!(ctx.feedback[0].starts_with("[aym] After rebasing onto the newest base, green failed"), "{:?}", ctx.feedback);
+    }
+
+    #[tokio::test]
+    async fn a_gone_peer_target_escalates_before_the_primary_is_rebased() {
+        let (tmp, app, _rec, mut ctx) = rebase_app().await;
+        let origin = tmp.path().join("pr-origin.git");
+        sh_git(tmp.path(), &["clone", "-q", "--bare", "pr", origin.to_str().unwrap()]);
+        sh_git(&tmp.path().join("pr"), &["remote", "add", "origin", origin.to_str().unwrap()]);
+        ctx.peers[0].r#ref = "gone".into();
+        let before = ctx.main.base_sha.clone();
+        app.rebase("P-1", &mut ctx).await.unwrap_err();
+        assert_eq!(ctx.main.base_sha, before);
     }
 
     #[tokio::test]
