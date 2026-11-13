@@ -200,16 +200,16 @@ Shared error types and identity helpers.
 
 Wire format: one JSON object per line, `{"<kind>": …}`; the handshake is `{"op":"hello",…}`.
 
-- `VERSION = 6` (6 added peer worktrees on a worker, `refresh_peer`, peer files, `dat-box` cwd; workers on 4 show as incompatible until updated; row 5 is reserved; 2 added blobs, `GitOp::ChangedFiles`, detached `prepare_worktree`; 3 added `mcp_call`, `mcp_reply`, `blob_get` of a stored blob, `mcp_probe`) ([proto.rs:14](../../crates/dat/src/worker/proto.rs#L14)); `BLOB_INLINE_MAX = 1 MiB`, `BLOB_MAX = 256 MiB` ([proto.rs:16](../../crates/dat/src/worker/proto.rs#L16), [proto.rs:18](../../crates/dat/src/worker/proto.rs#L18)); `CHUNK_MAX = 1 MiB`, `LINE_MAX = 4 MiB` ([proto.rs:20](../../crates/dat/src/worker/proto.rs#L20), [proto.rs:22](../../crates/dat/src/worker/proto.rs#L22)).
+- `VERSION = 6` (6 added peer worktrees on a worker, `refresh_peer`, peer files, `dat-box` cwd; workers on 4 show as incompatible until updated; 5 is reserved; 4 added the connector's `via` principal, op owners, `forbidden:`, `updating:` and `admin`; 2 added blobs, `GitOp::ChangedFiles`, detached `prepare_worktree`; 3 added `mcp_call`, `mcp_reply`, `blob_get` of a stored blob, `mcp_probe`) ([proto.rs:17](../../crates/dat/src/worker/proto.rs#L17)); `BLOB_INLINE_MAX = 1 MiB`, `BLOB_MAX = 256 MiB` ([proto.rs:26](../../crates/dat/src/worker/proto.rs#L26), [proto.rs:28](../../crates/dat/src/worker/proto.rs#L28)); `CHUNK_MAX = 1 MiB`, `LINE_MAX = 4 MiB` ([proto.rs:30](../../crates/dat/src/worker/proto.rs#L30), [proto.rs:32](../../crates/dat/src/worker/proto.rs#L32)).
 - `BlobRef { id, size, sha256 }`; `check` wants a `valid_id`, at most 256 MiB, 64 lowercase hex ([proto.rs:26](../../crates/dat/src/worker/proto.rs#L26)). `sha256_hex` ([proto.rs:48](../../crates/dat/src/worker/proto.rs#L48)); `blob_result` wraps as `{"$blob": ref}`, `as_blob_result` reads back only that exact one-key wrapper ([proto.rs:53](../../crates/dat/src/worker/proto.rs#L53), [proto.rs:106](../../crates/dat/src/worker/proto.rs#L106)).
 - `McpCall { req, op, server, headers, body | blob }` (worker → laptop) and `McpReply { req, status, headers, body | blob }` ([proto.rs:61](../../crates/dat/src/worker/proto.rs#L61), [proto.rs:75](../../crates/dat/src/worker/proto.rs#L75)): messages, never op events, so nothing stores them; bodies base64, over `BLOB_INLINE_MAX` a blob. `McpReply::rpc` builds a JSON-RPC error over HTTP 200 ([proto.rs:87](../../crates/dat/src/worker/proto.rs#L87)). `Debug` of both leaves out headers and body.
-- `enum Msg` ([proto.rs:113](../../crates/dat/src/worker/proto.rs#L113)); see [Protocol](#protocol).
+- `enum Msg` ([proto.rs:123](../../crates/dat/src/worker/proto.rs#L123)); see [Protocol](#protocol).
 - `Msg::chunk` asserts `len <= CHUNK_MAX`; `chunk_eof` ([proto.rs:177](../../crates/dat/src/worker/proto.rs#L177)).
-- `encode` / `decode` ([proto.rs:188](../../crates/dat/src/worker/proto.rs#L188), [proto.rs:195](../../crates/dat/src/worker/proto.rs#L195)); `decode` refuses a hello without a u32 version.
+- `encode` / `decode` ([proto.rs:224](../../crates/dat/src/worker/proto.rs#L224), [proto.rs:231](../../crates/dat/src/worker/proto.rs#L231)); `decode` refuses a hello without a u32 version.
 - `unb64` checks the base64 length before decoding ([proto.rs:205](../../crates/dat/src/worker/proto.rs#L205)).
 - `read_line_capped` returns `Text`, `TooLong` or `Eof` without buffering past `max` ([proto.rs:232](../../crates/dat/src/worker/proto.rs#L232)). A `TooLong` ends the session/connection.
 - `SeqGate::accept`: duplicate seq → `false`, gap → error ([proto.rs:256](../../crates/dat/src/worker/proto.rs#L256)).
-- `check_hello_reply`: version mismatch → `VersionMismatch`, returns the worker's own name ([proto.rs:277](../../crates/dat/src/worker/proto.rs#L277)).
+- `check_hello_reply`: version mismatch → `VersionMismatch`, returns the worker's own name ([proto.rs:313](../../crates/dat/src/worker/proto.rs#L313)).
 
 ### pipe.rs
 
@@ -542,7 +542,7 @@ sequenceDiagram
   D-->>L: {"pong":7}
 ```
 
-One JSON object per line, at most `LINE_MAX` (4 MiB). An over-long line ends only that session or connection. A `start` with a known id returns the existing op's state. Refs: [proto.rs:113](../../crates/dat/src/worker/proto.rs#L113), [daemon.rs:581](../../crates/dat/src/worker/daemon.rs#L581), [remote.rs:693](../../crates/dat/src/worker/remote.rs#L693).
+One JSON object per line, at most `LINE_MAX` (4 MiB). An over-long line ends only that session or connection. A `start` with a known id returns the existing op's state. Refs: [proto.rs:123](../../crates/dat/src/worker/proto.rs#L123), [daemon.rs:581](../../crates/dat/src/worker/daemon.rs#L581), [remote.rs:693](../../crates/dat/src/worker/remote.rs#L693).
 
 ### Daemon request dispatch
 
@@ -1006,7 +1006,7 @@ A new run of a reused review key finishes its cleanups on the host first (waitin
 
 ## Protocol
 
-All variants of `proto::Msg` ([proto.rs:113](../../crates/dat/src/worker/proto.rs#L113)). Direction: L = laptop, W = worker daemon.
+All variants of `proto::Msg` ([proto.rs:123](../../crates/dat/src/worker/proto.rs#L123)). Direction: L = laptop, W = worker daemon.
 
 | Message | Dir | Wire shape | Notes |
 |---|---|---|---|
