@@ -786,7 +786,7 @@ hasn't been removed yet. Keep `dat serve` running until the worker answers, then
 a worker that is gone for good, `dat worker rm <name> --drop-cleanup` forgets those cleanups;
 their checkouts stay on that machine.
 
-The laptop and its workers need the same dat version: the worker protocol is version 4, and a
+The laptop and its workers need the same dat version: the worker protocol is version 6, and a
 worker on another version is refused at the handshake (the run escalates instead of waiting).
 After updating dat here, run `dat worker setup <name>` for each worker; it copies this `dat`
 and restarts the daemon once no ops run there (see Set it up). Large reviews' inputs and results travel as blobs, which a worker
