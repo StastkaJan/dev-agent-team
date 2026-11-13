@@ -18,7 +18,7 @@ calcpeer:
   source: data/sandbox/calcpeer
   base: master
   commands: { test: "node --test" }
-  stack: { compose: docker-compose.yml, service: echo, memory: 2g, cpus: 1, prepare: "docker network create e2epeer || true" }
+  stack: { compose: docker-compose.yml, service: app, memory: 2g, cpus: 1, prepare: "docker network create e2epeer || true" }
 calcstack2:
   vcs: local
   source: data/sandbox/calcstack2

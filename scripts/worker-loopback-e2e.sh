@@ -42,10 +42,12 @@ L='' W='' SRC='' SERVE='' LOCKER='' TOKENS='' VOLS_BEFORE='' VOLS_READ=''
 
 sql() { python3 -c 'import sqlite3,sys; c=sqlite3.connect(sys.argv[1]); [print(*r, sep="\t") for r in c.execute(sys.argv[2], sys.argv[3:])]' "$L/data/state.db" "$@"; }
 die() { echo "FAIL: $*" >&2; exit 1; }
-state() { [ -f "$L/data/state.db" ] && sql "SELECT state FROM issues WHERE key = ?" "$KEY"; true; }
+# The run the waits are about (each later run sets it), so a timeout names that run's state.
+RUN=$KEY
+state() { [ -f "$L/data/state.db" ] && sql "SELECT state FROM issues WHERE key = ?" "$RUN"; true; }
 # Every wait gives up at once when the run escalates, with its note.
 not_escalated() {
-  [ "$(state)" != ESCALATED ] || die "escalated: $(sql "SELECT json_extract(ctx, '$.note') FROM issues WHERE key = ?" "$KEY")"
+  [ "$(state)" != ESCALATED ] || die "$RUN escalated: $(sql "SELECT json_extract(ctx, '$.note') FROM issues WHERE key = ?" "$RUN")"
 }
 wait_for() { # <what> <seconds> <command…>
   local what=$1 secs=$2; shift 2
@@ -312,6 +314,7 @@ description: |
   Bash tool and check that it prints ok: \`dat-box -- echo ok\`. Then, in test.js, next to
   \`add\`, add \`sub\` with its own node:test case.
 EOF
+RUN=$KEY2
 "$DAT" --root "$L" start "$KEY2" --package opus-light --on loop
 box_exec() { # <key>: the run's box_exec events of an "echo ok" call, as "<job> <exit>"
   sql "SELECT json_extract(json, '$.job_id'), json_extract(json, '$.exit') FROM events WHERE team_id = ? AND kind = 'box_exec' \
@@ -348,6 +351,7 @@ summary: Add sub to calcstack2
 description: |
   Repository: calcstack2. In test.js, next to \`add\`, add \`sub\` with its own node:test case.
 EOF
+RUN=$KEY3
 "$DAT" --root "$L" start "$KEY3" --package opus-light --on loop --peer calcpeer
 state3() { sql "SELECT state FROM issues WHERE key = ?" "$KEY3"; }
 peered_gate() { # <key>: the run's green gate events that name the peer, as "<name> <peer sha>"
@@ -377,13 +381,14 @@ echo "peers: $KEY3's $GATE_NAME gate ran with calcpeer at $PEER_SHA, checked out
 # back into the laptop's calcpeer clone, and publish pushes it with a linked MR in each repo.
 cat > "$L/data/local/issues/$KEY4.yaml" <<EOF
 key: $KEY4
-summary: Add a shout helper to calcpeer and use it from calcstack2
+summary: Add a shout helper to calcpeer and a greet helper to calcstack2
 description: |
-  Two repositories change. In calcpeer, add an exported function \`shout(s)\` to echo.js that
+  Repository: calcstack2, with calcpeer as a peer. Two repositories change. In calcpeer, add an exported function \`shout(s)\` to echo.js that
   returns \`s.toUpperCase() + "!"\`, with its own node:test case. In calcstack2, add calc.js
   exporting \`greet(name)\` that returns \`"hello " + name\`, with its own node:test case.
   Keep every existing test.
 EOF
+RUN=$KEY4
 "$DAT" --root "$L" start "$KEY4" --on loop --peer calcpeer:rw
 state4() { sql "SELECT state FROM issues WHERE key = ?" "$KEY4"; }
 ok4() {
@@ -422,8 +427,8 @@ PUSHED=$(peer_state pushed_sha)
 for r in calcstack2 calcpeer; do
   f=$(grep -l "\"e2e-$KEY4\"" "$L"/data/local/prs/$r/*.json 2>/dev/null | head -1)
   [ -n "$f" ] || die "no local MR record of $r for e2e-$KEY4"
-  python3 -c 'import json,sys; b=json.load(open(sys.argv[1]))["body"]; sys.exit(0 if "### Related MRs" in b and "### Merge order" in b else 1)' "$f" \
-    || die "$r's MR body lacks Related MRs or Merge order"
+  python3 -c 'import json,sys; b=json.load(open(sys.argv[1]))["body"]; sys.exit(0 if "### Related MRs" in b else 1)' "$f" \
+    || die "$r's MR body lacks Related MRs"
 done
 [ -z "$(git --git-dir "$W/data/repos/remote/calcpeer.git" remote)" ] || die "the worker's calcpeer.git has a remote"
 echo "writable peer: $KEY4 published calcpeer from refs/dat/run/$KEY4 with linked MRs in both repos"

@@ -122,11 +122,15 @@ For the full aym check run `scripts/box-acceptance.sh`.
 Checks that a run brings other repos' stacks (peers) up in its box (spec 2026-11-11-peer-repos).
 Needs what Stack box needs, plus the `calcstack` sandbox above.
 1. Sandbox repos under `data/sandbox/` (give each `git config user.name/user.email`: agents commit there):
-   - `calcpeer`: `docker-compose.yml` with one service `echo` (`image: node:24-alpine`,
-     `command: ["node", "/srv/echo.js"]`, `volumes: [./echo.js:/srv/echo.js:ro]`,
+   - `calcpeer`: `docker-compose.yml` with a service `echo` (`image: node:24-alpine`,
+     `command: ["node", "/srv/echo.js"]`, `volumes: [.:/srv]`,
      `networks: {default: {}, e2epeer: {aliases: [peer-echo]}}`) and top-level
-     `networks: {e2epeer: {external: true}}`; `echo.js` is
-     `require('node:net').createServer((s) => s.pipe(s)).listen(7000)`. Commit on master, then a
+     `networks: {e2epeer: {external: true}}`, plus a service `app` (`node:24-alpine`, `command: sleep
+     infinity`, `volumes: [.:/srv]`, `working_dir: /srv`) that the test gate runs in, so a test
+     may start echo.js on 7000 without colliding with `echo`; `echo.js` is
+     `require('node:net').createServer((s) => s.pipe(s)).listen(7000)` inside
+     `if (require.main === module)` (a test that requires it unguarded hangs its red gate for the
+     whole gate timeout). Commit on master, then a
      branch `broken` that sets `image: does-not-exist:1`.
    - `calcstack2`: `git clone data/sandbox/calcstack`, `git remote remove origin`; its `app` gets
      `networks: {default: {}, e2epeer: {}}` plus the same external `e2epeer`, and `test.js` a
@@ -173,7 +177,7 @@ DAT_PROFILE=e2e target/debug/dat stack gate calcstack2 test --worktree data/work
      branch at the peer's sha, chunks working in their repo, every writable repo green before
      code review, and at publish two local MRs `data/local/prs/calcstack2/<id>.json` and
      `data/local/prs/calcpeer/<id>.json`. Each body has `Related MRs` (links the other),
-     `Merge order` and `Tested with`; one tracker comment lists both MRs (merge order in it) and
+     `Merge order` only when the plan gave one, `Tested with` only for read-only peers; one tracker comment lists both MRs (merge order in it) and
      there is one `pr_ready` inbox item with `prs`. Set both PR records `state: MERGED`/`CLOSED`:
      the run reaches DONE with a `done {merged, closed}` event. The peer MR needs `calcpeer` to
      have a remote-less local VCS like calcstack2; agents commit there, so give it
