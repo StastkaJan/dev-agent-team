@@ -167,6 +167,8 @@ Clap CLI (`Cli`, `Cmd` and sub-enums) and dispatch. Resolves the bundle root, op
 
 ### crates/dat/src/flow.rs
 
+Multi-repo runs (peers, `RepoState` per writable repo, per-repo chunks, gates and MRs) are described in [08-peer-repos.md](08-peer-repos.md).
+
 The issue-track state machine, the `dat serve` tick loop, job execution with credential selection and checkpoints, worker run settling, startup recovery and box reaping. `App` is shared by `review.rs`.
 
 - Caps: `MAX_DEBATE_ROUNDS = 2`, `MAX_GATE_FIXES = 3`, `MAX_PLANNING_ROUNDS = 4`, `POLL_SECS = 300`, `CI_CHECK_SECS = 60`, `PR_CHECK_SECS = 600`, `NO_CI_AFTER_SECS = 1800`, `CHAT_PREFIX = "CHAT-"`: [crates/dat/src/flow.rs:24-33](../../crates/dat/src/flow.rs#L24).

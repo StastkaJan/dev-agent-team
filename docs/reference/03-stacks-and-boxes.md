@@ -270,7 +270,7 @@ Operator procedure: run the project by hand, apply the block with `setup-stack.s
 
 ### Peer repos
 
-A run can carry peer repos, chosen per ticket (refiner, `dat start --peer/--no-peers`, `peers:` answers, the app start dialog). Peers run on workers too (wire protocol 6). Design: [peer repos spec](../superpowers/specs/2026-11-11-peer-repos-design.md), writable peers: [writable peers spec](../superpowers/specs/2026-11-11-writable-peers-design.md).
+A run can carry peer repos, chosen per ticket (refiner, `dat start --peer/--no-peers`, `peers:` answers, the app start dialog). Peers run on workers too (wire protocol 6). Design: [peer repos spec](../superpowers/specs/2026-11-11-peer-repos-design.md), writable peers: [writable peers spec](../superpowers/specs/2026-11-11-writable-peers-design.md). The run-level view (choosing peers, what each job can see and write, chunks, MRs) is [08-peer-repos.md](08-peer-repos.md); this section covers the box.
 
 - One box, one inner dockerd, one `Checkout` per repo. Peer names must be valid compose project names (they become `-p <repo>`).
 - Mounts: primary `/work`, peer `/peers/<repo>`; a peer's `files:` mount read-only at `/peers/<repo>/<rel>`.

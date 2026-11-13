@@ -5,7 +5,7 @@ description: Update or extend the code reference in docs/reference/ (per-subsyst
 
 # Code reference docs
 
-`docs/reference/README.md` is the index (L0 context, L1 processes, crates, end to end, layout, doc drift summary). Pages `01`-`07` each cover one subsystem; the table in the index maps pages to code.
+`docs/reference/README.md` is the index (L0 context, L1 processes, crates, end to end, layout, doc drift summary). Pages `01`-`08` each cover one subsystem; the table in the index maps pages to code.
 
 Every page uses the same sections: High level (L1 flowchart), Concepts, Components (L2), Module reference, Flows (L3, `stateDiagram-v2` for state machines drawn from the real enum/match), Data, Limits and failure modes, Tests, Doc drift.
 
