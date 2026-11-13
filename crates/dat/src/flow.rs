@@ -3643,64 +3643,57 @@ impl App {
                 names.push((name.to_string(), head));
             }
         }
-        let repos: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
         for (name, head) in &names {
             let repo = self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))?.clone();
             let draft = repo.has_uat() && self.profile.vcs_defaults.draft_until_uat;
             let st = ctx.repo_state(name).context("repo state")?;
-            let rewritten = st.pushed_sha.as_ref() != Some(head);
-            if rewritten {
+            if st.pushed_sha.as_ref() != Some(head) {
                 let (wt, base) = (st.worktree.clone().context("no worktree")?, st.base_sha.clone().context("base_sha")?);
+                let (diff_stat, diff) = (exec.diff(&wt, &base, true).await?, exec.diff(&wt, &base, false).await?);
                 // The writer works in this repo (its `repo` input, its worktree).
                 set_chunk_repo(ctx, Some(name.clone()).filter(|n| Some(n) != ctx.repo.as_ref()));
                 let out = self.agent(key, ctx, "pr_writer", json!({"issue": ctx.issue, "plan": ctx.plan,
-                    "diff_stat": exec.diff(&wt, &base, true).await?, "diff": exec.diff(&wt, &base, false).await?,
-                    "required_sections": repo.pr.required_sections, "fields": ctx.fields})).await;
+                    "diff_stat": diff_stat, "diff": diff, "required_sections": repo.pr.required_sections, "fields": ctx.fields})).await;
                 set_chunk_repo(ctx, None);
                 let out = out?;
                 let p = &out["payload"];
-                let mut body = self.pr_body(ctx, &repo, p)?;
-                // A body rewritten once every MR exists is never posted without its links.
-                let linked = repos.iter().all(|r| ctx.repo_state(r).is_some_and(|s| s.pr.is_some()));
-                if linked {
-                    body = self.linked(ctx, name, &repos, &body);
-                }
+                let body = self.pr_body(ctx, &repo, p)?;
+                // A new body is not on its MR yet: the link loop below posts it.
                 let st = ctx.repo_state_mut(name).context("repo state")?;
-                (st.pr_body, st.pr_title, st.linked) = (Some(body), Some(p["title"].as_str().unwrap_or_default().to_string()), linked);
+                (st.pr_body, st.pr_title, st.linked) = (Some(body), Some(p["title"].as_str().unwrap_or_default().to_string()), false);
                 self.save_ctx(key, ctx)?;
                 self.publish_repo(key, ctx, name).await?;
             }
-            if rewritten || ctx.repo_state(name).is_some_and(|s| s.pr.is_none()) {
+            if ctx.repo_state(name).is_some_and(|s| s.pr.is_none()) {
                 let body = ctx.repo_state(name).and_then(|s| s.pr_body.clone()).unwrap_or_default();
                 self.mr_for(key, ctx, name, &body, draft).await?;
             }
         }
-        for name in &repos {
-            if ctx.repo_state(name).is_some_and(|s| s.linked) {
-                continue;
-            }
-            let repo = self.profile.repos.get(*name).with_context(|| format!("repo {name} not in profile"))?.clone();
+        // The only place an existing MR's body is posted: `linked` means its MR shows the current
+        // `pr_body` with every current sibling's link.
+        let stale: Vec<String> = ctx.active_repos().into_iter().filter(|(_, s)| s.pr.is_some() && !s.linked).map(|(n, _)| n.to_string()).collect();
+        for name in &stale {
+            let repo = self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))?.clone();
             let draft = repo.has_uat() && self.profile.vcs_defaults.draft_until_uat;
             let st = ctx.repo_state(name).context("repo state")?;
             let pr = st.pr.clone().context("pr")?;
-            let body = self.linked(ctx, name, &repos, st.pr_body.as_deref().unwrap_or_default());
+            let body = self.linked(ctx, name, st.pr_body.as_deref().unwrap_or_default());
             Vcs::for_repo(&self.root, &repo)?.update_pr(&repo, name, pr.id, &body, draft).await?;
-            let st = ctx.repo_state_mut(name).context("repo state")?;
-            (st.pr_body, st.linked) = (Some(body), true);
+            ctx.repo_state_mut(name).context("repo state")?.linked = true;
             self.save_ctx(key, ctx)?;
         }
         ctx.next_check = db::now() + CI_CHECK_SECS;
         Ok(IssueState::CiWait)
     }
 
-    /// `body` of `me`'s MR with its links: the MRs of `repos`, the plan's merge order, the
-    /// read-only peers it was tested with.
-    fn linked(&self, ctx: &Ctx, me: &str, repos: &[&str], body: &str) -> String {
-        let prs: Vec<(String, Pr)> = repos.iter()
-            .filter_map(|r| ctx.repo_state(r).and_then(|s| s.pr.clone()).map(|pr| (r.to_string(), pr))).collect();
+    /// `body` (a repo's `pr_body`) as `me`'s MR shows it: with every active repo's MR, the plan's
+    /// merge order, the read-only peers it was tested with.
+    fn linked(&self, ctx: &Ctx, me: &str, body: &str) -> String {
+        let prs: Vec<(String, Pr)> = ctx.active_repos().into_iter()
+            .filter_map(|(r, s)| s.pr.clone().map(|pr| (r.to_string(), pr))).collect();
         let plan = ctx.plan.as_ref();
         let order: Option<Vec<String>> = plan.and_then(|p| p["merge_order"].as_array()).map(|a| {
-            a.iter().filter_map(Value::as_str).filter(|r| repos.contains(r)).map(String::from).collect()
+            a.iter().filter_map(Value::as_str).filter(|r| prs.iter().any(|(n, _)| n == r)).map(String::from).collect()
         });
         let reason = plan.and_then(|p| p["merge_reason"].as_str()).unwrap_or_default();
         let readonly: Vec<peers::Peer> = ctx.peers.iter().filter(|p| p.state.is_none()).cloned().collect();
@@ -3723,17 +3716,15 @@ impl App {
         self.save_ctx(key, ctx)
     }
 
-    /// `repo`'s MR with `body`: its recorded one updated, else an open one from its branch (an
-    /// earlier attempt made it), else a new one onto its target.
+    /// `repo`'s MR, once: an open one from its branch (an earlier attempt made it), else a new one
+    /// onto its target with `body`. Recorded unlinked, as is every sibling's: the link loop posts.
     async fn mr_for(&self, key: &str, ctx: &mut Ctx, repo: &str, body: &str, draft: bool) -> Result<()> {
         let profile_repo = self.profile.repos.get(repo).with_context(|| format!("repo {repo} not in profile"))?.clone();
         let vcs = Vcs::for_repo(&self.root, &profile_repo)?;
         let st = ctx.repo_state(repo).context("repo state")?;
         let pr = match st.pr.clone() {
-            Some(pr) => {
-                vcs.update_pr(&profile_repo, repo, pr.id, body, draft).await?;
-                pr
-            }
+            // Its body is posted by the link loop.
+            Some(_) => return Ok(()),
             None => {
                 let branch = st.branch.clone().context("branch")?;
                 match vcs.open_pr_for(&profile_repo, repo, &branch).await? {
@@ -3752,7 +3743,13 @@ impl App {
         let mut e = json!({"url": pr.url, "draft": draft});
         if ctx.has_writable_peers() { e["repo"] = json!(repo); }
         self.event(key, "pr", e)?;
-        ctx.repo_state_mut(repo).context("repo state")?.pr = Some(pr);
+        let st = ctx.repo_state_mut(repo).context("repo state")?;
+        (st.pr, st.linked) = (Some(pr), false);
+        // Every sibling's MR must now link this one too.
+        let others: Vec<String> = ctx.repos().into_iter().filter(|(n, s)| *n != repo && s.pr.is_some()).map(|(n, _)| n.to_string()).collect();
+        for n in others {
+            ctx.repo_state_mut(&n).context("repo state")?.linked = false;
+        }
         self.save_ctx(key, ctx)
     }
 
@@ -3841,7 +3838,11 @@ impl App {
         let name = ctx.repo.clone().unwrap_or_default();
         let pr = ctx.main.pr.clone().context("pr")?;
         let vcs = Vcs::for_repo(&self.root, &repo)?;
-        vcs.update_pr(&repo, &name, pr.id, ctx.main.pr_body.as_deref().unwrap_or_default(), false).await?;
+        let mut body = ctx.main.pr_body.clone().unwrap_or_default();
+        if ctx.has_writable_peers() {
+            body = self.linked(ctx, &name, &body);
+        }
+        vcs.update_pr(&repo, &name, pr.id, &body, false).await?;
         if self.profile.tracker.comment_on_pr && !ctx.main.pr_commented && !key.starts_with(CHAT_PREFIX) {
             let text = profile::render(&self.profile.template(&self.root, "jira_comment.md")?, &[
                 ("pr_url", &pr.url), ("summary", ctx.plan.as_ref().and_then(|p| p["approach"].as_str()).unwrap_or("")),
@@ -6206,14 +6207,16 @@ mod tests {
         assert!(p.ends_with(&format!("### Related MRs\n\n- aym: local://aym/pr/1\n\n{tail}")), "{p}");
         let peer = ctx.peers[0].state.as_ref().unwrap();
         assert!(ctx.main.linked && peer.linked);
-        assert_eq!((ctx.main.pr_body.as_deref(), peer.pr_body.as_deref()), (Some(a), Some(p)), "the stored body is the linked one");
+        let (stored_a, stored_p) = (ctx.main.pr_body.clone().unwrap(), peer.pr_body.clone().unwrap());
+        assert!(a.starts_with(&stored_a) && p.starts_with(&stored_p) && !stored_p.contains("Related MRs"), "the writer's body is kept, linked when posted");
+        assert_eq!(app.linked(&ctx, "pr", &stored_p), p);
         let events: Vec<Value> = app.db(|c| {
             let mut q = c.prepare("SELECT json FROM events WHERE kind='pr' ORDER BY rowid")?;
             let rows = q.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok(rows.iter().map(|j| serde_json::from_str(j).unwrap()).collect())
         }).unwrap();
         assert_eq!(events, [json!({"url": "local://aym/pr/1", "draft": false, "repo": "aym"}), json!({"url": "local://pr/pr/1", "draft": false, "repo": "pr"})]);
-        assert_eq!(ctx_of(&app.conn.lock().unwrap(), "P-1").peers[0].state.as_ref().unwrap().pr_body.as_deref(), Some(p), "saved");
+        assert!(ctx_of(&app.conn.lock().unwrap(), "P-1").peers[0].state.as_ref().unwrap().linked, "saved");
     }
 
     #[tokio::test]
@@ -6271,6 +6274,45 @@ mod tests {
             let body = body.as_str().unwrap();
             assert_eq!((body.matches("### Related MRs").count(), body.contains(sibling)), (1, true), "{body}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_later_round_whose_post_failed_posts_it_on_retry() {
+        let (tmp, app, _rec, mut ctx) = publish_app().await;
+        app.pr_draft("P-1", &mut ctx).await.unwrap();
+        ctx.main.pushed_sha = Some("0ld".into());
+        ctx.peers[0].state.as_mut().unwrap().pushed_sha = Some("0ld".into());
+        app.save_ctx("P-1", &ctx).unwrap();
+        // The forge still shows round 1's body and refuses this round's post.
+        let file = tmp.path().join("data/local/prs/aym/1.json");
+        let mut rec: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        rec["body"] = "round 1".into();
+        std::fs::write(&file, rec.to_string()).unwrap();
+        let ro = |on: bool| { let mut p = std::fs::metadata(&file).unwrap().permissions(); p.set_readonly(on); std::fs::set_permissions(&file, p).unwrap(); };
+        ro(true);
+        assert!(app.pr_draft("P-1", &mut ctx).await.is_err());
+        ro(false);
+        let mut ctx = ctx_of(&app.conn.lock().unwrap(), "P-1");
+        assert_eq!(app.pr_draft("P-1", &mut ctx).await.unwrap(), IssueState::CiWait);
+        let body = mrs(tmp.path(), "aym")[0]["body"].as_str().unwrap().to_string();
+        assert_eq!(body, app.linked(&ctx, "aym", ctx.main.pr_body.as_deref().unwrap()), "the new body, linked");
+    }
+
+    #[tokio::test]
+    async fn a_repo_with_its_first_mr_in_a_later_round_is_linked_from_its_siblings() {
+        let (tmp, app, rec, mut ctx) = publish_app().await;
+        rec.0.lock().unwrap().insert(0, "real head".into());
+        app.pr_draft("P-1", &mut ctx).await.unwrap();
+        assert!(mrs(tmp.path(), "pr").is_empty());
+        // Round 2: the peer has commits now; the primary has nothing new.
+        rec.0.lock().unwrap().remove(0);
+        assert_eq!(app.pr_draft("P-1", &mut ctx).await.unwrap(), IssueState::CiWait);
+        let (aym, pr) = (mrs(tmp.path(), "aym"), mrs(tmp.path(), "pr"));
+        assert_eq!((aym.len(), pr.len()), (1, 1));
+        let a = aym[0]["body"].as_str().unwrap();
+        assert!(a.contains("### Related MRs\n\n- pr: local://pr/pr/1\n") && a.ends_with("1. pr\n2. aym\n\npr's API goes first.\n"), "{a}");
+        assert!(pr[0]["body"].as_str().unwrap().contains("- aym: local://aym/pr/1"));
+        assert!(ctx.main.linked && ctx.peers[0].state.as_ref().unwrap().linked);
     }
 
     #[tokio::test]
