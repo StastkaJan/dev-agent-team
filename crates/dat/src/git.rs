@@ -206,7 +206,7 @@ pub fn restart(wt: &Path, branch: &str, base: &str) -> Result<()> {
 }
 
 fn fetch_start(repo: &Path, base: &str) -> Result<String> {
-    if !git(repo, &["remote"])?.lines().any(|r| r == "origin") {
+    if !has_origin(repo)? {
         return Ok(base.to_string());
     }
     git(repo, &["fetch", "origin", &format!("+refs/heads/{base}:refs/remotes/origin/{base}")])?;
@@ -451,8 +451,7 @@ pub fn fetch_pr(source: &Path, key: &str, gen: u32, provider_ref: &str, dest: &s
         check_branch(provider_ref)?;
         format!("refs/heads/{provider_ref}")
     };
-    let has_origin = git(source, &["remote"])?.lines().any(|r| r == "origin");
-    if has_origin {
+    if has_origin(source)? {
         git(source, &["fetch", "-q", "origin", &format!("+{branch}:{head_ref}"), &format!("+refs/heads/{dest}:{base_ref}")])?;
     } else {
         update_ref(source, &head_ref, &git(source, &["rev-parse", "--verify", "-q", &format!("{branch}^{{commit}}")])?)?;
@@ -484,6 +483,28 @@ pub fn prepare_detached(source: &Path, wt: &Path, sha: &str) -> Result<()> {
     let at = head(wt)?;
     ensure!(at == sha, "the checkout is at {at}, not {sha}");
     Ok(())
+}
+
+/// Creates `branch` at `sha` in the worktree, or reuses an existing branch that equals `sha` or is an
+/// ancestor of it (moved up to `sha`); the worktree ends on the branch. Files stay as they are:
+/// the worktree is at `sha` already. Err "branch {branch} already exists in {repo} at {tip}, not
+/// on this run's base {sha}", `repo` read from a peer worktree's path (`peers/<repo>/<key>`).
+pub fn start_run_branch(wt: &Path, branch: &str, sha: &str) -> Result<()> {
+    check_branch(branch)?;
+    ensure!(valid_sha(sha), "{sha:?} is not a commit id");
+    if let Ok(tip) = git(wt, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}^{{commit}}")]) {
+        if !is_ancestor(wt, &tip, sha) {
+            let repo = wt.parent().and_then(|p| p.file_name()).map_or_else(|| wt.display().to_string(), |n| n.to_string_lossy().into_owned());
+            bail!("branch {branch} already exists in {repo} at {tip}, not on this run's base {sha}");
+        }
+    }
+    git(wt, &["checkout", "-q", "-B", branch, sha])?;
+    Ok(())
+}
+
+/// `repo` has a remote named `origin`.
+pub fn has_origin(repo: &Path) -> Result<bool> {
+    Ok(git(repo, &["remote"])?.lines().any(|r| r == "origin"))
 }
 
 /// A review key names one directory under `refs/dat/`: `a/7` would pin inside key `a`'s
@@ -1543,6 +1564,34 @@ mod tests {
         let pr = peers.join("pr/K-1");
         prepare_detached(&src, &pr, &master).unwrap();
         assert!(pin_path(&pr).exists());
+    }
+
+    #[test]
+    fn start_run_branch_reuses_only_an_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        crate::worker::testing::repo_with_commits(&src, 3);
+        let at = |r: &str| git(&src, &["rev-parse", r]).unwrap();
+        let (old, mid, top) = (at("master~2"), at("master~1"), at("master"));
+        let wt = tmp.path().join("data/worktrees/peers/pr/K-1");
+        let on = |wt: &Path| (git(wt, &["symbolic-ref", "--short", "HEAD"]).unwrap(), head(wt).unwrap());
+        // New: made at the sha, the worktree on it.
+        prepare_detached(&src, &wt, &mid).unwrap();
+        start_run_branch(&wt, "feat/K-1", &mid).unwrap();
+        assert_eq!(on(&wt), ("feat/K-1".into(), mid.clone()));
+        // Existing and equal (a resumed switch, detached again by a refresh): reused.
+        prepare_detached(&src, &wt, &mid).unwrap();
+        start_run_branch(&wt, "feat/K-1", &mid).unwrap();
+        assert_eq!(on(&wt), ("feat/K-1".into(), mid.clone()));
+        // Existing and an ancestor (an earlier run of the key): moved up to the sha.
+        prepare_detached(&src, &wt, &top).unwrap();
+        start_run_branch(&wt, "feat/K-1", &top).unwrap();
+        assert_eq!(on(&wt), ("feat/K-1".into(), top.clone()));
+        // Existing and not an ancestor: refused, the branch left alone.
+        prepare_detached(&src, &wt, &old).unwrap();
+        let e = start_run_branch(&wt, "feat/K-1", &old).unwrap_err().to_string();
+        assert_eq!(e, format!("branch feat/K-1 already exists in pr at {top}, not on this run's base {old}"));
+        assert_eq!(at("feat/K-1"), top);
     }
 
     /// Ruling F20: only a name that resolves to nothing is "not found"; a failed fetch is an error.

@@ -220,7 +220,9 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
       {Array.isArray(b.questions) && (
         <ol>{b.questions.map((q: string, i: number) => <li key={i}>{q}</li>)}</ol>
       )}
+      {b.repos && <p className="small">{b.repos}</p>}
       {b.plan && <Plan plan={b.plan} />}
+      {item.kind === "plan_review" && b.how && <p className="muted small">{codeSpans(String(b.how)).map((p, i) => p.code ? <code key={i}>{p.text}</code> : <Fragment key={i}>{p.text}</Fragment>)}</p>}
       {b.reason && item.kind !== "host_wait" && <pre>{codeSpans(String(b.reason)).map((p, i) => p.code ? <code key={i}>{p.text}</code> : <Fragment key={i}>{p.text}</Fragment>)}</pre>}
       {b.url && <p><Link url={b.url} /></p>}
       {item.kind === "host_wait" && (

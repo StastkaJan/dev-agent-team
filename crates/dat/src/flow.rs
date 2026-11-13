@@ -1686,6 +1686,11 @@ impl App {
                 return self.answer_peers(key, state, ctx, parsed?).await;
             }
         }
+        if state == PlanReview && ctx.review.is_none() {
+            if let Some(repo) = peers::parse_readonly(a) {
+                return self.answer_readonly(key, ctx, &repo?);
+            }
+        }
         Ok(match state {
             NeedsInfo => {
                 ctx.answers.push(a.to_string());
@@ -1745,6 +1750,20 @@ impl App {
         })
     }
 
+    /// `readonly: <repo>` at plan review (P16): the peer stays read-only for the rest of the run and
+    /// the plan goes back to the manager. Refused for a peer that is writable already (it has
+    /// commits of this run).
+    fn answer_readonly(&self, key: &str, ctx: &mut Ctx, repo: &str) -> Result<IssueState> {
+        let p = ctx.peers.iter_mut().find(|p| p.repo == repo).with_context(|| format!("{repo} is not a peer of this run"))?;
+        if peers::is_writable(p) {
+            bail!("{}", peers::cant_drop(repo));
+        }
+        (p.readonly, p.rw) = (true, false);
+        self.event(key, "peer_readonly", json!({"repo": repo}))?;
+        ctx.feedback.push(format!("Requester: {repo} stays read-only; don't change it"));
+        Ok(IssueState::Planning)
+    }
+
     /// Every writer of `ctx.peers` after the run started (a `peers:` answer, the refiner's pick)
     /// goes through here. A peer kept on the same branch keeps its checkout. A changed set takes
     /// down the box with the old peers and runs the baseline again (D1); the run stays on this
@@ -1757,8 +1776,7 @@ impl App {
         // Writable peers hold commits of this run: they stay, on their branch (spec §4.2).
         for p in ctx.peers.iter().filter(|p| peers::is_writable(p)) {
             if !want.iter().any(|w| w.repo == p.repo && peers::is_writable(w)) {
-                let repo = &p.repo;
-                bail!("{repo} has commits for this run (writable); it can't be dropped. Answer `readonly: {repo}` before the plan is approved, or stop the run");
+                bail!("{}", peers::cant_drop(&p.repo));
             }
         }
         let mut next = ctx.clone();
@@ -2159,7 +2177,7 @@ impl App {
                 bail!("manager produced no chunks: {}", out["summary"]);
             }
             let checked = check_plan_repos(ctx, &plan).and_then(|()| match self.writable_peers {
-                true => Ok(()),
+                true => plan_repos(ctx, &plan).iter().filter(|r| Some(*r) != ctx.repo.as_ref()).try_for_each(|r| self.refuse_writable(ctx, r)),
                 false => reject_peer_chunks(ctx, &plan),
             });
             let Err(err) = checked else { break plan };
@@ -2194,7 +2212,11 @@ impl App {
         let primary = ctx.repo.as_deref().unwrap_or_default();
         let mut repos = vec![json!({"repo": ctx.repo, "role": role(primary, "primary"), "ref": base})];
         repos.extend(ctx.peers.iter().map(|p| json!({"repo": p.repo, "ref": p.r#ref,
-            "role": role(&p.repo, if peers::is_writable(p) { "peer (writable)" } else { "peer (read-only)" })})));
+            "role": role(&p.repo, match (peers::is_writable(p), p.readonly) {
+                (true, _) => "peer (writable)",
+                (false, true) => "peer (read-only, by request)",
+                (false, false) => "peer (read-only)",
+            })})));
         json!(repos)
     }
 
@@ -2208,14 +2230,24 @@ impl App {
             return None;
         }
         // The peers clause only where another repo could be a peer.
-        let how = if peers::candidates(&self.profile).iter().any(|c| Some(c) != ctx.repo.as_ref()) {
+        let mut how = if peers::candidates(&self.profile).iter().any(|c| Some(c) != ctx.repo.as_ref()) {
             "answer `approve`, give corrections, or `peers: <repo>[@<branch>], …` / `peers: none` to change the peers"
         } else {
             "answer `approve`, or give corrections"
-        };
+        }.to_string();
+        let primary = ctx.repo.clone().unwrap_or_default();
+        let targeted = plan_repos(ctx, plan);
+        if targeted.iter().any(|r| *r != primary) {
+            how += "; `readonly: <repo>` keeps a peer read-only (no MR there)";
+        }
         let mut card = json!({"plan": plan, "how": how});
         if !ctx.peers.is_empty() {
             card["peers"] = json!(peers::describe(&ctx.peers));
+            // MRs: the repos the plan changes, and peers writable already or pre-marked `:rw`.
+            let mrs: Vec<String> = std::iter::once(&primary).chain(ctx.peers.iter().map(|p| &p.repo))
+                .filter(|r| targeted.contains(r) || ctx.peers.iter().any(|p| p.repo == **r && (p.state.is_some() || p.rw && !p.readonly)))
+                .cloned().collect();
+            card["repos"] = json!(peers::plan_line(&primary, &mrs, &ctx.peers));
         }
         Some(card)
     }
@@ -2223,6 +2255,12 @@ impl App {
     // ---------- chunks ----------
 
     async fn chunks(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        // The switch is its own step before the first chunk: a crash in it reruns it.
+        let said = ctx.feedback.len();
+        self.make_writable(key, ctx).await?;
+        if ctx.feedback.len() > said {
+            return Ok(IssueState::Planning);
+        }
         let chunks: Vec<Value> = ctx.plan.as_ref().and_then(|p| p["chunks"].as_array().cloned()).unwrap_or_default();
         while ctx.chunk_idx < chunks.len() {
             let chunk = chunks[ctx.chunk_idx].clone();
@@ -2233,6 +2271,87 @@ impl App {
         }
         set_chunk_repo(ctx, None);
         Ok(IssueState::CodeReview)
+    }
+
+    /// Why peer `repo` can't become writable in this run (P12): told to the manager when it plans a
+    /// chunk there, and the switch's guard.
+    fn refuse_writable(&self, ctx: &Ctx, repo: &str) -> Result<()> {
+        if self.is_light(ctx)? {
+            bail!("writable peers need a team package; answer `readonly: {repo}`");
+        }
+        if ctx.existing_pr.is_some() {
+            bail!("this run continues an existing MR, so {repo} can't get one; answer `readonly: {repo}`");
+        }
+        Ok(())
+    }
+
+    /// The switch on plan approval (spec §4.3): each peer the plan targets, or pre-marked `:rw`,
+    /// that has no `state` gets the run branch at its current `sha` (an existing branch only if
+    /// that is an ancestor of it), its MR target in `ref`, and `state`, saved; then every writable
+    /// peer without a baseline runs its Setup gate and Tests baseline. A red baseline is feedback
+    /// naming the repo. Idempotent: rerun after a crash, it does what is left. Off until every
+    /// writable-peer step exists (`App.writable_peers`, P13).
+    async fn make_writable(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        if !self.writable_peers { return Ok(()); }
+        let targeted = plan_repos(ctx, ctx.plan.as_ref().unwrap_or(&Value::Null));
+        let want = |p: &peers::Peer| p.state.is_none() && !p.readonly && (p.rw || targeted.contains(&p.repo));
+        if ctx.peers.iter().any(want) {
+            for p in ctx.peers.iter().filter(|p| want(p)) {
+                self.refuse_writable(ctx, &p.repo)?;
+            }
+            let exec = self.executor(ctx)?;
+            if exec.worker().is_some() {
+                bail!("writable peers on a worker arrive in a later version");
+            }
+            self.ensure_peer_checkouts(key, ctx).await?;
+            let branch = self.profile.branch(key);
+            for i in 0..ctx.peers.len() {
+                if !want(&ctx.peers[i]) { continue; }
+                let name = ctx.peers[i].repo.clone();
+                let sha = ctx.peers[i].sha.clone().with_context(|| format!("peer {name}: not checked out"))?;
+                let repo = self.profile.repos.get(&name).with_context(|| format!("peer {name}: no such repository"))?.clone();
+                let source = repo.ensure_source(&self.root, &name).await?;
+                // An earlier run of the key may have pushed the branch: built on, it is the push's lease.
+                let remote_tip = match git::has_origin(&source)? {
+                    true => git::remote_branch_tip(&source, &branch)?,
+                    false => None,
+                };
+                if let Some(tip) = remote_tip.as_ref().filter(|t| **t != sha && !git::is_ancestor(&source, t, &sha)) {
+                    bail!("branch {branch} already exists on {name}'s remote at {tip}, not on this run's base");
+                }
+                // The box's project stops (its mount swept), the checkout is put back at `sha` and
+                // the project comes up again; the branch then moves no file.
+                let spec = self.gate_spec(key, ctx)?;
+                exec.refresh_peer(&spec, &name, &sha, self.box_sink(key)).await?;
+                let wt = peers::worktree_beside(&Self::wt(ctx)?, &name, key);
+                git::start_run_branch(&wt, &branch, &sha)?;
+                if ctx.peers[i].r#ref.is_empty() {
+                    ctx.peers[i].r#ref = repo.base_branch()?;
+                }
+                ctx.peers[i].state = Some(RepoState { worktree: Some(wt), source: Some(source), branch: Some(branch.clone()),
+                    base_sha: Some(sha.clone()), remote_tip, ..Default::default() });
+                self.event(key, "peer_writable", json!({"repo": name, "branch": branch, "base_sha": sha}))?;
+                self.save_ctx(key, ctx)?;
+            }
+        }
+        for i in 0..ctx.peers.len() {
+            if !ctx.peers[i].state.as_ref().is_some_and(|s| s.baseline_ok.is_none() && !s.merged && !s.closed) { continue; }
+            let name = ctx.peers[i].repo.clone();
+            if let Some(r) = self.run_gate_in(key, ctx, &name, GateKind::Setup).await?.into_iter().next() {
+                self.gate_event_in(key, ctx, &name, &r)?;
+                if !r.ok {
+                    bail!("{name}: setup failed:\n{}", r.output);
+                }
+            }
+            let ok = self.run_gate_in(key, ctx, &name, GateKind::Tests).await?.into_iter().next().is_none_or(|r| r.ok);
+            if let Some(s) = ctx.peers[i].state.as_mut() { s.baseline_ok = Some(ok); }
+            self.event_gate_in(key, ctx, &name, "baseline", ok)?;
+            if !ok {
+                ctx.feedback.push(format!("{name}'s tests already fail at the run's base, before any change (its Tests baseline is red); plan with that in mind"));
+            }
+            self.save_ctx(key, ctx)?;
+        }
+        Ok(())
     }
 
     /// `poll` and `poll_reviews` start a `Default` run through here.
@@ -3931,6 +4050,9 @@ pub(crate) fn check_plan_repos(ctx: &Ctx, plan: &Value) -> Result<()> {
         if !known.contains(&repo.as_str()) {
             bail!("chunk {id} targets {repo}, which is not in this run (repos: {})", known.join(", "));
         }
+        if ctx.peers.iter().any(|p| p.repo == repo && p.readonly) {
+            bail!("chunk {id} targets {repo}, which the requester keeps read-only");
+        }
         match ctx.repo_state(&repo) {
             Some(s) if s.merged => bail!("chunk {id} targets {repo}, whose MR is merged"),
             Some(s) if s.closed => bail!("chunk {id} targets {repo}, whose MR is closed"),
@@ -4206,7 +4328,7 @@ mod tests {
         }
         fn cancel<'a>(&'a self, o: &'a str) -> crate::executor::BoxFut<'a, ()> { crate::worker::testing::FakeExecutor.cancel(o) }
         fn gate<'a>(&'a self, s: &'a GateSpec, g: GateKind, k: crate::stack::Sink) -> crate::executor::BoxFut<'a, Vec<GateResult>> {
-            let fail = self.0.lock().unwrap().first().is_some_and(|f| f == "fail gate");
+            let fail = self.0.lock().unwrap().first().is_some_and(|f| f == "fail gate" || f == "fail tests" && g == GateKind::Tests);
             self.0.lock().unwrap().push(format!("gate {g:?} target={}", s.target.as_deref().unwrap_or("-")));
             let inner = crate::worker::testing::FakeExecutor.gate(s, g, k);
             Box::pin(async move {
@@ -5233,6 +5355,11 @@ mod tests {
 
     /// `plan_with`, with `App.writable_peers` as given (P13).
     async fn plan_with_flag(peers: Vec<crate::peers::Peer>, outputs: Vec<Value>, writable_peers: bool) -> (Result<IssueState>, Ctx, Arc<Recording>, tempfile::TempDir) {
+        plan_with_ctx(peers, outputs, writable_peers, |_| {}).await
+    }
+
+    /// `plan_with_flag`, with `prep` applied to the ctx before planning.
+    async fn plan_with_ctx(peers: Vec<crate::peers::Peer>, outputs: Vec<Value>, writable_peers: bool, prep: impl FnOnce(&mut Ctx)) -> (Result<IssueState>, Ctx, Arc<Recording>, tempfile::TempDir) {
         let (tmp, mut app, _pr, rec) = peered_app();
         app.writable_peers = writable_peers;
         let mut manager = crate::worker::testing::agent();
@@ -5247,6 +5374,7 @@ mod tests {
         ctx.peers = peers;
         ctx.brief = Some(json!("b"));
         ctx.main.baseline_ok = Some(true);
+        prep(&mut ctx);
         let r = app.planning("P-1", &mut ctx).await;
         (r, ctx, rec, tmp)
     }
@@ -5521,6 +5649,203 @@ mod tests {
         assert!(refreshes(&rec).is_empty());
         assert!(dirty.exists());
         assert_eq!(ctx.peers[0], before);
+    }
+
+    /// `peer_chunk_app` before the switch (`writable_peers` on): `pr` checked out read-only, and a
+    /// plan with a chunk in `aym` and one in `pr`.
+    async fn switch_app() -> (tempfile::TempDir, App, Arc<Recording>, Ctx) {
+        let (tmp, mut app, rec, mut ctx) = peer_chunk_app().await;
+        app.writable_peers = true;
+        ctx.peers[0].state = None;
+        let (mut a, mut b) = (chunk("1", None), chunk("2", Some("pr")));
+        (a["tests"], b["tests"]) = (json!(false), json!(false));
+        ctx.plan = Some(json!({"chunks": [a, b]}));
+        (tmp, app, rec, ctx)
+    }
+
+    fn log_of(rec: &Recording, prefix: &str) -> Vec<String> {
+        rec.0.lock().unwrap().iter().filter(|e| e.starts_with(prefix)).cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn approving_a_plan_with_a_peer_chunk_makes_it_writable() {
+        let (tmp, app, rec, mut ctx) = switch_app().await;
+        let (sha, wt, branch) = (ctx.peers[0].sha.clone().unwrap(), crate::peers::worktree(tmp.path(), "pr", "P-1"), app.profile.branch("P-1"));
+        ctx.inbox = Some(answered(&app, "P-1", "plan_review", "approve"));
+        assert_eq!(app.waiting_for_me("P-1", IssueState::PlanReview, &mut ctx).await.unwrap(), IssueState::Chunks);
+        assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::CodeReview);
+        let st = ctx.peers[0].state.clone().unwrap();
+        assert_eq!((st.branch.as_deref(), st.base_sha.as_deref(), st.baseline_ok), (Some(branch.as_str()), Some(sha.as_str()), Some(true)));
+        assert_eq!((st.worktree.as_deref(), st.remote_tip), (Some(wt.as_path()), None));
+        assert_eq!(ctx.peers[0].r#ref, "master", "the MR targets the peer's ref");
+        assert_eq!(sh_git(&wt, &["symbolic-ref", "--short", "HEAD"]), branch, "on the branch, not detached");
+        assert_eq!(sh_git(&wt, &["rev-parse", "HEAD"]), sha);
+        assert_eq!(log_of(&rec, "refresh_peer"), [format!("refresh_peer pr {sha}")], "the box's project stopped and up again");
+        let gates: Vec<Value> = app.db(|c| {
+            let mut q = c.prepare("SELECT json FROM events WHERE kind='gate' ORDER BY rowid")?;
+            let rows = q.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.iter().map(|j| serde_json::from_str(j).unwrap()).collect())
+        }).unwrap();
+        assert!(gates.iter().any(|g| g["name"] == "setup" && g["repo"] == "pr"), "{gates:?}");
+        assert!(gates.iter().any(|g| g["name"] == "baseline" && g["repo"] == "pr" && g["ok"] == true), "{gates:?}");
+        // Done once: CHUNKS again switches nothing.
+        rec.0.lock().unwrap().clear();
+        app.make_writable("P-1", &mut ctx).await.unwrap();
+        assert!(rec.0.lock().unwrap().is_empty(), "{:?}", rec.0.lock().unwrap());
+    }
+
+    #[tokio::test]
+    async fn a_red_peer_baseline_goes_back_to_planning() {
+        let (_tmp, app, rec, mut ctx) = switch_app().await;
+        rec.0.lock().unwrap().insert(0, "fail gate".into());
+        let e = app.chunks("P-1", &mut ctx).await.unwrap_err().to_string();
+        assert!(e.starts_with("pr: setup failed:"), "{e}");
+        // Setup passes, Tests red: back to the manager, naming the repo.
+        rec.0.lock().unwrap()[0] = "fail tests".into();
+        assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::Planning);
+        assert_eq!(ctx.feedback, ["pr's tests already fail at the run's base, before any change (its Tests baseline is red); plan with that in mind"]);
+        assert_eq!(ctx.peers[0].state.as_ref().unwrap().baseline_ok, Some(false));
+        // Planned and approved again, the chunks run: a known red baseline doesn't bounce twice.
+        ctx.feedback.clear();
+        assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::CodeReview);
+    }
+
+    #[tokio::test]
+    async fn a_switch_interrupted_after_the_branch_resumes() {
+        let (tmp, app, rec, mut ctx) = switch_app().await;
+        let (sha, wt, branch) = (ctx.peers[0].sha.clone().unwrap(), crate::peers::worktree(tmp.path(), "pr", "P-1"), app.profile.branch("P-1"));
+        // The branch was made, then the step died before `state` was saved.
+        git::start_run_branch(&wt, &branch, &sha).unwrap();
+        app.make_writable("P-1", &mut ctx).await.unwrap();
+        assert_eq!(ctx.peers[0].state.as_ref().unwrap().branch.as_deref(), Some(branch.as_str()));
+        assert_eq!(sh_git(&wt, &["symbolic-ref", "--short", "HEAD"]), branch);
+        // Died after `state` was saved, before the baseline: only the baseline runs again.
+        ctx.peers[0].state.as_mut().unwrap().baseline_ok = None;
+        rec.0.lock().unwrap().clear();
+        app.make_writable("P-1", &mut ctx).await.unwrap();
+        assert_eq!(log_of(&rec, "gate "), ["gate Setup target=pr", "gate Tests target=pr"]);
+        assert!(log_of(&rec, "refresh_peer").is_empty());
+        assert_eq!(ctx.peers[0].state.as_ref().unwrap().baseline_ok, Some(true));
+    }
+
+    #[tokio::test]
+    async fn readonly_answer_replans_without_the_repo() {
+        let (_tmp, app, _rec, mut ctx) = switch_app().await;
+        ctx.peers[0].rw = true;
+        ctx.inbox = Some(answered(&app, "P-1", "plan_review", "readonly: pr"));
+        assert_eq!(app.waiting_for_me("P-1", IssueState::PlanReview, &mut ctx).await.unwrap(), IssueState::Planning);
+        assert!(ctx.peers[0].readonly && !ctx.peers[0].rw);
+        assert_eq!(ctx.feedback, ["Requester: pr stays read-only; don't change it"]);
+        ctx.inbox = Some(answered(&app, "P-1", "plan_review", "readonly: nope"));
+        assert_eq!(app.waiting_for_me("P-1", IssueState::PlanReview, &mut ctx).await.unwrap_err().to_string(), "nope is not a peer of this run");
+        // The manager sees why, and a chunk there goes back to it.
+        let pr = crate::peers::Peer { repo: "pr".into(), readonly: true, ..Default::default() };
+        let (r, ctx, rec, _t) = plan_with_flag(vec![pr], vec![plan_of(json!([chunk("1", Some("pr"))])), plan_of(json!([chunk("1", None)]))], true).await;
+        assert!(r.is_ok(), "{r:?}");
+        let inputs = manager_inputs(&rec);
+        assert_eq!(inputs[0]["repos"][1]["role"], "peer (read-only, by request)");
+        assert_eq!(inputs[1]["feedback"], json!(["Plan rejected: chunk 1 targets pr, which the requester keeps read-only"]));
+        // Approved, nothing is switched.
+        let (_tmp, app, rec, mut sw) = switch_app().await;
+        sw.peers[0].readonly = true;
+        sw.plan = ctx.plan;
+        app.make_writable("P-1", &mut sw).await.unwrap();
+        assert!(sw.peers[0].state.is_none() && log_of(&rec, "refresh_peer").is_empty());
+    }
+
+    #[tokio::test]
+    async fn readonly_is_refused_for_a_peer_with_commits() {
+        let (_tmp, app, _rec, mut ctx) = switch_app().await;
+        app.make_writable("P-1", &mut ctx).await.unwrap();
+        ctx.inbox = Some(answered(&app, "P-1", "plan_review", "readonly: pr"));
+        let e = app.waiting_for_me("P-1", IssueState::PlanReview, &mut ctx).await.unwrap_err().to_string();
+        assert_eq!(e, crate::peers::cant_drop("pr"));
+        assert!(!ctx.peers[0].readonly && ctx.peers[0].state.is_some());
+    }
+
+    #[tokio::test]
+    async fn a_remote_branch_from_an_earlier_run_is_adopted_as_the_lease() {
+        let (tmp, app, rec, mut ctx) = switch_app().await;
+        let (pr, origin, branch) = (tmp.path().join("pr"), tmp.path().join("pr-origin.git"), app.profile.branch("P-1"));
+        sh_git(tmp.path(), &["clone", "-q", "--bare", &pr.display().to_string(), &origin.display().to_string()]);
+        sh_git(&pr, &["remote", "add", "origin", &origin.display().to_string()]);
+        // Not on this run's base: refused before anything moves.
+        let older = sh_git(&pr, &["rev-parse", "master~1"]);
+        let aside = sh_git(&pr, &["commit-tree", "-p", &older, "-m", "aside", "master~1^{tree}"]);
+        sh_git(&pr, &["push", "-q", "origin", &format!("{aside}:refs/heads/{branch}")]);
+        let e = app.make_writable("P-1", &mut ctx).await.unwrap_err().to_string();
+        assert_eq!(e, format!("branch {branch} already exists on pr's remote at {aside}, not on this run's base"));
+        assert!(ctx.peers[0].state.is_none() && log_of(&rec, "refresh_peer").is_empty());
+        // An ancestor of the base: built on, it is the lease.
+        sh_git(&pr, &["push", "-q", "-f", "origin", &format!("{older}:refs/heads/{branch}")]);
+        app.make_writable("P-1", &mut ctx).await.unwrap();
+        assert_eq!(ctx.peers[0].state.as_ref().unwrap().remote_tip.as_deref(), Some(older.as_str()));
+    }
+
+    #[tokio::test]
+    async fn rw_premark_switches_at_first_approval() {
+        let (_tmp, mut app, _rec, mut ctx) = switch_app().await;
+        ctx.plan = Some(json!({"chunks": [chunk("1", None)]}));
+        app.make_writable("P-1", &mut ctx).await.unwrap();
+        assert!(ctx.peers[0].state.is_none(), "not targeted, not pre-marked: read-only");
+        ctx.peers[0].rw = true;
+        app.writable_peers = false;
+        app.make_writable("P-1", &mut ctx).await.unwrap();
+        assert!(ctx.peers[0].state.is_none(), "no switch until writable peers are on (P13)");
+        app.writable_peers = true;
+        app.make_writable("P-1", &mut ctx).await.unwrap();
+        assert!(ctx.peers[0].state.is_some(), "`:rw` switches even when the plan doesn't target it");
+    }
+
+    #[tokio::test]
+    async fn the_plan_card_names_the_mr_repos() {
+        let (_tmp, app, _rec, mut ctx) = switch_app().await;
+        let both = ctx.plan.clone().unwrap();
+        let card = app.plan_review_card(&ctx, &both).unwrap();
+        assert_eq!(card["repos"], "MRs in: aym, pr");
+        assert!(card["how"].as_str().unwrap().ends_with("; `readonly: <repo>` keeps a peer read-only (no MR there)"), "{card}");
+        let primary = json!({"chunks": [chunk("1", None)]});
+        let card = app.plan_review_card(&ctx, &primary).unwrap();
+        assert_eq!(card["repos"], "MRs in: aym · running only: pr");
+        assert!(!card["how"].as_str().unwrap().contains("readonly"));
+        ctx.peers[0].rw = true;
+        assert_eq!(app.plan_review_card(&ctx, &primary).unwrap()["repos"], "MRs in: aym, pr");
+        let single = Ctx { repo: Some("aym".into()), ..Default::default() };
+        assert!(app.plan_review_card(&single, &json!({"size": "big", "chunks": [chunk("1", None)]})).unwrap().get("repos").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_light_package_cannot_make_a_peer_writable() {
+        let (tmp, app, rec, mut ctx) = switch_app().await;
+        crate::packages::create(tmp.path(), "light", "m").unwrap();
+        ctx.package = Some(crate::packages::Selection { id: "light".into(), version: 1, subagents: false, claude: true, codex: false });
+        let e = app.make_writable("P-1", &mut ctx).await.unwrap_err().to_string();
+        assert_eq!(e, "writable peers need a team package; answer `readonly: pr`");
+        assert!(ctx.peers[0].state.is_none() && log_of(&rec, "refresh_peer").is_empty());
+    }
+
+    #[tokio::test]
+    async fn an_existing_pr_run_cannot_make_a_peer_writable() {
+        let (_tmp, app, rec, mut ctx) = switch_app().await;
+        ctx.existing_pr = Some(json!({"id": 7, "branch": "feature/x"}));
+        let e = app.make_writable("P-1", &mut ctx).await.unwrap_err().to_string();
+        assert_eq!(e, "this run continues an existing MR, so pr can't get one; answer `readonly: pr`");
+        assert!(ctx.peers[0].state.is_none() && log_of(&rec, "refresh_peer").is_empty());
+        // The manager hears it when it plans a chunk there.
+        let pr = crate::peers::Peer { repo: "pr".into(), ..Default::default() };
+        let (r, _, rec, _t) = plan_with_ctx(vec![pr], vec![plan_of(json!([chunk("1", Some("pr"))])), plan_of(json!([chunk("1", None)]))], true,
+            |c| c.existing_pr = Some(json!({"id": 7, "branch": "feature/x"}))).await;
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(manager_inputs(&rec)[1]["feedback"], json!(["Plan rejected: this run continues an existing MR, so pr can't get one; answer `readonly: pr`"]));
+    }
+
+    #[tokio::test]
+    async fn a_worker_run_cannot_make_a_peer_writable() {
+        let (_tmp, app, rec, mut ctx) = switch_app().await;
+        rec.0.lock().unwrap().insert(0, "as worker".into());
+        let e = app.make_writable("P-1", &mut ctx).await.unwrap_err().to_string();
+        assert_eq!(e, "writable peers on a worker arrive in a later version");
+        assert!(ctx.peers[0].state.is_none());
     }
 
     #[tokio::test]

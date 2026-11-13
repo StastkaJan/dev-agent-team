@@ -18,7 +18,7 @@ export interface Package {
 /** `claude` / `codex`: light review's reviewers. */
 export interface Selection { package: string; subagents: boolean; claude: boolean; codex: boolean; instructions?: string;
   /** `""` is Default: no host is sent, the profile default applies. */ host?: string;
-  /** Ticket start only: comma-separated `repo[@branch]`; `""` = the refiner decides. */ peers?: string;
+  /** Ticket start only: comma-separated `repo[@branch][:rw]`; `""` = the refiner decides. */ peers?: string;
   /** Ticket start only: run without peers. */ noPeers?: boolean }
 const EMPTY: Selection = { package: "", subagents: false, claude: true, codex: false, instructions: "", host: "", peers: "", noPeers: false };
 
@@ -121,7 +121,7 @@ export function StartButton({ capability, label, title, repo, withPeers, onStart
       <HostSelect capability={capability} repo={repo} value={selection.host ?? ""} disabled={busy}
         onChange={(host) => setSelection({ ...selection, host })} />
       {withPeers && <>
-        <label>Peer repos (repo or repo@branch, comma-separated; empty = the refiner decides)
+        <label>Peer repos (repo or repo@branch, `:rw` to make one writable; comma-separated; empty = the refiner decides)
           <input type="text" value={selection.peers ?? ""} disabled={busy || !!selection.noPeers}
             placeholder="e.g. aym, prebid@feat/x"
             onChange={(e) => setSelection({ ...selection, peers: e.target.value })} />

@@ -21,15 +21,21 @@ pub struct Peer {
     pub state: Option<crate::flow::RepoState>,
 }
 
-/// A peer as asked for (`--peer repo[@branch]`, a `peers:` answer, a refiner pick).
+/// A peer as asked for (`--peer repo[@branch][:rw]`, a `peers:` answer, a refiner pick).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PeerArg {
     pub repo: String,
     pub r#ref: Option<String>,
+    /// `:rw`: pre-marked writable (P9).
+    pub rw: bool,
 }
 
 pub fn parse_arg(s: &str) -> Result<PeerArg> {
     let s = s.trim();
+    let (s, rw) = match s.strip_suffix(":rw") {
+        Some(rest) => (rest.trim_end(), true),
+        None => (s, false),
+    };
     let (repo, r#ref) = match s.split_once('@') {
         Some((r, b)) => (r.trim(), Some(b.trim())),
         None => (s, None),
@@ -40,7 +46,37 @@ pub fn parse_arg(s: &str) -> Result<PeerArg> {
     if let Some(b) = r#ref {
         crate::git::check_branch(b)?;
     }
-    Ok(PeerArg { repo: repo.to_string(), r#ref: r#ref.map(str::to_string) })
+    Ok(PeerArg { repo: repo.to_string(), r#ref: r#ref.map(str::to_string), rw })
+}
+
+/// `readonly: <repo>` (P16); `None` when the answer isn't one.
+pub fn parse_readonly(a: &str) -> Option<Result<String>> {
+    let a = a.trim();
+    if !a.get(..9)?.eq_ignore_ascii_case("readonly:") {
+        return None;
+    }
+    let repo = a[9..].trim();
+    Some(match repo.is_empty() || repo.contains([' ', ',', '@']) {
+        true => Err(anyhow!("invalid answer {a:?}: expected `readonly: <repo>`")),
+        false => Ok(repo.to_string()),
+    })
+}
+
+/// Why writable peer `repo` stays (spec §4.2).
+pub fn cant_drop(repo: &str) -> String {
+    format!("{repo} has commits for this run (writable); it can't be dropped. Answer `readonly: {repo}` before the plan is approved, or stop the run")
+}
+
+/// The plan card's repos line: "MRs in: aym, pr · running only: web". `writable` are the repos
+/// that get an MR; every other repo of the run (the primary too) is running only.
+pub fn plan_line(primary: &str, writable: &[String], peers: &[Peer]) -> String {
+    let rest: Vec<&str> = std::iter::once(primary).chain(peers.iter().map(|p| p.repo.as_str()))
+        .filter(|r| !writable.iter().any(|w| w == r)).collect();
+    let mut line = format!("MRs in: {}", writable.join(", "));
+    if !rest.is_empty() {
+        line += &format!(" · running only: {}", rest.join(", "));
+    }
+    line
 }
 
 /// `peers: none` / `peers: a, b@x`; `None` when the answer isn't a peers answer.
@@ -119,7 +155,7 @@ pub struct Chosen {
 }
 
 fn args_of(peers: &[Peer]) -> Vec<PeerArg> {
-    peers.iter().map(|p| PeerArg { repo: p.repo.clone(), r#ref: Some(p.r#ref.clone()).filter(|r| !r.is_empty()) }).collect()
+    peers.iter().map(|p| PeerArg { repo: p.repo.clone(), r#ref: Some(p.r#ref.clone()).filter(|r| !r.is_empty()), rw: p.rw }).collect()
 }
 
 /// Spec §4 / D9: a fixed set (`--peer`, `--no-peers`, a `peers:` answer) stays, and an invalid
@@ -137,10 +173,10 @@ pub fn from_refiner(profile: &crate::profile::Profile, primary: &str, payload_pe
         let mut kept: Vec<PeerArg> = vec![];
         for v in payload_peers.as_array().into_iter().flatten() {
             let arg = match (v["repo"].as_str(), &v["ref"]) {
-                (Some(repo), Value::Null) => Ok(PeerArg { repo: repo.to_string(), r#ref: None }),
-                (Some(repo), Value::String(b)) if b.is_empty() => Ok(PeerArg { repo: repo.to_string(), r#ref: None }),
+                (Some(repo), Value::Null) => Ok(PeerArg { repo: repo.to_string(), r#ref: None, rw: false }),
+                (Some(repo), Value::String(b)) if b.is_empty() => Ok(PeerArg { repo: repo.to_string(), r#ref: None, rw: false }),
                 (Some(repo), Value::String(b)) => crate::git::check_branch(b)
-                    .map(|_| PeerArg { repo: repo.to_string(), r#ref: Some(b.clone()) }),
+                    .map(|_| PeerArg { repo: repo.to_string(), r#ref: Some(b.clone()), rw: false }),
                 (Some(_), other) => Err(anyhow!("ref {other} is not a branch name")),
                 (None, _) => Err(anyhow!("not a {{repo, ref?}} entry")),
             };
@@ -163,8 +199,7 @@ pub fn from_refiner(profile: &crate::profile::Profile, primary: &str, payload_pe
         for w in current.iter().filter(|p| is_writable(p)) {
             let same = out.peers.iter().position(|p| p.repo == w.repo);
             if !same.is_some_and(|i| out.peers[i].r#ref.is_empty() || out.peers[i].r#ref == w.r#ref) {
-                out.dropped.push((w.repo.clone(), format!("{} has commits for this run (writable); it can't be dropped. \
-                    Answer `readonly: {}` before the plan is approved, or stop the run", w.repo, w.repo)));
+                out.dropped.push((w.repo.clone(), cant_drop(&w.repo)));
             }
             match same {
                 Some(i) => out.peers[i] = w.clone(),
@@ -187,7 +222,7 @@ pub fn is_writable(p: &Peer) -> bool {
 }
 
 pub fn from_args(args: &[PeerArg]) -> Vec<Peer> {
-    args.iter().map(|a| Peer { repo: a.repo.clone(), r#ref: a.r#ref.clone().unwrap_or_default(), sha: None, ..Default::default() }).collect()
+    args.iter().map(|a| Peer { repo: a.repo.clone(), r#ref: a.r#ref.clone().unwrap_or_default(), sha: None, rw: a.rw, ..Default::default() }).collect()
 }
 
 /// Peers run only on this machine until `peers_on_workers` (Task 17 removes this): an explicit
@@ -380,15 +415,38 @@ mod tests {
 
     #[test]
     fn args_and_answers_parse() {
-        assert_eq!(parse_arg("pr").unwrap(), PeerArg { repo: "pr".into(), r#ref: None });
-        assert_eq!(parse_arg(" pr @ x ").unwrap(), PeerArg { repo: "pr".into(), r#ref: Some("x".into()) });
-        assert_eq!(parse_arg("pr@feat/x").unwrap(), PeerArg { repo: "pr".into(), r#ref: Some("feat/x".into()) });
+        assert_eq!(parse_arg("pr").unwrap(), PeerArg { repo: "pr".into(), r#ref: None, rw: false });
+        assert_eq!(parse_arg(" pr @ x ").unwrap(), PeerArg { repo: "pr".into(), r#ref: Some("x".into()), rw: false });
+        assert_eq!(parse_arg("pr@feat/x").unwrap(), PeerArg { repo: "pr".into(), r#ref: Some("feat/x".into()), rw: false });
         for bad in ["", "@x", "pr@", "pr@-x", "pr@a b"] { assert!(parse_arg(bad).is_err(), "{bad:?}"); }
         assert!(parse_answer("approve").is_none());
         assert_eq!(parse_answer("peers: none").unwrap().unwrap(), vec![]);
         assert_eq!(parse_answer("Peers:  pr@x , aym ").unwrap().unwrap(),
-            vec![PeerArg { repo: "pr".into(), r#ref: Some("x".into()) }, PeerArg { repo: "aym".into(), r#ref: None }]);
+            vec![PeerArg { repo: "pr".into(), r#ref: Some("x".into()), rw: false }, PeerArg { repo: "aym".into(), r#ref: None, rw: false }]);
         assert!(parse_answer("peers: pr@").unwrap().is_err());
+    }
+
+    #[test]
+    fn parse_rw_and_readonly() {
+        let arg = |repo: &str, r#ref: Option<&str>, rw| PeerArg { repo: repo.into(), r#ref: r#ref.map(Into::into), rw };
+        assert_eq!(parse_arg("a@b:rw").unwrap(), arg("a", Some("b"), true));
+        assert_eq!(parse_arg("a:rw").unwrap(), arg("a", None, true));
+        assert_eq!(parse_arg("a@b").unwrap(), arg("a", Some("b"), false));
+        assert_eq!(from_args(&[arg("a", Some("b"), true)])[0], Peer { repo: "a".into(), r#ref: "b".into(), rw: true, ..Default::default() });
+        for bad in [":rw", "@b:rw", "a@:rw"] { assert!(parse_arg(bad).is_err(), "{bad:?}"); }
+        assert_eq!(parse_readonly("readonly: a").unwrap().unwrap(), "a");
+        assert_eq!(parse_readonly(" ReadOnly:a ").unwrap().unwrap(), "a");
+        assert!(parse_readonly("readonly:").unwrap().is_err());
+        assert!(parse_readonly("readonly: a, b").unwrap().is_err());
+        assert!(parse_readonly("approve").is_none() && parse_readonly("peers: a").is_none());
+    }
+
+    #[test]
+    fn plan_line_lists_writable_and_running_only() {
+        let peers = [Peer { repo: "pr".into(), ..Default::default() }, Peer { repo: "web".into(), ..Default::default() }];
+        assert_eq!(plan_line("aym", &["aym".into(), "pr".into()], &peers), "MRs in: aym, pr · running only: web");
+        assert_eq!(plan_line("aym", &["pr".into()], &peers), "MRs in: pr · running only: aym, web");
+        assert_eq!(plan_line("aym", &["aym".into(), "pr".into(), "web".into()], &peers), "MRs in: aym, pr, web");
     }
 
     #[test]
