@@ -36,7 +36,7 @@ Neighbours: gate scheduling in [01-orchestrator.md](01-orchestrator.md), agent c
 | key | Run key, also the worktree directory name. `valid_key`: ASCII alnum, `-`, `_`, `.`, no `..`, not ending `.gitdir`. |
 | Sysbox | OCI runtime that lets a non-privileged container run its own dockerd. Box root still owns files it writes to `/work` as host root, hence sweeps. |
 | checkout | [stack.rs:195](../../crates/dat/src/stack.rs#L195) `Checkout`: one repo's worktree in the box. `checkouts` ([stack.rs:1804](../../crates/dat/src/stack.rs#L1804)) lists the primary first (`/work`, project `None`), then each peer. |
-| peer | A second repo whose stack runs in the same box for one ticket ([peers.rs:9](../../crates/dat/src/peers.rs#L9) `Peer`). Mount `/peers/<repo>`, compose project `-p <repo>`, override `/dat/override-<repo>.yml`. Local runs only. |
+| peer | A second repo whose stack runs in the same box for one ticket ([peers.rs:9](../../crates/dat/src/peers.rs#L9) `Peer`). Mount `/peers/<repo>`, compose project `-p <repo>`, override `/dat/override-<repo>.yml`. On a worker too since protocol 6. |
 | peer worktree | `data/worktrees/peers/<repo>/<key>`, inside the `data/worktrees` mount (same `nosuid,nodev`), detached at a recorded sha. |
 | `DAT_CACHE` | Env var for `prepare`: that checkout's cache root, `/var/lib/docker/dat-cache` for the primary, `/var/lib/docker/dat-cache/<repo>` for a peer ([stack.rs:233](../../crates/dat/src/stack.rs#L233)). |
 | compose project | Project compose file plus dat's `/dat/override.yml` (sysfs tmpfs masks, `NO_PROXY`, build network, cache mounts). |
@@ -175,29 +175,30 @@ Invariants:
 
 The per-job gateway. Protocol: one request line `{"command","service","timeout"}`, then `{"out": ...}` lines, then `{"exit","timed_out","secs","reverted","error"}`. The client keeps its write half open; EOF cancels the call ([mod.rs:2](../../crates/dat/src/boxshell/mod.rs#L2)).
 
-- Constants: `DEFAULT_TIMEOUT` 600 s, `MAX_TIMEOUT` 1800 s, `MAX_STREAM` 1 MiB, `MAX_REQUEST` 64 KiB, `MAX_EVENT_COMMAND` 500 chars [mod.rs:22](../../crates/dat/src/boxshell/mod.rs#L22); `CALL_GRACE` 30 s, `REQUEST_TIMEOUT` 10 s, `MAX_CONNECTIONS` 8 [mod.rs:162](../../crates/dat/src/boxshell/mod.rs#L162)
+- Constants: `DEFAULT_TIMEOUT` 600 s, `MAX_TIMEOUT` 1800 s, `MAX_STREAM` 1 MiB, `MAX_REQUEST` 64 KiB, `MAX_EVENT_COMMAND` 500 chars [mod.rs:22](../../crates/dat/src/boxshell/mod.rs#L22); `CALL_GRACE` 30 s, `REQUEST_TIMEOUT` 10 s, `MAX_CONNECTIONS` 8 [mod.rs:163](../../crates/dat/src/boxshell/mod.rs#L163)
 - `ShellSpec`: gate spec plus the role's `readonly`, `whole_ro`, `writable` [mod.rs:31](../../crates/dat/src/boxshell/mod.rs#L31)
 - `shell_allowed()`: `agent_shell` on, state in `needs_box` (Planning, Chunks, CodeReview, Verify), role has `Bash`, non-empty `egress`, workspace mode not `none` [mod.rs:44](../../crates/dat/src/boxshell/mod.rs#L44)
 - `compose_services()`: service names for the prompt, read via `guard::read_regular` (no symlinks, no fifo, at most 1 MiB) [mod.rs:59](../../crates/dat/src/boxshell/mod.rs#L59)
 - `stack_note()`: system prompt text; with no shell, tells the agent gates run after the job [mod.rs:69](../../crates/dat/src/boxshell/mod.rs#L69)
-- `Runner`, `Stopper`: injected `stack::shell` and `stack::stop_box` (fakes in tests) [mod.rs:132](../../crates/dat/src/boxshell/mod.rs#L132)
-- `Ctx`: job id, target, guard baseline, `turn` mutex (one call at a time), last secrets, `called` flag, held worktree lock [mod.rs:171](../../crates/dat/src/boxshell/mod.rs#L171)
-- `worktree_lock`, `wait_closed` (per-process lock per worktree) [mod.rs:204](../../crates/dat/src/boxshell/mod.rs#L204)
-- `shell_marker`, `taint_marker` [mod.rs:219](../../crates/dat/src/boxshell/mod.rs#L219), [mod.rs:467](../../crates/dat/src/boxshell/mod.rs#L467)
-- `settle_worktree()`: before git/gate/agent work, a marked worktree has its box stopped and is reset to HEAD [mod.rs:229](../../crates/dat/src/boxshell/mod.rs#L229)
-- `stop_after_crash()`: startup path, stops the box when the shell marker exists [mod.rs:255](../../crates/dat/src/boxshell/mod.rs#L255)
-- `reap_leftovers()`: removes `data/jobs/*.box`, `*.box.guard`, `data/b/*` when no gateway of this process is live [mod.rs:265](../../crates/dat/src/boxshell/mod.rs#L265)
-- `Gateway::start` / `start_with`: take worktree lock, recover from crash/taint, take guard baseline, bind socket mode 0600, write shell marker, spawn accept loop [mod.rs:291](../../crates/dat/src/boxshell/mod.rs#L291)
-- `Gateway::shutdown` -> `finish` -> `close`: stop box if any call happened, restore, emit `box_shell_closed`, remove marker; on error `discard_work` [mod.rs:390](../../crates/dat/src/boxshell/mod.rs#L390), [mod.rs:552](../../crates/dat/src/boxshell/mod.rs#L552)
-- `Drop for Gateway`: background close, or (no runtime) restore under a blocking key lock [mod.rs:411](../../crates/dat/src/boxshell/mod.rs#L411)
-- `discard_work()`: write taint marker, remove special rule files, `git reset` to HEAD, remove marker [mod.rs:480](../../crates/dat/src/boxshell/mod.rs#L480)
-- `guard_store()`: `<socket dir>.guard`, beside the socket dir (which is mounted into the agent) [mod.rs:518](../../crates/dat/src/boxshell/mod.rs#L518)
-- `Out`: line redactor plus 1 MiB cap with a forced flush for very long lines [mod.rs:607](../../crates/dat/src/boxshell/mod.rs#L607)
-- `progress_sink()`: forwards `box_waiting`/`box_up`/`box_failed` as `[dat] ...` lines to the client [mod.rs:650](../../crates/dat/src/boxshell/mod.rs#L650)
-- `call_service()`: service name `[A-Za-z0-9][A-Za-z0-9_.-]*`; the default service maps to `None` so stack `user`/`workdir` apply [mod.rs:702](../../crates/dat/src/boxshell/mod.rs#L702)
-- `serve()`: one connection [mod.rs:713](../../crates/dat/src/boxshell/mod.rs#L713)
+- `Runner`, `Stopper`: injected `stack::shell` and `stack::stop_box` (fakes in tests) [mod.rs:133](../../crates/dat/src/boxshell/mod.rs#L133)
+- `Ctx`: job id, target, guard baseline, `others` (whole-tree snapshots of the box's other checkouts), `turn` mutex (one call at a time), last secrets, `called` flag, held worktree locks [mod.rs:172](../../crates/dat/src/boxshell/mod.rs#L172)
+- `Other`, `other_checkouts()`: in a peered run, every checkout of the box but the target's (the primary in a peer chunk, every other peer) [mod.rs:205](../../crates/dat/src/boxshell/mod.rs#L205), [mod.rs:212](../../crates/dat/src/boxshell/mod.rs#L212)
+- `worktree_lock`, `wait_closed` (per-process lock per worktree) [mod.rs:228](../../crates/dat/src/boxshell/mod.rs#L228)
+- `shell_marker`, `taint_marker` [mod.rs:243](../../crates/dat/src/boxshell/mod.rs#L243), [mod.rs:528](../../crates/dat/src/boxshell/mod.rs#L528)
+- `settle_worktree()`: before git/gate/agent work, a marked worktree has its box stopped and is reset to HEAD [mod.rs:253](../../crates/dat/src/boxshell/mod.rs#L253)
+- `stop_after_crash()`: startup path, stops the box when the shell marker exists [mod.rs:279](../../crates/dat/src/boxshell/mod.rs#L279)
+- `reap_leftovers()`: removes `data/jobs/*.box`, `*.box.guard`, `data/b/*` when no gateway of this process is live [mod.rs:289](../../crates/dat/src/boxshell/mod.rs#L289)
+- `Gateway::start` / `start_with`: take the worktree locks (target and others, in path order), recover every marked one from crash/taint, take the guard baseline and the others' snapshots, bind socket mode 0600, write a shell marker beside each guarded checkout, spawn accept loop [mod.rs:315](../../crates/dat/src/boxshell/mod.rs#L315)
+- `Gateway::shutdown` -> `finish` -> `close`: stop box if any call happened, restore (`restore_now`: the baseline, then each other checkout whole, [mod.rs:597](../../crates/dat/src/boxshell/mod.rs#L597)), emit `box_shell_closed`, remove the markers; on error `discard_all` (every guarded checkout to HEAD, [mod.rs:508](../../crates/dat/src/boxshell/mod.rs#L508)) [mod.rs:437](../../crates/dat/src/boxshell/mod.rs#L437), [mod.rs:629](../../crates/dat/src/boxshell/mod.rs#L629)
+- `Drop for Gateway`: background close, or (no runtime) restore under a blocking key lock [mod.rs:458](../../crates/dat/src/boxshell/mod.rs#L458)
+- `discard_work()`: write taint marker, remove special rule files, `git reset` to HEAD, remove marker [mod.rs:541](../../crates/dat/src/boxshell/mod.rs#L541)
+- `guard_store()`: `<socket dir>.guard`, beside the socket dir (which is mounted into the agent) [mod.rs:581](../../crates/dat/src/boxshell/mod.rs#L581)
+- `Out`: line redactor plus 1 MiB cap with a forced flush for very long lines [mod.rs:687](../../crates/dat/src/boxshell/mod.rs#L687)
+- `progress_sink()`: forwards `box_waiting`/`box_up`/`box_failed` as `[dat] ...` lines to the client [mod.rs:730](../../crates/dat/src/boxshell/mod.rs#L730)
+- `call_service()`: service name `[A-Za-z0-9][A-Za-z0-9_.-]*`; the default service maps to `None` so stack `user`/`workdir` apply [mod.rs:782](../../crates/dat/src/boxshell/mod.rs#L782)
+- `serve()`: one connection [mod.rs:793](../../crates/dat/src/boxshell/mod.rs#L793)
 
-Lock order: `turn`, then the box key lock ([mod.rs:182](../../crates/dat/src/boxshell/mod.rs#L182)).
+Lock order: `turn`, then the box key lock ([mod.rs:186](../../crates/dat/src/boxshell/mod.rs#L186)).
 
 ### crates/dat/src/boxshell/guard.rs
 
@@ -282,15 +283,15 @@ A run can carry peer repos, chosen per ticket (refiner, `dat start --peer/--no-p
 - Health check: before each gate `check_peers` ([stack.rs:1400](../../crates/dat/src/stack.rs#L1400)) looks at every peer project: the stack's own `service` is down unless `running`, any other service when restarting, dead or exited non-zero (one-shots exit 0). A down service gets one `up -d`; still down, or a failed `up -d`, fails with `peer <repo>: <service> is down` (plus `(up -d failed: …)`) and escalates.
 - Refresh: at chunk start, light rounds, self-review and rebase the flow calls `refresh_peer` ([stack.rs:1446](../../crates/dat/src/stack.rs#L1446)) when a peer's sha moved: `compose -p <repo> stop`, sweep `/peers/<repo>`, `git checkout --force --detach <sha>` + `git clean -fd`, `compose -p <repo> build`, `compose -p <repo> up -d --force-recreate`, event `peer_updated {repo, from, to}`. A failed step reads `peer <repo>: <step> failed: ...`.
 - MR: the description gets a "Tested with" list, one line `<repo> @ <ref> (<sha>)` per peer, from the last green gate. A failing gate after a peer moved since that gate starts with `<repo> moved <from>→<to> since the last green gate`.
-- Agents: `dat-box --repo <peer>` runs in that peer's stack ([mod.rs:106](../../crates/dat/src/boxshell/mod.rs#L106)). The `dat/agent-base` image must be rebuilt for the flag to exist, and an old serve ignores `--repo` and runs the command in the primary. `dat-box` also sends its cwd: the gateway maps `/work[/<rel>]` to the checkout mount for `docker exec -w` ([mod.rs:148](../../crates/dat/src/boxshell/mod.rs#L148) `work_dir`); a cwd outside `/work`, or none (old image), uses the checkout mount.
+- Agents: `dat-box --repo <peer>` runs in that peer's stack ([mod.rs:106](../../crates/dat/src/boxshell/mod.rs#L106)). The `dat/agent-base` image must be rebuilt for the flag to exist, and an old serve ignores `--repo` and runs the command in the primary. `dat-box` also sends its cwd: the gateway maps `/work[/<rel>]` to the checkout mount for `docker exec -w` ([mod.rs:149](../../crates/dat/src/boxshell/mod.rs#L149) `work_dir`); a cwd outside `/work`, or none (old image), uses the checkout mount.
 
 #### Writable peers
 
-A plan chunk may name a peer `repo`. Approving the plan makes that peer writable ([flow.rs:2386](../../crates/dat/src/flow.rs#L2386) `make_writable`; the plan is checked by [flow.rs:4535](../../crates/dat/src/flow.rs#L4535) `check_plan_repos`): a run branch `profile.branch(key)` at the peer's sha and its own state. The plan card shows `MRs in: <repo>, … · running only: <repo>, …`. `readonly: <repo>` keeps a peer read-only (refused once it has commits); `--peer <repo>:rw` pre-marks it. Light packages and `existing_pr` runs refuse writable peers.
+A plan chunk may name a peer `repo`. Approving the plan makes that peer writable ([flow.rs:2408](../../crates/dat/src/flow.rs#L2408) `make_writable`; the plan is checked by [flow.rs:4561](../../crates/dat/src/flow.rs#L4561) `check_plan_repos`): a run branch `profile.branch(key)` at the peer's sha and its own state. The plan card shows `MRs in: <repo>, … · running only: <repo>, …`. `readonly: <repo>` keeps a peer read-only (refused once it has commits); `--peer <repo>:rw` pre-marks it. Light packages and `existing_pr` runs refuse writable peers.
 
-- Chunks work in their repo (`Ctx.chunk_repo`, `None` = primary). Every writable repo's Green gate passes before code review and before the push; each repo is rebased onto its own MR target ([flow.rs:3572](../../crates/dat/src/flow.rs#L3572)). Feedback lines name their repo (`[<repo>] file:line: …`).
-- Publish ([flow.rs:3703](../../crates/dat/src/flow.rs#L3703) `publish_all`, [flow.rs:3771](../../crates/dat/src/flow.rs#L3771) `publish_repo`) is resumable: it looks up an existing MR by source branch before `create_pr`, opens one MR per repo with commits (a repo with none is skipped), and bodies carry `Related MRs`, `Merge order` and `Tested with`. CI waits for every MR.
-- `pr_ready_all` ([flow.rs:3996](../../crates/dat/src/flow.rs#L3996)): one tracker comment lists every MR, one `pr_ready` inbox item with `prs`.
+- Chunks work in their repo (`Ctx.chunk_repo`, `None` = primary). Every writable repo's Green gate passes before code review and before the push; each repo is rebased onto its own MR target ([flow.rs:3594](../../crates/dat/src/flow.rs#L3594)). Feedback lines name their repo (`[<repo>] file:line: …`).
+- Publish ([flow.rs:3725](../../crates/dat/src/flow.rs#L3725) `publish_all`, [flow.rs:3793](../../crates/dat/src/flow.rs#L3793) `publish_repo`) is resumable: it looks up an existing MR by source branch before `create_pr`, opens one MR per repo with commits (a repo with none is skipped), and bodies carry `Related MRs`, `Merge order` and `Tested with`. CI waits for every MR.
+- `pr_ready_all` ([flow.rs:4018](../../crates/dat/src/flow.rs#L4018)): one tracker comment lists every MR, one `pr_ready` inbox item with `prs`.
 - Monitoring: each MR is watched; a merged or closed repo is frozen. The run is DONE when every MR is merged or closed and a multi-repo run writes `done {merged, closed}`. Cleanup deletes the writable peers' local run branches.
 - Single-repo runs and read-only peers behave as before.
 
@@ -484,7 +485,7 @@ sequenceDiagram
   C-->>A: exit code
 ```
 
-The executor opens the gateway before the agent container starts ([executor.rs:654](../../crates/dat/src/executor.rs#L654)); the socket dir is mounted read-only at `/run/dat` and Claude jobs get `BASH_DEFAULT_TIMEOUT_MS=600000`, `BASH_MAX_TIMEOUT_MS=1800000`, Codex jobs `DAT_BOX_CAP=600` ([runner.rs:217](../../crates/dat/src/runner.rs#L217)). If the client disconnects or does not take a write within 30 s, the run future is dropped: `ShellGuard` kills by marker and sweeps before releasing the lock ([mod.rs:780](../../crates/dat/src/boxshell/mod.rs#L780), [stack.rs:1516](../../crates/dat/src/stack.rs#L1516)). `stack::shell` returns when `sh` exits, not when background children close pipes (1 s drain) ([stack.rs:1601](../../crates/dat/src/stack.rs#L1601)). A ninth concurrent connection gets one error line and is closed ([mod.rs:359](../../crates/dat/src/boxshell/mod.rs#L359)).
+The executor opens the gateway before the agent container starts ([executor.rs:659](../../crates/dat/src/executor.rs#L659)); the socket dir is mounted read-only at `/run/dat` and Claude jobs get `BASH_DEFAULT_TIMEOUT_MS=600000`, `BASH_MAX_TIMEOUT_MS=1800000`, Codex jobs `DAT_BOX_CAP=600` ([runner.rs:221](../../crates/dat/src/runner.rs#L221)). If the client disconnects or does not take a write within 30 s, the run future is dropped: `ShellGuard` kills by marker and sweeps before releasing the lock ([mod.rs:860](../../crates/dat/src/boxshell/mod.rs#L860), [stack.rs:1516](../../crates/dat/src/stack.rs#L1516)). `stack::shell` returns when `sh` exits, not when background children close pipes (1 s drain) ([stack.rs:1601](../../crates/dat/src/stack.rs#L1601)). A ninth concurrent connection gets one error line and is closed ([mod.rs:406](../../crates/dat/src/boxshell/mod.rs#L406)).
 
 ### Guard allow/deny decision
 
@@ -511,7 +512,9 @@ flowchart TD
   D --> O
 ```
 
-Allowed: any change outside the role's read-only paths, changes under `writable` exceptions, and files git ignores at take time (unless today's rules stop ignoring them). Denied: any change, creation or deletion of a listed path under the read-only paths; it is reverted and named in `reverted` ([guard.rs:814](../../crates/dat/src/boxshell/guard.rs#L814)). A path that cannot be restored does not stop the others; all errors are returned together. A gateway restore error at close leads to `discard_work` (reset to HEAD).
+Allowed: any change outside the role's read-only paths, changes under `writable` exceptions, and files git ignores at take time (unless today's rules stop ignoring them). Denied: any change, creation or deletion of a listed path under the read-only paths; it is reverted and named in `reverted` ([guard.rs:814](../../crates/dat/src/boxshell/guard.rs#L814)). A path that cannot be restored does not stop the others; all errors are returned together. A gateway restore error at close leads to `discard_all` (`discard_work` on every guarded checkout: reset to HEAD).
+
+In a peered run the box mounts every checkout read-write and a call can reach each one (`dat-box --repo`, or a path), but only the target's repo may change in a job. The gateway takes a whole-tree snapshot (`guard::take` with `whole`, no read-only list) of each other checkout at its start and restores it with the baseline after every call and at the close; those paths come back in `reverted` as `<repo>:<path>` and are not counted in the role's put-back tally ([mod.rs:597](../../crates/dat/src/boxshell/mod.rs#L597)).
 
 ### Box shell close and crash recovery
 
@@ -528,18 +531,18 @@ sequenceDiagram
   alt a call reached the box
     GW->>S: stop_box (STOP_ALL, stopped marker, sweep)
   end
-  GW->>FS: restore baseline
+  GW->>FS: restore baseline, other checkouts whole
   GW->>X: sink box_shell_closed
   alt errors
-    GW->>FS: discard_work (taint marker, reset HEAD)
+    GW->>FS: discard_all (taint marker, reset HEAD, each checkout)
   else clean
-    GW->>FS: remove .box-shell marker
+    GW->>FS: remove .box-shell markers
   end
 ```
 
-At `serve` start: `thaw_stranded_boxes`, then `sweep_surviving_boxes` (once per process: `stop_leftover_gates_with` on this root's running boxes, then `sweep_now`), then `stop_crashed_shells` (`stop_after_crash` for every non-DONE local run with a worktree), then `recover` (which calls `reap_leftovers`) ([flow.rs:4339](../../crates/dat/src/flow.rs#L4339)). The worker daemon does the same for its runs ([daemon.rs:428](../../crates/dat/src/worker/daemon.rs#L428), [daemon.rs:647](../../crates/dat/src/worker/daemon.rs#L647), [daemon.rs:654](../../crates/dat/src/worker/daemon.rs#L654)). Before any git, gate or job on a worktree, the executor calls `settle_worktree` ([executor.rs:609](../../crates/dat/src/executor.rs#L609)). After a stop, the next `ensure` runs `compose up -d` again ([stack.rs:1679](../../crates/dat/src/stack.rs#L1679)).
+At `serve` start: `thaw_stranded_boxes`, then `sweep_surviving_boxes` (once per process: `stop_leftover_gates_with` on this root's running boxes, then `sweep_now`), then `stop_crashed_shells` (`stop_after_crash` for every non-DONE local run with a worktree), then `recover` (which calls `reap_leftovers`) ([flow.rs:4361](../../crates/dat/src/flow.rs#L4361)). The worker daemon does the same for its runs ([daemon.rs:428](../../crates/dat/src/worker/daemon.rs#L428), [daemon.rs:647](../../crates/dat/src/worker/daemon.rs#L647), [daemon.rs:654](../../crates/dat/src/worker/daemon.rs#L654)). Before any git, gate or job on a worktree, the executor calls `settle_worktree` ([executor.rs:614](../../crates/dat/src/executor.rs#L614)). After a stop, the next `ensure` runs `compose up -d` again ([stack.rs:1679](../../crates/dat/src/stack.rs#L1679)).
 
-While an agent container is being created, the run's box is paused (`BoxFreeze`) so nothing in it can swap a workspace path for a symlink; dropping the freeze unpauses ([runner.rs:634](../../crates/dat/src/runner.rs#L634)).
+While an agent container is being created, the run's box is paused (`BoxFreeze`) so nothing in it can swap a workspace path for a symlink; dropping the freeze unpauses ([runner.rs:638](../../crates/dat/src/runner.rs#L638)).
 
 ### Teardown
 
@@ -587,7 +590,7 @@ flowchart TD
   R --> W["ask each worker to reap its keys, 60 s timeout"]
 ```
 
-Backoff after failures: 1, 2, 4, ... minutes, max 30 ([stack.rs:2571](../../crates/dat/src/stack.rs#L2571)). A worker daemon calls `reap` with `owned_only`, skipping orphan passes ([executor.rs:901](../../crates/dat/src/executor.rs#L901)). The run's own teardown happens when the executor finishes its gate states ([executor.rs:823](../../crates/dat/src/executor.rs#L823)).
+Backoff after failures: 1, 2, 4, ... minutes, max 30 ([stack.rs:2571](../../crates/dat/src/stack.rs#L2571)). A worker daemon calls `reap` with `owned_only`, skipping orphan passes ([executor.rs:907](../../crates/dat/src/executor.rs#L907)). The run's own teardown happens when the executor finishes its gate states ([executor.rs:829](../../crates/dat/src/executor.rs#L829)).
 
 ### Readiness and health checks
 
@@ -671,10 +674,10 @@ Files under the dat root:
 | `data/boxes/<key>/next_try`, `last_error` | `note_failure` | `<unix secs> <failures>`, last teardown error |
 | `data/proxy/allow/box-<random>` | proxy mode | box allowlist, one host per line |
 | `data/proxy/allow/<random>` | `agent_term::run` | terminal allowlist |
-| `data/jobs/<id>.box/box.sock` or `data/b/<rand8>/box.sock` | executor, gateway | job socket, dir 0700, socket 0600 ([executor.rs:384](../../crates/dat/src/executor.rs#L384)) |
+| `data/jobs/<id>.box/box.sock` or `data/b/<rand8>/box.sock` | executor, gateway | job socket, dir 0700, socket 0600 ([executor.rs:389](../../crates/dat/src/executor.rs#L389)) |
 | `data/jobs/<id>.box.guard/` | `guard::take` | 0700 store of read-only file copies |
 | `data/worktrees/peers/<repo>/<key>` | `peers::worktree` | peer worktree |
-| `data/worktrees/<key>.box-shell` | gateway | shell open or not closed cleanly |
+| `data/worktrees/<key>.box-shell`, `data/worktrees/peers/<repo>/<key>.box-shell` | gateway | shell open or not closed cleanly, beside each checkout it guards |
 | `data/worktrees/<key>.box-tainted` | `discard_work` | reset to HEAD pending |
 
 Docker objects:
@@ -717,7 +720,7 @@ Failure modes:
 - A dat killed mid-gate leaves gate processes running; startup runs `LEFTOVER_GATES`, and if it cannot confirm, drops `ready` so the box is rebuilt ([stack.rs:392](../../crates/dat/src/stack.rs#L392)).
 - A setuid/setgid file after a sweep is fatal for the run step; a root-owned file a running service re-created is only `box_sweep_incomplete` ([stack.rs:1700](../../crates/dat/src/stack.rs#L1700)).
 - A dirty worktree after the fixer keeps the box dir; the reaper retries with backoff.
-- A `Drop` of `Gateway` outside a tokio runtime does not stop the box; the shell marker stays and the next use stops and resets ([mod.rs:411](../../crates/dat/src/boxshell/mod.rs#L411)).
+- A `Drop` of `Gateway` outside a tokio runtime does not stop the box; the shell marker stays and the next use stops and resets ([mod.rs:458](../../crates/dat/src/boxshell/mod.rs#L458)).
 - Egress host addresses are a snapshot at egress start: later host IP changes reach a box only when its egress restarts ([stack.rs:621](../../crates/dat/src/stack.rs#L621)).
 - Resolvers are fixed to 1.1.1.1 and 8.8.8.8 (a `ponytail:` note marks this) ([stack.rs:25](../../crates/dat/src/stack.rs#L25)).
 - Agent terminal: docker exit 125..127, 121, 122 become errors kept on the terminal ([agent_term.rs:394](../../crates/dat/src/agent_term.rs#L394)).
@@ -739,7 +742,7 @@ Unit tests (no Docker), in `crates/dat/src/stack.rs` from [stack.rs:2726](../../
 
 Docker + Sysbox tests run only when `DAT_BOX_TESTS=1`, Sysbox is registered and `dat/box` exists (`box_tests_enabled`, [stack.rs:4022](../../crates/dat/src/stack.rs#L4022)): proxy and open boxes running compose gates and cleaning up, `shell` streaming, background processes not hanging, `stop_box` then restart, dropped calls killing the command.
 
-`boxshell/mod.rs` tests ([mod.rs:813](../../crates/dat/src/boxshell/mod.rs#L813)) use a fake `Runner`/`Stopper`: protocol round trip, timeout clamp, 1 MiB cap, secret redaction in output and events, reverted paths, queued calls, disconnect cancel, socket mode and removal, shutdown order, crash markers, connection cap, fifo compose file, leftover reaping. `node_client_through_a_real_gateway` runs the real `dat-box` client against a gateway (skipped without node).
+`boxshell/mod.rs` tests ([mod.rs:893](../../crates/dat/src/boxshell/mod.rs#L893)) use a fake `Runner`/`Stopper`: protocol round trip, timeout clamp, 1 MiB cap, secret redaction in output and events, reverted paths, queued calls, disconnect cancel, socket mode and removal, shutdown order, crash markers, connection cap, fifo compose file, leftover reaping. `node_client_through_a_real_gateway` runs the real `dat-box` client against a gateway (skipped without node).
 
 `boxshell/guard.rs`: 33 tests on revert of edits, new and deleted files, ignored and writable paths, whole-tree mode, rule-file tricks, symlinks, fifos, locked directories.
 
@@ -754,6 +757,6 @@ Scripts:
 ## Doc drift
 
 - docs/HOW_IT_WORKS.md "State" lists `state.json`, `override.yml`, `placeholders.json`, `docker-config.json`, `ready`, `last_error` in `data/boxes/<key>/`. Code also writes `mounted.json` (redaction, reuse gate), `stopped` (after a box shell close), `next_try` (reaper backoff) and, on workers, `files/`.
-- docs/HOW_IT_WORKS.md "Agent shell" gives the socket as `data/jobs/<id>.box/box.sock`; code falls back to `data/b/<random8>/box.sock` when the path would exceed 107 bytes ([executor.rs:384](../../crates/dat/src/executor.rs#L384)).
+- docs/HOW_IT_WORKS.md "Agent shell" gives the socket as `data/jobs/<id>.box/box.sock`; code falls back to `data/b/<random8>/box.sock` when the path would exceed 107 bytes ([executor.rs:389](../../crates/dat/src/executor.rs#L389)).
 - docs/MANUAL.md §7 says `dat-box` defaults to 480 s and a maximum of 1680 s. That is the client. The gateway itself defaults to 600 s and clamps at 1800 s ([mod.rs:22](../../crates/dat/src/boxshell/mod.rs#L22)). Those values apply only to a client that omits `timeout`.
 - `images/agent-base/dat-box` cites "spec §4.1", `boxshell/mod.rs` cites "spec §4.2" for the same protocol.

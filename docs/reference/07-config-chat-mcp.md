@@ -651,11 +651,11 @@ flowchart TD
   W2 --> W3["worker: --mcp-config http://dat-mcp-fwd-ROOT:8080/S"]
 ```
 
-Codex models cannot use MCP ([`runner.rs:756`](../../crates/dat/src/runner.rs#L756)). The finalize step clears MCP. The serve
+Codex models cannot use MCP ([`runner.rs:760`](../../crates/dat/src/runner.rs#L760)). The finalize step clears MCP. The serve
 loop sweeps expired grants and closes inbox items once health is ok again
-([`flow.rs:1387`](../../crates/dat/src/flow.rs#L1387), `mcp_recheck`). A worker job's grant file
+([`flow.rs:1392`](../../crates/dat/src/flow.rs#L1392), `mcp_recheck`). A worker job's grant file
 is written when the worker reports the job started (`{"mcp": "started"}`), so its expiry runs from
-the start, not the queueing. Refs: `mcp_prepare` in [`flow.rs:1373`](../../crates/dat/src/flow.rs#L1373), the grant choice [`flow.rs:1224`](../../crates/dat/src/flow.rs#L1224), `prepare` [mcp.rs:41](../../crates/dat/src/mcp.rs#L41), `grant_for` [mcp.rs:289](../../crates/dat/src/mcp.rs#L289), `worker_grant` [mcp.rs:355](../../crates/dat/src/mcp.rs#L355), runner args in [02-agent-runtime.md](02-agent-runtime.md).
+the start, not the queueing. Refs: `mcp_prepare` in [`flow.rs:1378`](../../crates/dat/src/flow.rs#L1378), the grant choice [`flow.rs:1228`](../../crates/dat/src/flow.rs#L1228), `prepare` [mcp.rs:41](../../crates/dat/src/mcp.rs#L41), `grant_for` [mcp.rs:289](../../crates/dat/src/mcp.rs#L289), `worker_grant` [mcp.rs:355](../../crates/dat/src/mcp.rs#L355), runner args in [02-agent-runtime.md](02-agent-runtime.md).
 
 ### MCP gateway request path
 

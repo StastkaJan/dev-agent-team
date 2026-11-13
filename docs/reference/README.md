@@ -297,5 +297,5 @@ Places where the user docs say something the code does not do. Each page's
   `mcp.yaml` edits do not trigger a serve reload. Some default profile keys are
   unread. ([07](07-config-chat-mcp.md))
 - Peers: the spec's agents read peers only through `/refs`; jobs now also mount
-  them read-only at `/peers/<repo>`, while the job input's note still says "no
-  new mount". No refresh before verify. ([08](08-peer-repos.md))
+  them read-only at `/peers/<repo>`, and the job input and prompts point there.
+  ([08](08-peer-repos.md))
