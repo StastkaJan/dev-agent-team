@@ -179,10 +179,17 @@ sales-agent:
     # frontend/ steps run only where it exists. Host install: private @r2b2 packages from
     # gitlab.r2b2.cz with the app's login (the glab login; the repo is on Bitbucket, so dat
     # exports no GITLAB_TOKEN for it), else the user's own GITLAB_NPM_TOKEN; no package scripts run.
+    # npm runs in the gate image, not the host's Node: host npm 8 (Node 17) left esbuild's
+    # platform binary out, and the gates need binaries built for the image's Node 20.
+    # The token goes in by name (-e NAME), never on the command line.
+    # A clean node_modules each time (setup reruns only when a manifest changes): npm 8's
+    # incomplete trees don't survive into the image's install.
     setup_host: >-
-      [ ! -f frontend/package.json ] || (cd frontend &&
+      [ ! -f frontend/package.json ] || { rm -rf frontend/node_modules;
       t="$(glab config get token --host gitlab.r2b2.cz 2>/dev/null)";
-      GITLAB_NPM_TOKEN="${t:-$GITLAB_NPM_TOKEN}" npm install --ignore-scripts --no-audit --no-fund --loglevel=error)
+      GITLAB_NPM_TOKEN="${t:-$GITLAB_NPM_TOKEN}" docker run --rm -e GITLAB_NPM_TOKEN -e HOME=/tmp
+      --user "$(id -u):$(id -g)" -v "$PWD/frontend:/w" -v "$HOME/.npm:/tmp/.npm" -w /w nikolaik/python-nodejs:python3.12-nodejs20-bookworm
+      npm install --ignore-scripts --no-audit --no-fund --update-notifier=false --loglevel=error; }
     setup: uv sync --frozen --group dev
     # .npmrc references GITLAB_NPM_TOKEN; npm refuses to start without it, gates need no registry.
     lint: >-
