@@ -448,8 +448,9 @@ pub fn review_feedback(review: &Value) -> String {
         review["summary"].as_str().unwrap_or("").trim()
     );
     for c in review["comments"].as_array().into_iter().flatten() {
+        let repo = c["repo"].as_str().map_or(String::new(), |r| format!("[{r}] "));
         text.push_str(&format!(
-            "\n- {}:{}: {}",
+            "\n- {repo}{}:{}: {}",
             c["file"].as_str().unwrap_or("?"),
             c["line"].as_u64().map_or("?".into(), |l| l.to_string()),
             c["text"].as_str().unwrap_or("").trim()
@@ -9035,6 +9036,12 @@ mod tests {
             "comments": [{"file": "src/calc.js", "line": 12, "text": "duplicate check"}, {"file": "tests/a.js", "text": "x"}]});
         assert_eq!(review_feedback(&r),
             "Requester's code review — changes requested: Use one guard\n- src/calc.js:12: duplicate check\n- tests/a.js:?: x");
+    }
+
+    #[test]
+    fn review_comments_name_their_repo() {
+        let r = json!({"summary": "s", "comments": [{"repo": "lib", "file": "a.rs", "line": 3, "text": "t"}, {"file": "b.rs", "line": 1, "text": "u"}]});
+        assert_eq!(review_feedback(&r), "Requester's code review — changes requested: s\n- [lib] a.rs:3: t\n- b.rs:1: u");
     }
 
     #[test]
