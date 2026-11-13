@@ -177,11 +177,12 @@ sales-agent:
     # Mirrors bitbucket-pipelines.yml static + unit steps; the gate container has 4g/2 cpus,
     # so pytest runs 2 workers (each holds the full app import, ~1GB).
     # frontend/ steps run only where it exists. Host install: private @r2b2 packages from
-    # gitlab.r2b2.cz via GITLAB_NPM_TOKEN, else the glab login; no package scripts run.
+    # gitlab.r2b2.cz with the app's login (the glab login; the repo is on Bitbucket, so dat
+    # exports no GITLAB_TOKEN for it), else the user's own GITLAB_NPM_TOKEN; no package scripts run.
     setup_host: >-
       [ ! -f frontend/package.json ] || (cd frontend &&
-      GITLAB_NPM_TOKEN="${GITLAB_NPM_TOKEN:-$(glab config get token --host gitlab.r2b2.cz 2>/dev/null)}"
-      npm install --ignore-scripts --no-audit --no-fund --loglevel=error)
+      t="$(glab config get token --host gitlab.r2b2.cz 2>/dev/null)";
+      GITLAB_NPM_TOKEN="${t:-$GITLAB_NPM_TOKEN}" npm install --ignore-scripts --no-audit --no-fund --loglevel=error)
     setup: uv sync --frozen --group dev
     # .npmrc references GITLAB_NPM_TOKEN; npm refuses to start without it, gates need no registry.
     lint: >-
