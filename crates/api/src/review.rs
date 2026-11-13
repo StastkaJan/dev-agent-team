@@ -45,6 +45,7 @@ pub struct Review {
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<RepoReview>,
     /// The primary's name; what its comments' `repo` says in a multi-repo run.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub repo: Option<String>,
 }
 
@@ -253,6 +254,8 @@ mod tests {
         assert_eq!((r.branch.as_deref(), r.provider.as_deref(), r.pr_body.as_deref(), r.pr_review), (Some("feature"), Some("github"), Some("body"), false));
         assert_eq!((r.scope.as_str(), r.checkpoint.as_deref()), ("worktree", None));
         assert_eq!(r.head, None);
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json.get("repo").is_none() && json.get("peers").is_none(), "a single-repo review's JSON is as before: {json}");
     }
 
     #[tokio::test]
