@@ -660,6 +660,15 @@ pub fn update_ref(dir: &Path, name: &str, target: &str) -> Result<()> {
     git(dir, &["update-ref", name, target]).map(drop)
 }
 
+/// Deletes local branch `branch` of `source`; one already gone is fine.
+pub fn delete_branch(source: &Path, branch: &str) -> Result<()> {
+    check_branch(branch)?;
+    if git(source, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).is_err() {
+        return Ok(());
+    }
+    git(source, &["branch", "-D", branch]).map(drop)
+}
+
 pub fn delete_ref(dir: &Path, name: &str) -> Result<()> {
     check_own_ref(name)?;
     git(dir, &["update-ref", "-d", name]).map(drop)
