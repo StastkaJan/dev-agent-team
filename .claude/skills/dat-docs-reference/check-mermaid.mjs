@@ -3,7 +3,15 @@ import { createRequire } from 'module';
 import fs from 'fs';
 const require = createRequire((process.env.MMV || '/tmp/mmv') + '/package.json');
 const { chromium } = require('playwright-core');
-const exe = process.env.CHROME || `${process.env.HOME}/.cache/ms-playwright/chromium-1243/chrome-linux64/chrome`;
+// CHROME= wins; else the first Playwright Chromium in ~/.cache/ms-playwright, else a system Chromium.
+const pwDir = `${process.env.HOME}/.cache/ms-playwright`;
+const candidates = [
+  ...(fs.existsSync(pwDir) ? fs.readdirSync(pwDir).filter(d => d.startsWith('chromium-')).sort().reverse()
+    .flatMap(d => [`${pwDir}/${d}/chrome-linux64/chrome`, `${pwDir}/${d}/chrome-linux/chrome`]) : []),
+  '/usr/bin/chromium-browser', '/usr/bin/chromium', '/usr/bin/google-chrome',
+];
+const exe = process.env.CHROME || candidates.find(p => fs.existsSync(p));
+if (!exe) { console.error('no Chromium found: set CHROME= to a Chromium/Chrome binary'); process.exit(2); }
 const blocks = [];
 for (const f of process.argv.slice(2)) {
   const lines = fs.readFileSync(f, 'utf8').split('\n');

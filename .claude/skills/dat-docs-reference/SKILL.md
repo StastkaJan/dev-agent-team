@@ -15,7 +15,7 @@ After code changes: `python3 .claude/skills/dat-docs-reference/remap-lines.py <c
 
 ## Validate
 
-1. Once: `mkdir -p /tmp/mmv && cd /tmp/mmv && npm init -y && npm i playwright-core mermaid@11` (Chromium from `~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`; set `CHROME=` if the version dir differs, `MMV=` for another scratch dir).
+1. Once: `mkdir -p /tmp/mmv && cd /tmp/mmv && npm init -y && npm i playwright-core mermaid@11` (Chromium: `CHROME=` if set, else the newest `~/.cache/ms-playwright/chromium-*`, else `/usr/bin/chromium-browser`/`chromium`/`google-chrome`; `MMV=` for another scratch dir).
 2. `node .claude/skills/dat-docs-reference/check-mermaid.mjs docs/reference/*.md` (prints `file:line: parse error` per broken block, exit 1 on errors).
 3. Link check: every `](../../path#LN)` target must exist and have at least N lines; every `](NN-*.md)` must exist.
 
