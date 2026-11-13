@@ -361,8 +361,6 @@ pub struct App {
     pub gateway: Arc<dyn crate::mcp::Gateway>,
     /// This machine's executor; tests swap in a fake. `None`: `LocalExecutor`.
     pub local: Option<Arc<dyn Executor>>,
-    /// Plan chunks may target a peer (P13); until every writable-peer step exists, off.
-    pub writable_peers: bool,
 }
 
 pub type CleanupTurns = Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>;
@@ -2234,10 +2232,8 @@ impl App {
             if plan["chunks"].as_array().map_or(0, Vec::len) == 0 {
                 bail!("manager produced no chunks: {}", out["summary"]);
             }
-            let checked = check_plan_repos(ctx, &plan).and_then(|()| match self.writable_peers {
-                true => switched(ctx, &plan).iter().try_for_each(|r| self.refuse_writable(ctx, r)),
-                false => reject_peer_chunks(ctx, &plan),
-            });
+            let checked = check_plan_repos(ctx, &plan)
+                .and_then(|()| switched(ctx, &plan).iter().try_for_each(|r| self.refuse_writable(ctx, r)));
             let Err(err) = checked else { break plan };
             if asked_again {
                 bail!("manager's plan was rejected twice: {err}");
@@ -2356,10 +2352,8 @@ impl App {
     /// that has no `state` gets the run branch at its current `sha` (an existing branch only if
     /// that is an ancestor of it), its MR target in `ref`, and `state`, saved; then every writable
     /// peer whose `baseline_ok` is `None` (not run yet, or reset by a peers change) runs its Setup
-    /// gate and Tests baseline. A red baseline is saved with a feedback note naming the repo. Idempotent: rerun after a crash, it does what is left. Off until every
-    /// writable-peer step exists (`App.writable_peers`, P13).
+    /// gate and Tests baseline. A red baseline is saved with a feedback note naming the repo. Idempotent: rerun after a crash, it does what is left.
     async fn make_writable(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
-        if !self.writable_peers { return Ok(()); }
         let want = switched(ctx, ctx.plan.as_ref().unwrap_or(&Value::Null));
         let want = |p: &peers::Peer| want.contains(&p.repo);
         if ctx.peers.iter().any(want) {
@@ -4523,17 +4517,6 @@ fn red_baseline_note(repo: &str) -> String {
     format!("{repo}'s tests already fail at the run's base, before any change (its Tests baseline is red); plan with that in mind")
 }
 
-/// A chunk in a peer is not supported yet (P13; Task 16 removes this).
-fn reject_peer_chunks(ctx: &Ctx, plan: &Value) -> Result<()> {
-    for chunk in plan["chunks"].as_array().into_iter().flatten() {
-        let repo = chunk_repo_of(ctx, chunk);
-        if repo != ctx.repo.as_deref().unwrap_or_default() {
-            bail!("chunk {} targets peer {repo}; peers are read-only in this version", chunk["id"].as_str().unwrap_or("?"));
-        }
-    }
-    Ok(())
-}
-
 /// What a role whose last job changed read-only files is told in its next job's input: the
 /// count, and the names the guard gave. The guard put them back, not git, and dat (not the
 /// role) stages and commits: S2S-102's implementer took the reverts for a read-only git index.
@@ -5138,7 +5121,7 @@ mod tests {
             profile, tracker: Tracker::Local { dir: root.into() }, creds: vec![], agents: Default::default(),
             model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
             active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, writable_peers: false, root: root.into(),
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, root: root.into(),
         }
     }
 
@@ -5830,18 +5813,12 @@ mod tests {
 
     /// A planning run on `aym` whose manager answers with `outputs` in turn.
     async fn plan_with(peers: Vec<crate::peers::Peer>, outputs: Vec<Value>) -> (Result<IssueState>, Ctx, Arc<Recording>, tempfile::TempDir) {
-        plan_with_flag(peers, outputs, false).await
+        plan_with_ctx(peers, outputs, |_| {}).await
     }
 
-    /// `plan_with`, with `App.writable_peers` as given (P13).
-    async fn plan_with_flag(peers: Vec<crate::peers::Peer>, outputs: Vec<Value>, writable_peers: bool) -> (Result<IssueState>, Ctx, Arc<Recording>, tempfile::TempDir) {
-        plan_with_ctx(peers, outputs, writable_peers, |_| {}).await
-    }
-
-    /// `plan_with_flag`, with `prep` applied to the ctx before planning.
-    async fn plan_with_ctx(peers: Vec<crate::peers::Peer>, outputs: Vec<Value>, writable_peers: bool, prep: impl FnOnce(&mut Ctx)) -> (Result<IssueState>, Ctx, Arc<Recording>, tempfile::TempDir) {
+    /// `plan_with`, with `prep` applied to the ctx before planning.
+    async fn plan_with_ctx(peers: Vec<crate::peers::Peer>, outputs: Vec<Value>, prep: impl FnOnce(&mut Ctx)) -> (Result<IssueState>, Ctx, Arc<Recording>, tempfile::TempDir) {
         let (tmp, mut app, _pr, rec) = peered_app();
-        app.writable_peers = writable_peers;
         let mut manager = crate::worker::testing::agent();
         manager.role = "manager".into();
         let top = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -5875,25 +5852,10 @@ mod tests {
         assert_eq!(manager_inputs(&rec).len(), 2);
     }
 
-    #[test]
-    fn without_a_primary_name_a_chunk_without_repo_is_not_a_peer_chunk() {
-        let ctx = Ctx::default();
-        reject_peer_chunks(&ctx, &json!({"chunks": [chunk("1", None)]})).unwrap();
-        assert!(reject_peer_chunks(&ctx, &json!({"chunks": [chunk("1", Some("pr"))]})).is_err());
-    }
-
     #[tokio::test]
-    async fn a_chunk_in_a_peer_is_still_rejected() {
+    async fn a_peer_chunk_is_planned() {
         let pr = crate::peers::Peer { repo: "pr".into(), ..Default::default() };
-        let (r, _, rec, _t) = plan_with(vec![pr.clone()], vec![plan_of(json!([chunk("1", Some("pr"))])), plan_of(json!([chunk("1", None)]))]).await;
-        assert!(r.is_ok(), "{r:?}");
-        assert_eq!(manager_inputs(&rec)[1]["feedback"], json!(["Plan rejected: chunk 1 targets peer pr; peers are read-only in this version"]));
-    }
-
-    #[tokio::test]
-    async fn with_writable_peers_on_a_peer_chunk_is_planned() {
-        let pr = crate::peers::Peer { repo: "pr".into(), ..Default::default() };
-        let (r, ctx, rec, _t) = plan_with_flag(vec![pr], vec![plan_of(json!([chunk("1", Some("pr"))]))], true).await;
+        let (r, ctx, rec, _t) = plan_with(vec![pr], vec![plan_of(json!([chunk("1", Some("pr"))]))]).await;
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(manager_inputs(&rec).len(), 1);
         assert_eq!(ctx.plan.unwrap()["chunks"][0]["repo"], "pr");
@@ -6131,11 +6093,10 @@ mod tests {
         assert_eq!(ctx.peers[0], before);
     }
 
-    /// `peer_chunk_app` before the switch (`writable_peers` on): `pr` checked out read-only, and a
+    /// `peer_chunk_app` before the switch: `pr` checked out read-only, and a
     /// plan with a chunk in `aym` and one in `pr`.
     async fn switch_app() -> (tempfile::TempDir, App, Arc<Recording>, Ctx) {
-        let (tmp, mut app, rec, mut ctx) = peer_chunk_app().await;
-        app.writable_peers = true;
+        let (tmp, app, rec, mut ctx) = peer_chunk_app().await;
         ctx.peers[0].state = None;
         let (mut a, mut b) = (chunk("1", None), chunk("2", Some("pr")));
         (a["tests"], b["tests"]) = (json!(false), json!(false));
@@ -6760,7 +6721,7 @@ mod tests {
         assert_eq!(app.waiting_for_me("P-1", IssueState::PlanReview, &mut ctx).await.unwrap_err().to_string(), "nope is not a peer of this run");
         // The manager sees why, and a chunk there goes back to it.
         let pr = crate::peers::Peer { repo: "pr".into(), readonly: true, ..Default::default() };
-        let (r, ctx, rec, _t) = plan_with_flag(vec![pr], vec![plan_of(json!([chunk("1", Some("pr"))])), plan_of(json!([chunk("1", None)]))], true).await;
+        let (r, ctx, rec, _t) = plan_with(vec![pr], vec![plan_of(json!([chunk("1", Some("pr"))])), plan_of(json!([chunk("1", None)]))]).await;
         assert!(r.is_ok(), "{r:?}");
         let inputs = manager_inputs(&rec);
         assert_eq!(inputs[0]["repos"][1]["role"], "peer (read-only, by request)");
@@ -6804,15 +6765,11 @@ mod tests {
 
     #[tokio::test]
     async fn rw_premark_switches_at_first_approval() {
-        let (_tmp, mut app, _rec, mut ctx) = switch_app().await;
+        let (_tmp, app, _rec, mut ctx) = switch_app().await;
         ctx.plan = Some(json!({"chunks": [chunk("1", None)]}));
         app.make_writable("P-1", &mut ctx).await.unwrap();
         assert!(ctx.peers[0].state.is_none(), "not targeted, not pre-marked: read-only");
         ctx.peers[0].rw = true;
-        app.writable_peers = false;
-        app.make_writable("P-1", &mut ctx).await.unwrap();
-        assert!(ctx.peers[0].state.is_none(), "no switch until writable peers are on (P13)");
-        app.writable_peers = true;
         app.make_writable("P-1", &mut ctx).await.unwrap();
         assert!(ctx.peers[0].state.is_some(), "`:rw` switches even when the plan doesn't target it");
     }
@@ -6853,7 +6810,7 @@ mod tests {
         assert!(ctx.peers[0].state.is_none() && log_of(&rec, "refresh_peer").is_empty());
         // The manager hears it when it plans a chunk there.
         let pr = crate::peers::Peer { repo: "pr".into(), ..Default::default() };
-        let (r, _, rec, _t) = plan_with_ctx(vec![pr], vec![plan_of(json!([chunk("1", Some("pr"))])), plan_of(json!([chunk("1", None)]))], true,
+        let (r, _, rec, _t) = plan_with_ctx(vec![pr], vec![plan_of(json!([chunk("1", Some("pr"))])), plan_of(json!([chunk("1", None)]))],
             |c| c.existing_pr = Some(json!({"id": 7, "branch": "feature/x"}))).await;
         assert!(r.is_ok(), "{r:?}");
         assert_eq!(manager_inputs(&rec)[1]["feedback"], json!(["Plan rejected: this run continues an existing MR, so pr can't get one; answer `readonly: pr`"]));
@@ -6865,7 +6822,7 @@ mod tests {
         let continues = |c: &mut Ctx| c.existing_pr = Some(json!({"id": 7, "branch": "feature/x"}));
         let aym = || plan_of(json!([chunk("1", None)]));
         // Not targeted, only pre-marked: still refused when the plan is checked; insisting escalates.
-        let (r, _, rec, _t) = plan_with_ctx(vec![rw.clone()], vec![aym(), aym()], true, continues).await;
+        let (r, _, rec, _t) = plan_with_ctx(vec![rw.clone()], vec![aym(), aym()], continues).await;
         let refusal = "this run continues an existing MR, so pr can't get one; answer `readonly: pr`";
         assert_eq!(r.unwrap_err().to_string(), format!("manager's plan was rejected twice: {refusal}"));
         assert_eq!(manager_inputs(&rec)[1]["feedback"], json!([format!("Plan rejected: {refusal}")]));
@@ -6876,7 +6833,7 @@ mod tests {
         ctx.inbox = Some(answered(&app, "P-1", "escalation", "readonly: pr"));
         assert_eq!(app.waiting_for_me("P-1", IssueState::Escalated, &mut ctx).await.unwrap(), IssueState::Planning);
         assert!(ctx.peers[0].readonly && !ctx.peers[0].rw);
-        let (r, ctx, _, _t) = plan_with_ctx(ctx.peers.clone(), vec![aym()], true, continues).await;
+        let (r, ctx, _, _t) = plan_with_ctx(ctx.peers.clone(), vec![aym()], continues).await;
         assert!(r.is_ok(), "{r:?}");
         assert!(ctx.peers[0].state.is_none());
         // A single-repo run's `readonly:` text stays plan feedback.
@@ -7233,7 +7190,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: std::sync::Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, writable_peers: false, root,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, root,
         };
         for key in ["PKG-1", review.as_str()] {
             let before = serde_json::to_value(app.load(key).unwrap().2).unwrap();
@@ -7257,7 +7214,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, writable_peers: false,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None,
             root: tmp.path().into(),
         };
         let open = |key: &str| app.db(|c| Ok(c.query_row(
@@ -7694,7 +7651,7 @@ mod tests {
             creds: vec![], agents: Default::default(), model_override: None,
             conn: Mutex::new(conn), running: Default::default(),
             sem: tokio::sync::Semaphore::new(1), active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, writable_peers: false,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None,
             root: tmp.path().into(),
         };
         let dir = tmp.path().join("data/local/prs/calc");
@@ -7772,7 +7729,7 @@ mod tests {
             creds: vec![], model_override: None, conn: Mutex::new(conn),
             running: Default::default(), sem: tokio::sync::Semaphore::new(0),
             active: Default::default(), reaping: Default::default(), remotes: Default::default(), settled: Default::default(),
-            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, writable_peers: false, root,
+            cleaning: Default::default(), cleanup_turns: Default::default(), gateway: Arc::new(crate::mcp::Docker), local: None, root,
         };
         let stop = async {
             tokio::time::sleep(std::time::Duration::from_millis(50)).await;
