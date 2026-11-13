@@ -8449,13 +8449,19 @@ mod tests {
             ctx
         }
 
-        /// Adds repo `lib` (local VCS, two commits of its own) to the profile, for a peer; before
-        /// `app()`, which loads the profile. Returns its source.
+        /// Adds repo `lib` (local VCS, two commits of its own, a compose `stack:` with a `files:`
+        /// entry) to the profile, for a peer; before `app()`, which loads the profile. Returns its source.
         fn with_peer(&self) -> PathBuf {
             let lib = self.laptop.path().join("lib");
             crate::worker::testing::repo_with_commits(&lib, 2);
+            std::fs::write(lib.join("docker-compose.yml"), "services:\n  app: {image: busybox}\n").unwrap();
+            std::fs::write(lib.join(".gitignore"), ".env.local\n").unwrap();
+            crate::worker::testing::git(&lib, &["add", "docker-compose.yml", ".gitignore"]);
+            crate::worker::testing::git(&lib, &["commit", "-qm", "compose"]);
+            std::fs::write(lib.join(".env.local"), "LIB=1\n").unwrap(); // ignored: only shipped
+            std::fs::set_permissions(lib.join(".env.local"), std::os::unix::fs::PermissionsExt::from_mode(0o600)).unwrap();
             std::fs::write(self.laptop.path().join("profiles/t/repos.yaml"), format!(
-                "calc: {{vcs: local, source: '{}', base: master}}\nlib: {{vcs: local, source: '{}', base: master}}\n",
+                "calc: {{vcs: local, source: '{}', base: master}}\nlib: {{vcs: local, source: '{}', base: master, stack: {{compose: docker-compose.yml, service: app, files: [.env.local]}}}}\n",
                 self.src.display(), lib.display())).unwrap();
             lib
         }
@@ -8844,6 +8850,40 @@ mod tests {
         }).unwrap();
         assert!(ctx.remote_op.is_none());
         assert_eq!(unacked_ops(w.laptop.path()), Vec::<String>::new());
+    }
+
+    /// Spec §10 "Worker": a peer's commit is on the worker (bare clone, worktree), a Tests gate runs
+    /// with it (and its `files:` staged), and a moved branch makes the worker refresh it.
+    /// `ScriptedExecutor` skips the box, so it records the worker's gate and refresh calls (`calls.log`).
+    #[tokio::test]
+    async fn a_peered_run_on_a_worker_syncs_checks_out_refreshes_and_gates() {
+        let w = WorkerRun::new().await;
+        let lib = w.with_peer();
+        let app = w.app();
+        let mut ctx = w.started(&app).await;
+        ctx.peers = vec![crate::peers::Peer { repo: "lib".into(), ..Default::default() }];
+        app.ensure_peer_checkouts("W-1", &mut ctx).await.unwrap();
+        let sha = crate::worker::testing::git(&lib, &["rev-parse", "master"]);
+        assert_eq!(ctx.peers[0].sha.as_deref(), Some(sha.as_str()));
+        let bare = w.worker.path().join("data/repos/remote/lib.git");
+        assert_eq!(crate::worker::testing::git(&bare, &["rev-parse", &sha]), sha, "the worker's bare clone has the peer's commit");
+        let wt = w.worker.path().join("data/worktrees/peers/lib/W-1");
+        assert_eq!(crate::worker::testing::git(&wt, &["rev-parse", "HEAD"]), sha, "the peer's worktree is at that commit");
+
+        let calls = || std::fs::read_to_string(w.worker.path().join("calls.log")).unwrap_or_default();
+        app.run_gate("W-1", &mut ctx, GateKind::Tests).await.unwrap();
+        assert_eq!(calls().lines().last(), Some("gate Tests peers=lib"), "the Tests gate ran with the peer");
+        assert_eq!(std::fs::read_to_string(w.worker.path().join("data/worker/files-peers/W-1/lib/0")).unwrap(), "LIB=1\n",
+            "the peer's files (file 0 of its manifest) are staged apart from the primary's");
+
+        std::fs::write(lib.join("g"), "moved").unwrap();
+        crate::worker::testing::git(&lib, &["add", "g"]);
+        crate::worker::testing::git(&lib, &["commit", "-qm", "moved"]);
+        let moved = crate::worker::testing::git(&lib, &["rev-parse", "master"]);
+        app.refresh_peers("W-1", &mut ctx).await.unwrap();
+        assert_eq!(ctx.peers[0].sha.as_deref(), Some(moved.as_str()));
+        assert!(calls().ends_with(&format!("refresh_peer lib {moved}\n")), "{}", calls());
+        assert_eq!(crate::worker::testing::git(&bare, &["rev-parse", &moved]), moved, "the worker has the commit before it moves the checkout");
     }
 
     /// Spec §7: a job in one writable repo reads another at that repo's last fetched-back

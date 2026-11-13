@@ -236,6 +236,14 @@ pub(crate) const LOSE_PREPARE: &str = "lose-prepare";
 /// finding and its verifier keep it.
 pub(crate) const SCRIPTED_FINDINGS: &str = "scripted-findings";
 
+impl ScriptedExecutor {
+    fn log_call(&self, line: &str) {
+        use std::io::Write;
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(self.0.root.join("calls.log"));
+        let _ = log.and_then(|mut f| writeln!(f, "{line}"));
+    }
+}
+
 impl Executor for ScriptedExecutor {
     fn worker(&self) -> Option<&str> {
         None
@@ -318,6 +326,8 @@ impl Executor for ScriptedExecutor {
     }
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
+        let peers: Vec<_> = spec.peers.iter().map(|p| p.repo_name.as_str()).collect();
+        self.log_call(&format!("gate {kind:?} peers={}", peers.join(",")));
         self.0.gate(spec, kind, sink)
     }
 
@@ -341,8 +351,9 @@ impl Executor for ScriptedExecutor {
         self.0.prepare_peer_worktrees(spec)
     }
 
-    /// No box runs here: a peer's checkout is already at `sha` when the flow asks.
-    fn refresh_peer<'a>(&'a self, _spec: &'a GateSpec, _repo: &'a str, _sha: &'a str, _sink: crate::stack::Sink) -> BoxFut<'a, ()> {
+    /// No box runs here: the call is only recorded (`calls`).
+    fn refresh_peer<'a>(&'a self, _spec: &'a GateSpec, repo: &'a str, sha: &'a str, _sink: crate::stack::Sink) -> BoxFut<'a, ()> {
+        self.log_call(&format!("refresh_peer {repo} {sha}"));
         Box::pin(async { Ok(()) })
     }
 }

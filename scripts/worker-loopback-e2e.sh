@@ -5,13 +5,15 @@
 # then the daemon is killed (the job is redone from its checkpoint). Then a second run, of
 # `calcshell` (the calcstack sandbox with `agent_shell: true`, in the laptop root's copy of the
 # e2e profile), whose lead calls `dat-box -- echo ok`: its box_exec event must reach the
-# laptop. Runs Haiku agent jobs on your credentials.
+# laptop. A third run, of `calcstack2` with `--peer calcpeer` (peer repos, spec §10 "Worker"):
+# the peer's worktree and bare clone must be on the worker and the baseline gate must run
+# with the peer in its box (a `gate` event with `peers`). Runs Haiku agent jobs on your credentials.
 #
 # Both roots are temporary (a "laptop" root L and a "worker" root W under /tmp): this checkout's
 # data/ and any `dat serve` on it are left alone, except for two shared things. The one
 # `dat-proxy` reads allowlists from this checkout's data/proxy (both roots link to it, spec
 # §11a), and a lock on data/boxes/<key>.lock here keeps an older serve of this checkout (whose
-# box reaper predates `dat.root-id`) from reaping the run's box (both runs' boxes).
+# box reaper predates `dat.root-id`) from reaping the run's box (each run's box).
 set -euo pipefail
 if [ "${DAT_WORKER_E2E:-}" != 1 ]; then
   echo "skipped: set DAT_WORKER_E2E=1 (runs Haiku agent jobs on your Claude credentials)"
@@ -24,8 +26,10 @@ export CARGO_HOME=${CARGO_HOME:-/tmp/dat-cargo-home} DAT_PROFILE=e2e
 DAT=$ROOT/target/debug/dat
 KEY=CALCW-$(date +%s)
 KEY2=CALCSH-$(date +%s)
+KEY3=CALCPR-$(date +%s)
 LOCK=$ROOT/data/boxes/$KEY.lock
 LOCK2=$ROOT/data/boxes/$KEY2.lock
+LOCK3=$ROOT/data/boxes/$KEY3.lock
 # Set as they are made; the trap below copes with any of them still empty.
 L='' W='' SRC='' SERVE='' LOCKER='' TOKENS='' VOLS_BEFORE='' VOLS_READ=''
 
@@ -52,7 +56,7 @@ root_ids() { local f; for f in "$L/data/root-id" "$W/data/root-id"; do [ -s "$f"
 leftovers() { # containers of this run's roots or keys
   local k
   { for id in $(root_ids); do docker ps -aq --filter "label=dat.root-id=$id"; done
-    for k in "$KEY" "$KEY2"; do docker ps -aq --filter "label=dat.box=$k"; docker ps -aq --filter "label=dat.egress=$k"; done; } | sort -u
+    for k in "$KEY" "$KEY2" "$KEY3"; do docker ps -aq --filter "label=dat.box=$k"; docker ps -aq --filter "label=dat.egress=$k"; done; } | sort -u
 }
 
 cleanup() {
@@ -72,7 +76,7 @@ cleanup() {
     p=$(pid_on "$W/data/worker/daemon.pid" "$W") && kill -KILL "$p" 2>/dev/null
   fi
   if [ "${KEEP:-}" = 1 ]; then
-    echo "kept: laptop root $L, worker root $W, runs $KEY and $KEY2 (locks held by pid $LOCKER until this shell's pid $$ is gone)"
+    echo "kept: laptop root $L, worker root $W, runs $KEY, $KEY2 and $KEY3 (locks held by pid $LOCKER until this shell's pid $$ is gone)"
     return
   fi
   if [ "$rc" != 0 ] && [ -n "$W" ]; then # the logs outlive the roots, readable only by you
@@ -86,7 +90,7 @@ cleanup() {
     [[ $k =~ ^box-[0-9a-f]+$ ]] && rm -f "$ROOT/data/proxy/allow/$k"
   done
   leftovers | xargs -r docker rm -f >/dev/null 2>&1
-  for n in $(docker network ls -q --filter "label=dat.box=$KEY") $(docker network ls -q --filter "label=dat.box=$KEY2"); do
+  for n in $(docker network ls -q --filter "label=dat.box=$KEY") $(docker network ls -q --filter "label=dat.box=$KEY2") $(docker network ls -q --filter "label=dat.box=$KEY3"); do
     docker network disconnect -f "$n" dat-proxy >/dev/null 2>&1
     docker network rm "$n" >/dev/null 2>&1
   done
@@ -94,14 +98,14 @@ cleanup() {
   [ -n "$VOLS_READ" ] && comm -13 <(echo "$VOLS_BEFORE" | sort) <(docker volume ls -q --filter name=dat-boxcache-calcs | sort) \
     | xargs -r docker volume rm >/dev/null 2>&1
   [ -n "$LOCKER" ] && kill "$LOCKER" 2>/dev/null
-  rm -f "$LOCK" "$LOCK2"
+  rm -f "$LOCK" "$LOCK2" "$LOCK3"
   [ -n "$L" ] && rm -rf "$L"
   [ -n "$W" ] && rm -rf "$W"
   local left=""
   for id in $ids; do left+=$(docker ps -aq --filter "label=dat.root-id=$id"); done
-  for k in "$KEY" "$KEY2"; do left+=$(docker ps -aq --filter "label=dat.box=$k")$(docker network ls -q --filter "label=dat.box=$k"); done
-  if [ -n "$left" ]; then echo "cleanup: leftovers of $KEY or $KEY2 remain: $left" >&2; rc=1
-  else echo "cleanup: no containers, boxes or networks of $KEY, $KEY2 or their roots remain"; fi
+  for k in "$KEY" "$KEY2" "$KEY3"; do left+=$(docker ps -aq --filter "label=dat.box=$k")$(docker network ls -q --filter "label=dat.box=$k"); done
+  if [ -n "$left" ]; then echo "cleanup: leftovers of $KEY, $KEY2 or $KEY3 remain: $left" >&2; rc=1
+  else echo "cleanup: no containers, boxes or networks of $KEY, $KEY2, $KEY3 or their roots remain"; fi
   exit "$rc"
 }
 trap cleanup EXIT
@@ -124,11 +128,12 @@ grep -q '^CLAUDE_TOKEN_' "$ROOT/.env" 2>/dev/null || die "no CLAUDE_TOKEN_* in $
 # Guard against an older serve of this checkout reaping the box (see the header). The holder
 # lets go once this script is gone, even after a SIGKILL.
 mkdir -p "$ROOT/data/boxes"
-( flock -n 9 && flock -n 8 || exit 1; while kill -0 $$ 2>/dev/null; do sleep 5 9>&- 8>&-; done ) 9>"$LOCK" 8>"$LOCK2" &
+( flock -n 9 && flock -n 8 && flock -n 7 || exit 1; while kill -0 $$ 2>/dev/null; do sleep 5 9>&- 8>&- 7>&-; done ) 9>"$LOCK" 8>"$LOCK2" 7>"$LOCK3" &
 LOCKER=$!
 sleep 0.5
 ! flock -n "$LOCK" true || die "could not hold $LOCK"
 ! flock -n "$LOCK2" true || die "could not hold $LOCK2"
+! flock -n "$LOCK3" true || die "could not hold $LOCK3"
 
 # The laptop root: this checkout's bundle (read-only links), its .env (linked, so no token
 # copy), and a clone of the calcstack sandbox so the run's refs stay in the temp root.
@@ -154,6 +159,13 @@ mkdir -p "$L/config/local/e2e" "$L/data/local/issues" "$L/data/sandbox"
 cp "$ROOT/config/agents.yaml" "$L/config/agents.yaml"
 echo e2e > "$L/config/active_profile"
 git clone -q "$ROOT/data/sandbox/calcstack" "$SRC"
+# The peered run's repos (calcstack2 and its peer calcpeer, as in the e2e profile).
+for r in calcstack2 calcpeer; do
+  [ -d "$ROOT/data/sandbox/$r/.git" ] || die "missing data/sandbox/$r: recreate it as in .claude/skills/dat-sandbox-e2e/SKILL.md (Peer repos, step 1)"
+  git clone -q "$ROOT/data/sandbox/$r" "$L/data/sandbox/$r"
+  git -C "$L/data/sandbox/$r" config user.name "dat loopback e2e"
+  git -C "$L/data/sandbox/$r" config user.email loopback-e2e@example.invalid
+done
 # The run's commits carry the laptop checkout's identity, on the worker too (spec §11a).
 git -C "$SRC" config user.name "dat loopback e2e"
 git -C "$SRC" config user.email loopback-e2e@example.invalid
@@ -319,4 +331,36 @@ wait_for "$SHELL_JOB to finish" 1200 lead_done
   || die "no box_shell_closed of $SHELL_JOB on the laptop"
 "$DAT" --root "$L" stop "$KEY2"
 
-echo "PASS: $KEY ran on the loopback worker ($W), survived a dropped pipe and a daemon restart, and was published from refs/dat/run/$KEY; $KEY2's lead used the worker's box shell"
+# Peer repos on the worker: calcstack2 (primary) with read-only peer calcpeer. The peer's commit
+# is fetched into the worker's bare clone and checked out at data/worktrees/peers/<repo>/<key>,
+# and the baseline gate runs in a box with the peer (a `gate` event naming its sha).
+cat > "$L/data/local/issues/$KEY3.yaml" <<EOF
+key: $KEY3
+summary: Add sub to calcstack2
+description: |
+  Repository: calcstack2. In test.js, next to \`add\`, add \`sub\` with its own node:test case.
+EOF
+"$DAT" --root "$L" start "$KEY3" --package opus-light --on loop --peer calcpeer
+state3() { sql "SELECT state FROM issues WHERE key = ?" "$KEY3"; }
+peered_gate() { # <key>: the run's green gate events that name the peer, as "<name> <peer sha>"
+  sql "SELECT json_extract(json, '$.name'), json_extract(json, '$.peers.calcpeer') FROM events WHERE team_id = ? AND kind = 'gate' \
+    AND json_extract(json, '$.ok') = 1 AND json_extract(json, '$.peers.calcpeer') IS NOT NULL" "$1"
+}
+gated() {
+  [ "$(state3)" != ESCALATED ] || die "$KEY3 escalated: $(sql "SELECT json_extract(ctx, '$.note') FROM issues WHERE key = ?" "$KEY3")"
+  [ -n "$(peered_gate "$KEY3")" ]
+}
+wait_for "a green gate event of $KEY3 with the peer's sha" 1200 gated
+read -r GATE_NAME PEER_SHA <<<"$(peered_gate "$KEY3" | head -1)"
+[[ $PEER_SHA =~ ^[0-9a-f]{40}$ ]] || die "the gate event of $KEY3 names peer sha '$PEER_SHA'"
+[ "$PEER_SHA" = "$(git -C "$L/data/sandbox/calcpeer" rev-parse master)" ] || die "the peer ran at $PEER_SHA, not calcpeer's master"
+PEER_WT=$W/data/worktrees/peers/calcpeer/$KEY3
+[ "$(git -C "$PEER_WT" rev-parse HEAD)" = "$PEER_SHA" ] || die "the peer's worktree $PEER_WT is not at $PEER_SHA"
+[ "$(git --git-dir "$W/data/repos/remote/calcpeer.git" rev-parse "$PEER_SHA^{commit}")" = "$PEER_SHA" ] || die "the worker's calcpeer.git lacks $PEER_SHA"
+WT3=$(sql "SELECT json_extract(ctx, '$.worktree') FROM issues WHERE key = ?" "$KEY3")
+[[ $WT3 == "$W"/data/worktrees/* ]] || die "the $KEY3 worktree $WT3 is not on the worker"
+[ -n "$(sql "SELECT 1 FROM events WHERE team_id = ? AND kind = 'peer_checked_out' AND json_extract(json, '$.repo') = 'calcpeer'" "$KEY3")" ] || die "no peer_checked_out of $KEY3"
+echo "peers: $KEY3's $GATE_NAME gate ran with calcpeer at $PEER_SHA, checked out on the worker at $PEER_WT"
+"$DAT" --root "$L" stop "$KEY3"
+
+echo "PASS: $KEY ran on the loopback worker ($W), survived a dropped pipe and a daemon restart, and was published from refs/dat/run/$KEY; $KEY2's lead used the worker's box shell; $KEY3's gate ran with a peer checked out on the worker"
