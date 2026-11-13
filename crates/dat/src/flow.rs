@@ -1939,7 +1939,7 @@ impl App {
         probe.peers = fresh.iter().map(|(i, sha)| peers::Peer { sha: Some(sha.clone()), ..ctx.peers[*i].clone() }).collect();
         self.sync_peers(key, &probe, exec).await?;
         let keep = ctx.peers.iter().filter(|p| p.sha.is_some() || peers::is_writable(p)).map(|p| p.repo.clone()).collect();
-        let want = fresh.iter().map(|(i, sha)| crate::executor::PeerCheckout { repo: ctx.peers[*i].repo.clone(), sha: sha.clone(), branch: None }).collect();
+        let want = fresh.iter().map(|(i, sha)| crate::executor::PeerCheckout { repo: ctx.peers[*i].repo.clone(), sha: sha.clone(), branch: None, reset: false }).collect();
         exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: key.into(), peers: want, keep }).await?;
         for (i, sha) in fresh {
             let (name, r#ref) = (ctx.peers[i].repo.clone(), ctx.peers[i].r#ref.clone());
@@ -2369,7 +2369,8 @@ impl App {
                 let synced_sha = match remote {
                     true => {
                         let keep = ctx.peers.iter().filter(|p| p.repo != name).map(|p| p.repo.clone()).collect();
-                        let want = vec![crate::executor::PeerCheckout { repo: name.clone(), sha: sha.clone(), branch: Some(branch.clone()) }];
+                        // The switch: no run commit exists yet, and the reuse rule held above.
+                        let want = vec![crate::executor::PeerCheckout { repo: name.clone(), sha: sha.clone(), branch: Some(branch.clone()), reset: true }];
                         exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: key.into(), peers: want, keep }).await?;
                         Some(sha.clone())
                     }
@@ -4744,7 +4745,7 @@ mod tests {
             Box::pin(async { Ok(()) })
         }
         fn prepare_peer_worktrees<'a>(&'a self, s: &'a crate::executor::PeerWorktreeSpec) -> crate::executor::BoxFut<'a, Vec<(String, PathBuf)>> {
-            let want: Vec<String> = s.peers.iter().map(|p| format!("{}@{}{}", p.repo, p.sha, p.branch.as_ref().map(|b| format!(":{b}")).unwrap_or_default())).collect();
+            let want: Vec<String> = s.peers.iter().map(|p| format!("{}@{}{}{}", p.repo, p.sha, p.branch.as_ref().map(|b| format!(":{b}")).unwrap_or_default(), if p.reset { " reset" } else { "" })).collect();
             self.0.lock().unwrap().push(format!("prepare_peer_worktrees {} keep={}", want.join(","), s.keep.join(",")));
             Box::pin(async { Ok(vec![]) })
         }
@@ -6761,7 +6762,7 @@ mod tests {
         rec.0.lock().unwrap().insert(0, "as worker".into());
         let (sha, branch) = (ctx.peers[0].sha.clone().unwrap(), app.profile.branch("P-1"));
         app.make_writable("P-1", &mut ctx).await.unwrap();
-        assert_eq!(log_of(&rec, "prepare_peer_worktrees"), [format!("prepare_peer_worktrees pr@{sha}:{branch} keep=")]);
+        assert_eq!(log_of(&rec, "prepare_peer_worktrees"), [format!("prepare_peer_worktrees pr@{sha}:{branch} reset keep=")], "the switch resets the worker's cached branch");
         let st = ctx.peers[0].state.clone().unwrap();
         assert_eq!((st.base_sha.as_deref(), st.synced_sha.as_deref()), (Some(sha.as_str()), Some(sha.as_str())), "the laptop has the base");
         assert_eq!(st.worktree, Some(crate::peers::worktree_beside(&ctx.main.worktree.clone().unwrap(), "pr", "P-1")), "the worker's path");

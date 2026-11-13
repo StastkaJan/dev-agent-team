@@ -86,10 +86,15 @@ impl std::fmt::Debug for WorkerMcp {
 pub struct PeerCheckout {
     pub repo: String,
     pub sha: String,
-    /// A writable peer's run branch: made (or reused, `git::start_run_branch`) at `sha` in the
-    /// worker's clone of the repo, and checked out. `None`: a detached checkout.
+    /// A writable peer's run branch in the worker's clone of the repo, checked out. `None`: a
+    /// detached checkout at `sha`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branch: Option<String>,
+    /// With `branch`: the switch (the laptop has checked the branch's reuse against its clone
+    /// and the remote), so `branch` is put at `sha` whatever the worker's cache of it holds.
+    /// Otherwise an existing `branch` is kept as it is (the run's commits), a missing one made at `sha`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset: bool,
 }
 
 /// Run `key`'s peer worktrees: one checkout per peer at its `sha`, detached unless it names a branch.
@@ -764,6 +769,10 @@ impl Executor for LocalExecutor {
             // Only a worker has no profile to name sources: the laptop's flow makes its own.
             ensure!(self.owned_only, "peer worktrees on this machine are made by the flow");
             stack::check_key(&spec.key)?;
+            // Every name is checked before anything moves.
+            for b in spec.peers.iter().filter_map(|p| p.branch.as_deref()) {
+                git::check_branch(b)?;
+            }
             let names: Vec<String> = spec.peers.iter().map(|p| p.repo.clone()).chain(spec.keep.iter().cloned()).collect();
             for wt in crate::peers::stale_worktrees(&self.root, &spec.key, &names) {
                 git::remove_worktree(&wt)?;
@@ -774,16 +783,21 @@ impl Executor for LocalExecutor {
                 let bare = self.bare_repo(&p.repo)?;
                 ensure!(bare.join("HEAD").is_file(), "repository {} was never synced to this worker", p.repo);
                 let wt = crate::peers::worktree(&self.root, &p.repo, &spec.key);
-                // A checkout already at `sha` that only gets its branch moves no file: its box stays.
-                if !(p.branch.is_some() && git::head(&wt).is_ok_and(|h| h == p.sha)) {
+                let common = git::common_dir(&bare)?;
+                // Where the checkout ends: a kept branch's own tip, else `sha`.
+                let kept = p.branch.as_ref().filter(|_| !p.reset)
+                    .and_then(|b| git::rev_parse(&common, &format!("refs/heads/{b}^{{commit}}")).ok());
+                let at = kept.unwrap_or_else(|| p.sha.clone());
+                // A checkout already there that only gets its branch moves no file: its box stays.
+                if !(p.branch.is_some() && git::head(&wt).is_ok_and(|h| h == at)) {
                     // An old checkout moves under a running box (its services write as root): the box goes first.
                     if std::fs::symlink_metadata(&wt).is_ok() && self.has_box(&spec.key) {
                         stack::teardown(&self.root, &spec.key).await?;
                     }
-                    git::prepare_detached(&git::common_dir(&bare)?, &wt, &p.sha)?;
+                    git::prepare_detached(&common, &wt, &at)?;
                 }
                 if let Some(branch) = &p.branch {
-                    git::start_run_branch(&wt, branch, &p.sha)?;
+                    git::set_branch(&wt, branch, &at)?;
                 }
                 out.push((p.repo.clone(), wt));
             }

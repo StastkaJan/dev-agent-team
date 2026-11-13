@@ -12,7 +12,8 @@ use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 /// over `BLOB_INLINE_MAX` as `{"$blob": …}`), `GitOp::ChangedFiles`, detached `prepare_worktree`.
 /// 3: MCP calls (`mcp_call`, `mcp_reply`), `blob_get` of a stored blob, `mcp_probe`.
 /// 4: the connector's `via` principal, op owners, `forbidden:`, `updating:`, `admin` (relay spec §5.3).
-/// 6: peer worktrees, `refresh_peer`, peer files, `GateSpec.target`, `SyncSpec.extra`, dat-box cwd.
+/// 6: peer worktrees (`PeerCheckout.branch`, `reset`), `refresh_peer`, peer files, `GateSpec.target`,
+/// `SyncSpec.extra`, dat-box cwd.
 pub const VERSION: u32 = 6;
 /// A refusal that is an escalation, never a retry (spec §5.3).
 pub const FORBIDDEN: &str = "forbidden:";
@@ -392,7 +393,7 @@ mod tests {
         (3, Row::Implemented), // MCP on LAN workers (PR #29): mcp_call, mcp_reply, stored blob_get, mcp_probe
         (4, Row::Implemented), // spec A R1: via principal, op owner, forbidden:, updating:, admin
         (5, Row::Reserved),    // spec B B2b: content_have/put, JobSpec.skills, content_missing:
-        (6, Row::Implemented), // peer repos (PR #37): peer worktrees, refresh_peer, peer files, GateSpec.target, SyncSpec.extra, dat-box cwd
+        (6, Row::Implemented), // peer repos (PR #37): peer worktrees (PeerCheckout.branch, reset), refresh_peer, peer files, GateSpec.target, SyncSpec.extra, dat-box cwd
     ];
 
     #[test]

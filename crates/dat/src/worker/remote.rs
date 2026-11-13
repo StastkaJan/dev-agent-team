@@ -2258,7 +2258,7 @@ mod tests {
         let r = RemoteExecutor::new("old", tmp.path(), Transport::Unix(sock), 1).unwrap().with_timing(fast());
         let exec: &dyn Executor = &r;
         let spec = crate::executor::PeerWorktreeSpec { key: "K-1".into(), keep: vec![],
-            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: "a".repeat(40), branch: None }] };
+            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: "a".repeat(40), branch: None, reset: false }] };
         let e = exec.prepare_peer_worktrees(&spec).await.unwrap_err();
         assert!(e.downcast_ref::<crate::worker::VersionMismatch>().is_some(), "{e:#}");
         assert_eq!(e.to_string(), "update dat on old: it speaks protocol 4, this dat speaks 6");
@@ -2725,8 +2725,8 @@ mod tests {
                 export: String::new(), source: src.clone(), branches: None, extra: vec![] }).await.unwrap();
         }
         let peers = |sha: &str, both: bool| {
-            let mut v = vec![PeerCheckout { repo: "pa".into(), sha: sha.into(), branch: None }];
-            if both { v.push(PeerCheckout { repo: "pb".into(), sha: b1.clone(), branch: None }); }
+            let mut v = vec![PeerCheckout { repo: "pa".into(), sha: sha.into(), branch: None, reset: false }];
+            if both { v.push(PeerCheckout { repo: "pb".into(), sha: b1.clone(), branch: None, reset: false }); }
             PeerWorktreeSpec { key: "K-1".into(), peers: v, keep: vec![] }
         };
         let got = exec.prepare_peer_worktrees(&peers(&a1, true)).await.unwrap();
@@ -2737,21 +2737,34 @@ mod tests {
         assert_eq!(again, [("pa".to_string(), wa.clone())], "the same path");
         assert_eq!(git(&wa, &["rev-parse", "HEAD"]), a2);
         assert!(!wb.exists(), "a dropped peer's worktree is removed");
-        // A writable peer gets its run branch at the commit, checked out; asked again, it is reused.
-        let branched = |sha: &str| PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "pa".into(), sha: sha.into(), branch: Some("feat/K-1".into()) }], keep: vec![] };
-        for _ in 0..2 {
-            exec.prepare_peer_worktrees(&branched(&a2)).await.unwrap();
-            assert_eq!(git(&wa, &["symbolic-ref", "--short", "HEAD"]), "feat/K-1", "on the branch, not detached");
-            assert_eq!(git(&wa, &["rev-parse", "HEAD"]), a2);
-        }
-        let e = exec.prepare_peer_worktrees(&branched(&a1)).await.unwrap_err().to_string();
-        assert!(e.contains(&format!("branch feat/K-1 already exists in pa at {a2}")), "{e}");
-        // Bad names and ids never reach git.
-        let bad = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "../x".into(), sha: a1.clone(), branch: None }], keep: vec![] };
+        // A writable peer's switch puts its run branch at the commit, checked out.
+        let branched = |sha: &str, reset: bool| PeerWorktreeSpec { key: "K-1".into(), keep: vec![],
+            peers: vec![PeerCheckout { repo: "pa".into(), sha: sha.into(), branch: Some("feat/K-1".into()), reset }] };
+        exec.prepare_peer_worktrees(&branched(&a1, true)).await.unwrap();
+        assert_eq!(git(&wa, &["symbolic-ref", "--short", "HEAD"]), "feat/K-1", "on the branch, not detached");
+        assert_eq!(git(&wa, &["rev-parse", "HEAD"]), a1);
+        // A run commit: a later re-prepare keeps it, wherever `sha` says.
+        std::fs::write(wa.join("run.txt"), "run").unwrap();
+        git(&wa, &["add", "run.txt"]);
+        git(&wa, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "run"]);
+        let run = git(&wa, &["rev-parse", "HEAD"]);
+        exec.prepare_peer_worktrees(&branched(&a1, false)).await.unwrap();
+        assert_eq!((git(&wa, &["symbolic-ref", "--short", "HEAD"]), git(&wa, &["rev-parse", "HEAD"])), ("feat/K-1".into(), run.clone()));
+        // A bad branch name is refused before anything moves.
+        let mut bad = branched(&a2, true);
+        bad.peers[0].branch = Some("-x".into());
         assert!(exec.prepare_peer_worktrees(&bad).await.is_err());
-        let bad = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "pa".into(), sha: "--output=x".into(), branch: None }], keep: vec![] };
+        assert_eq!(git(&wa, &["rev-parse", "HEAD"]), run);
+        // A later run of the key: the worker's stale, diverged branch is only a cache, and the
+        // switch puts it at the new base.
+        exec.prepare_peer_worktrees(&branched(&a2, true)).await.unwrap();
+        assert_eq!((git(&wa, &["symbolic-ref", "--short", "HEAD"]), git(&wa, &["rev-parse", "HEAD"])), ("feat/K-1".into(), a2.clone()));
+        // Bad names and ids never reach git.
+        let bad = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "../x".into(), sha: a1.clone(), branch: None, reset: false }], keep: vec![] };
+        assert!(exec.prepare_peer_worktrees(&bad).await.is_err());
+        let bad = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "pa".into(), sha: "--output=x".into(), branch: None, reset: false }], keep: vec![] };
         assert!(exec.prepare_peer_worktrees(&bad).await.unwrap_err().to_string().contains("not a commit id"));
-        let never = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "nope".into(), sha: a1, branch: None }], keep: vec![] };
+        let never = PeerWorktreeSpec { key: "K-1".into(), peers: vec![PeerCheckout { repo: "nope".into(), sha: a1, branch: None, reset: false }], keep: vec![] };
         assert!(exec.prepare_peer_worktrees(&never).await.unwrap_err().to_string().contains("never synced"));
     }
 
@@ -3375,7 +3388,7 @@ exit 0
         let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
             start: shas["aym"].clone(), source: None, detached: false }).await.unwrap();
         let peer_wt = exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: "K-1".into(),
-            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: shas["pr"].clone(), branch: None }], keep: vec![] }).await.unwrap().remove(0).1;
+            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: shas["pr"].clone(), branch: None, reset: false }], keep: vec![] }).await.unwrap().remove(0).1;
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\nstack: {compose: c.yml, service: app, network: open, memory: 2g}").unwrap();
         let peer_repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, network: open, files: [.env], preload_images: [{image: pr-app, context: _docker/app}]}").unwrap();
         let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: peer_repo, wt: peer_wt, sha: Some(shas["pr"].clone()),
@@ -3453,7 +3466,7 @@ exit 0
         let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
             start: shas["aym"].clone(), source: None, detached: false }).await.unwrap();
         let peer_wt = exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: "K-1".into(),
-            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: shas["pr"].clone(), branch: None }], keep: vec![] }).await.unwrap().remove(0).1;
+            peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: shas["pr"].clone(), branch: None, reset: false }], keep: vec![] }).await.unwrap().remove(0).1;
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\nstack: {compose: c.yml, service: app, network: open, memory: 2g}").unwrap();
         let peer_repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, network: open}").unwrap();
         let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: peer_repo, wt: peer_wt.clone(), sha: Some(shas["pr"].clone()), files: vec![] };

@@ -1394,7 +1394,7 @@ differ in fields would silently drop data. Each version is therefore allocated h
 | 3 | implemented | MCP on LAN workers (PR #29) | `mcp_call`, `mcp_reply`, `blob_get` of a stored blob, `mcp_probe` |
 | 4 | implemented | spec A R1 | the `via` principal, op `owner`, `forbidden:`, `updating:`, `admin` |
 | 5 | reserved | spec B B2b | `content_have`, `content_put`, `JobSpec.skills`, `content_missing:` (spec B §10.5); spec B takes the next free row after 6 |
-| 6 | implemented | peer repos (PR #37) | `prepare_peer_worktrees`, `refresh_peer`, peer files, `GateSpec.target`, `SyncSpec.extra`, dat-box cwd |
+| 6 | implemented | peer repos (PR #37) | `prepare_peer_worktrees` (`PeerCheckout.branch`, `reset`), `refresh_peer`, peer files, `GateSpec.target`, `SyncSpec.extra`, dat-box cwd |
 
 - A plan that changes the wire takes the next free row in this table in the same change, and
   marks its row `implemented` when it sets `VERSION`. A unit test mirrors the table: the rows'

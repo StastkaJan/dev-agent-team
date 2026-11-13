@@ -505,6 +505,13 @@ pub fn start_run_branch(wt: &Path, branch: &str, sha: &str) -> Result<()> {
             bail!("branch {branch} already exists in {repo} at {tip}, not on this run's base {sha}");
         }
     }
+    set_branch(wt, branch, sha)
+}
+
+/// Puts `branch` at `sha` (made, or moved whatever it held) and checks it out in the worktree.
+pub fn set_branch(wt: &Path, branch: &str, sha: &str) -> Result<()> {
+    check_branch(branch)?;
+    ensure!(valid_sha(sha), "{sha:?} is not a commit id");
     git(wt, &["checkout", "-q", "-B", branch, sha])?;
     Ok(())
 }

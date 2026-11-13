@@ -1738,6 +1738,9 @@ impl Daemon {
                 for p in &spec.peers {
                     ensure!(crate::peers::name_ok(&p.repo), "peer {:?}: invalid repository name", p.repo);
                     commit_id(&p.sha)?;
+                    if let Some(b) = &p.branch {
+                        crate::git::check_branch(b)?;
+                    }
                 }
                 for repo in &spec.keep {
                     ensure!(crate::peers::name_ok(repo), "peer {repo:?}: invalid repository name");
