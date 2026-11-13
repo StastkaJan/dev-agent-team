@@ -91,17 +91,19 @@ impl Vcs {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_pr(
         &self,
         repo: &Repo,
         name: &str,
         branch: &str,
+        target: &str,
         title: &str,
         body: &str,
         draft: bool,
     ) -> Result<Pr> {
         match self {
-            Vcs::Hosted(v) => v.create_pr(repo, name, branch, title, body, draft).await,
+            Vcs::Hosted(v) => v.create_pr(repo, name, branch, target, title, body, draft).await,
             Vcs::Local { dir } => {
                 std::fs::create_dir_all(dir.join(name))?;
                 let id = std::fs::read_dir(dir.join(name))?
@@ -110,7 +112,7 @@ impl Vcs {
                     .unwrap_or(0)
                     + 1;
                 let pr = Pr { id, url: format!("local://{name}/pr/{id}") };
-                let rec = json!({"pr": pr, "branch": branch, "title": title, "body": body,
+                let rec = json!({"pr": pr, "branch": branch, "dest": target, "title": title, "body": body,
                     "draft": draft, "state": "OPEN"});
                 std::fs::write(Self::local_pr(dir, name, id), serde_json::to_vec_pretty(&rec)?)?;
                 Self::write_local_page(dir, repo, name, id, &rec)?;
@@ -123,7 +125,7 @@ impl Vcs {
                         format!("{API}/{}/pullrequests", repo.remote(name)),
                         Some(json!({"title": title, "description": body, "draft": draft,
                             "source": {"branch": {"name": branch}},
-                            "destination": {"branch": {"name": repo.base_branch()?}},
+                            "destination": {"branch": {"name": target}},
                             "close_source_branch": true})),
                     )
                     .await?;
@@ -131,6 +133,32 @@ impl Vcs {
                     id: v["id"].as_u64().context("pr id")?,
                     url: v["links"]["html"]["href"].as_str().unwrap_or_default().to_string(),
                 })
+            }
+        }
+    }
+
+    /// The open PR whose source is `branch`, if any (a publish that died after creating it).
+    pub async fn open_pr_for(&self, repo: &Repo, name: &str, branch: &str) -> Result<Option<Pr>> {
+        match self {
+            Vcs::Hosted(v) => v.open_pr_for(repo, name, branch).await,
+            Vcs::Local { dir } => {
+                let Ok(entries) = std::fs::read_dir(dir.join(name)) else { return Ok(None) };
+                let mut found = vec![];
+                for p in entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json")) {
+                    let rec: Value = serde_json::from_slice(&std::fs::read(&p)?)?;
+                    if rec["branch"] == branch && rec["state"].as_str().unwrap_or("OPEN") == "OPEN" {
+                        found.push(serde_json::from_value::<Pr>(rec["pr"].clone())?);
+                    }
+                }
+                Ok(found.into_iter().min_by_key(|p| p.id))
+            }
+            Vcs::Bitbucket { .. } => {
+                let url = reqwest::Url::parse_with_params(
+                    &format!("{API}/{}/pullrequests", repo.remote(name)),
+                    &[("state", "OPEN".to_string()), ("q", format!("source.branch.name=\"{branch}\""))],
+                )?;
+                let v = self.bb(reqwest::Method::GET, url.to_string(), None).await?;
+                Ok(v["values"].as_array().and_then(|a| a.first()).map(bb_info).map(|i| Pr { id: i.id, url: i.url }))
             }
         }
     }
@@ -489,10 +517,27 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let vcs = Vcs::Local { dir: tmp.path().to_path_buf() };
         let repo: Repo = serde_yaml::from_str("vcs: local").unwrap();
-        let a = vcs.create_pr(&repo, "calc", "b1", "t", "", false).await.unwrap();
-        let b = vcs.create_pr(&repo, "calc", "b2", "t", "", false).await.unwrap();
+        let a = vcs.create_pr(&repo, "calc", "b1", "master", "t", "", false).await.unwrap();
+        let b = vcs.create_pr(&repo, "calc", "b2", "master", "t", "", false).await.unwrap();
         assert_eq!((a.id, b.id), (1, 2));
         assert!(tmp.path().join("calc/1.html").exists());
+    }
+
+    #[tokio::test]
+    async fn local_open_pr_for_finds_the_open_pr_of_a_branch() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vcs = Vcs::Local { dir: tmp.path().to_path_buf() };
+        let repo: Repo = serde_yaml::from_str("vcs: local").unwrap();
+        assert_eq!(vcs.open_pr_for(&repo, "calc", "b1").await.unwrap(), None, "no PR directory yet");
+        let a = vcs.create_pr(&repo, "calc", "b1", "release", "t", "", false).await.unwrap();
+        vcs.create_pr(&repo, "calc", "b2", "master", "t", "", false).await.unwrap();
+        assert_eq!(vcs.open_pr_for(&repo, "calc", "b1").await.unwrap(), Some(a.clone()));
+        assert_eq!(vcs.pr_info(&repo, "calc", a.id).await.unwrap().dest, "release");
+        let path = tmp.path().join("calc/1.json");
+        let mut rec: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        rec["state"] = "MERGED".into();
+        std::fs::write(&path, rec.to_string()).unwrap();
+        assert_eq!(vcs.open_pr_for(&repo, "calc", "b1").await.unwrap(), None, "only an open one");
     }
 
     #[test]

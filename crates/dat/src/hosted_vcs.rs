@@ -166,21 +166,23 @@ impl Hosted {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_pr(
         &self,
         repo: &Repo,
         name: &str,
         branch: &str,
+        target: &str,
         title: &str,
         body: &str,
         draft: bool,
     ) -> Result<Pr> {
         let data = match self.provider {
             Provider::Github => {
-                json!({"head": branch, "base": repo.base_branch()?, "title": title, "body": body, "draft": draft})
+                json!({"head": branch, "base": target, "title": title, "body": body, "draft": draft})
             }
             Provider::Gitlab => {
-                json!({"source_branch": branch, "target_branch": repo.base_branch()?, "title": draft_title(title, draft), "description": body, "remove_source_branch": true})
+                json!({"source_branch": branch, "target_branch": target, "title": draft_title(title, draft), "description": body, "remove_source_branch": true})
             }
         };
         let result = self
@@ -195,6 +197,27 @@ impl Hosted {
             id: info.id,
             url: info.url,
         })
+    }
+
+    /// The open PR from `branch` (in the repository's own namespace on GitHub), if any.
+    pub async fn open_pr_for(&self, repo: &Repo, name: &str, branch: &str) -> Result<Option<Pr>> {
+        let mut q = Url::parse("https://example.invalid/").unwrap();
+        match self.provider {
+            Provider::Github => {
+                let owner = repo.remote(name).split('/').next().unwrap_or_default().to_string();
+                q.query_pairs_mut().append_pair("state", "open").append_pair("head", &format!("{owner}:{branch}"));
+            }
+            Provider::Gitlab => {
+                q.query_pairs_mut().append_pair("state", "opened").append_pair("source_branch", branch);
+            }
+        }
+        let v = self
+            .request(Method::GET, &format!("{}?{}", self.prs(repo, name), q.query().unwrap_or_default()), None)
+            .await?;
+        Ok(v.as_array()
+            .and_then(|a| a.first())
+            .map(|v| info(self.provider, v))
+            .map(|i| Pr { id: i.id, url: i.url }))
     }
 
     async fn raw_pr(&self, repo: &Repo, name: &str, id: u64) -> Result<Value> {
@@ -694,7 +717,7 @@ mod tests {
         let (vcs, server) = server(Provider::Github, vec![pr, json!({}), json!({}), json!({"total_count": 0}), json!({"check_runs": [{"status": "completed", "conclusion": "failure", "html_url": "https://ci/fail"}]})]).await;
         let repo: Repo = serde_yaml::from_str("vcs: github\nworkspace: org\nbase: main").unwrap();
         let pr = vcs
-            .create_pr(&repo, "calc", "feature", "Title", "Body", true)
+            .create_pr(&repo, "calc", "feature", "main", "Title", "Body", true)
             .await
             .unwrap();
         assert_eq!(pr.id, 4);
@@ -743,7 +766,7 @@ mod tests {
         let repo: Repo =
             serde_yaml::from_str("vcs: gitlab\nproject: group/nested/calc\nbase: main").unwrap();
         assert_eq!(
-            vcs.create_pr(&repo, "alias", "feature", "Title", "Body", true)
+            vcs.create_pr(&repo, "alias", "feature", "release", "Title", "Body", true)
                 .await
                 .unwrap()
                 .id,
@@ -758,6 +781,7 @@ mod tests {
         let requests = server.await.unwrap();
         assert!(requests[0].starts_with("POST /projects/group%2Fnested%2Fcalc/merge_requests "));
         assert!(requests[0].contains("Draft: Title"));
+        assert!(requests[0].contains("\"target_branch\":\"release\""), "the MR targets the given branch");
         assert!(requests[1]
             .starts_with("GET /projects/group%2Fnested%2Fcalc/merge_requests/4/versions"));
         assert!(requests[2]
@@ -772,6 +796,26 @@ mod tests {
             .starts_with("POST /projects/group%2Fnested%2Fcalc/merge_requests/4/approve "));
         assert!(requests[4].contains("\"sha\":\"h1\""));
         assert_eq!(vcs.fetch_ref(4), "refs/merge-requests/4/head");
+    }
+
+    #[tokio::test]
+    async fn open_pr_for_looks_up_by_source_branch() {
+        let gh = json!([{"number": 7, "html_url": "https://github.com/org/calc/pull/7", "state": "open"}]);
+        let (vcs, srv) = server(Provider::Github, vec![gh, json!([])]).await;
+        let repo: Repo = serde_yaml::from_str("vcs: github\nworkspace: org\nbase: main").unwrap();
+        let pr = vcs.open_pr_for(&repo, "calc", "feat/P-1").await.unwrap();
+        assert_eq!(pr, Some(Pr { id: 7, url: "https://github.com/org/calc/pull/7".into() }));
+        assert_eq!(vcs.open_pr_for(&repo, "calc", "other").await.unwrap(), None);
+        let requests = srv.await.unwrap();
+        assert!(requests[0].starts_with("GET /repos/org/calc/pulls?state=open&head=org%3Afeat%2FP-1 "), "{}", requests[0]);
+
+        let gl = json!([{"iid": 4, "web_url": "https://gitlab.com/group/calc/-/merge_requests/4", "state": "opened"}]);
+        let (vcs, server) = server(Provider::Gitlab, vec![gl]).await;
+        let repo: Repo = serde_yaml::from_str("vcs: gitlab\nproject: group/calc\nbase: main").unwrap();
+        let pr = vcs.open_pr_for(&repo, "calc", "feat/P-1").await.unwrap().unwrap();
+        assert_eq!((pr.id, pr.url.as_str()), (4, "https://gitlab.com/group/calc/-/merge_requests/4"));
+        let requests = server.await.unwrap();
+        assert!(requests[0].starts_with("GET /projects/group%2Fcalc/merge_requests?state=opened&source_branch=feat%2FP-1 "), "{}", requests[0]);
     }
 
     #[tokio::test]

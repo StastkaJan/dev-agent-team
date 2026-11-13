@@ -45,6 +45,32 @@ fn with_tested_with(text: &str, peers: &[peers::Peer], green: &BTreeMap<String, 
     format!("{text}\n\n{}", peers::tested_with(peers, green))
 }
 
+/// An MR body with its siblings (spec §6.2): after `body`, every MR of `repos` but `me`'s, the
+/// merge order when the plan gave one, then the read-only peers (`tested`, `peers::tested_with`).
+fn linked_body(body: &str, me: &str, repos: &[(String, Pr)], merge: Option<(&[String], &str)>, tested: &str) -> String {
+    let mut sections = vec![];
+    let related: Vec<String> = repos.iter().filter(|(r, _)| r != me).map(|(r, pr)| format!("- {r}: {}", pr.url)).collect();
+    if !related.is_empty() {
+        sections.push(format!("### Related MRs\n\n{}", related.join("\n")));
+    }
+    if let Some((order, reason)) = merge {
+        let list: Vec<String> = order.iter().enumerate().map(|(i, r)| format!("{}. {r}", i + 1)).collect();
+        let mut s = format!("### Merge order\n\n{}", list.join("\n"));
+        if !reason.trim().is_empty() {
+            s += &format!("\n\n{}", reason.trim());
+        }
+        sections.push(s);
+    }
+    if !tested.trim().is_empty() {
+        sections.push(tested.trim_end().to_string());
+    }
+    let mut out = body.to_string();
+    for s in sections {
+        out += &format!("\n\n{s}");
+    }
+    out + "\n"
+}
+
 /// DNS, refused, reset or timed-out request: the network, not the run, is at fault.
 fn offline(e: &anyhow::Error) -> bool {
     e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout()))
@@ -217,6 +243,10 @@ pub struct RepoState {
     pub publishing: Option<String>,
     pub pr: Option<Pr>,
     pub pr_body: Option<String>,
+    /// Runs with writable peers: the title `pr_writer` gave this repo's MR, kept for a publish
+    /// that resumes after it (the squash's message, the new MR's title).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_title: Option<String>,
     /// Tracker already has the "PR ready" comment (a retry must not post it twice).
     pub pr_commented: bool,
     /// PR comment ids already handled (or present when the PR became ready); new ones re-plan.
@@ -3197,19 +3227,29 @@ impl App {
 
     /// The squashed run branch where the PR expects it. Push and PR stay on this machine; a
     /// worker run's commits come from `refs/dat/run/<key>` (spec §3.1, §11a).
-    async fn publish(&self, key: &str, ctx: &mut Ctx, repo: &profile::Repo, exec: &dyn Executor) -> Result<()> {
-        let branch = ctx.main.branch.clone().context("branch")?;
-        let remote = ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()).unwrap_or(&branch).to_string();
+    /// `name`: the repo whose branch goes (the primary, or a writable peer).
+    async fn publish(&self, key: &str, ctx: &mut Ctx, name: &str, repo: &profile::Repo, exec: &dyn Executor) -> Result<()> {
+        let primary = ctx.repo.as_deref() == Some(name);
+        let st = ctx.repo_state(name).context("repo state")?;
+        let branch = st.branch.clone().context("branch")?;
+        let continues = primary && ctx.existing_pr.is_some();
+        let remote = match primary {
+            true => ctx.existing_pr.as_ref().and_then(|p| p["branch"].as_str()).unwrap_or(&branch).to_string(),
+            false => branch.clone(),
+        };
         if exec.worker().is_none() {
             if repo.vcs != "local" {
-                let wt = Self::wt(ctx)?;
+                let wt = st.worktree.clone().context("no worktree")?;
                 let sha = git::rev_parse(&wt, &format!("refs/heads/{branch}^{{commit}}"))?;
-                self.intend_push(key, ctx, &wt, &remote, &sha)?;
-                ctx.main.remote_tip = Some(git::push(&wt, &branch, &remote, push_lease(&ctx.main, ctx.existing_pr.is_some()).as_deref())?);
-                ctx.main.publishing = None;
+                self.intend_push(key, ctx, name, &wt, &remote, &sha)?;
+                let st = ctx.repo_state_mut(name).context("repo state")?;
+                st.remote_tip = Some(git::push(&wt, &branch, &remote, push_lease(st, continues).as_deref())?);
+                st.publishing = None;
             }
             return Ok(());
         }
+        // Writable peers are refused on workers until their fetch-back exists.
+        anyhow::ensure!(primary, "{name}: a writable peer publishes only from this machine");
         self.fetch_back(key, ctx, exec).await?;
         let sha = ctx.main.synced_sha.clone().context("nothing was fetched back from the worker")?;
         let source = repo.source_path().context("repository checkout")?;
@@ -3226,7 +3266,7 @@ impl App {
         } else {
             let run_ref = format!("refs/dat/run/{key}");
             let sha = git::rev_parse(&source, &format!("{run_ref}^{{commit}}"))?;
-            self.intend_push(key, ctx, &source, &remote, &sha)?;
+            self.intend_push(key, ctx, name, &source, &remote, &sha)?;
             ctx.main.remote_tip = Some(git::push_ref(&source, &run_ref, &remote, push_lease(&ctx.main, ctx.existing_pr.is_some()).as_deref())?);
             ctx.main.publishing = None;
             Ok(())
@@ -3235,11 +3275,12 @@ impl App {
 
     /// Before a push of `sha` to `remote`: a push an earlier attempt recorded and the remote now
     /// holds is adopted as the lease, then this one is recorded, saved before it goes.
-    fn intend_push(&self, key: &str, ctx: &mut Ctx, repo: &Path, remote: &str, sha: &str) -> Result<()> {
-        if ctx.main.publishing.is_some() {
-            adopt_interrupted_push(&mut ctx.main, git::remote_branch_tip(repo, remote)?.as_deref());
+    fn intend_push(&self, key: &str, ctx: &mut Ctx, name: &str, repo: &Path, remote: &str, sha: &str) -> Result<()> {
+        let st = ctx.repo_state_mut(name).context("repo state")?;
+        if st.publishing.is_some() {
+            adopt_interrupted_push(st, git::remote_branch_tip(repo, remote)?.as_deref());
         }
-        ctx.main.publishing = Some(sha.to_string());
+        st.publishing = Some(sha.to_string());
         self.save_ctx(key, ctx)
     }
 
@@ -3530,6 +3571,9 @@ impl App {
         if let Some(next) = self.rebase(key, ctx).await? {
             return Ok(next);
         }
+        if ctx.has_writable_peers() {
+            return self.publish_all(key, ctx).await;
+        }
         let repo_name = ctx.repo.clone().context("repo")?;
         let repo = self.repo(ctx)?.clone();
         let wt = Self::wt(ctx)?;
@@ -3542,20 +3586,12 @@ impl App {
             "required_sections": repo.pr.required_sections, "fields": ctx.fields})).await? };
         let p = &out["payload"];
         let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
-        let issue_url = ctx.issue.as_ref().map(|i| i.url.clone()).unwrap_or_default();
-        let mut body = profile::render(&self.profile.template(&self.root, "pr_body.md")?, &[
-            ("jira_link", &issue_url), ("summary", &text("summary")),
-            ("changes", &text("changes")), ("testing", &text("testing")),
-        ]);
-        for section in &repo.pr.required_sections {
-            let content = p["sections"][section].as_str().unwrap_or("").trim().to_string();
-            body.push_str(&format!("\n\n{section}\n{content}\n"));
-        }
+        let body = self.pr_body(ctx, &repo, p)?;
         // Only new or own PRs use this body; a continued PR keeps its description.
         let body = with_tested_with(&body, &ctx.peers, &ctx.peers_green);
         // Commits already pushed to the PR stay as they are: this round's work goes on top.
         exec.squash(&wt, ctx.main.pushed_sha.as_ref().unwrap_or(&base), &text("title")).await?;
-        self.publish(key, ctx, &repo, &*exec).await?;
+        self.publish(key, ctx, &repo_name, &repo, &*exec).await?;
         ctx.main.pushed_sha = Some(exec.head(&wt).await?);
         let branch = ctx.main.branch.clone().context("branch")?;
         let vcs = Vcs::for_repo(&self.root, &repo)?;
@@ -3567,7 +3603,7 @@ impl App {
                 vcs.update_pr(&repo, &repo_name, pr.id, &body, draft).await?;
                 pr.clone()
             }
-            None => vcs.create_pr(&repo, &repo_name, &branch, &text("title"), &body, draft).await?,
+            None => vcs.create_pr(&repo, &repo_name, &branch, &repo.base_branch()?, &text("title"), &body, draft).await?,
         };
         self.event(key, "pr", json!({"url": pr.url, "draft": draft}))?;
         if ctx.existing_pr.is_none() {
@@ -3578,6 +3614,146 @@ impl App {
         ctx.main.ci_seen = false;
         ctx.next_check = db::now() + CI_CHECK_SECS;
         Ok(IssueState::CiWait)
+    }
+
+    /// `pr_writer`'s payload `p` as the MR description of `repo`, from the `pr_body.md` template.
+    fn pr_body(&self, ctx: &Ctx, repo: &profile::Repo, p: &Value) -> Result<String> {
+        let text = |k: &str| p[k].as_str().unwrap_or_default().to_string();
+        let issue_url = ctx.issue.as_ref().map(|i| i.url.clone()).unwrap_or_default();
+        let mut body = profile::render(&self.profile.template(&self.root, "pr_body.md")?, &[
+            ("jira_link", &issue_url), ("summary", &text("summary")),
+            ("changes", &text("changes")), ("testing", &text("testing")),
+        ]);
+        for section in &repo.pr.required_sections {
+            let content = p["sections"][section].as_str().unwrap_or("").trim().to_string();
+            body.push_str(&format!("\n\n{section}\n{content}\n"));
+        }
+        Ok(body)
+    }
+
+    /// A run with writable peers (spec §6.2): each writable repo with commits of its own gets its
+    /// branch pushed and one MR, primary first, each step saved so a retry resumes where it
+    /// stopped; then every MR is linked to its siblings. A repo with no commits gets no MR (P14).
+    async fn publish_all(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        let exec = self.executor(ctx)?;
+        let mut names = vec![];
+        for (name, st) in ctx.active_repos() {
+            let head = exec.head(st.worktree.as_ref().context("no worktree")?).await?;
+            if st.base_sha.as_deref() != Some(head.as_str()) {
+                names.push((name.to_string(), head));
+            }
+        }
+        let repos: Vec<&str> = names.iter().map(|(n, _)| n.as_str()).collect();
+        for (name, head) in &names {
+            let repo = self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))?.clone();
+            let draft = repo.has_uat() && self.profile.vcs_defaults.draft_until_uat;
+            let st = ctx.repo_state(name).context("repo state")?;
+            let rewritten = st.pushed_sha.as_ref() != Some(head);
+            if rewritten {
+                let (wt, base) = (st.worktree.clone().context("no worktree")?, st.base_sha.clone().context("base_sha")?);
+                // The writer works in this repo (its `repo` input, its worktree).
+                set_chunk_repo(ctx, Some(name.clone()).filter(|n| Some(n) != ctx.repo.as_ref()));
+                let out = self.agent(key, ctx, "pr_writer", json!({"issue": ctx.issue, "plan": ctx.plan,
+                    "diff_stat": exec.diff(&wt, &base, true).await?, "diff": exec.diff(&wt, &base, false).await?,
+                    "required_sections": repo.pr.required_sections, "fields": ctx.fields})).await;
+                set_chunk_repo(ctx, None);
+                let out = out?;
+                let p = &out["payload"];
+                let mut body = self.pr_body(ctx, &repo, p)?;
+                // A body rewritten once every MR exists is never posted without its links.
+                let linked = repos.iter().all(|r| ctx.repo_state(r).is_some_and(|s| s.pr.is_some()));
+                if linked {
+                    body = self.linked(ctx, name, &repos, &body);
+                }
+                let st = ctx.repo_state_mut(name).context("repo state")?;
+                (st.pr_body, st.pr_title, st.linked) = (Some(body), Some(p["title"].as_str().unwrap_or_default().to_string()), linked);
+                self.save_ctx(key, ctx)?;
+                self.publish_repo(key, ctx, name).await?;
+            }
+            if rewritten || ctx.repo_state(name).is_some_and(|s| s.pr.is_none()) {
+                let body = ctx.repo_state(name).and_then(|s| s.pr_body.clone()).unwrap_or_default();
+                self.mr_for(key, ctx, name, &body, draft).await?;
+            }
+        }
+        for name in &repos {
+            if ctx.repo_state(name).is_some_and(|s| s.linked) {
+                continue;
+            }
+            let repo = self.profile.repos.get(*name).with_context(|| format!("repo {name} not in profile"))?.clone();
+            let draft = repo.has_uat() && self.profile.vcs_defaults.draft_until_uat;
+            let st = ctx.repo_state(name).context("repo state")?;
+            let pr = st.pr.clone().context("pr")?;
+            let body = self.linked(ctx, name, &repos, st.pr_body.as_deref().unwrap_or_default());
+            Vcs::for_repo(&self.root, &repo)?.update_pr(&repo, name, pr.id, &body, draft).await?;
+            let st = ctx.repo_state_mut(name).context("repo state")?;
+            (st.pr_body, st.linked) = (Some(body), true);
+            self.save_ctx(key, ctx)?;
+        }
+        ctx.next_check = db::now() + CI_CHECK_SECS;
+        Ok(IssueState::CiWait)
+    }
+
+    /// `body` of `me`'s MR with its links: the MRs of `repos`, the plan's merge order, the
+    /// read-only peers it was tested with.
+    fn linked(&self, ctx: &Ctx, me: &str, repos: &[&str], body: &str) -> String {
+        let prs: Vec<(String, Pr)> = repos.iter()
+            .filter_map(|r| ctx.repo_state(r).and_then(|s| s.pr.clone()).map(|pr| (r.to_string(), pr))).collect();
+        let plan = ctx.plan.as_ref();
+        let order: Option<Vec<String>> = plan.and_then(|p| p["merge_order"].as_array()).map(|a| {
+            a.iter().filter_map(Value::as_str).filter(|r| repos.contains(r)).map(String::from).collect()
+        });
+        let reason = plan.and_then(|p| p["merge_reason"].as_str()).unwrap_or_default();
+        let readonly: Vec<peers::Peer> = ctx.peers.iter().filter(|p| p.state.is_none()).cloned().collect();
+        linked_body(body, me, &prs, order.as_deref().map(|o| (o, reason)), &peers::tested_with(&readonly, &ctx.peers_green))
+    }
+
+    /// Squashes `name`'s new work onto what its MR already has and pushes it with that repo's
+    /// lease; CI starts over for it.
+    async fn publish_repo(&self, key: &str, ctx: &mut Ctx, repo: &str) -> Result<()> {
+        let profile_repo = self.profile.repos.get(repo).with_context(|| format!("repo {repo} not in profile"))?.clone();
+        let exec = self.executor(ctx)?;
+        let st = ctx.repo_state(repo).context("repo state")?;
+        let wt = st.worktree.clone().context("no worktree")?;
+        let since = st.pushed_sha.clone().or_else(|| st.base_sha.clone()).context("base_sha")?;
+        exec.squash(&wt, &since, st.pr_title.as_deref().unwrap_or_default()).await?;
+        self.publish(key, ctx, repo, &profile_repo, &*exec).await?;
+        let head = exec.head(&wt).await?;
+        let st = ctx.repo_state_mut(repo).context("repo state")?;
+        (st.pushed_sha, st.ci_since, st.ci_seen) = (Some(head), db::now(), false);
+        self.save_ctx(key, ctx)
+    }
+
+    /// `repo`'s MR with `body`: its recorded one updated, else an open one from its branch (an
+    /// earlier attempt made it), else a new one onto its target.
+    async fn mr_for(&self, key: &str, ctx: &mut Ctx, repo: &str, body: &str, draft: bool) -> Result<()> {
+        let profile_repo = self.profile.repos.get(repo).with_context(|| format!("repo {repo} not in profile"))?.clone();
+        let vcs = Vcs::for_repo(&self.root, &profile_repo)?;
+        let st = ctx.repo_state(repo).context("repo state")?;
+        let pr = match st.pr.clone() {
+            Some(pr) => {
+                vcs.update_pr(&profile_repo, repo, pr.id, body, draft).await?;
+                pr
+            }
+            None => {
+                let branch = st.branch.clone().context("branch")?;
+                match vcs.open_pr_for(&profile_repo, repo, &branch).await? {
+                    Some(pr) => pr,
+                    None => {
+                        let target = match ctx.repo.as_deref() == Some(repo) {
+                            true => profile_repo.base_branch()?,
+                            false => ctx.peers.iter().find(|p| p.repo == repo).context("peer")?.r#ref.clone(),
+                        };
+                        let title = st.pr_title.clone().unwrap_or_default();
+                        vcs.create_pr(&profile_repo, repo, &branch, &target, &title, body, draft).await?
+                    }
+                }
+            }
+        };
+        let mut e = json!({"url": pr.url, "draft": draft});
+        if ctx.has_writable_peers() { e["repo"] = json!(repo); }
+        self.event(key, "pr", e)?;
+        ctx.repo_state_mut(repo).context("repo state")?.pr = Some(pr);
+        self.save_ctx(key, ctx)
     }
 
     async fn ci_wait(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
@@ -4270,7 +4446,7 @@ mod tests {
             "review", "self_review", "worker", "host", "host_choice", "host_wait", "worktree_intent", "remote_op", "stopped_op",
             "put_back", "put_back_paths", "offline_since", "peers", "peers_fixed", "peers_green", "done_chunks"];
         let repo = ["worktree", "source", "branch", "base_sha", "baseline_ok", "chunk_base", "synced_sha", "pushed_sha", "remote_tip",
-            "publishing", "pr", "pr_body", "pr_commented", "pr_seen", "ci_since", "ci_seen", "ci_fix", "linked", "merged", "closed"];
+            "publishing", "pr", "pr_body", "pr_title", "pr_commented", "pr_seen", "ci_since", "ci_seen", "ci_fix", "linked", "merged", "closed"];
         let ctx = Ctx {
             chunk_repo: Some("pr".into()),
             stopped_op: Some(StoppedOp::default()),
@@ -4283,7 +4459,7 @@ mod tests {
                 worktree: Some("w".into()), source: Some("s".into()), branch: Some("b".into()), base_sha: Some("b".into()),
                 baseline_ok: Some(true), chunk_base: Some("c".into()), synced_sha: Some("s".into()), pushed_sha: Some("p".into()),
                 remote_tip: Some("r".into()), publishing: Some("p".into()), pr: Some(Pr { id: 1, url: "u".into() }),
-                pr_body: Some("b".into()), pr_commented: true, pr_seen: vec!["c".into()], ci_since: 1, ci_seen: true,
+                pr_body: Some("b".into()), pr_title: Some("t".into()), pr_commented: true, pr_seen: vec!["c".into()], ci_since: 1, ci_seen: true,
                 ci_fix: Some(("a".into(), "b".into())), linked: true, merged: true, closed: true,
             },
             ..Default::default()
@@ -4318,6 +4494,19 @@ mod tests {
         let green = std::collections::BTreeMap::from([("pr".to_string(), "a".repeat(40))]);
         assert_eq!(with_tested_with("Body", &peers, &green), format!("Body\n\n### Tested with\n\n- pr @ master ({})\n", "a".repeat(12)));
         assert_eq!(with_tested_with("Body", &[], &green), "Body");
+    }
+
+    #[test]
+    fn linked_body_is_exact() {
+        let pr = |r: &str| (r.to_string(), Pr { id: 1, url: format!("local://{r}/pr/1") });
+        let repos = [pr("aym"), pr("pr"), pr("web")];
+        let order = ["pr".to_string(), "aym".to_string()];
+        let tested = format!("### Tested with\n\n- db @ master ({})\n", "a".repeat(12));
+        assert_eq!(linked_body("Body", "aym", &repos, Some((&order, "pr's API goes first.")), &tested), format!("Body\n\n\
+            ### Related MRs\n\n- pr: local://pr/pr/1\n- web: local://web/pr/1\n\n\
+            ### Merge order\n\n1. pr\n2. aym\n\npr's API goes first.\n\n\
+            ### Tested with\n\n- db @ master ({})\n", "a".repeat(12)));
+        assert_eq!(linked_body("Body", "aym", &repos[..2], None, ""), "Body\n\n### Related MRs\n\n- pr: local://pr/pr/1\n");
     }
 
     #[test]
@@ -4391,6 +4580,8 @@ mod tests {
                 // "findings" as the first entry: the reviewers find one major in `pr/f`, the verifier keeps it.
                 let finds = self.0.lock().unwrap().first().is_some_and(|f| f == "findings");
                 match s.agent.role.as_str() {
+                    "pr_writer" => s.input["output"] = json!({"status": "done", "summary": "s", "payload": {
+                        "title": format!("T {}", s.input["repo"].as_str().unwrap_or("-")), "summary": "S", "changes": "C", "testing": "T"}}),
                     "code_reviewer" if finds => s.input["output"] = json!({"status": "done", "summary": "s", "payload": {"findings": [
                         {"claim": "f can overflow", "file": "pr/f", "line": 1, "severity": "major", "evidence": "e", "suggestion": "s"}]}}),
                     "verifier" if finds => s.input["output"] = json!({"status": "done", "summary": "s", "payload": {
@@ -4426,6 +4617,18 @@ mod tests {
             };
             self.0.lock().unwrap().push(format!("git {op:?}{at}"));
             if fail { return Box::pin(async { anyhow::bail!("git checkout of 1 read-only paths failed") }); }
+            // "fail squash in peers" anywhere: the next squash in a peer worktree fails, once.
+            if matches!(op, crate::executor::GitOp::Squash { .. }) && w.to_string_lossy().contains("/peers/") {
+                let mut log = self.0.lock().unwrap();
+                if let Some(i) = log.iter().position(|e| e == "fail squash in peers") {
+                    log.remove(i);
+                    return Box::pin(async { anyhow::bail!("push rejected") });
+                }
+            }
+            // "real head" as the first entry: a real worktree's head is its own.
+            if matches!(op, crate::executor::GitOp::Head) && w.exists() && self.0.lock().unwrap().first().is_some_and(|f| f == "real head") {
+                return Box::pin(async move { Ok(crate::executor::GitOut::Text(git::head(w)?)) });
+            }
             if matches!(op, crate::executor::GitOp::Rebase { .. }) && self.0.lock().unwrap().first().is_some_and(|f| f == "conflict rebase") {
                 return Box::pin(async { Ok(crate::executor::GitOut::Text("a.txt\nb.txt".into())) });
             }
@@ -5956,6 +6159,137 @@ mod tests {
         assert_eq!(app.rebase("P-1", &mut ctx).await.unwrap(), Some(IssueState::Planning));
         assert_eq!(ctx.feedback, ["After rebasing onto the newest master, green failed:\nboom"]);
         let _ = tmp;
+    }
+
+    /// `rebase_app` with a `pr_writer`, its run saved, and a plan that orders the merges.
+    async fn publish_app() -> (tempfile::TempDir, App, Arc<Recording>, Ctx) {
+        let (tmp, mut app, rec, mut ctx) = rebase_app().await;
+        let top = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut a = crate::worker::testing::agent();
+        a.role = "pr_writer".into();
+        (a.prompt, a.output_schema) = (top.join("prompts/pr_writer.md"), top.join("schemas/pr_writer.json"));
+        app.agents.insert("pr_writer".into(), a);
+        let templates = tmp.path().join("profiles/default/templates");
+        std::fs::create_dir_all(&templates).unwrap();
+        std::fs::copy(top.join("profiles/default/templates/pr_body.md"), templates.join("pr_body.md")).unwrap();
+        let plan = ctx.plan.as_mut().unwrap();
+        (plan["merge_order"], plan["merge_reason"]) = (json!(["pr", "aym"]), json!("pr's API goes first."));
+        app.db(|c| { c.execute("INSERT OR IGNORE INTO issues (key, state, content_hash, ctx, created_at, updated_at) VALUES ('P-1','PR_DRAFT','h','{}',0,0)", [])?; Ok(()) }).unwrap();
+        app.save_ctx("P-1", &ctx).unwrap();
+        (tmp, app, rec, ctx)
+    }
+
+    /// The local MR records of `repo`, by id.
+    fn mrs(tmp: &Path, repo: &str) -> Vec<Value> {
+        let mut v: Vec<Value> = std::fs::read_dir(tmp.join("data/local/prs").join(repo)).into_iter().flatten().flatten()
+            .map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .map(|p| serde_json::from_slice(&std::fs::read(p).unwrap()).unwrap()).collect();
+        v.sort_by_key(|r| r["pr"]["id"].as_u64());
+        v
+    }
+
+    #[tokio::test]
+    async fn publish_opens_one_linked_mr_per_repo() {
+        let (tmp, app, rec, mut ctx) = publish_app().await;
+        assert_eq!(app.pr_draft("P-1", &mut ctx).await.unwrap(), IssueState::CiWait);
+        let peer_wt = crate::peers::worktree(tmp.path(), "pr", "P-1");
+        assert_eq!(log_of(&rec, "job pr_writer"), [format!("job pr_writer in {}", ctx.main.worktree.as_ref().unwrap().display()),
+            format!("job pr_writer in {}", peer_wt.display())], "each repo's writer in its worktree");
+        assert_eq!(ctx.chunk_repo, None);
+        let (aym, pr) = (mrs(tmp.path(), "aym"), mrs(tmp.path(), "pr"));
+        assert_eq!((aym.len(), pr.len()), (1, 1));
+        assert_eq!((aym[0]["title"].as_str(), pr[0]["title"].as_str()), (Some("T aym"), Some("T pr")));
+        let tail = "### Merge order\n\n1. pr\n2. aym\n\npr's API goes first.\n";
+        let a = aym[0]["body"].as_str().unwrap();
+        assert!(a.ends_with(&format!("### Related MRs\n\n- pr: local://pr/pr/1\n\n{tail}")), "{a}");
+        let p = pr[0]["body"].as_str().unwrap();
+        assert!(p.ends_with(&format!("### Related MRs\n\n- aym: local://aym/pr/1\n\n{tail}")), "{p}");
+        let peer = ctx.peers[0].state.as_ref().unwrap();
+        assert!(ctx.main.linked && peer.linked);
+        assert_eq!((ctx.main.pr_body.as_deref(), peer.pr_body.as_deref()), (Some(a), Some(p)), "the stored body is the linked one");
+        let events: Vec<Value> = app.db(|c| {
+            let mut q = c.prepare("SELECT json FROM events WHERE kind='pr' ORDER BY rowid")?;
+            let rows = q.query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok(rows.iter().map(|j| serde_json::from_str(j).unwrap()).collect())
+        }).unwrap();
+        assert_eq!(events, [json!({"url": "local://aym/pr/1", "draft": false, "repo": "aym"}), json!({"url": "local://pr/pr/1", "draft": false, "repo": "pr"})]);
+        assert_eq!(ctx_of(&app.conn.lock().unwrap(), "P-1").peers[0].state.as_ref().unwrap().pr_body.as_deref(), Some(p), "saved");
+    }
+
+    #[tokio::test]
+    async fn publish_resumes_after_the_first_mr_without_a_duplicate() {
+        let (tmp, app, rec, mut ctx) = publish_app().await;
+        rec.0.lock().unwrap().push("fail squash in peers".into());
+        let e = app.pr_draft("P-1", &mut ctx).await.unwrap_err().to_string();
+        assert_eq!(e, "push rejected");
+        assert_eq!((mrs(tmp.path(), "aym").len(), mrs(tmp.path(), "pr").len()), (1, 0));
+        // The step again, from what was saved.
+        let mut ctx = ctx_of(&app.conn.lock().unwrap(), "P-1");
+        assert_eq!(app.pr_draft("P-1", &mut ctx).await.unwrap(), IssueState::CiWait);
+        let (aym, pr) = (mrs(tmp.path(), "aym"), mrs(tmp.path(), "pr"));
+        assert_eq!((aym.len(), pr.len()), (1, 1), "still one MR for the primary");
+        assert!(aym[0]["body"].as_str().unwrap().contains("- pr: local://pr/pr/1"));
+        // A crash after the MR was made, before it was saved: found by its branch, not made again.
+        ctx.peers[0].state.as_mut().unwrap().pr = None;
+        app.mr_for("P-1", &mut ctx, "pr", "b", false).await.unwrap();
+        assert_eq!(mrs(tmp.path(), "pr").len(), 1);
+        assert_eq!(ctx.peers[0].state.as_ref().unwrap().pr.as_ref().unwrap().id, 1);
+    }
+
+    #[tokio::test]
+    async fn a_peer_mr_targets_its_ref() {
+        let (tmp, app, _rec, mut ctx) = publish_app().await;
+        sh_git(&tmp.path().join("pr"), &["branch", "release"]);
+        ctx.peers[0].r#ref = "release".into();
+        app.pr_draft("P-1", &mut ctx).await.unwrap();
+        assert_eq!(mrs(tmp.path(), "pr")[0]["dest"], "release");
+        assert_eq!(mrs(tmp.path(), "aym")[0]["dest"], "master");
+    }
+
+    #[tokio::test]
+    async fn a_repo_without_commits_gets_no_mr() {
+        let (tmp, app, rec, mut ctx) = publish_app().await;
+        rec.0.lock().unwrap().insert(0, "real head".into());
+        assert_eq!(app.pr_draft("P-1", &mut ctx).await.unwrap(), IssueState::CiWait);
+        assert!(mrs(tmp.path(), "pr").is_empty());
+        let a = mrs(tmp.path(), "aym")[0]["body"].as_str().unwrap().to_string();
+        assert!(!a.contains("Related MRs") && a.ends_with("### Merge order\n\n1. aym\n\npr's API goes first.\n"), "{a}");
+        assert!(ctx.peers[0].state.as_ref().unwrap().pr.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_later_round_keeps_the_links() {
+        let (tmp, app, _rec, mut ctx) = publish_app().await;
+        app.pr_draft("P-1", &mut ctx).await.unwrap();
+        // Both repos got new commits since.
+        ctx.main.pushed_sha = Some("0ld".into());
+        ctx.peers[0].state.as_mut().unwrap().pushed_sha = Some("0ld".into());
+        assert_eq!(app.pr_draft("P-1", &mut ctx).await.unwrap(), IssueState::CiWait);
+        let (aym, pr) = (mrs(tmp.path(), "aym"), mrs(tmp.path(), "pr"));
+        assert_eq!((aym.len(), pr.len()), (1, 1));
+        for (body, sibling) in [(&aym[0]["body"], "- pr: local://pr/pr/1"), (&pr[0]["body"], "- aym: local://aym/pr/1")] {
+            let body = body.as_str().unwrap();
+            assert_eq!((body.matches("### Related MRs").count(), body.contains(sibling)), (1, true), "{body}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_crash_after_a_peer_push_adopts_it() {
+        let (tmp, mut app, _rec, mut ctx) = publish_app().await;
+        app.profile.repos.get_mut("pr").unwrap().vcs = "github".into();
+        let origin = tmp.path().join("pr-origin.git");
+        sh_git(tmp.path(), &["init", "-q", "--bare", origin.to_str().unwrap()]);
+        sh_git(&tmp.path().join("pr"), &["remote", "add", "origin", origin.to_str().unwrap()]);
+        let wt = crate::peers::worktree(tmp.path(), "pr", "P-1");
+        // The push went through; the save after it was lost.
+        let branch = ctx.peers[0].state.as_ref().unwrap().branch.clone().unwrap();
+        sh_git(&wt, &["push", "-q", "origin", &branch]);
+        let sha = sh_git(&wt, &["rev-parse", "HEAD"]);
+        let st = ctx.peers[0].state.as_mut().unwrap();
+        (st.publishing, st.remote_tip, st.pushed_sha) = (Some(sha.clone()), None, None);
+        app.publish_repo("P-1", &mut ctx, "pr").await.unwrap();
+        let st = ctx.peers[0].state.as_ref().unwrap();
+        assert_eq!((st.remote_tip.as_deref(), st.publishing.as_deref()), (Some(sha.as_str()), None));
     }
 
     #[tokio::test]
@@ -8144,7 +8478,7 @@ mod tests {
         git(&wt, &["reset", "-q", "--hard", &rogue]);
         let exec = app.executor(&ctx).unwrap();
         let repo = app.repo(&ctx).unwrap().clone();
-        let e = app.publish("W-1", &mut ctx, &repo, &*exec).await.unwrap_err().to_string();
+        let e = app.publish("W-1", &mut ctx, "calc", &repo, &*exec).await.unwrap_err().to_string();
         assert!(e.contains("does not contain the run's start") && e.contains(&w.base), "{e}");
         assert_eq!(ctx.main.synced_sha.as_deref(), Some(rogue.as_str()), "fetched, but not published");
         let out = std::process::Command::new("git").arg("-C").arg(&w.src).args(["rev-parse", "--verify", "-q", "refs/heads/w-W-1"]).output().unwrap();
@@ -8239,7 +8573,7 @@ mod tests {
 
         let repo = app.repo(&ctx).unwrap().clone();
         exec.squash(&wt, &w.base, "feat: scripted").await.unwrap();
-        app.publish("W-1", &mut ctx, &repo, &*exec).await.unwrap();
+        app.publish("W-1", &mut ctx, "calc", &repo, &*exec).await.unwrap();
         assert_eq!(Some(crate::worker::testing::git(&w.src, &["rev-parse", "refs/heads/w-W-1"])), ctx.main.synced_sha);
         assert_eq!(crate::worker::testing::git(&w.src, &["log", "-1", "--format=%s", "refs/heads/w-W-1"]), "feat: scripted");
         app.db(|c| {

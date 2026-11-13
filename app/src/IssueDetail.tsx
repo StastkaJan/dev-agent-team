@@ -219,7 +219,7 @@ function TimelineRow({ e, onOpen }: { e: Event; onOpen: (id: string) => void }) 
       text = <span className="muted">gate <b>{x.name}</b> running…</span>;
       break;
     case "pr":
-      text = <>PR <Link url={x.url} /> {x.draft && <span className="muted">(draft)</span>}</>;
+      text = <>PR {x.repo && <>({x.repo}) </>}<Link url={x.url} /> {x.draft && <span className="muted">(draft)</span>}</>;
       break;
     case "inbox":
       text = <>inbox: {x.title}</>;
