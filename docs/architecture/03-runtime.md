@@ -22,7 +22,7 @@ sequenceDiagram
     O->>M: interruption needs_info
     M-->>O: answer → TRIAGE again
   end
-  O->>R: scout, manager jobs → plan
+  O->>R: scout, manager, plan_reviewer jobs → plan
   O->>M: check plan_approve (if the package enables it)
   M-->>O: approve / correct
   loop per chunk

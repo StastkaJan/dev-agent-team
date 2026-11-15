@@ -148,11 +148,13 @@ The plan is the cheapest place to catch a wrong decomposition: no code is writte
 `manager` returns its chunk list, a `plan_reviewer` job (mode `ro`, fresh context) reviews it.
 It gets the ticket with its acceptance criteria, the scout report and the plan. It doesn't get
 the manager's reasoning.
-- Findings use the reviewer schema with a fixed category list: `criteria-gap` (a criterion no
+- Findings use their own schema (`schemas/plan_reviewer.json`) with a fixed category list: `criteria-gap` (a criterion no
   chunk covers), `chunk-kind` (a `refactor` chunk that changes behaviour, or the reverse; the
   red check depends on it), `chunk-order`, `chunk-size`, `scope` (work the ticket doesn't ask
   for), `missing-context` (a module the change must reach that the plan doesn't name), `risk`
   (a `must-read` path with no test chunk). Each finding is `blocking` or `nit`; nits never block.
+  They are about the plan, not code: no `rule_key`, not counted for guardrails, never in the nit
+  backlog. Nits are shown on the `plan_approve` item, or dropped if it doesn't run.
 - Blocking findings go back to the `manager`, which revises or rejects each with a reason. Up to
   `plan_review_rounds` (2) review rounds, counted inside `planning_rounds`.
 - When the rounds run out, unresolved blocking findings and the manager's rejections are attached
@@ -160,7 +162,10 @@ the manager's reasoning.
   to `escalation` instead, because a plan with open blocking findings never proceeds silently.
 - It runs on the `full` route only, since `quick` and `standard` have no separate plan. The eval
   set compares runs with and without it (cost per run, pass rate, `plan_approve` corrections);
-  it stays in `team` only if it pays for itself.
+  it stays in `team` only if it pays for itself. Decision rule, fixed before the first result:
+  keep it if, on the multi-chunk tickets, its kept blocking findings catch at least one problem
+  per five runs that would otherwise surface at `plan_approve`, the red check or a `dispute`,
+  at no lower pass rate. The same runs compare `sonnet` and `opus` for the role.
 
 ### Chunk loop (team engine)
 Per chunk, saved after every sub-step so a restart resumes inside the chunk:
@@ -257,7 +262,7 @@ roles:
   refiner:  { model: sonnet, prompt: prompts/refiner.md, schema: schemas/refiner.json, max_turns: 30 }
   manager:  { model: opus, … }
   plan_reviewer:
-    model: opus
+    model: sonnet                              # opus only if the eval set shows it pays
     prompt: prompts/plan_reviewer.md
     schema: schemas/plan_reviewer.json
     max_turns: 20
@@ -274,7 +279,8 @@ assets: [skills/repo-conventions@^1]
   level applies to every role; a role's `skills:` adds to it.
 - `package check` validates: schema, every referenced role/prompt/schema/skill exists, bounds
   present, tools within the allowed set, `mode: ro` roles without write tools, routes known with
-  their limits set, checks valid for the routes, and checks **not below the team's check floor**
+  their limits set, checks valid for the routes, skill sizes (description ≤ 1 KB, body ≤ 8 KB;
+  the error says "distill it for the role"), and checks **not below the team's check floor**
   (which may also forbid routes).
 - **Check floor:** the team profile sets the minimum checks (e.g. `local_review: true` for every
   issue-track package). Packages may add checks but never lower them; installs of a package below

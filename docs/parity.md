@@ -31,7 +31,7 @@ Compared up to `main` at `5d5ecfb` (2026-11-11).
 | Shared machines | Per-member slots; team view shows run key, member, machine, state, since only. |
 | Review evidence | Mutation testing bounded at 10 min; sampling `skim` hunks opt-in per member at M8. |
 | `tests_approve` check | Not now; revisit with eval data. |
-| Eval set (Q0) | 15 tickets from `main`'s history: 6 small, 5 multi-chunk, 4 review-track. |
+| Eval set (Q0) | 25 tickets from `main`'s history: 6 small, 15 multi-chunk, 4 review-track. |
 | Targets | Q6 setup within 15 min; Q7 attach within 2 s. |
 | Timeouts | Tracker/VC API 30 s; push 5 min + 1 min per 100 MiB; gateway tool call 60 s; relay keepalive 30 s. |
 | Crawl runtimes | Playwright image; `own-site-crawl` hits a preview only after CI is green on that SHA. |

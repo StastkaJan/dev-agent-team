@@ -34,8 +34,8 @@ with it. Durations are not estimated until M0 shows the pace.
   one distilled skill per role in `packages/team/skills/`
   ([knowledge.md](parts/knowledge.md#skills-for-roles)); `plan_reviewer` on the `full` route
   ([workflows.md](parts/workflows.md#plan-review-team-engine)).
-- **Eval set (Q0):** 15 tickets taken from `main`'s run history (6 small, 5 multi-chunk,
-  4 review-track), frozen with their repo SHA and acceptance criteria, replayed
+- **Eval set (Q0):** 25 tickets taken from `main`'s run history (6 small, 15 multi-chunk,
+  4 review-track; multi-chunk weighted so `full`-route roles like `plan_reviewer` can be judged), frozen with their repo SHA and acceptance criteria, replayed
   against the local tracker/VC. `dat eval <package@version>` records pass rate (Q0 definition),
   cost per run and checks answered with "changes"; results kept per package version and compared
   on every prompt, role or package change. The M8 judge experiment uses the same set.
@@ -54,6 +54,8 @@ with it. Durations are not estimated until M0 shows the pace.
   proposals yet (ADR 0021).
 - MCP gateway ([gateway.md](parts/gateway.md)): servers, grants, OAuth login, prefetch, optional
   `log_checker` role. Port: `crates/mcp-gateway`, `mcp.rs`.
+- Role definitions and distilled skills for the review-track roles; M1 roles get their `mcp:`
+  lists ([knowledge.md](parts/knowledge.md#skills-for-roles)).
 - **Exit:** one real ticket → draft PR on a test repo per VC provider; one real review drafted
   and submitted; expired token shows `expired` before a run starts.
 
@@ -90,6 +92,8 @@ with it. Durations are not estimated until M0 shows the pace.
 - Conversations, model adapters, read-only chat runtime, start/follow runs, answer checks in chat,
   draft a package → `asset_approve` → install; chat tools via the gateway, read-only dat debug tools
   (`run_timeline`, `job_log`, `ticket_status`, …) served by `api`.
+- Role definitions and distilled skills for the chat roles
+  ([knowledge.md](parts/knowledge.md#skills-for-roles)).
 - **Exit:** a chat request becomes a run that reaches local review; a chat-drafted package passes
   `package check` and installs after approval; chat explains a stuck test run from `run_timeline` and
   its proposed `retry` needs a click.

@@ -86,7 +86,8 @@ Detail and reasons: the `code-design` skill. These are the rules agents break mo
 - Minimal diffs; never rewrite a file to change a few lines.
 
 ## Agent, prompt and data code
-- Prompts and schemas live in the package (`packages/<id>/prompts`, `schemas`); agent output is
+- Prompts, schemas and role skills live in the package (`packages/<id>/prompts`, `schemas`,
+  `skills`); agent output is
   parsed against its schema and rejected, not repaired, when it doesn't match.
 - Every loop that calls a model has a max-steps bound; hitting it is an escalation in runs and a
   visible error in chat, never a silent stop.
