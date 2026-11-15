@@ -44,7 +44,7 @@ milestone and exit checks: [docs/roadmap.md](docs/roadmap.md).
 - Hooks and MCP configs are applied at job start from approved versions; never fetched by an agent.
 - `web-crawl` runtimes never mount private code.
 
-## Corrections become checks (ADR 0021)
+## Corrections become checks (ADR 0024)
 When a human or reviewer corrects an agent here, fix it in this order and stop at the first that works:
 1. Make it impossible in code: types, a narrower API, a crate or directory boundary.
 2. A check in `scripts/check`: clippy `disallowed_methods`/`disallowed_types` (`clippy.toml`),

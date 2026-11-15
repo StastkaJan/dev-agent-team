@@ -28,6 +28,6 @@ say who accepted them; the rest stay **proposed** until the team accepts or reje
 | [0019](0019-pairing-only-no-ssh-workers.md) | Compute units pair; no ssh transport | accepted |
 | [0020](0020-box-open-network-mode.md) | Box `open` network mode, from the profile only | accepted |
 | [0021](0021-chunk-lead-at-escalation-points.md) | Fixed chunk loop with general rules; a chunk lead only where it would escalate | proposed |
-| [0021](0021-corrections-become-checks.md) | Agent corrections become deterministic checks before prose | proposed |
 | [0022](0022-per-run-routes-promoted-on-evidence.md) | Per-run routes, picked at triage and promoted on evidence | proposed |
 | [0023](0023-private-registries-via-mirror.md) | Private registries through the credentialed mirror | proposed |
+| [0024](0024-corrections-become-checks.md) | Agent corrections become deterministic checks before prose | proposed |

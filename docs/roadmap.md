@@ -10,7 +10,7 @@ with it. Durations are not estimated until M0 shows the pace.
   test (`cargo metadata`), `cargo deny check`.
 - `clippy.toml` with `disallowed_methods`/`disallowed_types` and lint messages naming the fix;
   `allow_attributes_without_reason` on; each `AGENTS.md` rule a tool can check is marked
-  `(enforced: …)` and has its check (ADR 0021): clippy `unwrap_used` (outside tests) and
+  `(enforced: …)` and has its check (ADR 0024): clippy `unwrap_used` (outside tests) and
   `wildcard_enum_match_arm`; `anyhow` only in `dat` in the dependency-rule test; workspace
   members match the crate table in 02-containers; no `Manager`/`Helper`/`Util` names; no
   `hack|workaround|for now|XXX` comments outside tests. These land before the first port, so
@@ -56,7 +56,7 @@ with it. Durations are not estimated until M0 shows the pace.
 - Jira (API + `acli`), hosted VC (GitHub, GitLab, Bitbucket), CI status, write-back.
 - Review track (context, loop, my review, watch), `review.auto`; nit backlog and `cleanup_proposal`;
   `rule_key` on findings (category from a fixed list + free sub-key) counted per repo; no
-  proposals yet (ADR 0021).
+  proposals yet (ADR 0024).
 - MCP gateway ([gateway.md](parts/gateway.md)): servers, grants, OAuth login, prefetch, optional
   `log_checker` role. Port: `crates/mcp-gateway`, `mcp.rs`.
 - Role definitions and distilled skills for the review-track roles; M1 roles get their `mcp:`
@@ -130,7 +130,7 @@ with it. Durations are not estimated until M0 shows the pace.
 - EGM: skills in chat (can start at M5), design-first package, drift check before local review.
 - TokenEconomizer: failure-loop judge behind a measurement, gateway tool pruning.
 - Guardrails: `guardrail_proposal` on 3 kept findings with the same `rule_key` from distinct runs,
-  turned on only if the M2–M7 counts show real repeats (ADR 0021).
+  turned on only if the M2–M7 counts show real repeats (ADR 0024).
 - Review: mutation testing on changed lines; trust per package/repo (sampled `skim` hunks only
   with a good measured record).
 - **Exit:** judge kept only if the eval set (Q0) shows lower cost per run at equal or better pass rate.

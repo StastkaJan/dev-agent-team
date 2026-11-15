@@ -237,7 +237,7 @@ repo's **nit backlog**. When a repo's backlog reaches `findings.nit_batch_thresh
 the inbox gets a `cleanup_proposal` item (create issue · dismiss); "create issue" opens one
 tracker issue listing them as an effect and clears the backlog.
 
-**Guardrails (ADR 0021).** Every kept finding carries a `rule_key` = `category/sub-key`. The
+**Guardrails (ADR 0024).** Every kept finding carries a `rule_key` = `category/sub-key`. The
 category comes from a fixed list in the reviewer schema (e.g. `boundary`, `react-effect`,
 `error-handling`, `naming`, `test-gap`), so keys don't fragment; the sub-key is free text
 (e.g. `boundary/main-import-in-renderer`). Counting starts at M2; proposals start at M8, and only

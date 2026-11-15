@@ -1,4 +1,4 @@
-# 0021. Agent corrections become deterministic checks before prose
+# 0024. Agent corrections become deterministic checks before prose
 
 - Status: proposed
 - Date: 2026-11-15

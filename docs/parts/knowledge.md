@@ -72,7 +72,7 @@ member's runs learn from and use the same data:
   red-first and property tests for `test_author`, the finding categories for `plan_reviewer`).
   It's distilled from the maintainer's broad skills, never a copy of them: a long general skill
   costs tokens on every job and dilutes the prompt.
-- **Checkable rules aren't skills.** A rule a tool can check becomes a gate or lint (ADR 0021);
+- **Checkable rules aren't skills.** A rule a tool can check becomes a gate or lint (ADR 0024);
   skills keep only what needs judgment.
 - **Delivery:** at job start `/job/input.json` lists each pinned skill's name, version and
   description; the bodies are mounted read-only at `/job/skills/<name>/` and the agent reads
@@ -93,7 +93,7 @@ member's runs learn from and use the same data:
 ## Learned facts vs checks
 A candidate fact that states a mechanically checkable rule ("never import X from Y", "don't use
 `setTimeout` in components") is not served as prose: it becomes a `guardrail_proposal`
-([workflows.md](workflows.md#findings-and-nits), ADR 0021). Facts stay for what no tool can check
+([workflows.md](workflows.md#findings-and-nits), ADR 0024). Facts stay for what no tool can check
 (which test command works, which service is slow to start).
 
 ## Feature map

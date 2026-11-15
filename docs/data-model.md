@@ -79,7 +79,7 @@ CREATE TABLE nit_backlog (                    -- kept nits not fixed in their ru
   created_at INTEGER NOT NULL, cleared_at INTEGER,
   PRIMARY KEY (run, finding), FOREIGN KEY (run, finding) REFERENCES findings(run, id)
 );
-CREATE TABLE guardrail_rules (               -- repeated findings per repo (workflows.md, ADR 0021)
+CREATE TABLE guardrail_rules (               -- repeated findings per repo (workflows.md, ADR 0024)
   repo TEXT NOT NULL, rule_key TEXT NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('counting','proposed','dismissed','landed')),
   PRIMARY KEY (repo, rule_key)
