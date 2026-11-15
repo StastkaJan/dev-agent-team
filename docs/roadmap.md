@@ -30,6 +30,10 @@ with it. Durations are not estimated until M0 shows the pace.
 - Port from `main`: `crates/core`, `flow.rs` handlers (decide/execute split), `runner.rs`,
   `gates.rs`, `git.rs`, `pool.rs`, `crates/proxy`, `tracker.rs`/`vcs.rs` local parts,
   `prompts/`, `schemas/`, `config/agents.yaml`.
+- Role definitions for every M1 role (`mode`, `tools`, `skills`; `mcp` stays empty until M2) and
+  one distilled skill per role in `packages/team/skills/`
+  ([knowledge.md](parts/knowledge.md#skills-for-roles)); `plan_reviewer` on the `full` route
+  ([workflows.md](parts/workflows.md#plan-review-team-engine)).
 - **Eval set (Q0):** 15 tickets taken from `main`'s run history (6 small, 5 multi-chunk,
   4 review-track), frozen with their repo SHA and acceptance criteria, replayed
   against the local tracker/VC. `dat eval <package@version>` records pass rate (Q0 definition),
@@ -39,7 +43,8 @@ with it. Durations are not estimated until M0 shows the pace.
 - **Exit:** sandbox e2e: a local ticket reaches a local PR through plan approve and local review,
   using Haiku; restart mid-run resumes; transition-table test walks every edge; the eval set runs
   and records a baseline for `team` and `light` with each run forced to its heaviest route, then
-  with routes picked by triage.
+  with routes picked by triage, and on `full` with and without `plan_reviewer`; `package check`
+  refuses a role with an unknown skill or a write tool on a `mode: ro` role (test).
 
 ## M2. Real connectors and the review track
 - Connections model, auth resolution, whoami + scope tests, `dat doctor`.

@@ -133,7 +133,7 @@ only in allowed states" are the same on every route; only agent-effort stages di
 
 ### Engines
 The engine is derived from the route:
-- `team`: Triage → Planning (scout, manager) → Chunks (test_author, test_reviewer,
+- `team`: Triage → Planning (scout, manager, plan_reviewer) → Chunks (test_author, test_reviewer,
   implementer, gates, chunk_reviewer) → CodeReview (code_reviewer, gap_hunter, verifier).
 - `single-agent`: Planning runs one `lead` role that implements; gates; then CodeReview as the
   route says. No Chunks state.
@@ -142,6 +142,25 @@ CodeReview (team) runs the review track's `Loop` as a sub-flow (lenses, `gap_hun
 min/max rounds; decided 2026-11-10), on the run's own branch; confirmed blocking findings go back
 to Planning once per head (`auto_fixes` bound), the rest go to the review pack. This costs more
 per run than `main`'s single self-review pass; the eval set measures it.
+
+### Plan review (team engine)
+The plan is the cheapest place to catch a wrong decomposition: no code is written yet. After the
+`manager` returns its chunk list, a `plan_reviewer` job (mode `ro`, fresh context) reviews it.
+It gets the ticket with its acceptance criteria, the scout report and the plan. It doesn't get
+the manager's reasoning.
+- Findings use the reviewer schema with a fixed category list: `criteria-gap` (a criterion no
+  chunk covers), `chunk-kind` (a `refactor` chunk that changes behaviour, or the reverse; the
+  red check depends on it), `chunk-order`, `chunk-size`, `scope` (work the ticket doesn't ask
+  for), `missing-context` (a module the change must reach that the plan doesn't name), `risk`
+  (a `must-read` path with no test chunk). Each finding is `blocking` or `nit`; nits never block.
+- Blocking findings go back to the `manager`, which revises or rejects each with a reason. Up to
+  `plan_review_rounds` (2) review rounds, counted inside `planning_rounds`.
+- When the rounds run out, unresolved blocking findings and the manager's rejections are attached
+  to the `plan_approve` item for the member. If `plan_approve` doesn't run for this run, they go
+  to `escalation` instead, because a plan with open blocking findings never proceeds silently.
+- It runs on the `full` route only, since `quick` and `standard` have no separate plan. The eval
+  set compares runs with and without it (cost per run, pass rate, `plan_approve` corrections);
+  it stays in `team` only if it pays for itself.
 
 ### Chunk loop (team engine)
 Per chunk, saved after every sub-step so a restart resumes inside the chunk:
@@ -167,8 +186,8 @@ It can unblock a chunk but never pass one: a chunk still ends only on a green, r
 tests-first stays hard.
 
 `design-first` (later, from EGM) is a **package on the `team` engine**, not an engine: it sets
-`planning: design-first`, so Planning becomes brainstorm → draft spec → fresh-context review loop
-→ resolve; PlanApprove approves the spec; a drift check runs before LocalReview.
+`planning: design-first`, so Planning becomes brainstorm → draft spec → [plan review](#plan-review-team-engine)
+loop with the spec as its subject → resolve; PlanApprove approves the spec; a drift check runs before LocalReview.
 
 ## PR pipeline
 Each outbound step is an effect with an idempotency key ([ADR 0013](../adr/0013-effects-outbox.md)).
@@ -237,12 +256,26 @@ checks: { plan_approve: big_only, local_review: true, remote_review: true }
 roles:
   refiner:  { model: sonnet, prompt: prompts/refiner.md, schema: schemas/refiner.json, max_turns: 30 }
   manager:  { model: opus, … }
-bounds: { planning_rounds: 3, chunk_review_rounds: 2, gate_fix_rounds: 3, budget_usd: null }
+  plan_reviewer:
+    model: opus
+    prompt: prompts/plan_reviewer.md
+    schema: schemas/plan_reviewer.json
+    max_turns: 20
+    mode: ro                                   # mounts per role (runtimes.md)
+    tools: [Read, Grep, Glob]                  # agent CLI tools
+    mcp: []                                    # gateway tools (gateway.md)
+    skills: [skills/plan-review@^1]            # text assets (knowledge.md#skills-for-roles)
+bounds: { planning_rounds: 3, plan_review_rounds: 2, chunk_review_rounds: 2, gate_fix_rounds: 3, budget_usd: null }
 assets: [skills/repo-conventions@^1]
 ```
-- `package check` validates: schema, every referenced role/prompt/schema exists, bounds present,
-  tools within the allowed set, routes known with their limits set, checks valid for the routes,
-  and checks **not below the team's check floor** (which may also forbid routes).
+- **Role definition:** each role sets `model`, `prompt`, `schema`, `max_turns`, `mode`, `tools`,
+  `mcp` and `skills`. Start a role with the fewest tools it needs, and widen it only when a job
+  escalated for lack of a tool. Reviewer-type roles never get write tools. `assets:` at package
+  level applies to every role; a role's `skills:` adds to it.
+- `package check` validates: schema, every referenced role/prompt/schema/skill exists, bounds
+  present, tools within the allowed set, `mode: ro` roles without write tools, routes known with
+  their limits set, checks valid for the routes, and checks **not below the team's check floor**
+  (which may also forbid routes).
 - **Check floor:** the team profile sets the minimum checks (e.g. `local_review: true` for every
   issue-track package). Packages may add checks but never lower them; installs of a package below
   the floor are refused, including chat-drafted ones (threat model #14).

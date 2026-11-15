@@ -67,6 +67,20 @@ member's runs learn from and use the same data:
 - tool-use stats per role and repo, which the gateway reads to hide MCP extras a role never uses;
 - the failure-loop judge prompt, as a versioned `prompt` asset.
 
+## Skills for roles
+- **Role-sized, not general.** A role's skill holds the rules that role applies (for example
+  red-first and property tests for `test_author`, the finding categories for `plan_reviewer`).
+  It's distilled from the maintainer's broad skills, never a copy of them: a long general skill
+  costs tokens on every job and dilutes the prompt.
+- **Checkable rules aren't skills.** A rule a tool can check becomes a gate or lint (ADR 0021);
+  skills keep only what needs judgment.
+- **Delivery:** at job start `/job/input.json` lists each pinned skill's name, version and
+  description; the bodies are mounted read-only at `/job/skills/<name>/` and the agent reads
+  them when it needs them. From M7, catalogue skills can also be fetched with `get_asset`.
+- **Before M7** skills live in the package (`packages/<id>/skills/<name>/`) with the same
+  manifest, so moving them to the catalogue is a copy, not a migration.
+- A skill change is a version bump and gets an eval-set run before a package pins it.
+
 ## Learned facts
 - Candidate facts come from job outcomes (e.g. the test command that actually worked).
 - A fact is served after **3 confirming runs from distinct sources** (different tickets or PRs;

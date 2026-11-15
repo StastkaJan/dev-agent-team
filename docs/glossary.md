@@ -10,7 +10,8 @@
 | **Package** | A versioned bundle of a workflow: manifest, prompts, output schemas, role config. Built in (`team`, `light`) or installed. A run pins its package version. |
 | **Route** | How much agent effort a run gets: `quick`, `standard` or `full`. Picked at triage within what the package and team floor allow; code only ever promotes it to a heavier one (ADR 0022). |
 | **Engine** | How a route runs: `team` (many roles, chunks; `full`) or `single-agent` (one lead role; `quick`, `standard`). |
-| **Role** | One kind of agent job with its own prompt, schema, model, tools and limits (refiner, scout, manager, implementer, reviewer, …). |
+| **Role** | One kind of agent job with its own prompt, schema, model, mount mode, tools, MCP grants, skills and limits (refiner, scout, manager, plan_reviewer, implementer, reviewer, …). |
+| **Skill** | A versioned text asset (SKILL.md + files) with the rules one role applies. Its description goes into the job's input and its body is read on demand; pinned per run. |
 | **Job** | One agent call: JSON in, JSON out, in a fresh runtime. The unit of cost and of offloading. |
 | **State** | Where a run is in its track (`TRIAGE`, `PLANNING`, `CHUNKS`, …). Stored, evented, shown in the UI. |
 | **Suspension** | A paused run with a reason (`quota`, `host`, `escalation`) and the state it resumes into. One mechanism for all waits. |
