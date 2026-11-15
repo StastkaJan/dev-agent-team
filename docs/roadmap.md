@@ -131,6 +131,7 @@ with it. Durations are not estimated until M0 shows the pace.
 |---|---|
 | Runtime holds no credential; proxy injects the model credential (CLI OAuth spike result in ADR 0012) (1, 11) | M1 |
 | Egress denied outside allowlist; foreign model key refused; registries only via mirror (2) | M1 |
+| Private registry token only in the mirror; other repos' jobs get 403; publish refused; `registries:` in a worktree ignored (25, ADR 0023) | M1 |
 | Edits to gate-executed files become a local-review finding (12) | M1 |
 | Package below the check floor refused (14) | M1 |
 | Fact needs distinct-source confirmations + approval for team-wide (13) | M7 |
