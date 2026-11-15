@@ -28,3 +28,4 @@ say who accepted them; the rest stay **proposed** until the team accepts or reje
 | [0019](0019-pairing-only-no-ssh-workers.md) | Compute units pair; no ssh transport | accepted |
 | [0020](0020-box-open-network-mode.md) | Box `open` network mode, from the profile only | accepted |
 | [0021](0021-chunk-lead-at-escalation-points.md) | Fixed chunk loop with general rules; a chunk lead only where it would escalate | proposed |
+| [0023](0023-private-registries-via-mirror.md) | Private registries through the credentialed mirror | proposed |
