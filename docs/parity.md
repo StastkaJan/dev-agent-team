@@ -51,7 +51,7 @@ Compared up to `main` at `5d5ecfb` (2026-11-11).
 | `chunk_lead` at the loop's escalation points (`retry`, `route`, `reclassify`, `request_replan`, `escalate`) | new, proposed (ADR 0021) | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
 | Replans get `done_chunks`; finished chunks are never planned again (`main`, 2026-11-12) | kept | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
 | Implementer can't edit tests, test author can't edit src | kept | [runtimes.md](parts/runtimes.md#mounts-per-role) |
-| Self code review per lens + verifier | kept | [workflows.md](parts/workflows.md#engines), [review.md](parts/review.md) |
+| Self code review per lens + verifier | kept | [workflows.md](parts/workflows.md#routes), [review.md](parts/review.md) |
 | `VERIFY` (QA, pentest roles) | dropped: configured on `main` but never called; folded into `CodeReview` | [workflows.md](parts/workflows.md#tracks-and-states) |
 | Local review before push (`review_before_pr`) | changed: `local_review` check, risk tiers | [review.md](parts/review.md) |
 | Rebase on newest base, gates after rebase, squash, push, draft PR | kept | [workflows.md](parts/workflows.md#pr-pipeline) |
@@ -76,7 +76,7 @@ Compared up to `main` at `5d5ecfb` (2026-11-11).
 | Nothing posted before submit; per-comment idempotent posting; stale submission refused | kept (effects outbox) | [workflows.md](parts/workflows.md#review-track), ADR 0013 |
 | Incremental pass on new commits | kept | [workflows.md](parts/workflows.md#review-track) |
 | `review.auto` | kept, off by default | [workflows.md](parts/workflows.md#review-track) |
-| `light` engine review: one reviewer (+ Codex reviewer), no verifier | kept | [workflows.md](parts/workflows.md#engines) |
+| `light` engine review: one reviewer (+ Codex reviewer), no verifier | kept as the `standard` route | [workflows.md](parts/workflows.md#routes) |
 
 ## Chat
 | Feature on `main` | Status | Where |
@@ -153,6 +153,7 @@ Compared up to `main` at `5d5ecfb` (2026-11-11).
 | Feature on `main` | Status | Where |
 |---|---|---|
 | `team` and `opus-light` packages | changed: `light` | [workflows.md](parts/workflows.md#packages) |
+| Every run of a package takes its whole path | changed: per-run route (`quick`/`standard`/`full`) picked at triage, promoted on evidence (ADR 0022) | [workflows.md](parts/workflows.md#routes) |
 | Install from Git, scaffold (`package-new`), validate, share as draft PR | kept | [workflows.md](parts/workflows.md#packages), [cli.md](parts/cli.md) |
 | Run keeps its package version | kept | [workflows.md](parts/workflows.md#packages) |
 | Profiles with per-user local overlay | kept | [team.md](parts/team.md#team-profile-flow) |

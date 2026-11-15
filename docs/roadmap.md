@@ -20,8 +20,8 @@ with it. Durations are not estimated until M0 shows the pace.
   any `(enforced: …)` rule turns it red.
 
 ## M1. Local end to end (no network)
-- `core` types, `workflow` state machine (issue track, team + single-agent engines, suspension,
-  checks from package), `store` (schema, migrations, transactional save).
+- `core` types, `workflow` state machine (issue track, routes on team + single-agent engines,
+  suspension, checks from package), `store` (schema, migrations, transactional save).
 - Local tracker and local VC connectors; `repo` runtime on this machine (Docker), egress proxy,
   gates; agent runner (Claude CLI stream parsing); model subscription pool.
 - CLI only: the M1 commands of [cli.md](parts/cli.md) (`serve`, `start`, `inbox`, `answer`, `stop`, `creds`, …).
@@ -38,7 +38,8 @@ with it. Durations are not estimated until M0 shows the pace.
 - Spike: Claude/Codex CLIs behind the proxy with an injected credential (result into ADR 0012).
 - **Exit:** sandbox e2e: a local ticket reaches a local PR through plan approve and local review,
   using Haiku; restart mid-run resumes; transition-table test walks every edge; the eval set runs
-  and records a baseline for `team` and `light`.
+  and records a baseline for `team` and `light` with each run forced to its heaviest route, then
+  with routes picked by triage.
 
 ## M2. Real connectors and the review track
 - Connections model, auth resolution, whoami + scope tests, `dat doctor`.

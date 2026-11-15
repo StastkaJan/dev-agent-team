@@ -2,7 +2,10 @@
 
 Each scenario lists the steps, who acts, and what is stored. "Code" means the orchestrator.
 
-## S1. Ticket → PR (issue track, team engine)
+## S1. Ticket → PR (issue track, `full` route)
+
+`quick` and `standard` routes replace the scout/manager jobs and the chunk loop with one `lead`
+job plus gates, and run a lighter code review ([routes](../parts/workflows.md#routes)).
 
 ```mermaid
 sequenceDiagram
@@ -14,7 +17,7 @@ sequenceDiagram
   O->>T: poll assigned / @claude tickets
   O->>O: DETECTED → TRIAGE
   O->>R: refiner job (ticket JSON)
-  R-->>O: ready? missing info?
+  R-->>O: ready? missing info? route
   alt missing info
     O->>M: interruption needs_info
     M-->>O: answer → TRIAGE again
@@ -28,6 +31,9 @@ sequenceDiagram
     O->>R: chunk_reviewer
   end
   O->>R: code review roles
+  opt route promoted (diff, must-read, gates, blocking finding)
+    O->>O: → PLANNING on the heavier route, committed work kept
+  end
   O->>M: check local_review (diff in app, nothing pushed)
   M-->>O: approve / request changes → PLANNING
   O->>V: push branch, open draft PR (intent from pr_writer)
@@ -55,7 +61,7 @@ created).
 1. Member asks in chat for a change ("fix the flaky test in api-data").
 2. Chat proposes a run: repo, package, short brief; the member confirms (one click).
 3. Code creates a run with source `chat`, linked to the conversation; S1 continues from TRIAGE
-   (or PLANNING if the brief is complete).
+   (or PLANNING on the package's lightest allowed route if the brief is complete).
 4. Chat shows the run's state changes and user checks inline; answering in chat or the inbox is
    the same action.
 

@@ -62,7 +62,7 @@ Only `dat serve` executes side effects on outside systems. Everything else eithe
 ```
 crates/
   core/          types only: run, state, track, event, intent, check, suspension, package manifest
-  workflow/      state machine: transitions, checks, suspend/resume, engines  (no I/O)
+  workflow/      state machine: transitions, checks, suspend/resume, routes  (no I/O)
   store/         SQLite schema, migrations, event append, queries
   connectors/    tracker/ (jira, local, github-issues) · vc/ (hosted: github, gitlab, bitbucket; local)
                  · accounts (connections, auth resolution, whoami/scope tests)

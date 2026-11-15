@@ -31,10 +31,11 @@ stateDiagram-v2
     Triage --> NeedsInfo
     NeedsInfo --> Triage
     Triage --> Planning
-    Planning --> PlanApprove: check enabled
+    Planning --> PlanApprove: check enabled (full)
     PlanApprove --> Planning: corrections
     PlanApprove --> Chunks
-    Planning --> Chunks
+    Planning --> Chunks: full
+    Planning --> CodeReview: quick, standard (gates green)
     Chunks --> CodeReview
     CodeReview --> LocalReview: check enabled
     CodeReview --> PrDraft
@@ -46,10 +47,12 @@ stateDiagram-v2
     CiWait --> Uat: repo has uat
     Uat --> RemoteReview
     Uat --> Planning: confirmed UAT findings
-    CiWait --> Chunks: CI fix (team)
-    CiWait --> Planning: CI fix (single-agent)
+    CiWait --> Chunks: CI fix (full)
+    CiWait --> Planning: CI fix (quick, standard)
     RemoteReview --> Planning: changes requested
     RemoteReview --> Done: merged / dismissed
+    Planning --> Planning: route promoted (gates)
+    CodeReview --> Planning: route promoted (diff, must-read, blocking)
   }
 ```
 
@@ -66,11 +69,13 @@ stateDiagram-v2
   }
 ```
 
-Every non-terminal state may suspend (see below) or end with `stop`. Single-agent runs have no
-`Chunks`: their edges into it go to `Planning` instead.
+Every non-terminal state may suspend (see below) or end with `stop`. Runs on the `quick` and
+`standard` routes have no `Chunks` and no `PlanApprove`: `lead` implements and runs gates inside
+`Planning`, which goes straight to `CodeReview`. Promotion edges (see [Routes](#routes)) start
+only on `quick` and `standard`; `full` is the heaviest route.
 
-Transition table: `fn allowed(track, from) -> &[State]`, checked on every save (debug assert +
-test that walks all decisions). The diagrams above are generated from it.
+Transition table: `fn allowed(track, route, from) -> &[State]`, checked on every save (debug
+assert + test that walks all decisions). The diagrams above are generated from it.
 
 States removed compared to `main`: `VERIFY` (its QA and pentest roles were never called; folded
 into `CodeReview`), `PR_READY` and `PR_MONITOR` (now `RemoteReview`), `WAITING_QUOTA`,
@@ -87,13 +92,51 @@ enum Reason { Quota, Host { machine: String, next_probe: i64 }, Escalation { kin
 - `escalation`: resumes on `retry`, or on direction (text added to feedback, resumes `Planning`).
 - `stop` from any state → `Done` with the reason; cancels live jobs.
 
-## Engines
-Chosen once at run start from the package and stored on the run:
-- `team`: Triage → Planning (scout, manager) → Chunks (test_author, test_reviewer, implementer,
-  gates, chunk_reviewer) → CodeReview (code_reviewer, gap_hunter, verifier).
-- `single-agent`: Planning runs one `lead` role that implements; gates; then CodeReview is a
-  single review role (plus a Codex reviewer when the member has a Codex credential), deduped,
-  no verifier. No Chunks state.
+## Routes
+Decision: [ADR 0022](../adr/0022-per-run-routes-promoted-on-evidence.md). The path is chosen per
+run, not per package: Triage (`refiner`) returns a `route` (with a reason) and code stores it on
+the run. A run that skips Triage (a complete chat brief) starts on the package's lightest allowed
+route; promotion corrects it.
+
+**Forced route.** `start --route <r>` (CLI) or `route` in chat's `start_run` replaces triage's
+pick; a ticket with the profile's `plan_approve.label` is forced to `full` (it asks for a plan
+check, which only `full` has). A forced route must still be allowed, and promotion still applies.
+
+**Plan check.** Only `full` has a separate plan (the manager's), so `plan_approve` applies only
+there, as on `main` where the `lead` never had one. A package with `plan_approve: always` may list
+only `full` in `routes` (`package check`); a check floor of `always` forbids `quick` and
+`standard` for the team.
+
+| Route | Engine | Planning | Chunks | CodeReview |
+|---|---|---|---|---|
+| `quick` | `single-agent` | `lead` implements, no scout | — | one `code_reviewer` pass; `verifier` only on its candidates; no Codex reviewer, no `gap_hunter` |
+| `standard` | `single-agent` | `lead` implements | — | one review role (+ Codex reviewer when the member has a Codex credential), deduped, no verifier |
+| `full` | `team` | scout, manager | [chunk loop](#chunk-loop-team-engine) | review-track `Loop` as a sub-flow (below) |
+
+Gates, the checks of the floor (`local_review`, …), the PR pipeline, the redactor and "outbound
+only in allowed states" are the same on every route; only agent-effort stages differ.
+
+- **Allowed routes:** the package lists them (`routes:`); the team profile may forbid some (check
+  floor). Triage returning a route outside both is a schema rejection, not a fallback.
+- **Promotion** goes only heavier (`quick → standard → full`) and is decided by code after gates
+  or review, from facts:
+  - the diff is over the route's `max_diff_lines`;
+  - on `quick` only: any hunk lands in `must-read` (the [risk tiers](review.md#risk-tiers), no
+    second rule set); on `standard` that would promote nearly every run (lockfiles, migrations);
+  - gate fix rounds are exhausted;
+  - a confirmed blocking review finding.
+
+  A promotion records `route_promoted {from, to, trigger}` and re-enters `Planning` on the new
+  route, keeping committed work, with the trigger as feedback. No heavier route allowed →
+  `escalation`, as before. Planning rounds restart at 0 on the new route (at most two promotions
+  per run bound it); the run budget does not restart.
+
+### Engines
+The engine is derived from the route:
+- `team`: Triage → Planning (scout, manager) → Chunks (test_author, test_reviewer,
+  implementer, gates, chunk_reviewer) → CodeReview (code_reviewer, gap_hunter, verifier).
+- `single-agent`: Planning runs one `lead` role that implements; gates; then CodeReview as the
+  route says. No Chunks state.
 
 CodeReview (team) runs the review track's `Loop` as a sub-flow (lenses, `gap_hunter`, verifier,
 min/max rounds; decided 2026-11-10), on the run's own branch; confirmed blocking findings go back
@@ -187,7 +230,8 @@ stop that `rule_key` from proposing again in that repo.
 # packages/team/package.yaml
 id: team
 version: 1.4.0
-engine: team
+routes: [quick, standard, full]
+route_limits: { quick: { max_diff_lines: 40 }, standard: { max_diff_lines: 300 } }
 capabilities: [ticket, review]
 checks: { plan_approve: big_only, local_review: true, remote_review: true }
 roles:
@@ -197,19 +241,20 @@ bounds: { planning_rounds: 3, chunk_review_rounds: 2, gate_fix_rounds: 3, budget
 assets: [skills/repo-conventions@^1]
 ```
 - `package check` validates: schema, every referenced role/prompt/schema exists, bounds present,
-  tools within the allowed set, checks valid for the engine, and checks **not below the team's
-  check floor**.
+  tools within the allowed set, routes known with their limits set, checks valid for the routes,
+  and checks **not below the team's check floor** (which may also forbid routes).
 - **Check floor:** the team profile sets the minimum checks (e.g. `local_review: true` for every
   issue-track package). Packages may add checks but never lower them; installs of a package below
   the floor are refused, including chat-drafted ones (threat model #14).
 - A run pins `id@version`; upgrades apply to new runs only.
-- Built-in: `team`, `light` (single-agent; `opus-light` on `main`, renamed now while the rebuild
-  starts with a fresh DB and no run pins the old id). Installed: from Git or the team catalogue.
+- Built-in: `team` (all routes), `light` (`quick`, `standard`; `opus-light` on `main`, renamed
+  now while the rebuild starts with a fresh DB and no run pins the old id). Installed: from Git or
+  the team catalogue.
 
 ## User checks
 | Check | Track | When | Answers | Nothing happens before it |
 |---|---|---|---|---|
-| `plan_approve` | issue | after planning, if enabled (`always`, `big_only`, `never`) | approve · corrections | no code written |
+| `plan_approve` | issue | after the manager's plan, `full` route only: `always`; `big_only` (plan `size: big`, more chunks than the profile's `plan_approve.max_chunks`, or the ticket has `plan_approve.label`; as `main`); `never` | approve · corrections | no code written |
 | `local_review` | issue | branch done, gates green, review pack built ([review.md](review.md)) | approve (only after every `must-read` hunk is opened) · request changes (comments on diff) | nothing pushed |
 | `remote_review` | issue | PR open, CI green | merged/approved → Done · changes → Planning | — (PR is the member's) |
 | `my_review` | review | drafted review ready | edit · submit · skip | nothing posted |
@@ -239,4 +284,5 @@ against planning rounds.
 (`package new`) and the `create-package` GitHub workflow that shares a package as a draft PR. Order: [roadmap M1](../roadmap.md#m1-local-end-to-end-no-network).
 
 ## Open questions
-- None open; decisions of 2026-11-10 are in [parity.md](../parity.md#decisions-jan-šťástka-2026-11-10).
+- `route_limits` defaults (`max_diff_lines`) are guesses until the eval set tunes them (ADR 0022).
+- Decisions of 2026-11-10 are in [parity.md](../parity.md#decisions-jan-šťástka-2026-11-10).

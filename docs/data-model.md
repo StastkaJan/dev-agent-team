@@ -21,7 +21,7 @@ CREATE TABLE runs (
   state       TEXT NOT NULL,
   suspension  TEXT,                      -- JSON {reason, resume, since, detail} or NULL
   package     TEXT NOT NULL,             -- id@version, pinned
-  engine      TEXT NOT NULL,
+  route       TEXT NOT NULL CHECK (route IN ('quick','standard','full')),  -- only ever promoted
   machine     TEXT,                      -- current placement
   ctx         TEXT NOT NULL,             -- JSON, typed groups (below)
   created_at  INTEGER NOT NULL,
@@ -86,7 +86,7 @@ CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT, model TEXT, created
 CREATE TABLE messages (conversation TEXT, seq INTEGER, role TEXT, json TEXT, PRIMARY KEY (conversation, seq));
 CREATE TABLE conversation_runs (conversation TEXT, run TEXT, PRIMARY KEY (conversation, run));
 ```
-Changes from `main`: `issues` → `runs` with explicit `track`, `source`, `suspension`, `engine`,
+Changes from `main`: `issues` → `runs` with explicit `track`, `source`, `suspension`, `route`,
 `machine`; `stop_requests` + `move_requests` → `requests`; `credentials` → `subscriptions`;
 `cleanup` → `effects` (cleanup is one effect kind); inbox carries its `actions`.
 
@@ -124,7 +124,7 @@ rows is ever needed.
 `check_answered`, `intent_executed` (pr, pr_updated, comment, review_posted, transition),
 `ci`, `out_of_turns`, `review_round`, `asset_used`, `fact_proposed`, `connection_failed`,
 `egress_denied`, `budget_hit`, `review_pack_built`, `finding_verified`, `finding_dismissed`,
-`hunk_opened`, `guardrail_proposed`, `guardrail_dismissed`.
+`hunk_opened`, `guardrail_proposed`, `guardrail_dismissed`, `route_promoted`.
 
 ## Migration from `main`
 No import of old `state.db` (decided 2026-11-10): finish or stop in-flight runs on `main`, start the

@@ -48,8 +48,9 @@ How work becomes a change: roles, order, bounds, and which user checks apply. Ve
 (`team`, `light`, installed, chat-made); a deterministic state machine runs them; agents
 return intents, code executes them.
 - Today: `flow.rs`, `review.rs`, `packages.rs`, `prompts/`, `schemas/`, `IssueState` in `crates/core`.
-- Missing: issue/review tracks split; one suspend/resume for quota/host/escalation; engine chosen
-  once per run; explicit transition table; user checks declared by the package, not hard-coded.
+- Missing: issue/review tracks split; one suspend/resume for quota/host/escalation; a route per
+  run (picked at triage, promoted on evidence); explicit transition table; user checks declared
+  by the package, not hard-coded.
 
 ### 3. User checks
 Planned checkpoints in order — plan approve, local code review (before push), remote code review

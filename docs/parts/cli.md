@@ -13,7 +13,7 @@ Names follow `main` where the command exists there. Each lands with its part's m
 |---|---|---|
 | `serve` | — (runs it) | M1 |
 | `status [run]`, `inbox`, `runs` | reads | M1 |
-| `start <ticket\|pr\|--brief>`, `stop`, `retry`, `move --on <machine>`, `answer <item> <action> [text]` | requests | M1 |
+| `start <ticket\|pr\|--brief> [--route quick\|standard\|full]`, `stop`, `retry`, `move --on <machine>`, `answer <item> <action> [text]` | requests | M1 |
 | `tickets`, `ticket <key>`, `review-requests` | credentialed reads | M2 |
 | `review <pr>` | request (`start`, review track) | M2 |
 | `connections ls\|add\|test\|rm` | requests | M2 |

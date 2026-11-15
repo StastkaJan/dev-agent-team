@@ -25,7 +25,7 @@ open `#/runs/<key>` or the inbox item. Desktop and mobile share the route table;
 Needs you, Runs, Chat, Terminals.
 
 ## Run detail (`#/runs/<key>`)
-Header (key, title, state or suspension, machine, package@version, cost so far) · actions
+Header (key, title, state or suspension, route, machine, package@version, cost so far) · actions
 (stop, move, retry) · tabs: Overview (issue, plan or spec, answers) · Timeline (jobs, gates,
 events; a job opens its transcript and live session) · Code review (during `local_review`: intent → trace → tests → must-read
 hunks → findings → evidence, per [review.md](review.md)) · Findings (review track).
@@ -52,7 +52,7 @@ address follows the same rule as machines: `--addr`, the first non-wildcard `rem
 the Tailscale IP on a wildcard listener's port.
 
 ## Settings → Packages
-Installed packages with version, engine, checks and `package check` result. Each package shows
+Installed packages with version, routes, checks and `package check` result. Each package shows
 its state diagram generated from the transition table, with the number of runs in each state
 (`main`'s Workflows tab). Install, upgrade (new runs only), remove.
 

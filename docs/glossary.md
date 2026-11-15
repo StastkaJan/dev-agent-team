@@ -8,7 +8,8 @@
 | **Track** | Which pipeline a run follows: `issue` (ticket → PR) or `review` (someone else's PR → drafted review). |
 | **Workflow** | The definition of how a run proceeds: roles, order, bounds, which user checks apply. Shipped as a package. |
 | **Package** | A versioned bundle of a workflow: manifest, prompts, output schemas, role config. Built in (`team`, `light`) or installed. A run pins its package version. |
-| **Engine** | How a package runs: `team` (many roles, chunks) or `single-agent` (one lead role). Chosen once per run. |
+| **Route** | How much agent effort a run gets: `quick`, `standard` or `full`. Picked at triage within what the package and team floor allow; code only ever promotes it to a heavier one (ADR 0022). |
+| **Engine** | How a route runs: `team` (many roles, chunks; `full`) or `single-agent` (one lead role; `quick`, `standard`). |
 | **Role** | One kind of agent job with its own prompt, schema, model, tools and limits (refiner, scout, manager, implementer, reviewer, …). |
 | **Job** | One agent call: JSON in, JSON out, in a fresh runtime. The unit of cost and of offloading. |
 | **State** | Where a run is in its track (`TRIAGE`, `PLANNING`, `CHUNKS`, …). Stored, evented, shown in the UI. |

@@ -58,6 +58,8 @@ Saving settings is applied after current steps finish (no mid-step config change
 
 ## Cost control
 - Cheap model for cheap roles (triage, PR text); expensive only where judgment matters.
+- Effort per run follows its route: small tickets get one `lead` job and one review pass, and are
+  promoted only on evidence (ADR 0022).
 - Per-run budget and per-role turn caps.
 - Failure-loop judge before hard bounds (experiment, ADR 0009).
 - Tool pruning in the gateway: each role keeps a fixed base tool set; only MCP extras it never
