@@ -34,7 +34,9 @@ CREATE TABLE events (
 CREATE INDEX events_run ON events(run, seq);
 CREATE TABLE jobs (
   id TEXT PRIMARY KEY, run TEXT NOT NULL, role TEXT NOT NULL, machine TEXT,
-  op_id TEXT UNIQUE, model TEXT, assets TEXT,          -- JSON [name@version]
+  op_id TEXT UNIQUE,
+  model TEXT,                                          -- exact model ID as reported by the CLI
+  effort TEXT, assets TEXT,                            -- assets: JSON [name@version]
   started_at INTEGER, finished_at INTEGER, outcome TEXT
 );
 CREATE TABLE usage (

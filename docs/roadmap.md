@@ -29,8 +29,8 @@ with it. Durations are not estimated until M0 shows the pace.
   CI failure card, templates) per [workflows.md](parts/workflows.md#pr-pipeline), against the local VC.
 - Port from `main`: `crates/core`, `flow.rs` handlers (decide/execute split), `runner.rs`,
   `gates.rs`, `git.rs`, `pool.rs`, `crates/proxy`, `tracker.rs`/`vcs.rs` local parts,
-  `prompts/`, `schemas/`, `config/agents.yaml` (roles move to `opus` per
-  [workflows.md](parts/workflows.md#packages), `pr_writer` stays `haiku`).
+  `prompts/`, `schemas/`, `config/agents.yaml` (roles move to `claude-opus-5-5` with an explicit
+  `effort` per [workflows.md](parts/workflows.md#packages), `pr_writer` stays `claude-haiku-5-5`).
 - Role definitions for every M1 role (`mode`, `tools`, `skills`; `mcp` stays empty until M2) and
   one distilled skill per role in `packages/team/skills/`
   ([knowledge.md](parts/knowledge.md#skills-for-roles)); `plan_reviewer` on the `full` route
@@ -40,7 +40,9 @@ with it. Durations are not estimated until M0 shows the pace.
   against the local tracker/VC. `dat eval <package@version>` records pass rate (Q0 definition),
   cost per run and checks answered with "changes"; results kept per package version and compared
   on every prompt, role or package change. The M8 judge experiment uses the same set.
-- Spike: Claude/Codex CLIs behind the proxy with an injected credential (result into ADR 0012).
+- Spike: Claude/Codex CLIs behind the proxy with an injected credential (result into ADR 0012);
+  the same spike confirms how each CLI takes an exact model ID and an effort level, and that the
+  stream reports the model that actually ran (result into workflows.md open questions).
 - **Exit:** sandbox e2e: a local ticket reaches a local PR through plan approve and local review,
   using Haiku; restart mid-run resumes; transition-table test walks every edge; the eval set runs
   and records a baseline for `team` and `light` with each run forced to its heaviest route, then

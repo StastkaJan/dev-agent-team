@@ -259,10 +259,11 @@ route_limits: { quick: { max_diff_lines: 40 }, standard: { max_diff_lines: 300 }
 capabilities: [ticket, review]
 checks: { plan_approve: big_only, local_review: true, remote_review: true }
 roles:
-  refiner:  { model: opus, prompt: prompts/refiner.md, schema: schemas/refiner.json, max_turns: 30 }
-  manager:  { model: opus, … }
+  refiner:  { model: claude-opus-5-5, effort: medium, prompt: prompts/refiner.md, schema: schemas/refiner.json, max_turns: 30 }
+  manager:  { model: claude-opus-5-5, effort: high, … }
   plan_reviewer:
-    model: opus
+    model: claude-opus-5-5                     # exact model ID, never an alias
+    effort: high
     prompt: prompts/plan_reviewer.md
     schema: schemas/plan_reviewer.json
     max_turns: 20
@@ -276,13 +277,21 @@ assets: [skills/repo-conventions@^1]
 - **Role definition:** each role sets `model`, `prompt`, `schema`, `max_turns`, `mode`, `tools`,
   `mcp` and `skills`. Start a role with the fewest tools it needs, and widen it only when a job
   escalated for lack of a tool. Reviewer-type roles never get write tools. **Models:** every role
-  runs on `opus` (Claude Opus 5.5) except mechanical ones: `pr_writer` stays on `haiku`. Moving a
+  runs on `claude-opus-5-5` except mechanical ones: `pr_writer` stays on `claude-haiku-5-5`.
+  `model` is an exact model ID, never an alias like `opus`, so a package version always means the
+  same model and eval results stay comparable; a new model is a package version bump. Moving a
   role to a cheaper model needs an eval-set run showing an equal pass rate at a lower cost per
   completed run. Opus spends subscription quota faster than Sonnet, so expect more `quota`
-  suspensions. `assets:` at package
-  level applies to every role; a role's `skills:` adds to it.
+  suspensions.
+- **Effort:** each role sets `effort` (`low` · `medium` · `high` · `xhigh` · `max`); Opus 5.5's
+  own default is `medium`; every role sets it explicitly so it never changes silently. Starting
+  values: `high` for roles that write or review code or plans (`implementer`, `test_author`,
+  `lead`, `manager`, `manager_tiebreak`, all reviewers, `plan_reviewer`); `medium` for `refiner`,
+  `scout`, `verifier` and crawl roles; `low` for `pr_writer`. The eval set tunes them per role.
+- `assets:` at package level applies to every role; a role's `skills:` adds to it.
 - `package check` validates: schema, every referenced role/prompt/schema/skill exists, bounds
-  present, tools within the allowed set, `mode: ro` roles without write tools, routes known with
+  present, `model` an exact ID the runner supports and `effort` set on every role, tools within
+  the allowed set, `mode: ro` roles without write tools, routes known with
   their limits set, checks valid for the routes, skill sizes (description ≤ 1 KB, body ≤ 8 KB;
   the error says "distill it for the role"), and checks **not below the team's check floor**
   (which may also forbid routes).
@@ -328,4 +337,7 @@ against planning rounds.
 
 ## Open questions
 - `route_limits` defaults (`max_diff_lines`) are guesses until the eval set tunes them (ADR 0022).
+- Per-role `effort` starting values are guesses until the eval set tunes them.
+- How the runner passes an exact model ID and `effort` to the Claude and Codex CLIs, and what a
+  Codex role's `effort` maps to: settled by the M1 CLI spike.
 - Decisions of 2026-11-10 are in [parity.md](../parity.md#decisions-jan-šťástka-2026-11-10).
