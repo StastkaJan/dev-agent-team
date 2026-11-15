@@ -34,8 +34,8 @@ Check what exists first; add only what is missing.
 ### `retro` — turn every agent mistake into a permanent fix (Hashimoto)
 When the agent (you) got something wrong or the user corrected you:
 1. Name the root cause in one line.
-2. Pick the cheapest durable fix, strongest first: test/lint rule/hook that catches it > tool/script that makes it impossible > line in CLAUDE.md > memory entry.
-3. Apply it. Don't just apologise.
+2. Pick the cheapest durable fix, strongest first: change the code so the mistake is impossible (narrower API, types, a module/directory boundary) > test/lint rule/hook that catches it (the message names the fix; remove existing occurrences in the same change) > tool/script that makes the right way the easy way > line in CLAUDE.md > memory entry.
+3. Apply it. Don't just apologise. For the code-first version (ban nuanced APIs, dir-structure boundaries, lint messages naming the root-cause fix, clean old occurrences) use the `agent-trust-harness` skill.
 
 ### `parallel` — many agents only once sensors work (Cherny, Yegge, Willison)
 - Only parallelise when the check command catches errors without a human.
