@@ -100,6 +100,32 @@ finding** the member sees before approving (threat model #12).
 4. Output parsed and validated against the role's schema (untrusted input).
 5. Runtime removed; worktree kept until the run ends (+ 7 days after Done, then a `cleanup` effect).
 
+## Agent CLI invocation
+One function in the runner builds the agent command from the role definition; nothing else
+assembles CLI arguments (the same command builder the secrets-not-in-argv test covers). Model ID
+and effort are not secrets, so they go on the command line.
+
+| CLI | Command | Status |
+|---|---|---|
+| Claude | `claude -p --model <role.model> --effort <role.effort> --output-format stream-json --verbose` | Confirmed 2026-11-15 on Claude Code 2.1.316: `--model` takes a full model ID, `--effort` takes `low`…`max` |
+| Codex | `codex exec -m <role.model> -c model_reasoning_effort=<mapped>` | Unconfirmed; the M1 CLI spike settles the flags and the effort mapping |
+
+- **No fallback model.** The runner never passes `--fallback-model` or an alias. An overloaded or
+  unavailable model fails the job into the normal retry and `quota` handling; it never runs on
+  another model.
+- **Effort mapping:** one table in the runner maps the role's `effort` to each CLI's levels.
+  `package check` refuses an `effort` the role's CLI has no level for; nothing is rounded silently.
+- **Stream checks** (Claude stream fields confirmed 2026-11-15):
+  - `system/init.model` and every `assistant` event's `message.model` must equal `role.model`.
+    A mismatch fails the job; its output is never parsed or stored as a result.
+  - `system/init` also lists `mcp_servers`, `plugins`, `skills` and `agents`. Each must equal what
+    the job was given (gateway grants, pinned skills, approved hooks). Anything extra fails the
+    job at `init`, before its first tool call.
+  - The models in `result.modelUsage` go to `usage`; the CLI may list helper models there, so
+    they are recorded, not checked.
+  - The stream doesn't report the effort it applied (only `per_turn_effort_active`), so
+    `jobs.effort` records the requested value.
+
 ## Port from `main`
 `runner.rs` (job runs, stream parsing), `stack.rs` (boxes, compose overrides, egress, admission
 limits), `boxshell/`, `gates.rs`, `crates/proxy`, `git.rs` (worktrees), `agent_term.rs`, `images/`, `dat doctor`'s box

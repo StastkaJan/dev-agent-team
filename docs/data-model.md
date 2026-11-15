@@ -36,7 +36,8 @@ CREATE TABLE jobs (
   id TEXT PRIMARY KEY, run TEXT NOT NULL, role TEXT NOT NULL, machine TEXT,
   op_id TEXT UNIQUE,
   model TEXT,                                          -- exact model ID as reported by the CLI
-  effort TEXT, assets TEXT,                            -- assets: JSON [name@version]
+  effort TEXT,                                         -- as requested; the CLI doesn't report it
+  assets TEXT,                                         -- JSON [name@version]
   started_at INTEGER, finished_at INTEGER, outcome TEXT
 );
 CREATE TABLE usage (

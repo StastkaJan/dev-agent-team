@@ -338,6 +338,6 @@ against planning rounds.
 ## Open questions
 - `route_limits` defaults (`max_diff_lines`) are guesses until the eval set tunes them (ADR 0022).
 - Per-role `effort` starting values are guesses until the eval set tunes them.
-- How the runner passes an exact model ID and `effort` to the Claude and Codex CLIs, and what a
-  Codex role's `effort` maps to: settled by the M1 CLI spike.
+- How the Codex CLI takes a model ID and an effort level, and how our five levels map to its
+  levels: settled by the M1 CLI spike. Claude is confirmed ([runtimes.md](runtimes.md#agent-cli-invocation)).
 - Decisions of 2026-11-10 are in [parity.md](../parity.md#decisions-jan-šťástka-2026-11-10).

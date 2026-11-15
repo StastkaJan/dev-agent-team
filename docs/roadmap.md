@@ -41,13 +41,15 @@ with it. Durations are not estimated until M0 shows the pace.
   cost per run and checks answered with "changes"; results kept per package version and compared
   on every prompt, role or package change. The M8 judge experiment uses the same set.
 - Spike: Claude/Codex CLIs behind the proxy with an injected credential (result into ADR 0012);
-  the same spike confirms how each CLI takes an exact model ID and an effort level, and that the
-  stream reports the model that actually ran (result into workflows.md open questions).
+  the same spike confirms the Codex flags for model ID and effort and their level mapping (Claude
+  confirmed 2026-11-15; result into [runtimes.md](parts/runtimes.md#agent-cli-invocation)).
 - **Exit:** sandbox e2e: a local ticket reaches a local PR through plan approve and local review,
   using Haiku; restart mid-run resumes; transition-table test walks every edge; the eval set runs
   and records a baseline for `team` and `light` with each run forced to its heaviest route, then
   with routes picked by triage, and on `full` with and without `plan_reviewer`; `package check`
-  refuses a role with an unknown skill or a write tool on a `mode: ro` role (test).
+  refuses a role with an unknown skill or a write tool on a `mode: ro` role (test); a recorded
+  stream whose `init` or `assistant` model differs from the role's, or whose `init` lists an MCP
+  server, plugin or skill the job wasn't given, fails the job (test, from fixtures).
 
 ## M2. Real connectors and the review track
 - Connections model, auth resolution, whoami + scope tests, `dat doctor`.
