@@ -29,7 +29,8 @@ with it. Durations are not estimated until M0 shows the pace.
   CI failure card, templates) per [workflows.md](parts/workflows.md#pr-pipeline), against the local VC.
 - Port from `main`: `crates/core`, `flow.rs` handlers (decide/execute split), `runner.rs`,
   `gates.rs`, `git.rs`, `pool.rs`, `crates/proxy`, `tracker.rs`/`vcs.rs` local parts,
-  `prompts/`, `schemas/`, `config/agents.yaml`.
+  `prompts/`, `schemas/`, `config/agents.yaml` (roles move to `opus` per
+  [workflows.md](parts/workflows.md#packages), `pr_writer` stays `haiku`).
 - Role definitions for every M1 role (`mode`, `tools`, `skills`; `mcp` stays empty until M2) and
   one distilled skill per role in `packages/team/skills/`
   ([knowledge.md](parts/knowledge.md#skills-for-roles)); `plan_reviewer` on the `full` route

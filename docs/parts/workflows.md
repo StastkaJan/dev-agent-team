@@ -165,7 +165,7 @@ the manager's reasoning.
   it stays in `team` only if it pays for itself. Decision rule, fixed before the first result:
   keep it if, on the multi-chunk tickets, its kept blocking findings catch at least one problem
   per five runs that would otherwise surface at `plan_approve`, the red check or a `dispute`,
-  at no lower pass rate. The same runs compare `sonnet` and `opus` for the role.
+  at no lower pass rate.
 
 ### Chunk loop (team engine)
 Per chunk, saved after every sub-step so a restart resumes inside the chunk:
@@ -259,10 +259,10 @@ route_limits: { quick: { max_diff_lines: 40 }, standard: { max_diff_lines: 300 }
 capabilities: [ticket, review]
 checks: { plan_approve: big_only, local_review: true, remote_review: true }
 roles:
-  refiner:  { model: sonnet, prompt: prompts/refiner.md, schema: schemas/refiner.json, max_turns: 30 }
+  refiner:  { model: opus, prompt: prompts/refiner.md, schema: schemas/refiner.json, max_turns: 30 }
   manager:  { model: opus, … }
   plan_reviewer:
-    model: sonnet                              # opus only if the eval set shows it pays
+    model: opus
     prompt: prompts/plan_reviewer.md
     schema: schemas/plan_reviewer.json
     max_turns: 20
@@ -275,7 +275,11 @@ assets: [skills/repo-conventions@^1]
 ```
 - **Role definition:** each role sets `model`, `prompt`, `schema`, `max_turns`, `mode`, `tools`,
   `mcp` and `skills`. Start a role with the fewest tools it needs, and widen it only when a job
-  escalated for lack of a tool. Reviewer-type roles never get write tools. `assets:` at package
+  escalated for lack of a tool. Reviewer-type roles never get write tools. **Models:** every role
+  runs on `opus` (Claude Opus 5.5) except mechanical ones: `pr_writer` stays on `haiku`. Moving a
+  role to a cheaper model needs an eval-set run showing an equal pass rate at a lower cost per
+  completed run. Opus spends subscription quota faster than Sonnet, so expect more `quota`
+  suspensions. `assets:` at package
   level applies to every role; a role's `skills:` adds to it.
 - `package check` validates: schema, every referenced role/prompt/schema/skill exists, bounds
   present, tools within the allowed set, `mode: ro` roles without write tools, routes known with
