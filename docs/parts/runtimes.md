@@ -70,6 +70,7 @@ the worktree at `/work` and the repo's compose stack (or Dockerfile image) insid
 | Setup | Preload images (copy from the host, or build in the box when the branch changed the context), `prepare`, compose up; a `ready` marker written last; boxes without it are never reused |
 | Failures | Branch-caused setup failure → failed gate `box` the agent fixes; machine-side failure → escalation |
 | Secrets | `files:` mounts git-ignored dev/test files read-only (threat model #1) |
+| Private registries | Declared as `registries:` in the profile's repo entry; the mirror holds the read-only token and serves them only to that repo's jobs; the box sees the mirror URL without a token. Git dependencies are not supported ([ADR 0023](../adr/0023-private-registries-via-mirror.md), threat model #25) |
 | Sweeps | After setup and every gate: `chown` `/work` back to the member and drop setuid/setgid; a setuid file left after a sweep fails the step |
 | Teardown | When the run leaves gate states; reaper every 60 s; a dirty worktree after teardown gets a fixer box, else escalation |
 | Cache | Per-repo inner Docker cache volumes, leased to one box at a time |
