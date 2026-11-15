@@ -40,3 +40,5 @@
 | **Relay** | Service that connects members' apps and machines across networks without opening ports. |
 | **Profile** | Team or member conventions: branch names, PR sections, tracker queries, review rules, repo list. |
 | **Event** | An append-only record of something that happened. The current state lives in `runs`; events are its history, committed in the same transaction (ADR 0011). UI timelines and learning read events; cost reads `usage`. |
+| **Guardrail** | A check in a repo (lint, dependency rule, type, test) that makes an agent mistake impossible or fail loudly, with a message naming the fix. Preferred over prose rules (ADR 0021). |
+| **Feature map** | Per-repo list of user-visible features with where and how to reach them; shared vocabulary for UAT, screenshots and chat. |

@@ -170,6 +170,18 @@ repo's **nit backlog**. When a repo's backlog reaches `findings.nit_batch_thresh
 the inbox gets a `cleanup_proposal` item (create issue · dismiss); "create issue" opens one
 tracker issue listing them as an effect and clears the backlog.
 
+**Guardrails (ADR 0021).** Every kept finding carries a `rule_key` = `category/sub-key`. The
+category comes from a fixed list in the reviewer schema (e.g. `boundary`, `react-effect`,
+`error-handling`, `naming`, `test-gap`), so keys don't fragment; the sub-key is free text
+(e.g. `boundary/main-import-in-renderer`). Counting starts at M2; proposals start at M8, and only
+if the counts show real repeats. When **3 kept findings
+with the same `rule_key` from distinct runs** hit one repo, the inbox gets a `guardrail_proposal`
+(start run · dismiss). "Start run" opens a normal issue-track run whose spec is: prevent this in
+code if possible, else add a lint or dependency rule whose message names the fix, clean up the
+existing occurrences in the same PR, and add a prose line only if no tool can check it. The
+change touches lint config, so it lands in `must-read`. Dismissed proposals are evented and
+stop that `rule_key` from proposing again in that repo.
+
 ## Packages
 ```yaml
 # packages/team/package.yaml
@@ -205,7 +217,8 @@ assets: [skills/repo-conventions@^1]
 
 Interruptions (unplanned): `needs_info`, `escalation`, `ci_failure`, `host_wait`; not tied to one
 run: `relogin` (a subscription turned invalid, [subscriptions.md](subscriptions.md)),
-`mcp_login` / `mcp_down` ([gateway.md](gateway.md)), `cleanup_proposal` (nit backlog). Each new
+`mcp_login` / `mcp_down` ([gateway.md](gateway.md)), `cleanup_proposal` (nit backlog),
+`guardrail_proposal` (repeated finding). Each new
 item also raises a desktop notification ([ui.md](ui.md#tray-and-notifications)).
 
 Inbox item = `{id, run, kind, title, body, actions[]}`. The UI renders actions from the item; it

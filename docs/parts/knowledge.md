@@ -27,6 +27,7 @@ MCP gateway.
 | `hook` | Agent CLI hooks | semver, signed | **Yes** |
 | `mcp` | MCP server config | semver, signed | **Yes** |
 | `fact` | "api-data tests need `npm run pacing-test`" | append + confirmations | No |
+| `feature_map` | User-visible features of a repo's app: name, route/where, how to reach it | semver | No |
 | `tool_stats` | MCP tools used per role and repo, from job records | per day | No |
 | code index | Chunks/symbols/embeddings per repo revision | per repo SHA | No |
 
@@ -74,6 +75,20 @@ member's runs learn from and use the same data:
   model #13: one injected ticket can't confirm its own fact).
 - Facts for a repo are injected at job start for roles that `applies_to` them, so agents skip
   rediscovery. Measure cost per run before and after.
+
+## Learned facts vs checks
+A candidate fact that states a mechanically checkable rule ("never import X from Y", "don't use
+`setTimeout` in components") is not served as prose: it becomes a `guardrail_proposal`
+([workflows.md](workflows.md#findings-and-nits), ADR 0021). Facts stay for what no tool can check
+(which test command works, which service is slow to start).
+
+## Feature map
+Per repo with a UI: a list of user-visible features (name, route or place on screen, how to
+reach it, which test or screenshot covers it). It gives members and agents one vocabulary
+("the thing in the left sidebar" has a name), names screenshots in the evidence pack
+([review.md](review.md#evidence-pack)) and drives the `uat` role's walk through the site.
+Drafted by a crawl role on first UAT, approved by the member like a team fact; a run that adds or
+removes a user-visible feature updates it in the same change.
 
 ## Code index
 Who reads the repos and who filters results: [ADR 0014](../adr/0014-code-index-access.md)

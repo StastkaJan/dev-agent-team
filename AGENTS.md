@@ -19,11 +19,13 @@ milestone and exit checks: [docs/roadmap.md](docs/roadmap.md).
 ## Architecture rules
 - Map: [docs/architecture/02-containers.md](docs/architecture/02-containers.md). Decisions: `docs/adr/`.
 - `core` has no I/O crates and no workspace deps. `workflow` depends only on `core` and does no I/O.
+  (enforced: dependency-rule test)
 - `connectors`, `runtime`, `compute`, `knowledge`, `chat` depend only on `core` (not `store`, not
-  each other); they return values and only `dat` records events. Wiring lives in `dat`.
+  each other); they return values and only `dat` records events. Wiring lives in `dat`. (enforced: dependency-rule test)
 - Single writer: only `dat serve` writes state. The app/phone only call `api` (inside serve),
   which inserts `requests` rows; nothing else opens `state.db`.
 - No new crate, service, store, queue or framework without an approved ADR. Propose it, don't build it.
+  (enforced: workspace members must match the crate table in 02-containers.md)
 - Every network call: timeout, one retry owner with jittered backoff, idempotency for side effects
   (see docs/architecture/04-deployment.md).
 - State change + events + effects (outbox) in one SQLite transaction; effects run afterwards with
@@ -35,11 +37,26 @@ milestone and exit checks: [docs/roadmap.md](docs/roadmap.md).
   are dev/test only. Residual risk: docs/adr/0012.
 - Packages never go below the team's check floor; edits to files gates execute are a review finding.
 - Secrets via stdin or files, never argv or logs; all captured output and
-  every intent's text (PRs, comments) go through the redactor.
+  every intent's text (PRs, comments) go through the redactor. (enforced: runner
+  command-builder test, M1)
 - Agents return intents; only the orchestrator calls outside systems, and only in allowed states.
 - Gate commands come from the profile, never from files in the worktree.
 - Hooks and MCP configs are applied at job start from approved versions; never fetched by an agent.
 - `web-crawl` runtimes never mount private code.
+
+## Corrections become checks (ADR 0021)
+When a human or reviewer corrects an agent here, fix it in this order and stop at the first that works:
+1. Make it impossible in code: types, a narrower API, a crate or directory boundary.
+2. A check in `scripts/check`: clippy `disallowed_methods`/`disallowed_types` (`clippy.toml`),
+   the dependency-rule test, an ESLint rule for `app/`. The error message names the fix, not
+   just "don't". Remove existing occurrences in the same change.
+3. A test.
+4. A line in this file, only for judgment calls. Mark lines here that a check enforces with
+   `(enforced: <check>)`.
+- Every `#[allow(...)]` has a `reason = "..."` (`clippy::allow_attributes_without_reason` is on).
+- No comments that justify a workaround ("needed because…", "hack", "for now"). Fix the cause or
+  escalate. Comments only for a *why* the code can't show; `///` docs on public items are fine.
+  (enforced: `scripts/check` fails on `hack|workaround|for now|XXX` in comments outside tests)
 
 ## Code conventions
 Detail and reasons: the `code-design` skill. These are the rules agents break most often.
@@ -50,15 +67,18 @@ Detail and reasons: the `code-design` skill. These are the rules agents break mo
   boundary with two implementations today (`Tracker`, `Vc`), not "for testing" (DIP/ISP);
   no inheritance-style hierarchies, compose (LSP rarely applies).
 - Deep modules: a small public API hiding a lot. No `Manager`, `Helper`, `Util`; names from the
-  [glossary](docs/glossary.md).
+  [glossary](docs/glossary.md). (enforced: name test in `scripts/check`)
 - Make illegal states unrepresentable: enums with data, not booleans + `Option` fields; `match`
-  exhaustively, no `_ =>` on our own enums.
+  exhaustively, no `_ =>` on our own enums. (enforced: clippy `wildcard_enum_match_arm`; foreign
+  enums take `#[allow(..., reason = "foreign enum")]`)
 - Parse, don't validate: untrusted input (tickets, agent output, API bodies, config) is parsed once at
   the edge with serde into a precise type; inner code never re-checks it.
 - Functional core, imperative shell: logic in pure functions (`workflow::step` is the model); I/O,
   time and randomness in `dat`, passed in as values.
 - Errors: expected failures return `Result` with a typed error (`thiserror` in libraries, `anyhow`
-  only in `dat`); bugs panic. Never swallow an error or return a silent default.
+  only in `dat`); bugs panic via `expect("invariant: …")` or `unreachable!`, never bare `unwrap()`.
+  Never swallow an error or return a silent default. (enforced: `anyhow` placement by the
+  dependency-rule test; clippy `unwrap_used` outside tests, `allow-unwrap-in-tests` in `clippy.toml`)
 - Newtypes for ids and units (`RunKey`, `JobId`, `Usd`); no bare `String` ids across crate boundaries.
 - Tests: red first, then green; property tests for parsers and the transition table; tests name the
   behaviour, not the function.
@@ -80,10 +100,14 @@ Detail: the `ui-design`, `ux-design` and `web-accessibility` skills.
   focus visible and managed on dialogs and route changes; contrast 4.5:1 in both themes; honour
   `prefers-reduced-motion`.
 - The UI renders inbox actions from the item; it never hard-codes check kinds (docs/parts/ui.md).
+- No `useEffect`, `setTimeout`, `requestAnimationFrame` or `requestIdleCallback` in components;
+  only inside the hooks in `app/src/lib/`. Agents reach for them to patch over a design problem;
+  fix the data flow instead. (enforced: ESLint `no-restricted-syntax`, a warning while M3 ports
+  `main`'s app, an error once `app/src/lib/` has the replacement hooks)
 
 ## Skills in this repo
 `.claude/skills/` holds copies of the maintainer's global skills that fit this codebase: `code-design`,
-`software-architecture`, `databases`, `agentic-engineering`, `ui-design`, `ux-design`,
+`software-architecture`, `databases`, `agentic-engineering`, `agent-trust-harness`, `ui-design`, `ux-design`,
 `web-accessibility`. Paths inside them to `*-kb` folders exist only on the maintainer's machine; the skills work
 without them. At M7 they move to the knowledge server as the first catalogue assets.
 Where a skill says `CLAUDE.md`, it means this file. Never add a `CLAUDE.md`: Claude Code reads

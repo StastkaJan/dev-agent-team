@@ -76,6 +76,11 @@ CREATE TABLE nit_backlog (                    -- kept nits not fixed in their ru
   created_at INTEGER NOT NULL, cleared_at INTEGER,
   PRIMARY KEY (run, finding), FOREIGN KEY (run, finding) REFERENCES findings(run, id)
 );
+CREATE TABLE guardrail_rules (               -- repeated findings per repo (workflows.md, ADR 0021)
+  repo TEXT NOT NULL, rule_key TEXT NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('counting','proposed','dismissed','landed')),
+  PRIMARY KEY (repo, rule_key)
+);
 CREATE TABLE seen (source TEXT, id TEXT, hash TEXT, PRIMARY KEY (source, id));  -- poller dedupe
 CREATE TABLE conversations (id TEXT PRIMARY KEY, title TEXT, model TEXT, created_at INTEGER, updated_at INTEGER);
 CREATE TABLE messages (conversation TEXT, seq INTEGER, role TEXT, json TEXT, PRIMARY KEY (conversation, seq));
@@ -119,7 +124,7 @@ rows is ever needed.
 `check_answered`, `intent_executed` (pr, pr_updated, comment, review_posted, transition),
 `ci`, `out_of_turns`, `review_round`, `asset_used`, `fact_proposed`, `connection_failed`,
 `egress_denied`, `budget_hit`, `review_pack_built`, `finding_verified`, `finding_dismissed`,
-`hunk_opened`.
+`hunk_opened`, `guardrail_proposed`, `guardrail_dismissed`.
 
 ## Migration from `main`
 No import of old `state.db` (decided 2026-11-10): finish or stop in-flight runs on `main`, start the

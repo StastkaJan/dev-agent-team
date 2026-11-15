@@ -31,7 +31,8 @@ is missing; "Today" paths refer to the `main` branch, where the previous code an
 ```
 
 Principles: code drives, agents think; deterministic gates before AI
-gates; no service secrets in agent runtimes; everything is an event; bounded everything.
+gates; corrections become checks before prose (ADR 0021); no service secrets in agent runtimes;
+everything is an event; bounded everything.
 
 ## Parts
 
