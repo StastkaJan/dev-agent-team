@@ -7,7 +7,7 @@ say who accepted them; the rest stay **proposed** until the team accepts or reje
 
 | # | Decision | Status |
 |---|---|---|
-| [0001](0001-rebuild-and-port-per-part.md) | Rebuild on a branch, port code from `main` per part | accepted |
+| [0001](0001-rebuild-and-port-per-part.md) | Rebuild on a branch, port code from `main` per part | superseded by 0025 |
 | [0002](0002-orchestrator-per-member.md) | One orchestrator per member, shared team layer | proposed |
 | [0003](0003-deterministic-workflows-stateless-agents.md) | Pure state machine, stateless agents, intents | accepted |
 | [0004](0004-checks-in-packages-one-suspension.md) | User checks declared by packages; one suspension mechanism | proposed |
@@ -31,3 +31,4 @@ say who accepted them; the rest stay **proposed** until the team accepts or reje
 | [0022](0022-per-run-routes-promoted-on-evidence.md) | Per-run routes, picked at triage and promoted on evidence | proposed |
 | [0023](0023-private-registries-via-mirror.md) | Private registries through the credentialed mirror | proposed |
 | [0024](0024-corrections-become-checks.md) | Agent corrections become deterministic checks before prose | proposed |
+| [0025](0025-refactor-main-in-place.md) | Refactor `main` in place; no rebuild | accepted |
