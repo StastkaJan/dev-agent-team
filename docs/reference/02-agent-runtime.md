@@ -29,13 +29,14 @@ flowchart LR
 ## Concepts
 
 - **Role** — a named agent kind (`implementer`, `code_reviewer`, `lead`, ...). Maps to one `Agent` value: image, model, prompt file, tools, workspace mode, egress, timeout, max turns, schema, MCP tools.
-- **Agent** (`config::Agent`) — the resolved role config handed to the runner. [`config.rs:43`](../../crates/dat/src/config.rs#L43).
-- **Job** — one container run for one role call. Id `<issue key>-<role>-<8 hex>` ([`flow.rs:841`](../../crates/dat/src/flow.rs#L841)), container name `dat-<job id>`, directory `data/jobs/<job id>/`.
+- **Agent** (`config::Agent`) — the resolved role config handed to the runner. [`config.rs:151`](../../crates/dat/src/config.rs#L151).
+- **Job** — one container run for one role call. Id `<issue key>-<role>-<8 hex>` ([`flow.rs:1141`](../../crates/dat/src/flow.rs#L1141)), container name `dat-<job id>`, directory `data/jobs/<job id>/`.
 - **Engine** — `team` (multi-role workflow with `config/agents.yaml`) or `single_agent` (one lead per stage, prompts from a package).
 - **Package** — a directory `packages/<id>/` with `package.json` and, for `single_agent`, `triage.md`, `work.md`, `review.md`, `_common.md`.
 - **Selection** — the package id + version + reviewer flags pinned into a run's context; a version change blocks resume.
 - **Workspace mode** — `rw`, `ro` or `none`; how the run's worktree is mounted at `/work`, plus `readonly` / `writable` sub-path overlays.
 - **refs** — read-only git dirs of every profile repository mounted at `/refs/<repo>`.
+- **peers** — a peered run's peer checkouts beside the job's worktree, read-only at `/peers/<repo>`, so roles without Bash can read a peer's code; only the peers the job names (`Job.peers`, from `JobSpec.peers`) (`peer_checkouts` in [runner.rs](../../crates/dat/src/runner.rs)).
 - **Egress allowlist** — hosts a job may reach through `dat-proxy`, one per line in `data/proxy/allow/<proxy key>`; `*.example.com` matches subdomains only.
 - **Proxy key** — random 32-hex string, used as proxy username; names the allowlist file.
 - **stream-json** — `claude -p --output-format stream-json --verbose` line protocol; Codex equivalent is `codex exec --json`.
@@ -98,40 +99,40 @@ flowchart TB
 
 One job = one container. Builds `docker run` args, manages the network and proxy, reads the stream.
 
-- `Job` — inputs of one run: id, agent, worktree, job dir, token `(var, value)`, model override, proxy key, refs, box socket, MCP. [`runner.rs:11`](../../crates/dat/src/runner.rs#L11)
-- `McpJob` — per-attempt MCP key, server list, `endpoint` (`None` = `http://dat-mcp:8080`; a worker job's is the worker's forwarder, set by the worker daemon) and `grant` (a worker job's grant record id on the laptop). `base` and `host` (for `NO_PROXY`). [`runner.rs:32`](../../crates/dat/src/runner.rs#L32), [`runner.rs:47`](../../crates/dat/src/runner.rs#L47), [`runner.rs:52`](../../crates/dat/src/runner.rs#L52)
-- `ContainerCleanup` — `Drop` runs `docker rm -f`, deletes the allowlist file and the MCP grant; for a job with an `endpoint` (on a worker) there is no local grant file to delete, the laptop revokes it. [`runner.rs:60`](../../crates/dat/src/runner.rs#L60), [`runner.rs:711`](../../crates/dat/src/runner.rs#L711)
-- Constants: `NETWORK = "dat-agents"`, `PROXY = "dat-proxy"` [`runner.rs:74`](../../crates/dat/src/runner.rs#L74); `CODEX_START` shell wrapper writing `CODEX_AUTH_JSON` to `$HOME/.codex/auth.json` [`runner.rs:77`](../../crates/dat/src/runner.rs#L77); `TASK` user prompt [`runner.rs:79`](../../crates/dat/src/runner.rs#L79).
-- `refs` — clones/fetches every profile repo in parallel; failures are skipped or left stale. [`runner.rs:89`](../../crates/dat/src/runner.rs#L89)
-- `worktree_git_dir` — common git dir from the worktree pin, never from the agent-writable `.git` file. [`runner.rs:109`](../../crates/dat/src/runner.rs#L109)
-- `refs_note` — system-prompt paragraph telling the agent how to read `/refs`. [`runner.rs:116`](../../crates/dat/src/runner.rs#L116)
-- `base_args` — hardening shared with probes: `--rm --init`, host uid:gid, `HOME=/tmp`, `--read-only`, `/tmp` tmpfs 1g, `--cap-drop ALL`, `no-new-privileges`, 4g memory, 2 CPUs, 512 pids, label `dat.job`, network `dat-agents`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `HTTP(S)_PROXY=http://<key>:x@dat-proxy:3128`. [`runner.rs:131`](../../crates/dat/src/runner.rs#L131)
-- `docker_args` — pure function; all mount and CLI flag rules. [`runner.rs:153`](../../crates/dat/src/runner.rs#L153)
-- `Outcome` — `output, is_error, error, text, cost_usd, tokens, models, timed_out, max_turns`. [`runner.rs:255`](../../crates/dat/src/runner.rs#L255)
-- `load_prompt` — role prompt + sibling `_common.md` + MCP untrusted-data note; schema as text. [`runner.rs:270`](../../crates/dat/src/runner.rs#L270)
-- `check_workspace` — sub-paths must be relative, no `..`, no `:`/`,`, no symlink component. [`runner.rs:287`](../../crates/dat/src/runner.rs#L287)
-- `TOKEN_VARS` / `check_token_var` — the only four env names a token may use. [`runner.rs:306`](../../crates/dat/src/runner.rs#L306)
-- `redact` — replaces the token in each stream line with `<redacted>`; `redact_mcp_key` does the same for the job's MCP key in stream lines and the stderr tail. [`runner.rs:314`](../../crates/dat/src/runner.rs#L314), [`runner.rs:319`](../../crates/dat/src/runner.rs#L319)
-- `root_id`, `root_labels`, `root_match` — `dat.root` / `dat.root-id` labels so two dat roots on one Docker keep their containers apart. [`runner.rs:342`](../../crates/dat/src/runner.rs#L342), [`runner.rs:366`](../../crates/dat/src/runner.rs#L366), [`runner.rs:386`](../../crates/dat/src/runner.rs#L386)
-- `run` — `load_prompt` + `run_with`. [`runner.rs:410`](../../crates/dat/src/runner.rs#L410)
-- `FREEZE` — limits: each docker call 15 s, start 30 s, unpause 30 s, pull 15 min. [`runner.rs:428`](../../crates/dat/src/runner.rs#L428)
-- `thaw_stranded` — unpauses this root's paused boxes no live freeze holds. [`runner.rs:512`](../../crates/dat/src/runner.rs#L512)
-- `ensure_image` — pulls a missing agent image before any freeze. [`runner.rs:563`](../../crates/dat/src/runner.rs#L563)
-- `BoxFreeze` — pauses the run's `dat-box-<key>`; `Drop` unpauses. [`runner.rs:577`](../../crates/dat/src/runner.rs#L577)
-- `Starting` — `Drop` removes a half-started container before the box thaws. [`runner.rs:635`](../../crates/dat/src/runner.rs#L635)
-- `wait_started` — polls `docker inspect` until running/exited or the run process ends. [`runner.rs:657`](../../crates/dat/src/runner.rs#L657)
-- `run_with` / `run_with_docker` — the main sequence (see Flows). [`runner.rs:676`](../../crates/dat/src/runner.rs#L676), [`runner.rs:680`](../../crates/dat/src/runner.rs#L680)
-- `egress` — swaps API hosts for the model family. [`runner.rs:754`](../../crates/dat/src/runner.rs#L754)
-- `strict_schema` / `from_strict` — Codex schema conversion and back. [`runner.rs:766`](../../crates/dat/src/runner.rs#L766), [`runner.rs:802`](../../crates/dat/src/runner.rs#L802)
-- `read` — appends to `stream.jsonl`, parses signals, enforces `timeout_secs`. [`runner.rs:818`](../../crates/dat/src/runner.rs#L818)
-- `probe` — `haiku`, 1 turn, no tools, prompt `ok`; reads rate-limit events of a credential; 120 s limit. [`runner.rs:979`](../../crates/dat/src/runner.rs#L979)
-- `allow_dir`, `mcp_grant_path`, `random_key` (16 bytes from `/dev/urandom`, hex). [`runner.rs:1011`](../../crates/dat/src/runner.rs#L1011), [`runner.rs:1016`](../../crates/dat/src/runner.rs#L1016), [`runner.rs:1020`](../../crates/dat/src/runner.rs#L1020)
-- `internal_network_args`, `MIN_DOCKER = 28` — `--internal` networks with isolated IPv4/IPv6 gateways. [`runner.rs:1035`](../../crates/dat/src/runner.rs#L1035), [`runner.rs:1058`](../../crates/dat/src/runner.rs#L1058)
-- `proxy_run_args` — `dat-proxy` read-only, caps dropped, IP forwarding off, `<root>/data/proxy/allow` at `/allow:ro`. [`runner.rs:1078`](../../crates/dat/src/runner.rs#L1078)
-- `proxy_allow_problem` / `proxy_action` / `proxy_needs_recreate` — keep, create or refuse an existing `dat-proxy`. [`runner.rs:1096`](../../crates/dat/src/runner.rs#L1096), [`runner.rs:1131`](../../crates/dat/src/runner.rs#L1131), [`runner.rs:1143`](../../crates/dat/src/runner.rs#L1143)
-- `ensure_agents_network` — creates `dat-agents`, migrates a non-isolated one when only the proxy is attached. [`runner.rs:1160`](../../crates/dat/src/runner.rs#L1160)
-- `ensure_network` — under `data/.network.lock`: network, proxy, reconnect box networks, DNS probe (15 s) with restart. [`runner.rs:1205`](../../crates/dat/src/runner.rs#L1205)
-- `job_dir` — creates `data/jobs/<id>/input.json`. [`runner.rs:1277`](../../crates/dat/src/runner.rs#L1277)
+- `Job` — inputs of one run: id, agent, worktree, job dir, token `(var, value)`, model override, proxy key, refs, box socket, MCP. [`runner.rs:17`](../../crates/dat/src/runner.rs#L17)
+- `McpJob` — per-attempt MCP key, server list, `endpoint` (`None` = `http://dat-mcp:8080`; a worker job's is the worker's forwarder, set by the worker daemon) and `grant` (a worker job's grant record id on the laptop). `base` and `host` (for `NO_PROXY`). [`runner.rs:35`](../../crates/dat/src/runner.rs#L35), [`runner.rs:50`](../../crates/dat/src/runner.rs#L50), [`runner.rs:55`](../../crates/dat/src/runner.rs#L55)
+- `ContainerCleanup` — `Drop` runs `docker rm -f`, deletes the allowlist file and the MCP grant; for a job with an `endpoint` (on a worker) there is no local grant file to delete, the laptop revokes it. [`runner.rs:63`](../../crates/dat/src/runner.rs#L63), [`runner.rs:767`](../../crates/dat/src/runner.rs#L767)
+- Constants: `NETWORK = "dat-agents"`, `PROXY = "dat-proxy"` [`runner.rs:77`](../../crates/dat/src/runner.rs#L77); `CODEX_START` shell wrapper writing `CODEX_AUTH_JSON` to `$HOME/.codex/auth.json` [`runner.rs:80`](../../crates/dat/src/runner.rs#L80); `TASK` user prompt [`runner.rs:82`](../../crates/dat/src/runner.rs#L82).
+- `refs` — clones/fetches every profile repo in parallel; failures are skipped or left stale. [`runner.rs:92`](../../crates/dat/src/runner.rs#L92)
+- `worktree_git_dir` — common git dir from the worktree pin, never from the agent-writable `.git` file. [`runner.rs:112`](../../crates/dat/src/runner.rs#L112)
+- `refs_note` — system-prompt paragraph telling the agent how to read `/refs`. [`runner.rs:136`](../../crates/dat/src/runner.rs#L136)
+- `base_args` — hardening shared with probes: `--rm --init`, host uid:gid, `HOME=/tmp`, `--read-only`, `/tmp` tmpfs 1g, `--cap-drop ALL`, `no-new-privileges`, 4g memory, 2 CPUs, 512 pids, label `dat.job`, network `dat-agents`, `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1`, `HTTP(S)_PROXY=http://<key>:x@dat-proxy:3128`. [`runner.rs:151`](../../crates/dat/src/runner.rs#L151)
+- `docker_args` — pure function; all mount and CLI flag rules. [`runner.rs:173`](../../crates/dat/src/runner.rs#L173)
+- `Outcome` — `output, is_error, error, text, cost_usd, tokens, models, timed_out, max_turns`. [`runner.rs:283`](../../crates/dat/src/runner.rs#L283)
+- `load_prompt` — role prompt + sibling `_common.md` + MCP untrusted-data note; schema as text. [`runner.rs:309`](../../crates/dat/src/runner.rs#L309)
+- `check_workspace` — sub-paths must be relative, no `..`, no `:`/`,`, no symlink component. [`runner.rs:345`](../../crates/dat/src/runner.rs#L345)
+- `TOKEN_VARS` / `check_token_var` — the only four env names a token may use. [`runner.rs:367`](../../crates/dat/src/runner.rs#L367)
+- `redact` — replaces the token in each stream line with `<redacted>`; `redact_mcp_key` does the same for the job's MCP key in stream lines and the stderr tail. [`runner.rs:375`](../../crates/dat/src/runner.rs#L375), [`runner.rs:380`](../../crates/dat/src/runner.rs#L380)
+- `root_id`, `root_labels`, `root_match` — `dat.root` / `dat.root-id` labels so two dat roots on one Docker keep their containers apart. [`runner.rs:403`](../../crates/dat/src/runner.rs#L403), [`runner.rs:427`](../../crates/dat/src/runner.rs#L427), [`runner.rs:447`](../../crates/dat/src/runner.rs#L447)
+- `run` — `load_prompt` + `run_with`. [`runner.rs:471`](../../crates/dat/src/runner.rs#L471)
+- `FREEZE` — limits: each docker call 15 s, start 30 s, unpause 30 s, pull 15 min. [`runner.rs:489`](../../crates/dat/src/runner.rs#L489)
+- `thaw_stranded` — unpauses this root's paused boxes no live freeze holds. [`runner.rs:573`](../../crates/dat/src/runner.rs#L573)
+- `ensure_image` — pulls a missing agent image before any freeze. [`runner.rs:624`](../../crates/dat/src/runner.rs#L624)
+- `BoxFreeze` — pauses the run's `dat-box-<key>`; `Drop` unpauses. [`runner.rs:638`](../../crates/dat/src/runner.rs#L638)
+- `Starting` — `Drop` removes a half-started container before the box thaws. [`runner.rs:696`](../../crates/dat/src/runner.rs#L696)
+- `wait_started` — polls `docker inspect` until running/exited or the run process ends. [`runner.rs:718`](../../crates/dat/src/runner.rs#L718)
+- `run_with` / `run_with_docker` — the main sequence (see Flows). [`runner.rs:737`](../../crates/dat/src/runner.rs#L737), [`runner.rs:741`](../../crates/dat/src/runner.rs#L741)
+- `egress` — swaps API hosts for the model family. [`runner.rs:811`](../../crates/dat/src/runner.rs#L811)
+- `strict_schema` / `from_strict` — Codex schema conversion and back. [`runner.rs:823`](../../crates/dat/src/runner.rs#L823), [`runner.rs:859`](../../crates/dat/src/runner.rs#L859)
+- `read` — appends to `stream.jsonl`, parses signals, enforces `timeout_secs`. [`runner.rs:875`](../../crates/dat/src/runner.rs#L875)
+- `probe` — `haiku`, 1 turn, no tools, prompt `ok`; reads rate-limit events of a credential; 120 s limit. [`runner.rs:1036`](../../crates/dat/src/runner.rs#L1036)
+- `allow_dir`, `mcp_grant_path`, `random_key` (16 bytes from `/dev/urandom`, hex). [`runner.rs:1068`](../../crates/dat/src/runner.rs#L1068), [`runner.rs:1073`](../../crates/dat/src/runner.rs#L1073), [`runner.rs:1077`](../../crates/dat/src/runner.rs#L1077)
+- `internal_network_args`, `MIN_DOCKER = 28` — `--internal` networks with isolated IPv4/IPv6 gateways. [`runner.rs:1092`](../../crates/dat/src/runner.rs#L1092), [`runner.rs:1115`](../../crates/dat/src/runner.rs#L1115)
+- `proxy_run_args` — `dat-proxy` read-only, caps dropped, IP forwarding off, `<root>/data/proxy/allow` at `/allow:ro`. [`runner.rs:1135`](../../crates/dat/src/runner.rs#L1135)
+- `proxy_allow_problem` / `proxy_action` / `proxy_needs_recreate` — keep, create or refuse an existing `dat-proxy`. [`runner.rs:1153`](../../crates/dat/src/runner.rs#L1153), [`runner.rs:1188`](../../crates/dat/src/runner.rs#L1188), [`runner.rs:1200`](../../crates/dat/src/runner.rs#L1200)
+- `ensure_agents_network` — creates `dat-agents`, migrates a non-isolated one when only the proxy is attached. [`runner.rs:1217`](../../crates/dat/src/runner.rs#L1217)
+- `ensure_network` — under `data/.network.lock`: network, proxy, reconnect box networks, DNS probe (15 s) with restart. [`runner.rs:1262`](../../crates/dat/src/runner.rs#L1262)
+- `job_dir` — creates `data/jobs/<id>/input.json`. [`runner.rs:1334`](../../crates/dat/src/runner.rs#L1334)
 
 Invariants: the token value never appears in argv (passed via the `docker` process env, `-e VAR` only); the MCP key the same (`-e DAT_MCP_KEY`); every container carries `dat.job` and root labels; the box is never thawed while the agent container can still resolve mounts.
 
@@ -161,10 +162,10 @@ All single-agent roles: image `dat/agent-base`, egress `[api.anthropic.com]`, `t
 ### crates/dat/src/config.rs (role part)
 
 - `Workspace { mode (default "ro"), readonly, writable }`. [`config.rs:9`](../../crates/dat/src/config.rs#L9)
-- `load_agents` — merges each entry over `defaults` field by field; prompt defaults to `prompts/<role>.md`, schema to `schemas/<role>.json`, image `dat/agent-base`, timeout 1200 s, max turns 60, `mcp_max_calls` 30. Egress: all-`+host` entries extend the default list, plain entries replace it. [`config.rs:85`](../../crates/dat/src/config.rs#L85), [`config.rs:95`](../../crates/dat/src/config.rs#L95)
-- `is_codex` — model starts with `gpt-` or contains `codex`. [`config.rs:321`](../../crates/dat/src/config.rs#L321)
-- `api_hosts` — Codex: `api.openai.com`, `chatgpt.com`; Claude: `api.anthropic.com`. [`config.rs:326`](../../crates/dat/src/config.rs#L326)
-- `Credential::token` / `stored` — picks the env var from the `.env` value: `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` (`sk-ant-api` prefix), `CODEX_API_KEY`, `CODEX_AUTH_JSON` (ChatGPT login). [`config.rs:161`](../../crates/dat/src/config.rs#L161), [`config.rs:189`](../../crates/dat/src/config.rs#L189)
+- `load_agents` — merges each entry over `defaults` field by field; prompt defaults to `prompts/<role>.md`, schema to `schemas/<role>.json`, image `dat/agent-base`, timeout 1200 s, max turns 60, `mcp_max_calls` 30. Egress: all-`+host` entries extend the default list, plain entries replace it. [`config.rs:193`](../../crates/dat/src/config.rs#L193), [`config.rs:203`](../../crates/dat/src/config.rs#L203)
+- `is_codex` — model starts with `gpt-` or contains `codex`. [`config.rs:430`](../../crates/dat/src/config.rs#L430)
+- `api_hosts` — Codex: `api.openai.com`, `chatgpt.com`; Claude: `api.anthropic.com`. [`config.rs:435`](../../crates/dat/src/config.rs#L435)
+- `Credential::token` / `stored` — picks the env var from the `.env` value: `CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY` (`sk-ant-api` prefix), `CODEX_API_KEY`, `CODEX_AUTH_JSON` (ChatGPT login). [`config.rs:270`](../../crates/dat/src/config.rs#L270), [`config.rs:298`](../../crates/dat/src/config.rs#L298)
 
 Settings and credential storage are documented in [07-config-chat-mcp.md](07-config-chat-mcp.md).
 
@@ -178,7 +179,7 @@ Tokio TCP server on `0.0.0.0:3128` (`LISTEN`), allowlists in `/allow` (`ALLOW_DI
 - `allowed` — exact host match, or `*.domain` matching subdomains only (not the apex). [`main.rs:73`](../../crates/proxy/src/main.rs#L73)
 - `allowlist` — key must be `[A-Za-z0-9-]+`; reads `<dir>/<key>`; missing file = deny all. [`main.rs:80`](../../crates/proxy/src/main.rs#L80)
 - `AUTH_ROUNDS = 3` keep-alive 407 answers before a keyless client is closed; `HEAD_TIMEOUT = 30 s`; head buffer 8192 bytes. [`main.rs:108`](../../crates/proxy/src/main.rs#L108), [`main.rs:112`](../../crates/proxy/src/main.rs#L112)
-- `handle_with` — decision at [`main.rs:148`](../../crates/proxy/src/main.rs#L148); logs `ALLOW`/`DENY` lines to stdout; tunnels with `copy_bidirectional` [`main.rs:165`](../../crates/proxy/src/main.rs#L165).
+- `handle_with` — decision at [`main.rs:118`](../../crates/proxy/src/main.rs#L118); logs `ALLOW`/`DENY` lines to stdout; tunnels with `copy_bidirectional` [`main.rs:165`](../../crates/proxy/src/main.rs#L165).
 
 Note: the allowlist is re-read on every request, so deleting the file revokes access for new connections; established tunnels keep running until closed.
 
@@ -197,7 +198,7 @@ Parses one stream line into a `Signal`; shared by the orchestrator, worker and a
 
 ### crates/core/src/schema.rs, model.rs, install.rs
 
-- `schema.rs` — not JSON schemas: the SQLite DDL (`issues`, `teams`, `jobs`, `events`, `credentials`, `quota_samples`, ...). The runner writes none of it; the orchestrator records `job_started` / `job_finished` events. [`schema.rs:3`](../../crates/core/src/schema.rs#L3)
+- `schema.rs` — not JSON schemas: the SQLite DDL (`issues`, `teams`, `jobs`, `events`, `credentials`, `quota_samples`, ...). The runner writes none of it; the orchestrator records `job_started` / `job_finished` events. [`schema.rs:4`](../../crates/core/src/schema.rs#L4)
 - `model.rs` — `IssueState` and `Event` shared with the app. [`model.rs:8`](../../crates/core/src/model.rs#L8)
 - `install.rs` — `installed_root`: when the binary runs from `/usr/bin` next to `/usr/lib/dev-agent-team`, syncs the shipped bundle (profiles, prompts, schemas, packages, images) into `$XDG_DATA_HOME/dev-agent-team` (or `~/.local/share/...`) by content compare + temp-file rename; never deletes. [`install.rs:9`](../../crates/core/src/install.rs#L9), [`install.rs:27`](../../crates/core/src/install.rs#L27)
 
@@ -253,7 +254,7 @@ sequenceDiagram
   F->>F: events, quota state, retry or finalize or return output
 ```
 
-Orchestrator side: [`flow.rs:763`](../../crates/dat/src/flow.rs#L763); executor: [`executor.rs:479`](../../crates/dat/src/executor.rs#L479); runner: [`runner.rs:680`](../../crates/dat/src/runner.rs#L680). `requester_instructions` from the run context are injected into the input [`flow.rs:765`](../../crates/dat/src/flow.rs#L765). Box shell raises `timeout_secs` to at least 2700 [`flow.rs:1956`](../../crates/dat/src/flow.rs#L1956). On success the output gets `_job` (the job id) so callers can find the transcript [`flow.rs:1016`](../../crates/dat/src/flow.rs#L1016).
+Orchestrator side: [`flow.rs:1051`](../../crates/dat/src/flow.rs#L1051); executor: [`executor.rs:659`](../../crates/dat/src/executor.rs#L659); runner: [`runner.rs:741`](../../crates/dat/src/runner.rs#L741). `requester_instructions` from the run context are injected into the input [`flow.rs:1053`](../../crates/dat/src/flow.rs#L1053). Box shell raises `timeout_secs` to at least 2700 [`flow.rs:2836`](../../crates/dat/src/flow.rs#L2836). On success the output gets `_job` (the job id) so callers can find the transcript [`flow.rs:1347`](../../crates/dat/src/flow.rs#L1347).
 
 ### docker args and mounts per role
 
@@ -282,7 +283,7 @@ flowchart TD
   MC -->|"yes"| MCY["--mcp-config BASE/SERVER --strict-mcp-config (BASE dat-mcp:8080 or the worker forwarder)"]
 ```
 
-[`runner.rs:153`](../../crates/dat/src/runner.rs#L153). Claude flags: `--output-format stream-json --verbose`, `--permission-mode bypassPermissions`, `--no-session-persistence`, `--setting-sources user`. `--max-turns` is `max_turns + 1` because returning the structured output is itself a tool turn. With subagents, the lead agent's tool list must include `StructuredOutput`, else it ends with prose. The refs note is appended to the role prompt only when refs are mounted.
+[`runner.rs:173`](../../crates/dat/src/runner.rs#L173). Claude flags: `--output-format stream-json --verbose`, `--permission-mode bypassPermissions`, `--no-session-persistence`, `--setting-sources user`. `--max-turns` is `max_turns + 1` because returning the structured output is itself a tool turn. With subagents, the lead agent's tool list must include `StructuredOutput`, else it ends with prose. The refs note is appended to the role prompt only when refs are mounted.
 
 ### Token and subscription injection
 
@@ -298,7 +299,7 @@ flowchart LR
   CT --> RD["stream lines: redact(value)"]
 ```
 
-[`config.rs:161`](../../crates/dat/src/config.rs#L161), [`runner.rs:306`](../../crates/dat/src/runner.rs#L306), [`runner.rs:77`](../../crates/dat/src/runner.rs#L77), [`runner.rs:314`](../../crates/dat/src/runner.rs#L314). The allowlist is limited to `TOKEN_VARS` because the variable is set on the host's `docker` process, where names like `LD_PRELOAD` or `DOCKER_HOST` would be code execution. Pool selection and credential state are in [01-orchestrator.md](01-orchestrator.md).
+[`config.rs:270`](../../crates/dat/src/config.rs#L270), [`runner.rs:367`](../../crates/dat/src/runner.rs#L367), [`runner.rs:80`](../../crates/dat/src/runner.rs#L80), [`runner.rs:375`](../../crates/dat/src/runner.rs#L375). The allowlist is limited to `TOKEN_VARS` because the variable is set on the host's `docker` process, where names like `LD_PRELOAD` or `DOCKER_HOST` would be code execution. Pool selection and credential state are in [01-orchestrator.md](01-orchestrator.md).
 
 ### Egress allowlist and proxy CONNECT decision
 
@@ -321,7 +322,7 @@ flowchart TD
   AL -->|"yes, GET/HEAD"| G["send rewritten head, copy response back"]
 ```
 
-[`runner.rs:754`](../../crates/dat/src/runner.rs#L754) swaps `api.anthropic.com` for the model's API hosts when any API host is listed (an empty list stays empty). Proxy decision [`main.rs:148`](../../crates/proxy/src/main.rs#L148). MCP traffic bypasses the proxy via `NO_PROXY=<endpoint host>` (`dat-mcp`, or `dat-mcp-fwd-<root id>` on a worker) [`runner.rs:203`](../../crates/dat/src/runner.rs#L203). `ContainerCleanup` deletes the file when the job ends or is cancelled.
+[`runner.rs:811`](../../crates/dat/src/runner.rs#L811) swaps `api.anthropic.com` for the model's API hosts when any API host is listed (an empty list stays empty). Proxy decision [`main.rs:148`](../../crates/proxy/src/main.rs#L148). MCP traffic bypasses the proxy via `NO_PROXY=<endpoint host>` (`dat-mcp`, or `dat-mcp-fwd-<root id>` on a worker) [`runner.rs:231`](../../crates/dat/src/runner.rs#L231). `ContainerCleanup` deletes the file when the job ends or is cancelled.
 
 ### Network and proxy setup (ensure_network)
 
@@ -344,7 +345,7 @@ flowchart TD
   DNS -->|"fails"| RS["docker restart dat-proxy"]
 ```
 
-[`runner.rs:1205`](../../crates/dat/src/runner.rs#L1205). Called before every local job by `run_agent` [`executor.rs:479`](../../crates/dat/src/executor.rs#L479), which also heals proxy DNS after a laptop network change. Recreation is decided from static config (`running` and `ip_forward=0`), never from a failing exec.
+[`runner.rs:1262`](../../crates/dat/src/runner.rs#L1262). Called before every local job by `run_agent` [`executor.rs:661`](../../crates/dat/src/executor.rs#L661), which also heals proxy DNS after a laptop network change. Recreation is decided from static config (`running` and `ip_forward=0`), never from a failing exec.
 
 ### Box freeze, start and timeouts/kill
 
@@ -374,7 +375,7 @@ sequenceDiagram
   R->>D: ContainerCleanup rm -f on drop
 ```
 
-The freeze only happens when the worktree name is a valid stack key, i.e. the run has a box. Limits from `FREEZE` [`runner.rs:428`](../../crates/dat/src/runner.rs#L428); read timeout [`runner.rs:862`](../../crates/dat/src/runner.rs#L862) (`timeout_secs`, default 1200, single-agent 2400, box shell 2700 minimum). A timed-out job gets `timed_out = true, is_error = true` and no `ErrorKind` set by the timeout itself. `thaw_stranded` [`runner.rs:512`](../../crates/dat/src/runner.rs#L512) repairs boxes left paused by a crashed dat.
+The freeze only happens when the worktree name is a valid stack key, i.e. the run has a box. Limits from `FREEZE` [`runner.rs:489`](../../crates/dat/src/runner.rs#L489); read timeout [`runner.rs:919`](../../crates/dat/src/runner.rs#L919) (`timeout_secs`, default 1200, single-agent 2400, box shell 2700 minimum). A timed-out job gets `timed_out = true, is_error = true` and no `ErrorKind` set by the timeout itself. `thaw_stranded` [`runner.rs:573`](../../crates/dat/src/runner.rs#L573) repairs boxes left paused by a crashed dat.
 
 ### Stream parsing and usage accounting
 
@@ -396,7 +397,7 @@ flowchart TD
   AE --> OUT
 ```
 
-[`runner.rs:818`](../../crates/dat/src/runner.rs#L818), [`stream.rs:122`](../../crates/core/src/stream.rs#L122), [`pool.rs:66`](../../crates/dat/src/pool.rs#L66). Claude's `Result` overrides a preceding `ApiError`; Codex ends on `turn.failed`. `subtype == "error_max_turns"` sets `max_turns`. For Codex the runner converts the output with `from_strict`, sets `models = {model: tokens + cost_usd 0}` [`runner.rs:743`](../../crates/dat/src/runner.rs#L743). `is_error` without a kind becomes `ErrorKind::Other`. `classify` order: CLI kind `rate_limit`/`authentication_failed`, then 429/"usage limit", 401/"not logged in", server error kinds, 5xx and network strings.
+[`runner.rs:875`](../../crates/dat/src/runner.rs#L875), [`stream.rs:122`](../../crates/core/src/stream.rs#L122), [`pool.rs:66`](../../crates/dat/src/pool.rs#L66). Claude's `Result` overrides a preceding `ApiError`; Codex ends on `turn.failed`. `subtype == "error_max_turns"` sets `max_turns`. For Codex the runner converts the output with `from_strict`, sets `models = {model: tokens + cost_usd 0}` [`runner.rs:800`](../../crates/dat/src/runner.rs#L800). `is_error` without a kind becomes `ErrorKind::Other`. `classify` order: CLI kind `rate_limit`/`authentication_failed`, then 429/"usage limit", 401/"not logged in", server error kinds, 5xx and network strings.
 
 ### Output check, retry and repair
 
@@ -417,7 +418,7 @@ flowchart TD
   MT -->|"no"| FL["bail: role failed"]
 ```
 
-[`flow.rs:994`](../../crates/dat/src/flow.rs#L994) onward; finalize setup [`flow.rs:773`](../../crates/dat/src/flow.rs#L773). There is no host-side schema validation: the CLI enforces `--json-schema` and returns `structured_output`; a run that ends in prose is repaired by the finalize call. The attempt loop runs at most `creds + 3` times, then `NoQuota`. Details of checkpoints and read-only path restore are in [01-orchestrator.md](01-orchestrator.md).
+[`flow.rs:1325`](../../crates/dat/src/flow.rs#L1325) onward; finalize setup [`flow.rs:1064`](../../crates/dat/src/flow.rs#L1064). There is no host-side schema validation: the CLI enforces `--json-schema` and returns `structured_output`; a run that ends in prose is repaired by the finalize call. The attempt loop runs at most `creds + 3` times, then `NoQuota`. Details of checkpoints and read-only path restore are in [01-orchestrator.md](01-orchestrator.md).
 
 ### Package resolution: which prompt, schema and model a role gets
 
@@ -436,7 +437,7 @@ flowchart TD
   LP --> SN["append box stack note"]
 ```
 
-[`flow.rs:763`](../../crates/dat/src/flow.rs#L763), [`packages.rs:150`](../../crates/dat/src/packages.rs#L150), [`config.rs:85`](../../crates/dat/src/config.rs#L85), [`profile.rs:709`](../../crates/dat/src/profile.rs#L709), [`runner.rs:270`](../../crates/dat/src/runner.rs#L270). `_common.md` is taken from the prompt's directory, so team roles get `prompts/_common.md` and package stages get `packages/<id>/_common.md`. The schema is always from `schemas/`.
+[`flow.rs:1051`](../../crates/dat/src/flow.rs#L1051), [`packages.rs:150`](../../crates/dat/src/packages.rs#L150), [`config.rs:193`](../../crates/dat/src/config.rs#L193), [`profile.rs:798`](../../crates/dat/src/profile.rs#L798), [`runner.rs:309`](../../crates/dat/src/runner.rs#L309). `_common.md` is taken from the prompt's directory, so team roles get `prompts/_common.md` and package stages get `packages/<id>/_common.md`. The schema is always from `schemas/`.
 
 ### Image build and install
 
@@ -451,7 +452,7 @@ flowchart LR
   PKG["deb/rpm"] --> IR["install::installed_root syncs bundle to ~/.local/share"]
 ```
 
-[`update.sh:24`](../../scripts/update.sh#L24), [`settings.rs:1086`](../../crates/dat/src/settings.rs#L1086), [`runner.rs:563`](../../crates/dat/src/runner.rs#L563), [`install.rs:9`](../../crates/core/src/install.rs#L9). dat does not build agent images itself; a missing image fails the doctor check with the build command. `ensure_image` only runs for box runs (before freezing); otherwise `docker run` pulls implicitly. Worker image builds are in [04-workers.md](04-workers.md).
+[`update.sh:33`](../../scripts/update.sh#L33), [`settings.rs:1128`](../../crates/dat/src/settings.rs#L1128), [`runner.rs:624`](../../crates/dat/src/runner.rs#L624), [`install.rs:9`](../../crates/core/src/install.rs#L9). dat does not build agent images itself; a missing image fails the doctor check with the build command. `ensure_image` only runs for box runs (before freezing); otherwise `docker run` pulls implicitly. Worker image builds are in [04-workers.md](04-workers.md).
 
 ## Roles
 
@@ -459,18 +460,18 @@ Team engine roles come from `config/agents.yaml` (defaults: `dat/agent-base`, eg
 
 | role | model | prompt | schema | key output fields | workspace / extra | called from |
 |---|---|---|---|---|---|---|
-| refiner | opus | `prompts/refiner.md` | `refiner.json` | `ready`, `repo`, `acceptance_criteria`, `questions`, `fields`, `existing_pr` | ro (no worktree yet) | `triage` [`flow.rs:1429`](../../crates/dat/src/flow.rs#L1429) |
-| scout | opus, 30 turns | `prompts/scout.md` | `scout.json` | `files[]`, `reuse`, `commands`, `risks` | ro | `planning` [`flow.rs:1574`](../../crates/dat/src/flow.rs#L1574) |
-| manager | opus | `prompts/manager.md` | `manager.json` | `approach`, `size`, `chunks[]`, `risks` | ro | `planning` [`flow.rs:1582`](../../crates/dat/src/flow.rs#L1582) |
-| manager_tiebreak | opus, 20 turns | `prompts/manager_tiebreak.md` | `manager_tiebreak.json` | `decision` (author/reviewer), `instruction` | ro | `implement` [`flow.rs:2403`](../../crates/dat/src/flow.rs#L2403), `review_loop` [`flow.rs:2470`](../../crates/dat/src/flow.rs#L2470) |
-| test_author | opus | `prompts/test_author.md` | `test_author.json` | `tests_written`, `responses[]` | rw, `{src}` ro; +npm, +packagist | `chunks` [`flow.rs:2350`](../../crates/dat/src/flow.rs#L2350), [`flow.rs:2408`](../../crates/dat/src/flow.rs#L2408) |
-| test_reviewer | opus | `prompts/test_reviewer.md` | `test_reviewer.json` | `verdict`, `findings[]`, `withdrawn` | ro | `review_loop` via [`flow.rs:2378`](../../crates/dat/src/flow.rs#L2378) |
-| implementer | opus | `prompts/implementer.md` | `implementer.json` | status `dispute`, `files_changed`, `responses[]`, `dispute` | rw, `{tests}` ro; +npm, +packagist | `implement` [`flow.rs:2399`](../../crates/dat/src/flow.rs#L2399), [`flow.rs:2427`](../../crates/dat/src/flow.rs#L2427) |
-| chunk_reviewer | opus | `prompts/chunk_reviewer.md` | `chunk_reviewer.json` | `verdict`, `findings[]`, `withdrawn` | ro | `review_loop` via [`flow.rs:2386`](../../crates/dat/src/flow.rs#L2386) |
-| code_reviewer | opus | `prompts/code_reviewer.md` | `code_reviewer.json` | `findings[]` (severity, file, line, claim, evidence, suggestion) | ro | `self_review` [`review.rs:299`](../../crates/dat/src/review.rs#L299), `review_loop_rounds` [`review.rs:550`](../../crates/dat/src/review.rs#L550) |
-| gap_hunter | opus | `prompts/gap_hunter.md` | `code_reviewer.json` (override) | as code_reviewer | ro | `review_loop_rounds` rounds 1+ [`review.rs:555`](../../crates/dat/src/review.rs#L555) |
-| verifier | opus, 20 turns | `prompts/verifier.md` | `verifier.json` | `real`, `relevant`, `duplicate_of`, `severity`, `file`, `line`, `comment`, `reason` | ro | `self_review` [`review.rs:324`](../../crates/dat/src/review.rs#L324), `verify_round` [`review.rs:681`](../../crates/dat/src/review.rs#L681) |
-| pr_writer | haiku, 15 turns | `prompts/pr_writer.md` | `pr_writer.json` | `title`, `summary`, `changes`, `testing`, `sections` | ro | `pr_draft` [`flow.rs:2535`](../../crates/dat/src/flow.rs#L2535) |
+| refiner | opus | `prompts/refiner.md` | `refiner.json` | `ready`, `repo`, `peers[]` (`{repo, ref?}`), `acceptance_criteria`, `questions`, `fields`, `existing_pr` | ro (no worktree yet) | `triage` [`flow.rs:2100`](../../crates/dat/src/flow.rs#L2100) |
+| scout | opus, 30 turns | `prompts/scout.md` | `scout.json` | `files[]`, `reuse`, `commands`, `risks` | ro | `planning` [`flow.rs:2265`](../../crates/dat/src/flow.rs#L2265) |
+| manager | opus | `prompts/manager.md` | `manager.json` | `approach`, `size`, `chunks[]` (each may name its `repo`), `merge_order`, `merge_reason`, `risks`; input has `done_chunks` on a replan and `repos` in a peered run | ro | `planning` [`flow.rs:2256`](../../crates/dat/src/flow.rs#L2256) |
+| manager_tiebreak | opus, 20 turns | `prompts/manager_tiebreak.md` | `manager_tiebreak.json` | `decision` (author/reviewer), `instruction` | ro | `implement` [`flow.rs:3466`](../../crates/dat/src/flow.rs#L3466), `review_loop` [`flow.rs:3546`](../../crates/dat/src/flow.rs#L3546) |
+| test_author | opus | `prompts/test_author.md` | `test_author.json` | `tests_written`, `responses[]` | rw, `{src}` ro; +npm, +packagist; also gets `fix_by: test_author` findings and implementer disputes of gate failures ([`flow.rs:3495`](../../crates/dat/src/flow.rs#L3495), [`flow.rs:3536`](../../crates/dat/src/flow.rs#L3536)) | `chunks` [`flow.rs:3405`](../../crates/dat/src/flow.rs#L3405), [`flow.rs:3471`](../../crates/dat/src/flow.rs#L3471) |
+| test_reviewer | opus | `prompts/test_reviewer.md` | `test_reviewer.json` | `verdict`, `findings[]`, `withdrawn` | ro | `review_loop` via [`flow.rs:3436`](../../crates/dat/src/flow.rs#L3436) |
+| implementer | opus | `prompts/implementer.md` | `implementer.json` | status `dispute`, `files_changed`, `responses[]`, `dispute` | rw, `{tests}` ro; +npm, +packagist | `implement` [`flow.rs:3459`](../../crates/dat/src/flow.rs#L3459), [`flow.rs:3491`](../../crates/dat/src/flow.rs#L3491) |
+| chunk_reviewer | opus | `prompts/chunk_reviewer.md` | `chunk_reviewer.json` | `verdict`, `findings[]` (a finding may set `fix_by: test_author`), `withdrawn` | ro | `review_loop` via [`flow.rs:3444`](../../crates/dat/src/flow.rs#L3444) |
+| code_reviewer | opus | `prompts/code_reviewer.md` | `code_reviewer.json` | `findings[]` (severity, file, line, claim, evidence, suggestion) | ro | `self_review` [`review.rs:342`](../../crates/dat/src/review.rs#L342), `review_loop_rounds` [`review.rs:570`](../../crates/dat/src/review.rs#L570) |
+| gap_hunter | opus | `prompts/gap_hunter.md` | `code_reviewer.json` (override) | as code_reviewer | ro | `review_loop_rounds` rounds 1+ [`review.rs:606`](../../crates/dat/src/review.rs#L606) |
+| verifier | opus, 20 turns | `prompts/verifier.md` | `verifier.json` | `real`, `relevant`, `duplicate_of`, `severity`, `file`, `line`, `comment`, `reason` | ro | `self_review` [`review.rs:372`](../../crates/dat/src/review.rs#L372), `verify_round` [`review.rs:732`](../../crates/dat/src/review.rs#L732) |
+| pr_writer | haiku, 15 turns | `prompts/pr_writer.md` | `pr_writer.json` | `title`, `summary`, `changes`, `testing`, `sections`; input has `done_chunks` (single-repo runs) | ro | `pr_draft` [`flow.rs:3677`](../../crates/dat/src/flow.rs#L3677) |
 | log_checker | opus | `prompts/log_checker.md` | `log_checker.json` | `status` (ok/findings/monitoring_gap), `findings[]` (no payload envelope) | none, tools Read, MCP `loki:*`, prefetch `log_snapshot` | no production caller (tests and `scripts/mcp-e2e.sh` only) |
 | qa, pentester, uat, curator | see yaml | none on disk | none on disk | — | configured only | not called |
 
@@ -478,12 +479,12 @@ Single-agent engine roles (`packages/<id>`):
 
 | role | prompt | schema | called from |
 |---|---|---|---|
-| refiner | `triage.md` | `refiner.json` | `triage` [`flow.rs:1429`](../../crates/dat/src/flow.rs#L1429) (same call, package wins) |
-| lead | `work.md` | `pr_writer.json` | `light_work` [`flow.rs:1321`](../../crates/dat/src/flow.rs#L1321) |
-| code_reviewer | `review.md` | `code_reviewer.json` | `light_review` [`review.rs:604`](../../crates/dat/src/review.rs#L604) |
-| codex_reviewer | `review.md` (package `codex_model`) | `code_reviewer.json` | `light_review` [`review.rs:604`](../../crates/dat/src/review.rs#L604), skipped without a Codex credential |
+| refiner | `triage.md` | `refiner.json` | `triage` [`flow.rs:2100`](../../crates/dat/src/flow.rs#L2100) (same call, package wins) |
+| lead | `work.md` | `pr_writer.json` | `light_work` [`flow.rs:1694`](../../crates/dat/src/flow.rs#L1694) |
+| code_reviewer | `review.md` | `code_reviewer.json` | `light_review` [`review.rs:655`](../../crates/dat/src/review.rs#L655) |
+| codex_reviewer | `review.md` (package `codex_model`) | `code_reviewer.json` | `light_review` [`review.rs:655`](../../crates/dat/src/review.rs#L655), skipped without a Codex credential |
 
-`dat run ROLE --input FILE` ([`main.rs:974`](../../crates/dat/src/main.rs#L974)) runs a single role from `agents.yaml` for testing.
+`dat run ROLE --input FILE` ([`main.rs:1425`](../../crates/dat/src/main.rs#L1425)) runs a single role from `agents.yaml` for testing.
 
 ## Data
 
@@ -519,11 +520,11 @@ DB: the runner writes nothing. `flow.rs` writes `events` rows `job_started` (`ro
 
 ## Tests
 
-- [`runner.rs:1284`](../../crates/dat/src/runner.rs#L1284) — `docker_args` mount rules (rw/ro/none, refs, git dir pin, box socket), Codex args, strict schema round trip, helper agents, prompt + `_common.md`, workspace path checks, token redaction, proxy args and ownership, network isolation, box freeze ordering with a fake docker script, stranded thaw, root id, MCP key not in argv.
-- MCP wiring: worker forwarder URL and `NO_PROXY` ([`runner.rs:1989`](../../crates/dat/src/runner.rs#L1989)), a worker job's MCP key kept out of transcript and result ([`runner.rs:1721`](../../crates/dat/src/runner.rs#L1721)), an `agents.yaml` prompt with a live-call instruction keeps `_common.md` and the MCP note ([`runner.rs:1556`](../../crates/dat/src/runner.rs#L1556)).
-- [`packages.rs:174`](../../crates/dat/src/packages.rs#L174) — scaffold, selection validation, version pinning, run contexts keep their package.
-- [`main.rs:186`](../../crates/proxy/src/main.rs#L186) — parsing, plain HTTP rewrite, ports, allowlist matching, idle drop, 407 retry on one socket, key path tricks.
-- [`install.rs:49`](../../crates/core/src/install.rs#L49) — bundle sync keeps user files.
+- [`runner.rs:1342`](../../crates/dat/src/runner.rs#L1342) — `docker_args` mount rules (rw/ro/none, refs, git dir pin, box socket), Codex args, strict schema round trip, helper agents, prompt + `_common.md`, workspace path checks, token redaction, proxy args and ownership, network isolation, box freeze ordering with a fake docker script, stranded thaw, root id, MCP key not in argv.
+- MCP wiring: worker forwarder URL and `NO_PROXY` ([`runner.rs:2115`](../../crates/dat/src/runner.rs#L2115)), a worker job's MCP key kept out of transcript and result ([`runner.rs:1847`](../../crates/dat/src/runner.rs#L1847)), an `agents.yaml` prompt with a live-call instruction keeps `_common.md` and the MCP note ([`runner.rs:1640`](../../crates/dat/src/runner.rs#L1640)).
+- [`packages.rs:175`](../../crates/dat/src/packages.rs#L175) — scaffold, selection validation, version pinning, run contexts keep their package.
+- [`main.rs:187`](../../crates/proxy/src/main.rs#L187) — parsing, plain HTTP rewrite, ports, allowlist matching, idle drop, 407 retry on one socket, key path tricks.
+- [`install.rs:50`](../../crates/core/src/install.rs#L50) — bundle sync keeps user files.
 - [`pool.rs:166`](../../crates/dat/src/pool.rs#L166) — signal application to credential state.
 - `crates/dat/src/flow.rs` tests around `app.agent("W-1", ...)` — retry, finalize, resume with scripted agents.
 
@@ -540,7 +541,7 @@ End-to-end on the local sandbox: the `dat-sandbox-e2e` skill (profile `e2e`, Hai
 
 ## Doc drift
 
-- `docs/ARCHITECTURE.md` §4.1 lists mounts `kb/` at `/kb` and the profile at `/profile`; code mounts only `/job`, `/work`, the worktree's common git dir, `/refs/<repo>` and `/run/dat`.
+- `docs/ARCHITECTURE.md` §4.1 lists mounts `kb/` at `/kb` and the profile at `/profile`; code mounts only `/job`, `/work`, the worktree's common git dir, `/refs/<repo>`, `/peers/<repo>` and `/run/dat`.
 - §4.1 uses `timeout: 20m`; the real key is `timeout_secs` (default 1200). Its `defaults.image` comment says "php, common toolchains"; `dat/agent-base` has node, git, ripgrep, procps, claude and codex only.
 - §4.2 says invalid output gets "one retry with the validation error". The code does not validate on the host. A run that ends in prose gets one tool-less finalize call instead.
 - §4.2 shows an input envelope (`job_id`, `role`, `task`, `context`) and severities `minor` and `{finding_id, real, relevant, reason}` for the verifier. The real inputs are flat, role-specific objects, severities are `blocker`/`major`/`nit`, and the verifier payload also has `duplicate_of`, `severity`, `file`, `line` and `comment`.

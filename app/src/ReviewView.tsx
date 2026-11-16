@@ -3,6 +3,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { parseDiff, searchDiff, type DiffFile, type DiffLine, type DiffMatch } from "./diff";
 import { Link, useNarrow } from "./util";
 
+/// A writable peer's diff in a multi-repo run.
+interface RepoReview { repo: string; diff: string; base: string; branch: string | null; pr_url: string | null; since?: string | null; error?: string }
 interface Review {
   diff: string;
   base: string;
@@ -20,6 +22,9 @@ interface Review {
   scope: "worktree" | "pr" | "checkpoint";
   since?: string | null;
   checkpoint?: string | null;
+  /// Multi-repo runs: the writable peers' diffs, and the primary's name.
+  peers?: RepoReview[];
+  repo?: string | null;
 }
 interface Comment {
   file: string;
@@ -29,11 +34,13 @@ interface Comment {
   /// "team" = drafted by the review loop (gets the profile prefix when posted).
   source?: "team";
   severity?: string;
+  /// Multi-repo runs: the repo whose diff `file` belongs to.
+  repo?: string;
 }
 
 const fromDrafts = (drafts: any[]): Comment[] =>
   drafts.filter((f) => f.anchor !== "outside_diff" && f.comment)
-    .map((f) => ({ file: f.file, line: f.anchor === "line" ? f.line : null, text: f.comment, source: f.source === "carried" ? undefined : "team", severity: f.severity }));
+    .map((f) => ({ file: f.file, line: f.anchor === "line" ? f.line : null, text: f.comment, source: f.source === "carried" ? undefined : "team", severity: f.severity, repo: f.repo }));
 
 /// Code review of the team's branch: diff, PR text, line comments, verdict.
 export default function ReviewView({ issueKey, preview }: { issueKey: string; preview?: { repo: string; id: number } }) {
@@ -58,7 +65,15 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
       .catch((e) => setError(String(e)));
   useEffect(() => { load(); }, [issueKey, preview?.repo, preview?.id]);
 
-  const files = useMemo(() => parseDiff(review?.diff ?? ""), [review?.diff]);
+  /// Multi-repo runs: which repo's diff is shown (the primary's name, or a peer's).
+  const [picked, setPicked] = useState<string | null>(null);
+  const multi = !!review?.peers?.length;
+  const active = review?.peers?.find((p) => p.repo === picked);
+  const shown = active ?? review;
+  const activeRepo = multi ? active?.repo ?? review?.repo ?? "" : undefined;
+  /// A comment on the diff shown; one with no repo is on the primary's.
+  const onShown = (c: Comment) => !multi || (c.repo ?? review?.repo) === activeRepo;
+  const files = useMemo(() => parseDiff(shown?.diff ?? ""), [shown?.diff]);
   const [query, setQuery] = useState("");
   const [matchIndex, setMatchIndex] = useState(0);
   const searchInput = useRef<HTMLInputElement>(null);
@@ -94,7 +109,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
   if (!review) return <p className="muted">Loading diff…</p>;
   // Diff order: file order, file-level comments first, then by line.
   const ordered = files.flatMap((f) =>
-    comments.filter((c) => c.file === f.path).sort((a, b) => (a.line ?? -1) - (b.line ?? -1)));
+    comments.filter((c) => c.file === f.path && onShown(c)).sort((a, b) => (a.line ?? -1) - (b.line ?? -1)));
   const at = focus ? ordered.indexOf(focus) : -1;
   const step = (d: 1 | -1) => {
     if (!ordered.length) return;
@@ -185,12 +200,20 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
       <section>
         <div className="toolbar">
           <span>
-            <code>{review.branch}</code> vs <code>{preview ? review.base : review.base.slice(0, 8)}</code>
+            {multi && <span className="repo-tabs" role="tablist" aria-label="Repository">
+              {[review.repo ?? "", ...review.peers!.map((p) => p.repo)].map((name) => (
+                <button key={name} role="tab" aria-selected={name === activeRepo} className={name === activeRepo ? "primary" : undefined}
+                  onClick={() => setPicked(name === review.repo ? null : name)}>
+                  {name} <span className="muted small">{comments.filter((c) => (c.repo ?? review.repo) === name).length || ""}</span>
+                </button>
+              ))}{" "}
+            </span>}
+            <code>{shown!.branch}</code> vs <code>{preview ? shown!.base : shown!.base.slice(0, 8)}</code>
             {!preview && review.scope === "pr" && <> (the full PR diff at the team's current pass{review.since ? <>; that pass looked only at commits since <code>{review.since.slice(0, 8)}</code></> : null})</>}
             {review.scope === "checkpoint" && <> (the last checkpoint fetched from the worker, <code>{review.checkpoint?.slice(0, 8)}</code>)</>}
             {review.scope === "worktree" && review.incremental && <> (only what came after the last push to the PR)</>} ·{" "}
             {files.length} files, +{files.reduce((a, f) => a + f.adds, 0)} −{files.reduce((a, f) => a + f.dels, 0)}
-            {review.pr_url && <> · <Link url={review.pr_url} label="PR" /></>}
+            {shown!.pr_url && <> · <Link url={shown!.pr_url} label="PR" /></>}
           </span>
           <button onClick={load}>Reload diff</button>
         </div>
@@ -214,7 +237,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
         <button aria-label="Next match" title="Next match (Enter)" disabled={!matches.length} onClick={() => moveMatch(1)}>↓</button>
       </div>
       {review.pr_review && <OutsideDiff drafts={review.drafts} />}
-      {files.length === 0 && <p className="muted">No changes on the branch yet.</p>}
+      {active?.error && <p className="error" role="alert">{active.repo}: {active.error}</p>}
+      {files.length === 0 && !active?.error && <p className="muted">No changes on the branch yet.</p>}
       {files.map((f, fi) => (
         <FileDiff
           key={f.path}
@@ -222,11 +246,11 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
           query={query.toLowerCase()}
           searchHit={hit?.file === fi ? hit : undefined}
           highlighted={highlighted?.files === files ? highlighted.html[fi] : undefined}
-          comments={comments.filter((c) => c.file === f.path)}
+          comments={comments.filter((c) => c.file === f.path && onShown(c))}
           focus={focus?.file === f.path ? focus : null}
           draft={!narrow && draft?.file === f.path ? draft : null}
           narrow={narrow}
-          onLine={(line) => newDraft({ file: f.path, line, text: "" })}
+          onLine={(line) => newDraft({ file: f.path, line, text: "", repo: activeRepo })}
           onDraft={(text) => draft && setDraft({ ...draft, text })}
           onSave={addComment}
           onCancel={cancelDraft}
@@ -245,7 +269,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
 
       {narrow && draft && (
         <Sheet title={<>Comment on <code>{draft.file}{draft.line != null ? `:${draft.line}` : ""}</code></>} onClose={cancelDraft}>
-          {comments.filter((c) => c.file === draft.file && c.line === draft.line).map((c, i) => (
+          {comments.filter((c) => c.file === draft.file && c.line === draft.line && onShown(c)).map((c, i) => (
             <CommentRow key={i} c={c} onEdit={() => editComment(c)}
               onDelete={() => setComments(comments.filter((x) => x !== c))} />
           ))}
@@ -262,7 +286,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
           {ordered.length === 0
             ? <p className="muted small">No comments yet. Tap a line in the diff to comment on it.</p>
             : ordered.map((c, i) => (
-              <CommentRow key={i} c={c} where onShow={() => { setFocus(c); setSheet(false); }}
+              <CommentRow key={i} c={c} where onShow={() => { setPicked(c.repo && c.repo !== review.repo ? c.repo : null); setFocus(c); setSheet(false); }}
                 onEdit={() => editComment(c)}
                 onDelete={() => setComments(comments.filter((x) => x !== c))} />
             ))}
@@ -293,7 +317,7 @@ function CommentRow({ c, where, onShow, onEdit, onDelete }: {
 }) {
   return (
     <div className="line-comment">
-      {where && <div className="muted small"><code>{c.file}{c.line != null ? `:${c.line}` : ""}</code></div>}
+      {where && <div className="muted small"><code>{c.repo ? `${c.repo}: ` : ""}{c.file}{c.line != null ? `:${c.line}` : ""}</code></div>}
       {c.source === "team" && <span className="muted small">team · {c.severity} · </span>}
       {c.text}
       <div className="comment-actions">

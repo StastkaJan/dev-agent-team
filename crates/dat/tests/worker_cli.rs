@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 const DAT: &str = env!("CARGO_BIN_EXE_dat");
-const HELLO: &str = r#"{"op":"hello","version":4,"client":"test"}"#;
+const HELLO: &str = r#"{"op":"hello","version":6,"client":"test"}"#;
 
 /// A `PATH` whose `docker` (in `dir`) does nothing: the daemons these tests start must never
 /// touch the host's Docker.
@@ -73,7 +73,7 @@ fn rpc_starts_the_daemon_on_demand_and_reuses_it() {
     let _stop = StopDaemon(&root);
     let mut p = Pipe::open(&root, &path);
     let hello = p.ask(HELLO);
-    assert_eq!(hello["ok"]["version"], 4, "{hello}");
+    assert_eq!(hello["ok"]["version"], 6, "{hello}");
     assert_eq!(p.ask(r#"{"ping":7}"#), serde_json::json!({"pong": 7}));
     p.close();
     let pid = std::fs::read_to_string(root.join("data/worker/daemon.pid")).unwrap();
@@ -83,7 +83,7 @@ fn rpc_starts_the_daemon_on_demand_and_reuses_it() {
     assert_eq!(mode(&root.join("data/worker")), 0o700);
     // The daemon outlived the pipe (an SSH drop kills only the pipe); the next pipe reaches it.
     let mut p = Pipe::open(&root, &path);
-    assert_eq!(p.ask(HELLO)["ok"]["version"], 4);
+    assert_eq!(p.ask(HELLO)["ok"]["version"], 6);
     p.close();
     assert_eq!(std::fs::read_to_string(root.join("data/worker/daemon.pid")).unwrap(), pid);
 }
@@ -115,7 +115,7 @@ fn root_is_a_global_flag() {
     writeln!(stdin, "{HELLO}").unwrap();
     let mut reply = String::new();
     BufReader::new(child.stdout.take().unwrap()).read_line(&mut reply).unwrap();
-    assert!(reply.contains(r#""version":4"#), "{reply}");
+    assert!(reply.contains(r#""version":6"#), "{reply}");
     drop(stdin);
     assert!(child.wait().unwrap().success());
     assert!(root.join("data/worker/daemon.pid").exists());
@@ -560,7 +560,7 @@ fn release_info_says_what_this_build_speaks_and_trusts() {
     let out = Command::new(DAT).args(["worker", "release-info"]).output().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(v["proto"], 4, "worker::proto::VERSION");
+    assert_eq!(v["proto"], 6, "worker::proto::VERSION");
     assert_eq!(v["arch"], std::env::consts::ARCH);
     assert!(v["release"].is_null() || v["release"].is_string());
     assert!(v["release_raw"].is_null() || v["release_raw"].is_string());

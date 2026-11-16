@@ -10,10 +10,10 @@ The app does no orchestration. `dat serve` ([01-orchestrator.md](01-orchestrator
 runs and writes `data/state.db`. The app shows that state, and your decisions (inbox answers,
 review verdicts, run starts) go back as small DB writes or `dat <subcommand>` calls. Anything
 that needs a credential (tracker, PR host, settings, secrets, chat tokens) goes through the
-`dat` CLI, so the app process never holds tokens ([`crates/api/src/lib.rs:53`](../../crates/api/src/lib.rs#L53)).
+`dat` CLI, so the app process never holds tokens ([`crates/api/src/lib.rs:54`](../../crates/api/src/lib.rs#L54)).
 
 All host logic is in the `dat-api` crate (`crates/api`, type `Host`). The desktop calls it in
-two ways. The 17 commands a phone also gets go through the same dispatch table that
+two ways. The 19 commands a phone also gets go through the same dispatch table that
 `dat remote serve` uses (`dat_remote::server::dispatch`). The desktop-only commands call `Host`
 methods directly. Terminals are not run by the app: it is a client of `dat remote serve`'s
 local socket, which owns the tmux sessions and PTYs ([05-remote-and-relay.md](05-remote-and-relay.md)).
@@ -54,14 +54,14 @@ flowchart LR
 | Term | Meaning in code |
 |---|---|
 | dat root | Folder with `data/`, `config/`, `profiles/`. Found by `Host::detect` ([`lib.rs:28`](../../crates/api/src/lib.rs#L28)): `DAT_ROOT`, then a deb/rpm install root, then the checkout the binary sits in, then the build checkout. |
-| `Host` | `{root, bin}`: one dat root and the `dat` binary that serves it ([`lib.rs:20`](../../crates/api/src/lib.rs#L20)). The desktop keeps one in a `OnceLock` ([`desktop.rs:19`](../../app/src-tauri/src/desktop.rs#L19)). |
-| Shared command | One of the 17 commands in `remote_commands!` ([`commands.rs:55`](../../app/src-tauri/src/commands.rs#L55)). Same name and arguments on desktop and phone, equal to `dat_remote::REMOTE_COMMANDS` minus `log_ui_error`. |
+| `Host` | `{root, bin}`: one dat root and the `dat` binary that serves it ([`lib.rs:20`](../../crates/api/src/lib.rs#L20)). The desktop keeps one in a `OnceLock` ([`desktop.rs:20`](../../app/src-tauri/src/desktop.rs#L20)). |
+| Shared command | One of the 19 commands in `remote_commands!` ([`commands.rs:55`](../../app/src-tauri/src/commands.rs#L55)). Same name and arguments on desktop and phone, equal to `dat_remote::REMOTE_COMMANDS` minus `log_ui_error`. |
 | `AppBackend` | Where shared commands go: `Local(Arc<Host>)` on the desktop, `Remote(PhoneCore)` on Android ([`commands.rs:10`](../../app/src-tauri/src/commands.rs#L10)). |
-| App packages / features | `{tickets, coding, reviews, chat}` from `dat app-packages`. Decides which tabs show and which inbox items count ([`App.tsx:30`](../../app/src/App.tsx#L30)). |
-| Workflow package | What a run uses (`team`, `opus-light`, installed ones), from `dat packages`. Picked in `StartButton` ([`Packages.tsx:93`](../../app/src/Packages.tsx#L93)). |
-| Host choice | The machine a run goes to: `local` (this machine) or a worker name, from `dat hosts --json`. `""` is Default: no `--on` is sent and the profile default applies. Picked in `HostSelect` ([`Packages.tsx:44`](../../app/src/Packages.tsx#L44)), sent to `dat` as `--on=<host>` ([`cli.rs:82`](../../crates/api/src/cli.rs#L82)). |
-| Issue / run | A row in `issues`. `kind` is `review` when `ctx.review` is an object, else `issue` ([`db.rs:189`](../../crates/api/src/db.rs#L189)). |
-| Inbox item | An open row in `inbox`. Answered by setting `state='answered'` ([`db.rs:160`](../../crates/api/src/db.rs#L160)). |
+| App packages / features | `{tickets, coding, reviews, chat}` from `dat app-packages`. Decides which tabs show and which inbox items count ([`App.tsx:31`](../../app/src/App.tsx#L31)). |
+| Workflow package | What a run uses (`team`, `opus-light`, installed ones), from `dat packages`. Picked in `StartButton` ([`Packages.tsx:95`](../../app/src/Packages.tsx#L95)). |
+| Host choice | The machine a run goes to: `local` (this machine) or a worker name, from `dat hosts --json`. `""` is Default: no `--on` is sent and the profile default applies. Picked in `HostSelect` ([`Packages.tsx:46`](../../app/src/Packages.tsx#L46)), sent to `dat` as `--on=<host>` ([`cli.rs:95`](../../crates/api/src/cli.rs#L95)). |
+| Issue / run | A row in `issues`. `kind` is `review` when `ctx.review` is an object, else `issue` ([`db.rs:218`](../../crates/api/src/db.rs#L218)). |
+| Inbox item | An open row in `inbox`. Answered by setting `state='answered'` ([`db.rs:193`](../../crates/api/src/db.rs#L193)). |
 | `inbox-changed` | Tauri event sent by the inbox watcher when the set of open items changes. The UI refreshes on it. |
 | `settings-changed` | A DOM `window` event that Settings, Workers and the features hook use to reload after a save ([`Settings.tsx:21`](../../app/src/Settings.tsx#L21)). |
 | Channel | `tauri::ipc::Channel`: a stream from Rust to the webview. Used by `chat`, `worker_setup`, `term_attach`. |
@@ -170,8 +170,8 @@ flowchart TB
 ```
 
 `Workspace` shows one tab or, when a run is open, `IssueDetail` in its place
-([`App.tsx:96`](../../app/src/App.tsx#L96)). `Chat` stays mounted and is only hidden, so a
-streaming reply survives a tab switch ([`App.tsx:139`](../../app/src/App.tsx#L139)). Tabs:
+([`App.tsx:121`](../../app/src/App.tsx#L121)). `Chat` stays mounted and is only hidden, so a
+streaming reply survives a tab switch ([`App.tsx:164`](../../app/src/App.tsx#L164)). Tabs:
 My tickets (always), Reviews (`reviews`), Chat (`chat`), Inbox and Workflows (`coding` or
 `reviews`), Usage, Subscriptions, Terminals, Settings (always).
 
@@ -180,7 +180,7 @@ My tickets (always), Reviews (`reviews`), Chat (`chat`), Inbox and Workflows (`c
 ### app/src-tauri/src/main.rs, lib.rs
 
 - `main` calls `dat_app_lib::run` ([`main.rs:4`](../../app/src-tauri/src/main.rs#L4)). Release builds on Windows get no console.
-- `run` picks `desktop::run` or, on Android, `phone::run` ([`lib.rs:15`](../../app/src-tauri/src/lib.rs#L15)). `test_support` is built for tests and the `test-support` feature only.
+- `run` picks `desktop::run` or, on Android, `phone::run` ([`lib.rs:17`](../../app/src-tauri/src/lib.rs#L17)). `test_support` is built for tests and the `test-support` feature only.
 
 ### app/src-tauri/src/desktop.rs
 
@@ -188,18 +188,18 @@ Desktop only: tray, inbox notifications, and the commands a phone does not get.
 
 - `host()`: the process-wide `Host::detect()` ([`desktop.rs:19`](../../app/src-tauri/src/desktop.rs#L19)).
 - `open_url`: http(s) opens in the browser. `local://<repo>/pr/<id>` opens the sandbox PR page from `Host::local_pr_page` ([`desktop.rs:42`](../../app/src-tauri/src/desktop.rs#L42)).
-- `open_config`: makes the profile's local file if missing, then opens it in the system editor ([`desktop.rs:74`](../../app/src-tauri/src/desktop.rs#L74)).
-- `update_dat`: source checkouts only. Runs `setsid bash -lc 'exec scripts/update.sh'` detached, output to `data/update.log` ([`desktop.rs:83`](../../app/src-tauri/src/desktop.rs#L83)).
-- `with_fingerprints`: adds `fingerprint` (from `dat_remote::noise::fingerprint`) to each device of `dat remote devices --json` ([`desktop.rs:163`](../../app/src-tauri/src/desktop.rs#L163)).
-- `show_main`: show, unminimize and focus the `main` window ([`desktop.rs:173`](../../app/src-tauri/src/desktop.rs#L173)).
-- `watch_inbox`: background loop, every 3 s, notifications, tray tooltip, `inbox-changed` ([`desktop.rs:182`](../../app/src-tauri/src/desktop.rs#L182)).
-- `run`: builds the app. Manages `AppBackend::Local` and `AppTerms`, adds the notification, opener and autostart plugins, registers commands, sets up the tray, and hides the window on close ([`desktop.rs:206`](../../app/src-tauri/src/desktop.rs#L206)).
+- `open_config`: makes the profile's local file if missing, then opens it in the system editor ([`desktop.rs:89`](../../app/src-tauri/src/desktop.rs#L89)).
+- `update_dat`: source checkouts only. Runs `setsid bash -lc 'exec scripts/update.sh'` detached, output to `data/update.log` ([`desktop.rs:98`](../../app/src-tauri/src/desktop.rs#L98)).
+- `with_fingerprints`: adds `fingerprint` (from `dat_remote::noise::fingerprint`) to each device of `dat remote devices --json` ([`desktop.rs:178`](../../app/src-tauri/src/desktop.rs#L178)).
+- `show_main`: show, unminimize and focus the `main` window ([`desktop.rs:188`](../../app/src-tauri/src/desktop.rs#L188)).
+- `watch_inbox`: background loop, every 3 s, notifications, tray tooltip, `inbox-changed` ([`desktop.rs:197`](../../app/src-tauri/src/desktop.rs#L197)).
+- `run`: builds the app. Manages `AppBackend::Local` and `AppTerms`, adds the notification, opener and autostart plugins, registers commands, sets up the tray, and hides the window on close ([`desktop.rs:221`](../../app/src-tauri/src/desktop.rs#L221)).
 
 ### app/src-tauri/src/commands.rs
 
 - `AppBackend::call(name, args)`: on the desktop, `dat_remote::server::dispatch::dispatch(host, name, args)` ([`commands.rs:20`](../../app/src-tauri/src/commands.rs#L20)).
 - `remote_commands!`: makes one `#[tauri::command]` per entry. Each packs its arguments into a JSON object by name and calls `AppBackend::call`. It also makes `SHARED` (the names) and `shared_handler!`, which is `generate_handler!` over the shared commands plus the extra ones passed in ([`commands.rs:33`](../../app/src-tauri/src/commands.rs#L33)).
-- The 17 shared commands: [`commands.rs:55`](../../app/src-tauri/src/commands.rs#L55). `hosts` and `move_run` are new, and `submit_review` / `start_review` gained `head` / `host`, so a phone gets the machine choice and head-bound review posting through the same dispatch arms ([`dispatch.rs:51`](../../crates/remote/src/server/dispatch.rs#L51), [05-remote-and-relay.md](05-remote-and-relay.md)).
+- The 19 shared commands: [`commands.rs:55`](../../app/src-tauri/src/commands.rs#L55). `hosts` and `move_run` are new, and `submit_review` / `start_review` gained `head` / `host`, so a phone gets the machine choice and head-bound review posting through the same dispatch arms ([`dispatch.rs:51`](../../crates/remote/src/server/dispatch.rs#L51), [05-remote-and-relay.md](05-remote-and-relay.md)).
 
 ### app/src-tauri/src/terms.rs
 
@@ -228,7 +228,7 @@ The `term_*` commands and `Terms`, written once for desktop and phone.
 
 ### Tauri command table
 
-Desktop handler list: [`desktop.rs:214`](../../app/src-tauri/src/desktop.rs#L214). "Dispatch" means through `AppBackend::call` and `dat_remote::server::dispatch` to the `Host` method of the same name.
+Desktop handler list: [`desktop.rs:229`](../../app/src-tauri/src/desktop.rs#L229). "Dispatch" means through `AppBackend::call` and `dat_remote::server::dispatch` to the `Host` method of the same name.
 
 | Command | Args | What it does | Backing call |
 |---|---|---|---|
@@ -305,52 +305,52 @@ Reads and writes on `state.db`. The file comment notes that WAL makes concurrent
 
 | Function | Tables | Notes |
 |---|---|---|
-| `open_inbox(c)` ([`db.rs:121`](../../crates/api/src/db.rs#L121)) | `inbox` read | `state='open'` by `created_at`. Also used by `InboxWatch`. |
-| `Host::inbox` ([`db.rs:155`](../../crates/api/src/db.rs#L155)) | `inbox` read | Wraps `open_inbox`. |
-| `Host::answer` ([`db.rs:160`](../../crates/api/src/db.rs#L160)) | `inbox` update, `events` insert | Sets `answered`, `answered_at`, `answer_json` (trimmed text) only if still open, else "`<id>` is no longer open". Adds event `inbox_answered` `{id, via: "app"}`. |
-| `Host::issues` ([`db.rs:179`](../../crates/api/src/db.rs#L179)) | `issues`, `events` read | Summary from `ctx.issue.summary` or `ctx.review.info.title`. Cost and tokens summed from `job_finished`. `kind` and `package` (default `team`) from ctx. |
-| `Host::creds` ([`db.rs:213`](../../crates/api/src/db.rs#L213)) | `credentials` read | `exhausted_until` is returned as `until`. |
-| `Host::issue_detail` ([`db.rs:238`](../../crates/api/src/db.rs#L238)) | `issues`, `events` read, `dat_core::quota::load` | Last 500 events (newest first). Adds per-job `quota` to `job_finished` events and sums the issue's quota, token and cost totals. Per model via `issue_models` ([`db.rs:138`](../../crates/api/src/db.rs#L138)). |
-| `Host::submit_review` ([`db.rs:311`](../../crates/api/src/db.rs#L311)) | `issues` read, `inbox` insert | Verdict must be `approve`, `request_changes`, `comment` or `skip`. Without `head`, a PR review run (`ctx.review` is an object) is refused with "reload the review"; issue-track reviews have no head. Inserts an already-answered row `id=<key>-review-<now>` (suffixed through `dat_core::schema::insert_inbox_id` when that id is taken), `kind='review'`, `answer_json={verdict, summary, head, comments}`. `dat serve` reads it before the run's next step. |
-| `Host::findings` ([`db.rs:343`](../../crates/api/src/db.rs#L343)) | `findings` read | All, or one `team_id`. |
-| `Host::usage` ([`db.rs:368`](../../crates/api/src/db.rs#L368)) | `events` read | `json_each($.models)` of `job_finished` since `since`. |
-| `Host::usage_actions` ([`db.rs:398`](../../crates/api/src/db.rs#L398)) | `events`, `issues` read | Grouped by `team_id` and `$.role`. |
-| `Host::usage_series` ([`db.rs:430`](../../crates/api/src/db.rs#L430)) | `events` read | Buckets of at least 60 s, aligned with local `offset`. |
-| `Host::quota_series` ([`db.rs:454`](../../crates/api/src/db.rs#L454)) | `quota_samples` read | Since `since`, plus each credential's last reading before it. |
+| `open_inbox(c)` ([`db.rs:150`](../../crates/api/src/db.rs#L150)) | `inbox` read | `state='open'` by `created_at`. Also used by `InboxWatch`. |
+| `Host::inbox` ([`db.rs:184`](../../crates/api/src/db.rs#L184)) | `inbox` read | Wraps `open_inbox`. |
+| `Host::answer` ([`db.rs:189`](../../crates/api/src/db.rs#L189)) | `inbox` update, `events` insert | Sets `answered`, `answered_at`, `answer_json` (trimmed text) only if still open, else "`<id>` is no longer open". Adds event `inbox_answered` `{id, via: "app"}`. |
+| `Host::issues` ([`db.rs:208`](../../crates/api/src/db.rs#L208)) | `issues`, `events` read | Summary from `ctx.issue.summary` or `ctx.review.info.title`. Cost and tokens summed from `job_finished`. `kind` and `package` (default `team`) from ctx. |
+| `Host::creds` ([`db.rs:242`](../../crates/api/src/db.rs#L242)) | `credentials` read | `exhausted_until` is returned as `until`. |
+| `Host::issue_detail` ([`db.rs:267`](../../crates/api/src/db.rs#L267)) | `issues`, `events` read, `dat_core::quota::load` | Last 500 events (newest first). Adds per-job `quota` to `job_finished` events and sums the issue's quota, token and cost totals. Per model via `issue_models` ([`db.rs:167`](../../crates/api/src/db.rs#L167)). |
+| `Host::submit_review` ([`db.rs:355`](../../crates/api/src/db.rs#L355)) | `issues` read, `inbox` insert | Verdict must be `approve`, `request_changes`, `comment` or `skip`. Without `head`, a PR review run (`ctx.review` is an object) is refused with "reload the review"; issue-track reviews have no head. Inserts an already-answered row `id=<key>-review-<now>` (suffixed through `dat_core::schema::insert_inbox_id` when that id is taken), `kind='review'`, `answer_json={verdict, summary, head, comments}`. `dat serve` reads it before the run's next step. |
+| `Host::findings` ([`db.rs:387`](../../crates/api/src/db.rs#L387)) | `findings` read | All, or one `team_id`. |
+| `Host::usage` ([`db.rs:412`](../../crates/api/src/db.rs#L412)) | `events` read | `json_each($.models)` of `job_finished` since `since`. |
+| `Host::usage_actions` ([`db.rs:442`](../../crates/api/src/db.rs#L442)) | `events`, `issues` read | Grouped by `team_id` and `$.role`. |
+| `Host::usage_series` ([`db.rs:474`](../../crates/api/src/db.rs#L474)) | `events` read | Buckets of at least 60 s, aligned with local `offset`. |
+| `Host::quota_series` ([`db.rs:498`](../../crates/api/src/db.rs#L498)) | `quota_samples` read | Since `since`, plus each credential's last reading before it. |
 
 ### crates/api/src/cli.rs
 
-The `dat` CLI wrappers, and the app's own files. All caller values reach argv as data: option values joined with `=`, positionals after `--` ([`cli.rs:69`](../../crates/api/src/cli.rs#L69)).
+The `dat` CLI wrappers, and the app's own files. All caller values reach argv as data: option values joined with `=`, positionals after `--` ([`cli.rs:82`](../../crates/api/src/cli.rs#L82)).
 
 | Function | CLI call / files |
 |---|---|
 | `log_ui_error` ([`cli.rs:9`](../../crates/api/src/cli.rs#L9)) | Appends `[ts] msg` to `data/app-ui-errors.log` |
 | `cached` ([`cli.rs:31`](../../crates/api/src/cli.rs#L31)), `save_cache` | `data/cache/<profile>/{tickets,review_requests}.json`. Other names give `None`. An odd profile name maps to `invalid-profile.json`. |
-| `settings` ([`cli.rs:93`](../../crates/api/src/cli.rs#L93)) | `dat settings` |
-| `settings_action` ([`cli.rs:97`](../../crates/api/src/cli.rs#L97)) | `dat settings --action <a>`, stdin = input JSON. Allow-listed actions only. |
-| `worker_status` ([`cli.rs:107`](../../crates/api/src/cli.rs#L107)) | `dat worker status --json` |
-| `worker_check` ([`cli.rs:112`](../../crates/api/src/cli.rs#L112)) | `dat worker check --json -- <name>`, name checked by `worker_name` |
-| `worker_setup` ([`cli.rs:119`](../../crates/api/src/cli.rs#L119)) | `dat worker setup --json -- <name>`. Streams JSON lines, returns the `done` line. One setup per name at a time. stderr is drained, and its last 2 KiB go into the error (`setup_failure`). |
-| `local_profile_file_ensured` ([`cli.rs:154`](../../crates/api/src/cli.rs#L154)) | Creates `config/local/<profile>/profile.yaml` as a comment plus `{}` with `create_new` |
-| `local_pr_page` ([`cli.rs:172`](../../crates/api/src/cli.rs#L172)) | `data/local/prs/<repo>/<id>.html`, canonicalized, must stay under `data/local/prs` |
-| `refresh_creds` ([`cli.rs:191`](../../crates/api/src/cli.rs#L191)) | `dat creds --refresh` |
-| `tickets` ([`cli.rs:196`](../../crates/api/src/cli.rs#L196)) | `dat tickets --json`, saves cache |
-| `ticket` ([`cli.rs:203`](../../crates/api/src/cli.rs#L203)) | `dat ticket -- <key>` |
-| `review_requests` ([`cli.rs:208`](../../crates/api/src/cli.rs#L208)) | `dat review-requests`, saves cache |
-| `start_review` ([`cli.rs:215`](../../crates/api/src/cli.rs#L215)) | `dat review --package=<p\|team> [--subagents] [--codex] [--no-claude] [--instructions=…] [--on=<host>] -- <repo> <id>` |
-| `stop_action` ([`cli.rs:226`](../../crates/api/src/cli.rs#L226)) | `dat stop -- <key>` |
-| `start_ticket` ([`cli.rs:231`](../../crates/api/src/cli.rs#L231)) | `dat start --package=… [--subagents] [--instructions=…] [--on=<host>] -- <key>`. Blank instructions and a blank host are dropped. |
-| `start_chat` ([`cli.rs:240`](../../crates/api/src/cli.rs#L240)) | `dat start-chat --summary=… --package=… … [--on=<host>]`, conversation on stdin, stdout = new key |
-| `on_arg` ([`cli.rs:82`](../../crates/api/src/cli.rs#L82)) | `--on=<host>` from a trimmed host, none when blank (Default) |
-| `hosts` ([`cli.rs:249`](../../crates/api/src/cli.rs#L249)) | `dat hosts --json [--review] [--repo=<repo>]`. A blank repo adds no `--repo`. |
-| `move_run` ([`cli.rs:257`](../../crates/api/src/cli.rs#L257)) | `dat move --on=<host> -- <key>`. A blank host fails with "Choose the machine…" and never runs `dat`. |
-| `chat_providers` ([`cli.rs:264`](../../crates/api/src/cli.rs#L264)) | `dat chat --providers` |
-| `chat` ([`cli.rs:273`](../../crates/api/src/cli.rs#L273)) | `dat chat`, request on stdin. Reads stdout JSON lines: `started` records the container in `CHAT`, `done` is the result, anything else goes to `on_event`. Keeps the last 8 KiB of stderr for the error. |
-| `chat_stop` ([`cli.rs:317`](../../crates/api/src/cli.rs#L317)) | Takes `CHAT`, runs `docker rm -f <container>` if any, then `kill <pid>` |
-| `remote_devices` / `remote_pair` / `remote_revoke` ([`cli.rs:327`](../../crates/api/src/cli.rs#L327)) | `dat remote devices --json`, `dat remote pair --json`, `dat remote devices rm -- <name>` |
-| `mcp_status` / `mcp_login_origins` / `mcp_add` / `mcp_tools` / `mcp_allow` ([`cli.rs:341`](../../crates/api/src/cli.rs#L341)) | `dat mcp …`. A bearer token goes on stdin, never in argv. |
-| `mcp_login` ([`cli.rs:371`](../../crates/api/src/cli.rs#L371)) | `dat mcp login --yes-origins=… -- <server>` spawned directly. Each stdout line starting `http(s)://` goes to `on_url` at once (the browser may not open). Error = stderr. |
-| `app_packages` / `packages` ([`cli.rs:390`](../../crates/api/src/cli.rs#L390)) | `dat app-packages`, `dat packages` |
+| `settings` ([`cli.rs:157`](../../crates/api/src/cli.rs#L157)) | `dat settings` |
+| `settings_action` ([`cli.rs:161`](../../crates/api/src/cli.rs#L161)) | `dat settings --action <a>`, stdin = input JSON. Allow-listed actions only. |
+| `worker_status` ([`cli.rs:171`](../../crates/api/src/cli.rs#L171)) | `dat worker status --json` |
+| `worker_check` ([`cli.rs:176`](../../crates/api/src/cli.rs#L176)) | `dat worker check --json -- <name>`, name checked by `worker_name` |
+| `worker_setup` ([`cli.rs:183`](../../crates/api/src/cli.rs#L183)) | `dat worker setup --json -- <name>`. Streams JSON lines, returns the `done` line. One setup per name at a time. stderr is drained, and its last 2 KiB go into the error (`setup_failure`). |
+| `local_profile_file_ensured` ([`cli.rs:323`](../../crates/api/src/cli.rs#L323)) | Creates `config/local/<profile>/profile.yaml` as a comment plus `{}` with `create_new` |
+| `local_pr_page` ([`cli.rs:341`](../../crates/api/src/cli.rs#L341)) | `data/local/prs/<repo>/<id>.html`, canonicalized, must stay under `data/local/prs` |
+| `refresh_creds` ([`cli.rs:360`](../../crates/api/src/cli.rs#L360)) | `dat creds --refresh` |
+| `tickets` ([`cli.rs:365`](../../crates/api/src/cli.rs#L365)) | `dat tickets --json`, saves cache |
+| `ticket` ([`cli.rs:372`](../../crates/api/src/cli.rs#L372)) | `dat ticket -- <key>` |
+| `review_requests` ([`cli.rs:377`](../../crates/api/src/cli.rs#L377)) | `dat review-requests`, saves cache |
+| `start_review` ([`cli.rs:394`](../../crates/api/src/cli.rs#L394)) | `dat review --package=<p\|team> [--subagents] [--codex] [--no-claude] [--instructions=…] [--on=<host>] -- <repo> <id>` |
+| `stop_action` ([`cli.rs:405`](../../crates/api/src/cli.rs#L405)) | `dat stop -- <key>` |
+| `start_ticket` ([`cli.rs:411`](../../crates/api/src/cli.rs#L411)) | `dat start --package=… [--subagents] [--instructions=…] [--on=<host>] -- <key>`. Blank instructions and a blank host are dropped. |
+| `start_chat` ([`cli.rs:421`](../../crates/api/src/cli.rs#L421)) | `dat start-chat --summary=… --package=… … [--on=<host>]`, conversation on stdin, stdout = new key |
+| `on_arg` ([`cli.rs:95`](../../crates/api/src/cli.rs#L95)) | `--on=<host>` from a trimmed host, none when blank (Default) |
+| `hosts` ([`cli.rs:430`](../../crates/api/src/cli.rs#L430)) | `dat hosts --json [--review] [--repo=<repo>]`. A blank repo adds no `--repo`. |
+| `move_run` ([`cli.rs:438`](../../crates/api/src/cli.rs#L438)) | `dat move --on=<host> -- <key>`. A blank host fails with "Choose the machine…" and never runs `dat`. |
+| `chat_providers` ([`cli.rs:445`](../../crates/api/src/cli.rs#L445)) | `dat chat --providers` |
+| `chat` ([`cli.rs:454`](../../crates/api/src/cli.rs#L454)) | `dat chat`, request on stdin. Reads stdout JSON lines: `started` records the container in `CHAT`, `done` is the result, anything else goes to `on_event`. Keeps the last 8 KiB of stderr for the error. |
+| `chat_stop` ([`cli.rs:498`](../../crates/api/src/cli.rs#L498)) | Takes `CHAT`, runs `docker rm -f <container>` if any, then `kill <pid>` |
+| `remote_devices` / `remote_pair` / `remote_revoke` ([`cli.rs:508`](../../crates/api/src/cli.rs#L508)) | `dat remote devices --json`, `dat remote pair --json`, `dat remote devices rm -- <name>` |
+| `mcp_status` / `mcp_login_origins` / `mcp_add` / `mcp_tools` / `mcp_allow` ([`cli.rs:522`](../../crates/api/src/cli.rs#L522)) | `dat mcp …`. A bearer token goes on stdin, never in argv. |
+| `mcp_login` ([`cli.rs:552`](../../crates/api/src/cli.rs#L552)) | `dat mcp login --yes-origins=… -- <server>` spawned directly. Each stdout line starting `http(s)://` goes to `on_url` at once (the browser may not open). Error = stderr. |
+| `app_packages` / `packages` ([`cli.rs:571`](../../crates/api/src/cli.rs#L571)) | `dat app-packages`, `dat packages` |
 
 ### crates/api/src/job.rs
 
@@ -360,13 +360,13 @@ The `dat` CLI wrappers, and the app's own files. All caller values reach argv as
 
 ### crates/api/src/review.rs
 
-- `Host::review(key)`: reads `issues.ctx` on a blocking thread and gets the diff from `diff_of`. The `provider` comes from `dat settings` repos. `drafts` come from `ctx.review.findings` or `ctx.self_review.findings`. Returns `head` (`ctx.review.head`, sent back by `submit_review`), `scope`, `since` (`ctx.review.since`) and `checkpoint` (`ctx.synced_sha` for scope `checkpoint`) ([`review.rs:35`](../../crates/api/src/review.rs#L35)).
-- `diff_of`: always reads on this machine, never from an agent's worktree on a worker. Three scopes ([`review.rs:73`](../../crates/api/src/review.rs#L73)):
+- `Host::review(key)`: reads `issues.ctx` on a blocking thread and gets the diff from `diff_of`. The `provider` comes from `dat settings` repos. `drafts` come from `ctx.review.findings` or `ctx.self_review.findings`. Returns `head` (`ctx.review.head`, sent back by `submit_review`), `scope`, `since` (`ctx.review.since`) and `checkpoint` (`ctx.synced_sha` for scope `checkpoint`) ([`review.rs:56`](../../crates/api/src/review.rs#L56)).
+- `diff_of`: always reads on this machine, never from an agent's worktree on a worker. Three scopes ([`review.rs:120`](../../crates/api/src/review.rs#L120)):
   - `pr`: a PR review with `ctx.source` (the checkout here). Full PR diff `merge_base..head` of the current pass via `dat_core::git::range_diff_cmd`. No head yet: "no code yet: the first review pass is being prepared".
   - `checkpoint`: a worker issue run. `<since>..ctx.synced_sha`, the last commit fetched back into `ctx.source`.
   - `worktree`: a local run. `git diff --no-color --no-ext-diff --no-textconv -U5 <since>...HEAD` in `ctx.worktree` through `dat_core::git::pinned_cmd` (`pr` when it is a review run without `ctx.source`).
-  All are capped at 16 MiB by `bounded` ([`review.rs:120`](../../crates/api/src/review.rs#L120)).
-- `since`: `pushed_sha`, else `base_sha`, so after a push only the new commits show ([`review.rs:103`](../../crates/api/src/review.rs#L103)).
+  All are capped at 16 MiB by `bounded` ([`review.rs:167`](../../crates/api/src/review.rs#L167)).
+- `since`: `pushed_sha`, else `base_sha`, so after a push only the new commits show ([`review.rs:150`](../../crates/api/src/review.rs#L150)).
 
 ### crates/api/src/watch.rs
 
@@ -381,18 +381,18 @@ The `dat` CLI wrappers, and the app's own files. All caller values reach argv as
 ### app/src/main.tsx, App.tsx
 
 - `main.tsx`: `error` and `unhandledrejection` go to `log_ui_error`. `Boundary` shows the crash, logs it, and offers "Reset view settings and reload" (`localStorage.clear()`) ([`main.tsx:12`](../../app/src/main.tsx#L12)).
-- `App`: lazy `Mobile` when `VITE_MOBILE` is set, else `DesktopApp` ([`App.tsx:22`](../../app/src/App.tsx#L22)).
-- `useFeatures`: `app_packages`, reloaded on `settings-changed` ([`App.tsx:30`](../../app/src/App.tsx#L30)).
-- `useWorkspace(features, withCreds)`: `inbox`, `issues` (only with `coding` or `reviews`) and `creds`, every `POLL_MS` and on `inbox-changed`. Drops issues and inbox items of disabled features. Sets `document.title` to `(n) dev-agent-team` ([`App.tsx:54`](../../app/src/App.tsx#L54)).
-- `Workspace`: nav and screen switch ([`App.tsx:96`](../../app/src/App.tsx#L96)).
-- `InboxCard`: renders body fields (`summary`, `questions`, `plan`, `reason`, `url`, `models`, `findings`). Buttons send fixed answers: `approve`, `retry`, `stop`, `seen`, `skip`, `post`, or the typed text ([`App.tsx:156`](../../app/src/App.tsx#L156)). A `host_wait` item (the run's worker is not answering) shows how long it waited and offers Retry, Stop, and, when `body.can_move`, a `HostSelect` plus Move that calls `move_run`. Otherwise it shows `body.move_blocked` ([`App.tsx:242`](../../app/src/App.tsx#L242)).
+- `App`: lazy `Mobile` when `VITE_MOBILE` is set, else `DesktopApp` ([`App.tsx:21`](../../app/src/App.tsx#L21)).
+- `useFeatures`: `app_packages`, reloaded on `settings-changed` ([`App.tsx:31`](../../app/src/App.tsx#L31)).
+- `useWorkspace(features, withCreds)`: `inbox`, `issues` (only with `coding` or `reviews`) and `creds`, every `POLL_MS` and on `inbox-changed`. Drops issues and inbox items of disabled features. Sets `document.title` to `(n) dev-agent-team` ([`App.tsx:55`](../../app/src/App.tsx#L55)).
+- `Workspace`: nav and screen switch ([`App.tsx:121`](../../app/src/App.tsx#L121)).
+- `InboxCard`: renders body fields (`summary`, `questions`, `plan`, `reason`, `url`, `models`, `findings`). Buttons send fixed answers: `approve`, `retry`, `stop`, `seen`, `skip`, `post`, or the typed text ([`App.tsx:180`](../../app/src/App.tsx#L180)). A `host_wait` item (the run's worker is not answering) shows how long it waited and offers Retry, Stop, and, when `body.can_move`, a `HostSelect` plus Move that calls `move_run`. Otherwise it shows `body.move_blocked` ([`App.tsx:271`](../../app/src/App.tsx#L271)).
 
 ### app/src/Tickets.tsx, Reviews.tsx, Packages.tsx, Workflows.tsx
 
 - `Tickets`: shows `cached("tickets")` first, then `tickets`. Client-side search, filters, sort. The view is saved in `localStorage["dat.tickets.view"]`. With `coding`, running ticket runs are listed above and active tickets sort first ([`Tickets.tsx:62`](../../app/src/Tickets.tsx#L62)). `SendButton` is shown when there is no active run ([`Tickets.tsx:228`](../../app/src/Tickets.tsx#L228)). `TicketDetail` calls `ticket` ([`Tickets.tsx:246`](../../app/src/Tickets.tsx#L246)).
-- `Reviews`: shows `cached("review_requests")`, then `review_requests`. "Review with team" calls `start_review`. Running and finished review runs come from `issues` ([`Reviews.tsx:15`](../../app/src/Reviews.tsx#L15)).
-- `usePackages`, `PackageSelect`, `StartButton`: `<dialog>` with package, subagents, Claude/Codex (single-agent review packages), host, and instructions ([`Packages.tsx:23`](../../app/src/Packages.tsx#L23)). `StartButton` takes an optional `repo` (Reviews passes the PR's repo) for the host list ([`Packages.tsx:93`](../../app/src/Packages.tsx#L93)).
-- `useHosts(repo, review)`: `hosts` once per `repo` / `review` ([`Packages.tsx:32`](../../app/src/Packages.tsx#L32)). `HostSelect`: a "Host" `<select>` from `hostOptions`. Hidden when `hasChoice` is false (only this machine). `withDefault={false}` (moves) drops Default and starts at a disabled "Choose…" ([`Packages.tsx:44`](../../app/src/Packages.tsx#L44)).
+- `Reviews`: shows `cached("review_requests")`, then `review_requests`. "Review with team" calls `start_review`. Running and finished review runs come from `issues` ([`Reviews.tsx:16`](../../app/src/Reviews.tsx#L16)).
+- `usePackages`, `PackageSelect`, `StartButton`: `<dialog>` with package, subagents, Claude/Codex (single-agent review packages), host, and instructions ([`Packages.tsx:95`](../../app/src/Packages.tsx#L95)). `StartButton` takes an optional `repo` (Reviews passes the PR's repo) for the host list ([`Packages.tsx:95`](../../app/src/Packages.tsx#L95)).
+- `useHosts(repo, review)`: `hosts` once per `repo` / `review` ([`Packages.tsx:34`](../../app/src/Packages.tsx#L34)). `HostSelect`: a "Host" `<select>` from `hostOptions`. Hidden when `hasChoice` is false (only this machine). `withDefault={false}` (moves) drops Default and starts at a disabled "Choose…" ([`Packages.tsx:46`](../../app/src/Packages.tsx#L46)).
 - `Workflows`: one row per package and capability. The step lists `ISSUE`, `REVIEW`, `LIGHT_ISSUE`, `LIGHT_REVIEW` are hard-coded and kept in sync by hand with flow.rs and review.rs. `ESCALATED`, `WAITING_QUOTA` and `WAITING_HOST` count under every row (`ANY`). Counts come from `issues` ([`Workflows.tsx:77`](../../app/src/Workflows.tsx#L77)).
 
 ### app/src/hosts.ts
@@ -404,26 +404,26 @@ The `dat` CLI wrappers, and the app's own files. All caller values reach argv as
 
 ### app/src/IssueDetail.tsx, JobView.tsx, ReviewView.tsx, diff.ts, Findings.tsx
 
-- `IssueDetail`: polls `issue_detail` every `POLL_MS` (the phone also on `inbox-changed`). "Stop action" calls `stop_action`. Sub-views Overview / Code review / Findings. The Overview "Host" row shows `ctx.host` (`local` is "this machine"), "· chosen" unless `ctx.host_choice` is `default`, and, while not `DONE`, either "stays on …" (the run has `ctx.worktree` or `ctx.worktree_intent`) or `MoveRun`. The older "Machine" row (`ctx.worker`, else "this laptop") is still shown below it. `TimelineRow` renders each event kind ([`IssueDetail.tsx:31`](../../app/src/IssueDetail.tsx#L31)).
-- `MoveRun`: `HostSelect` without Default, then Move calls `move_run` and reloads the detail ([`IssueDetail.tsx:14`](../../app/src/IssueDetail.tsx#L14)).
-- `JobView`: polls `job` with cursor `next`: again at once while `more`, every 2 s while running, then stops. Tabs transcript / input / output ([`JobView.tsx:21`](../../app/src/JobView.tsx#L21)).
-- `ReviewView`: `review`, then `parseDiff`. Line and file comments, drafts prefilled from `drafts` (except `outside_diff`, shown apart by `OutsideDiff`; a draft with `source: "carried"` is not marked as the team's), and prev/next navigation. The toolbar says what the diff is from `scope`: the full PR diff at the team's current pass (and where an incremental pass began), the worker's last checkpoint, or only what came after the last push. Verdict buttons call `submit_review` with `head` from `review` ([`ReviewView.tsx:81`](../../app/src/ReviewView.tsx#L81)). Narrow phone layout with bottom sheets ([`ReviewView.tsx:39`](../../app/src/ReviewView.tsx#L39)).
+- `IssueDetail`: polls `issue_detail` every `POLL_MS` (the phone also on `inbox-changed`). "Stop action" calls `stop_action`. Sub-views Overview / Code review / Findings. The Overview "Host" row shows `ctx.host` (`local` is "this machine"), "· chosen" unless `ctx.host_choice` is `default`, and, while not `DONE`, either "stays on …" (the run has `ctx.worktree` or `ctx.worktree_intent`) or `MoveRun`. The older "Machine" row (`ctx.worker`, else "this laptop") is still shown below it. `TimelineRow` renders each event kind ([`IssueDetail.tsx:189`](../../app/src/IssueDetail.tsx#L189)).
+- `MoveRun`: `HostSelect` without Default, then Move calls `move_run` and reloads the detail ([`IssueDetail.tsx:16`](../../app/src/IssueDetail.tsx#L16)).
+- `JobView`: polls `job` with cursor `next`: again at once while `more`, every 2 s while running, then stops. Tabs transcript / input / output ([`JobView.tsx:22`](../../app/src/JobView.tsx#L22)).
+- `ReviewView`: `review`, then `parseDiff`. Line and file comments, drafts prefilled from `drafts` (except `outside_diff`, shown apart by `OutsideDiff`; a draft with `source: "carried"` is not marked as the team's), and prev/next navigation. The toolbar says what the diff is from `scope`: the full PR diff at the team's current pass (and where an incremental pass began), the worker's last checkpoint, or only what came after the last push. Verdict buttons call `submit_review` with `head` from `review` ([`ReviewView.tsx:127`](../../app/src/ReviewView.tsx#L127)). Narrow phone layout with bottom sheets ([`ReviewView.tsx:46`](../../app/src/ReviewView.tsx#L46)).
 - `parseDiff`: unified diff to files, hunks and lines with old/new numbers ([`diff.ts:19`](../../app/src/diff.ts#L19)).
 - `Findings`: `findings`, grouped by repo ([`Findings.tsx:15`](../../app/src/Findings.tsx#L15)).
 
 ### app/src/Chat.tsx, markdown.ts
 
-- `Chat`: provider, model, thinking, system prompt, chosen subscription, MCP servers and threads, all in `localStorage` `chat.*`. Up to 100 threads in `chat.threads` ([`Chat.tsx:29`](../../app/src/Chat.tsx#L29)). `run` streams through a `Channel` (`text`, `thinking`, `reset` events) into the last turn ([`Chat.tsx:87`](../../app/src/Chat.tsx#L87)). Esc or the stop button calls `chat_stop`. "Build & PR" calls `start_chat` with the conversation as markdown.
-- `McpPicker`: `mcp_status`, login through `util.tsx` `mcpLogin`, `mcp_add`, `mcp_tools`. Each tool tick calls `mcp_allow` at once ([`Chat.tsx:401`](../../app/src/Chat.tsx#L401)). MCP is sent for the `claude` and `codex` providers.
-- `CodeBlock`: a fenced block in a finished reply with language `dat-config:<file>` gets "Apply", which calls `settings_action` `overlay` `{file, content}` after a confirm; `dat-skill:<name>` gets "Save skill", which calls `settings_action` `skill` `{name, content}` (`proposal` [`Chat.tsx:530`](../../app/src/Chat.tsx#L530), [`Chat.tsx:539`](../../app/src/Chat.tsx#L539)).
-- `SkillsPicker` ([`Chat.tsx:367`](../../app/src/Chat.tsx#L367)): lists `chat_skills`; every skill is on, the checkboxes keep a `skillsOff` list (localStorage `chat.skillsOff`) sent as `skills_off`. Claude only. See [07-config-chat-mcp.md](07-config-chat-mcp.md) for the backend.
+- `Chat`: provider, model, thinking, system prompt, chosen subscription, MCP servers and threads, all in `localStorage` `chat.*`. Up to 100 threads in `chat.threads` ([`Chat.tsx:30`](../../app/src/Chat.tsx#L30)). `run` streams through a `Channel` (`text`, `thinking`, `reset` events) into the last turn ([`Chat.tsx:94`](../../app/src/Chat.tsx#L94)). Esc or the stop button calls `chat_stop`. "Build & PR" calls `start_chat` with the conversation as markdown.
+- `McpPicker`: `mcp_status`, login through `util.tsx` `mcpLogin`, `mcp_add`, `mcp_tools`. Each tool tick calls `mcp_allow` at once ([`Chat.tsx:402`](../../app/src/Chat.tsx#L402)). MCP is sent for the `claude` and `codex` providers.
+- `CodeBlock`: a fenced block in a finished reply with language `dat-config:<file>` gets "Apply", which calls `settings_action` `overlay` `{file, content}` after a confirm; `dat-skill:<name>` gets "Save skill", which calls `settings_action` `skill` `{name, content}` (`proposal` [`Chat.tsx:531`](../../app/src/Chat.tsx#L531), [`Chat.tsx:540`](../../app/src/Chat.tsx#L540)).
+- `SkillsPicker` ([`Chat.tsx:368`](../../app/src/Chat.tsx#L368)): lists `chat_skills`; every skill is on, the checkboxes keep a `skillsOff` list (localStorage `chat.skillsOff`) sent as `skills_off`. Claude only. See [07-config-chat-mcp.md](07-config-chat-mcp.md) for the backend.
 - `markdown.ts`: `blocks` and `inline`, a small markdown subset that tolerates half-streamed text ([`markdown.ts:15`](../../app/src/markdown.ts#L15)).
 
 ### app/src/Settings.tsx, Workers.tsx, workers.ts, RemoteSettings.tsx
 
-- `Settings`: `settings`, `settings_action doctor`, `mcp_status`. Sections Workspace, Packages, Secrets, Repositories, Workers, Remote ([`Settings.tsx:29`](../../app/src/Settings.tsx#L29)). Form fields (tracker, app packages, `review_auto`, repos) only edit local state (`patch` sets `dirty`). "Save changes" sends `save`. Other buttons apply at once: profile switch, reset, secret save or remove, package install or remove ([`Settings.tsx:74`](../../app/src/Settings.tsx#L74)). "Test connections" calls `tickets` and `review_requests`. "Update now" calls `update_dat` ([`Settings.tsx:159`](../../app/src/Settings.tsx#L159)).
-- `Workers`: stays mounted while hidden. `settings_action workers` / `workers-save` (with the file's `revision`). `worker_status` on show and every 30 s, `worker_check`, and `worker_setup` streamed into a log ([`Workers.tsx:45`](../../app/src/Workers.tsx#L45)).
-- `workers.ts`: `parseSsh` and `checkWorker` mirror `profile::Worker::check` and share a cases file with the Rust test. The name `local` is reserved for this machine ([`workers.ts:37`](../../app/src/workers.ts#L37)).
+- `Settings`: `settings`, `settings_action doctor`, `mcp_status`. Sections Workspace, Packages, Secrets, Repositories, Workers, Remote ([`Settings.tsx:29`](../../app/src/Settings.tsx#L29)). Form fields (tracker, app packages, `review_auto`, repos) only edit local state (`patch` sets `dirty`). "Save changes" sends `save`. Other buttons apply at once: profile switch, reset, secret save or remove, package install or remove ([`Settings.tsx:89`](../../app/src/Settings.tsx#L89)). "Test connections" calls `tickets` and `review_requests`. "Update now" calls `update_dat` ([`Settings.tsx:159`](../../app/src/Settings.tsx#L159)).
+- `Workers`: stays mounted while hidden. `settings_action workers` / `workers-save` (with the file's `revision`). `worker_status` on show and every 30 s, `worker_check`, and `worker_setup` streamed into a log ([`Workers.tsx:84`](../../app/src/Workers.tsx#L84)).
+- `workers.ts`: `parseSsh` and `checkWorker` mirror `profile::Worker::check` and share a cases file with the Rust test. The name `local` is reserved for this machine ([`workers.ts:68`](../../app/src/workers.ts#L68)).
 - `RemoteSettings`: `remote_devices`, `remote_pair` (QR shown as a data-URL `<img>`, countdown, `remote_devices` every 3 s while the code is valid), `remote_revoke`, `open_config` ([`RemoteSettings.tsx:17`](../../app/src/RemoteSettings.tsx#L17)).
 
 ### app/src/Credentials.tsx, Usage.tsx, UsageChart.tsx, QuotaChart.tsx
@@ -449,7 +449,7 @@ The `dat` CLI wrappers, and the app's own files. All caller values reach argv as
 
 - `package.json`: `dev` (vite on 1420), `build` (`tsc && vite build`), `dev:mobile` / `build:mobile`, `tauri`, and `check`, which bundles four modules with esbuild and runs the node asserts in `app/scripts/`. Dependencies: React 19, `@tauri-apps/api` 2, xterm 6, opener and barcode-scanner plugins.
 - `app/scripts/markdown-check.mjs`, `quota-check.mjs`, `workers-check.mjs`: assert-based checks of `markdown.ts`, `quotaByModel` and `checkWorker` (the last against `crates/dat/tests/fixtures/workers/cases.json`).
-- `app/scripts/hosts-check.mjs`: asserts `hostOptions` labels, values, disabled and titles (Default, this machine, draining, unavailable, no Default for a move) and `hasChoice` ([`hosts-check.mjs:1`](../../app/scripts/hosts-check.mjs#L1)).
+- `app/scripts/hosts-check.mjs`: asserts `hostOptions` labels, values, disabled and titles (Default, this machine, draining, unavailable, no Default for a move) and `hasChoice` ([`hosts-check.mjs:2`](../../app/scripts/hosts-check.mjs#L2)).
 - `scripts/install-desktop.sh`: writes `~/.local/share/applications/dat-app.desktop` and the `dat-serve.service` user unit, both through `bash -lc` so the login PATH applies. Enables the unit. `--uninstall` removes both ([`install-desktop.sh:1`](../../scripts/install-desktop.sh#L1)).
 - `scripts/update.sh`: see [Update and reload](#update-and-reload).
 
@@ -481,9 +481,9 @@ sequenceDiagram
 ```
 
 Closing the window hides it (`prevent_close`). Only the tray's Quit exits
-([`desktop.rs:248`](../../app/src-tauri/src/desktop.rs#L248)). A left click on the tray icon or
+([`desktop.rs:263`](../../app/src-tauri/src/desktop.rs#L263)). A left click on the tray icon or
 "Open" calls `show_main`. Autostart is off in debug builds because they need the Vite server
-([`desktop.rs:223`](../../app/src-tauri/src/desktop.rs#L223)).
+([`desktop.rs:238`](../../app/src-tauri/src/desktop.rs#L238)).
 
 ### DB polling, watch and UI refresh
 
@@ -507,7 +507,7 @@ flowchart TB
 The UI polls whether or not the watcher fires. The event only makes the update immediate. Other
 screens poll on their own timers: `IssueDetail` every `POLL_MS`, `JobView` every 2 s while a job
 runs, `Usage` every 10 s, `Terminals` every 5 s, `Workers` every 30 s while shown. Refs:
-[`watch.rs:23`](../../crates/api/src/watch.rs#L23), [`App.tsx:54`](../../app/src/App.tsx#L54).
+[`watch.rs:23`](../../crates/api/src/watch.rs#L23), [`App.tsx:55`](../../app/src/App.tsx#L55).
 
 ### Notifications
 
@@ -523,7 +523,7 @@ flowchart LR
 
 The first poll shows one summary instead of a notification per item in the backlog. A first
 poll that fails does not count as the first. Only items of enabled features count. Refs:
-[`desktop.rs:182`](../../app/src-tauri/src/desktop.rs#L182), [`watch.rs:48`](../../crates/api/src/watch.rs#L48).
+[`desktop.rs:197`](../../app/src-tauri/src/desktop.rs#L197), [`watch.rs:48`](../../crates/api/src/watch.rs#L48).
 
 ### Starting a run from Tickets
 
@@ -551,9 +551,9 @@ sequenceDiagram
 
 The selection also carries `claude` and `codex`. `start_ticket` has no such arguments and they
 are ignored. Host Default (`""`) sends no `--on`. Within 3 s the run appears under "Running" from
-`issues`. Refs: [`Tickets.tsx:228`](../../app/src/Tickets.tsx#L228), [`cli.rs:231`](../../crates/api/src/cli.rs#L231).
+`issues`. Refs: [`Tickets.tsx:228`](../../app/src/Tickets.tsx#L228), [`cli.rs:411`](../../crates/api/src/cli.rs#L411).
 Starting a review is the same through `start_review`, with the PR's repo narrowing the host list
-([`Reviews.tsx:15`](../../app/src/Reviews.tsx#L15)). "Build & PR" in Chat goes through `start_chat`.
+([`Reviews.tsx:16`](../../app/src/Reviews.tsx#L16)). "Build & PR" in Chat goes through `start_chat`.
 What `dat` does with `--on` and `dat move`: [04-workers.md](04-workers.md), [01-orchestrator.md](01-orchestrator.md).
 
 ### Choosing the machine (HostSelect)
@@ -578,9 +578,9 @@ flowchart TB
 
 A move is offered only before the run has work: `IssueDetail` hides it once `ctx.worktree` or
 `ctx.worktree_intent` is set, and a `host_wait` inbox card shows it only with `body.can_move`.
-`dat move` itself decides whether the move is allowed. Refs: [`Packages.tsx:44`](../../app/src/Packages.tsx#L44),
-[`hosts.ts:7`](../../app/src/hosts.ts#L7), [`IssueDetail.tsx:14`](../../app/src/IssueDetail.tsx#L14),
-[`App.tsx:242`](../../app/src/App.tsx#L242), [`cli.rs:257`](../../crates/api/src/cli.rs#L257).
+`dat move` itself decides whether the move is allowed. Refs: [`Packages.tsx:46`](../../app/src/Packages.tsx#L46),
+[`hosts.ts:7`](../../app/src/hosts.ts#L7), [`IssueDetail.tsx:16`](../../app/src/IssueDetail.tsx#L16),
+[`App.tsx:271`](../../app/src/App.tsx#L271), [`cli.rs:438`](../../crates/api/src/cli.rs#L438).
 
 ### Answering an inbox item
 
@@ -604,7 +604,7 @@ sequenceDiagram
   S->>DB: next tick reads the answer
 ```
 
-Refs: [`App.tsx:156`](../../app/src/App.tsx#L156), [`db.rs:160`](../../crates/api/src/db.rs#L160).
+Refs: [`App.tsx:180`](../../app/src/App.tsx#L180), [`db.rs:189`](../../crates/api/src/db.rs#L189).
 How `dat serve` uses the answer: [01-orchestrator.md](01-orchestrator.md).
 
 ### Submitting a PR review from ReviewView
@@ -636,8 +636,8 @@ there is no summary. For your own run before the PR (`LOCAL_REVIEW` / `PR_READY`
 or Request changes with an overall comment. The diff is always read on this machine, so a run on
 a worker can be reviewed too (scope `checkpoint` or `pr`). `head` is the PR head the app showed:
 `dat serve` posts only on that head and keeps the submission until the posting outcome is saved
-([01-orchestrator.md](01-orchestrator.md)). Refs: [`ReviewView.tsx:81`](../../app/src/ReviewView.tsx#L81),
-[`review.rs:35`](../../crates/api/src/review.rs#L35), [`db.rs:311`](../../crates/api/src/db.rs#L311).
+([01-orchestrator.md](01-orchestrator.md)). Refs: [`ReviewView.tsx:127`](../../app/src/ReviewView.tsx#L127),
+[`review.rs:56`](../../crates/api/src/review.rs#L56), [`db.rs:355`](../../crates/api/src/db.rs#L355).
 
 ### Chat send and stream
 
@@ -668,8 +668,8 @@ sequenceDiagram
 Stop: `chat_stop` takes the `CHAT` slot, removes the container with `docker rm -f` and kills the
 pid. The call then fails with dat's stderr. The UI keeps what streamed and drops an empty reply.
 The app never sees tokens or API keys; `dat chat` holds them
-([07-config-chat-mcp.md](07-config-chat-mcp.md)). Refs: [`Chat.tsx:87`](../../app/src/Chat.tsx#L87),
-[`cli.rs:273`](../../crates/api/src/cli.rs#L273).
+([07-config-chat-mcp.md](07-config-chat-mcp.md)). Refs: [`Chat.tsx:88`](../../app/src/Chat.tsx#L88),
+[`cli.rs:454`](../../crates/api/src/cli.rs#L454).
 
 ### Settings save path
 
@@ -697,7 +697,7 @@ changes". While it is dirty, profile switch and "Test connections" are disabled.
 their own button, and MCP tool ticks, apply at once. The chat "Apply" of a `dat-config:` block
 (`overlay`) saves at once but does not send `settings-changed`. `dat serve` takes saved settings
 after its current steps. Refs: [`Settings.tsx:74`](../../app/src/Settings.tsx#L74),
-[`lib.rs:58`](../../crates/api/src/lib.rs#L58), [`Workers.tsx:102`](../../app/src/Workers.tsx#L102).
+[`lib.rs:58`](../../crates/api/src/lib.rs#L58), [`Workers.tsx:148`](../../app/src/Workers.tsx#L148).
 
 ### Terminals: tmux on the host to xterm
 
@@ -751,7 +751,7 @@ flowchart LR
   f -- "yes" --> g["stop"]
 ```
 
-Refs: [`JobView.tsx:21`](../../app/src/JobView.tsx#L21), [`job.rs:110`](../../crates/api/src/job.rs#L110).
+Refs: [`JobView.tsx:22`](../../app/src/JobView.tsx#L22), [`job.rs:110`](../../crates/api/src/job.rs#L110).
 
 ### Update and reload
 
@@ -779,7 +779,7 @@ sequenceDiagram
 
 `setsid` puts the script in its own session, so killing the app does not kill the script. An
 installed package (no `.git`) gets "install the new release package instead". Refs:
-[`desktop.rs:83`](../../app/src-tauri/src/desktop.rs#L83), [`update.sh:1`](../../scripts/update.sh#L1).
+[`desktop.rs:98`](../../app/src-tauri/src/desktop.rs#L98), [`update.sh:1`](../../scripts/update.sh#L1).
 
 ## Data
 
@@ -830,9 +830,9 @@ The crash screen's reset clears all of it, chat history included.
 
 ## Limits and failure modes
 
-- **No `dat serve` yet**: every DB call fails with "`data/state.db`: … (has `dat serve` run yet?)" ([`lib.rs:45`](../../crates/api/src/lib.rs#L45)).
+- **No `dat serve` yet**: every DB call fails with "`data/state.db`: … (has `dat serve` run yet?)" ([`lib.rs:46`](../../crates/api/src/lib.rs#L46)).
 - **Process cost of polling**: the watcher runs `dat app-packages` every 3 s. The UI runs `inbox`, `issues` and `creds` every 3 s, plus `issue_detail` while a run is open. Each is a SQLite open with a 5 s busy timeout. A locked DB shows as an error banner until the next good poll.
-- **One chat at a time**: `CHAT` is one global slot. A second reply started meanwhile overwrites it, and `chat_stop` then stops only the newer one ([`cli.rs:90`](../../crates/api/src/cli.rs#L90)).
+- **One chat at a time**: `CHAT` is one global slot. A second reply started meanwhile overwrites it, and `chat_stop` then stops only the newer one ([`cli.rs:154`](../../crates/api/src/cli.rs#L154)).
 - **Review reads this machine only**: a worker run shows its last checkpoint fetched back here (`ctx.synced_sha`), so commits not yet checkpointed are missing. Without `ctx.source` or a pinned head: "no code yet …". A diff over 16 MiB is refused.
 - **Review head**: a PR review submitted without `head` (an older app or phone build) is refused with "reload the review"; nothing is stored.
 - **Host list** is fetched once per dialog open. A worker that starts draining while the dialog is open still shows as selectable; `dat` then decides.
@@ -871,6 +871,6 @@ There are no React component tests. `pnpm build` (`tsc`) is the type check.
 - `docs/HOW_IT_WORKS.md` code map lists `app/src-tauri/src/main.rs` as "App backend: DB queries, `dat` calls, tray, notifications". `main.rs` is 4 lines. The backend is `desktop.rs`, `commands.rs` and `terms.rs`, and the DB and CLI logic is in `crates/api`.
 - `app/src/types.ts` says it mirrors "the serde structs in src-tauri/src/main.rs". They are in `crates/api/src/db.rs`.
 - `docs/MANUAL.md` §5 Subscriptions describes Claude subscriptions only ("one tiny Haiku call each"). The tab also adds and shows Codex (ChatGPT) subscriptions (`CODEX_TOKEN_*`).
-- `docs/MANUAL.md` §5 has no Chat, Terminals or Settings entries. These are app tabs in code ([`App.tsx:96`](../../app/src/App.tsx#L96)).
+- `docs/MANUAL.md` §5 has no Chat, Terminals or Settings entries. These are app tabs in code ([`App.tsx:121`](../../app/src/App.tsx#L121)).
 - `docs/MANUAL.md` §5 Inbox table has no row for the `host_wait` item (Retry, Stop, Move), and §5 "Send to dev team" / "Review with team" do not mention the Host choice in the dialog. Both are described only in §8 "Choosing the machine".
 - `docs/MANUAL.md` §4 describes updating only through `scripts/update.sh`. Settings → Workspace has an "Update now" button (`update_dat`), and the script also restarts `dat-remote` when it runs as a service.

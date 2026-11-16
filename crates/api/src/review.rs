@@ -4,6 +4,21 @@ use crate::Host;
 use serde::Serialize;
 use serde_json::Value;
 
+/// A writable peer's diff, built from its `state` as the primary's is from the top-level fields.
+#[derive(Serialize, Debug)]
+pub struct RepoReview {
+    pub repo: String,
+    pub diff: String,
+    pub base: String,
+    pub branch: Option<String>,
+    pub pr_url: Option<String>,
+    /// Set after a push: the diff is only what came after it.
+    pub since: Option<String>,
+    /// Why this repo's diff couldn't be built (`diff` is empty); the rest of the review stands.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Serialize, Debug)]
 pub struct Review {
     pub diff: String,
@@ -26,6 +41,12 @@ pub struct Review {
     pub since: Option<String>,
     /// Worker issue runs: the commit shown, the last one fetched back from the worker.
     pub checkpoint: Option<String>,
+    /// Every writable, not-merged peer's diff. Absent for a single-repo run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<RepoReview>,
+    /// The primary's name; what its comments' `repo` says in a multi-repo run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
 }
 
 impl Host {
@@ -35,13 +56,28 @@ impl Host {
     pub async fn review(&self, key: String) -> Result<Review, String> {
         // SQLite (5 s busy timeout) and git block: they run off the async runtime.
         let h = Host::with_bin(self.root.clone(), self.bin.clone());
-        let (ctx, diff, scope) = tokio::task::spawn_blocking(move || -> Result<(Value, String, &'static str), String> {
+        let (ctx, diff, scope, peers) = tokio::task::spawn_blocking(move || -> Result<(Value, String, &'static str, Vec<RepoReview>), String> {
             let ctx: Value = h.open()?
                 .query_row("SELECT ctx FROM issues WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
                 .map_err(|e| format!("{key}: {e}"))
                 .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))?;
-            let (diff, scope) = diff_of(&ctx)?;
-            Ok((ctx, diff, scope))
+            let (diff, scope) = diff_of(&ctx, &ctx)?;
+            let peers = writable_peers(&ctx).map(|(repo, state)| {
+                let (diff, error) = match diff_of(state, &ctx) {
+                    Ok((d, _)) => (d, None),
+                    Err(e) => (String::new(), Some(e)),
+                };
+                RepoReview {
+                    repo: repo.to_string(),
+                    diff,
+                    error,
+                    base: since(state).unwrap_or_default().to_string(),
+                    branch: state["branch"].as_str().map(String::from),
+                    pr_url: state["pr"]["url"].as_str().map(String::from),
+                    since: state["pushed_sha"].as_str().map(String::from),
+                }
+            }).collect();
+            Ok((ctx, diff, scope, peers))
         }).await.map_err(|e| e.to_string())??;
         let r = &ctx["review"];
         let base = match scope {
@@ -65,20 +101,31 @@ impl Host {
             scope: scope.into(),
             since: r["since"].as_str().map(String::from),
             checkpoint: (scope == "checkpoint").then(|| ctx["synced_sha"].as_str().map(String::from)).flatten(),
+            repo: (!peers.is_empty()).then(|| ctx["repo"].as_str().map(String::from)).flatten(),
+            peers,
         })
     }
 }
 
-/// The run's diff and its scope (see `Review::scope`).
-fn diff_of(ctx: &Value) -> Result<(String, &'static str), String> {
+/// Writable peers that aren't frozen: (repo, state).
+fn writable_peers(ctx: &Value) -> impl Iterator<Item = (&str, &Value)> {
+    ctx["peers"].as_array().into_iter().flatten()
+        .filter(|p| p["state"].is_object() && p["state"]["merged"] != true && p["state"]["closed"] != true)
+        .filter_map(|p| Some((p["repo"].as_str()?, &p["state"])))
+}
+
+/// A repo's diff and its scope (see `Review::scope`). `state` holds its worktree, source,
+/// base and sync fields: the ctx itself for the primary, `peers[i].state` for a peer.
+/// `ctx` is the run: its PR review and its worker.
+fn diff_of(state: &Value, ctx: &Value) -> Result<(String, &'static str), String> {
     let extra = ["--no-color", "-U5"];
     // A checkout or bare clone on this machine, never a worktree an agent can write to.
     let pinned = |base: &str, head: &str| -> Result<String, String> {
-        let src = ctx["source"].as_str().ok_or("this run's checkout on this machine isn't recorded yet; it is after its next step")?;
+        let src = state["source"].as_str().ok_or("this run's checkout on this machine isn't recorded yet; it is after its next step")?;
         bounded(dat_core::git::range_diff_cmd(std::path::Path::new(src), &extra, base, head).map_err(|e| e.to_string())?)
     };
     let r = &ctx["review"];
-    if r.is_object() && ctx["source"].is_string() {
+    if r.is_object() && state["source"].is_string() {
         // A PR review: the full PR diff at the current pass, from this machine.
         let nonempty = |v: &Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
         let (Some(head), Some(mb)) = (nonempty(&r["head"]), nonempty(&r["merge_base"])) else {
@@ -88,12 +135,12 @@ fn diff_of(ctx: &Value) -> Result<(String, &'static str), String> {
     }
     if ctx["worker"].is_string() {
         // A worker run: its last checkpoint, fetched back into `refs/dat/run/<key>` here.
-        let (Some(head), Some(base)) = (ctx["synced_sha"].as_str(), since(ctx)) else {
+        let (Some(head), Some(base)) = (state["synced_sha"].as_str(), since(state)) else {
             return Err("no code yet: the team hasn't checkpointed this run on its worker".into());
         };
         return Ok((pinned(base, head)?, "checkpoint"));
     }
-    let (Some(wt), Some(base)) = (ctx["worktree"].as_str(), since(ctx)) else {
+    let (Some(wt), Some(base)) = (state["worktree"].as_str(), since(state)) else {
         return Err("no code yet: the team hasn't started this issue's worktree".into());
     };
     Ok((branch_diff(std::path::Path::new(wt), base)?, if r.is_object() { "pr" } else { "worktree" }))
@@ -207,6 +254,8 @@ mod tests {
         assert_eq!((r.branch.as_deref(), r.provider.as_deref(), r.pr_body.as_deref(), r.pr_review), (Some("feature"), Some("github"), Some("body"), false));
         assert_eq!((r.scope.as_str(), r.checkpoint.as_deref()), ("worktree", None));
         assert_eq!(r.head, None);
+        let json = serde_json::to_value(&r).unwrap();
+        assert!(json.get("repo").is_none() && json.get("peers").is_none(), "a single-repo review's JSON is as before: {json}");
     }
 
     #[tokio::test]
@@ -264,6 +313,63 @@ mod tests {
         ctx["synced_sha"] = Value::Null;
         t.host.open().unwrap().execute("UPDATE issues SET ctx=?1 WHERE key='T-2'", [ctx.to_string()]).unwrap();
         assert!(t.host.review("T-2".into()).await.unwrap_err().starts_with("no code yet"));
+    }
+
+    #[tokio::test]
+    async fn review_lists_writable_peer_diffs() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let mut ctx: Value = serde_json::from_str(&repo_with_branch(&t, "two\n")).unwrap();
+        // The peer is a second repo whose `feature` branch changes b.txt.
+        let peer = t.dir.path().join("peer");
+        std::fs::create_dir_all(&peer).unwrap();
+        git(&peer, &["init", "-q", "-b", "main"]);
+        std::fs::write(peer.join("b.txt"), "x\n").unwrap();
+        git(&peer, &["add", "."]);
+        git(&peer, &["commit", "-qm", "base"]);
+        let base = git(&peer, &["rev-parse", "HEAD"]);
+        git(&peer, &["checkout", "-qb", "feature"]);
+        std::fs::write(peer.join("b.txt"), "y\n").unwrap();
+        git(&peer, &["commit", "-qam", "change"]);
+        std::fs::write(dat_core::git::pin_path(&peer), peer.join(".git").as_os_str().as_encoded_bytes()).unwrap();
+        let state = |wt: &std::path::Path, merged: bool| serde_json::json!({"worktree": wt, "base_sha": base, "branch": "feature", "pr": {"url": "http://pr/9"}, "merged": merged});
+        ctx["peers"] = serde_json::json!([
+            {"repo": "lib", "ref": "main", "state": state(&peer, false)},
+            {"repo": "frozen", "ref": "main", "state": state(&peer, true)},
+            {"repo": "ro", "ref": "main"},
+        ]);
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, ?1)", [ctx.to_string()]).unwrap();
+        let r = t.host.review("T-1".into()).await.unwrap();
+        assert!(r.diff.contains("-one\n+two\n"), "{}", r.diff);
+        assert_eq!(r.repo.as_deref(), Some("app"));
+        assert_eq!(r.peers.len(), 1, "{:?}", r.peers);
+        let p = &r.peers[0];
+        assert!(p.diff.contains("-x\n+y\n") && !p.diff.contains("one"), "{}", p.diff);
+        assert_eq!((p.repo.as_str(), p.base.as_str(), p.branch.as_deref(), p.pr_url.as_deref(), p.since.as_deref()),
+            ("lib", base.as_str(), Some("feature"), Some("http://pr/9"), None));
+    }
+
+    #[tokio::test]
+    async fn a_peer_with_no_diff_does_not_fail_the_review() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let mut ctx: Value = serde_json::from_str(&repo_with_branch(&t, "two\n")).unwrap();
+        ctx["peers"] = serde_json::json!([{"repo": "lib", "ref": "main", "state": {"branch": "feature"}}]);
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, ?1)", [ctx.to_string()]).unwrap();
+        let r = t.host.review("T-1".into()).await.unwrap();
+        assert!(r.diff.contains("-one\n+two\n"), "{}", r.diff);
+        assert_eq!((r.peers[0].repo.as_str(), r.peers[0].diff.as_str()), ("lib", ""));
+        assert!(r.peers[0].error.as_deref().unwrap().starts_with("no code yet"), "{:?}", r.peers[0].error);
+    }
+
+    #[tokio::test]
+    async fn a_single_repo_review_has_no_peers_key() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let ctx = repo_with_branch(&t, "two\n");
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'CHUNKS', 1, 1, ?1)", [&ctx]).unwrap();
+        let j = serde_json::to_value(t.host.review("T-1".into()).await.unwrap()).unwrap();
+        assert!(j.get("peers").is_none(), "{j}");
     }
 
     #[tokio::test]

@@ -33,7 +33,7 @@ pub(crate) fn fake_job(lines: &[&str], gap_ms: u64) -> JobSpec {
         id: "job-1".into(), agent: agent(), prompt: "p".into(), schema: "{}".into(),
         input: json!({"lines": lines, "gap_ms": gap_ms, "output": {"status": "done"}}), input_blob: None, worktree: None,
         token: ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sekrit-token".into()), proxy_key: "k".into(), refs: vec![], ref_names: vec![], shell: None, worker_mcp: None,
-        mcp: None,
+        mcp: None, peers: None,
     }
 }
 
@@ -48,7 +48,7 @@ pub(crate) fn shell_job(wt: &Path, files: Vec<ShippedFile>) -> JobSpec {
     let stack = if files.is_empty() { "{compose: c.yml, service: app, agent_shell: true}" }
         else { "{compose: c.yml, service: app, agent_shell: true, files: [.env.local]}" };
     let repo: crate::profile::Repo = serde_yaml::from_str(&format!("vcs: local\nstack: {stack}")).unwrap();
-    let gate = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.into(), base_sha: None, managed: true, files };
+    let gate = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.into(), base_sha: None, managed: true, files, peers: vec![] };
     job.shell = Some(crate::boxshell::ShellSpec { gate, readonly: vec!["tests".into()], whole_ro: false, writable: vec![] });
     job
 }
@@ -175,6 +175,7 @@ impl Executor for FakeExecutor {
                 GitOp::Rebase { .. } | GitOp::PutBack { .. } => GitOut::Text(String::new()),
                 GitOp::SnapshotTree => GitOut::Text("7ree".into()),
                 GitOp::ChangedFiles { .. } => GitOut::Files(vec!["a.txt".into()]),
+                GitOp::IsClean => GitOut::Bool(true),
                 GitOp::CommitAll { .. } => GitOut::Commit(Some("c0ffee".into())),
                 GitOp::ResetTo { .. } | GitOp::Squash { .. } => GitOut::Done,
             })
@@ -234,6 +235,14 @@ pub(crate) const LOSE_PREPARE: &str = "lose-prepare";
 /// A file in the worker root that makes `ScriptedExecutor`'s reviewers report one `major`
 /// finding and its verifier keep it.
 pub(crate) const SCRIPTED_FINDINGS: &str = "scripted-findings";
+
+impl ScriptedExecutor {
+    fn log_call(&self, line: &str) {
+        use std::io::Write;
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(self.0.root.join("calls.log"));
+        let _ = log.and_then(|mut f| writeln!(f, "{line}"));
+    }
+}
 
 impl Executor for ScriptedExecutor {
     fn worker(&self) -> Option<&str> {
@@ -317,6 +326,8 @@ impl Executor for ScriptedExecutor {
     }
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: crate::stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
+        let peers: Vec<_> = spec.peers.iter().map(|p| p.repo_name.as_str()).collect();
+        self.log_call(&format!("gate {kind:?} peers={}", peers.join(",")));
         self.0.gate(spec, kind, sink)
     }
 
@@ -334,6 +345,16 @@ impl Executor for ScriptedExecutor {
 
     fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> {
         self.0.reap(keep)
+    }
+
+    fn prepare_peer_worktrees<'a>(&'a self, spec: &'a crate::executor::PeerWorktreeSpec) -> BoxFut<'a, Vec<(String, PathBuf)>> {
+        self.0.prepare_peer_worktrees(spec)
+    }
+
+    /// No box runs here: the call is only recorded (`calls`).
+    fn refresh_peer<'a>(&'a self, _spec: &'a GateSpec, repo: &'a str, sha: &'a str, _sink: crate::stack::Sink) -> BoxFut<'a, ()> {
+        self.log_call(&format!("refresh_peer {repo} {sha}"));
+        Box::pin(async { Ok(()) })
     }
 }
 

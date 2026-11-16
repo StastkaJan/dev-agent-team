@@ -655,7 +655,7 @@ mod tests {
         git(&src, &["commit", "-qm", "big"]);
         let head = git(&src, &["rev-parse", "HEAD"]);
         let spec = SyncSpec { repo: "calc".into(), wants: vec![head.clone()], depth: 20, author_name: None, author_email: None,
-            export: String::new(), source: src.clone(), branches: None };
+            export: String::new(), source: src.clone(), branches: None, extra: vec![] };
         r.probe(Duration::from_secs(10)).await.unwrap();
         let before = r.live_conn().unwrap();
         let exec: &dyn Executor = &r;

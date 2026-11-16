@@ -36,7 +36,7 @@ stack:
     for f in pbs.yml pbs.r2b2.yml; do
       [ -e "$f" ] || { cp ".r2b2/.docker/server/$f" "$f" && chown $UID:$GID "$f"; }
     done
-    for i in 0 1; do d=/var/lib/docker/dat-cache/server/$i; mkdir -p "$d" && chown $UID:$GID "$d"; done
+    for i in 0 1; do d="${DAT_CACHE:-/var/lib/docker/dat-cache}/server/$i"; mkdir -p "$d" && chown $UID:$GID "$d"; done
 # proxy.golang.org redirects some module zips to storage.googleapis.com
 egress: [proxy.golang.org, sum.golang.org, storage.googleapis.com]
 commands:

@@ -5,7 +5,7 @@ description: Update or extend the code reference in docs/reference/ (per-subsyst
 
 # Code reference docs
 
-`docs/reference/README.md` is the index (L0 context, L1 processes, crates, end to end, layout, doc drift summary). Pages `01`-`07` each cover one subsystem; the table in the index maps pages to code.
+`docs/reference/README.md` is the index (L0 context, L1 processes, crates, end to end, layout, doc drift summary). Pages `01`-`08` each cover one subsystem; the table in the index maps pages to code.
 
 Every page uses the same sections: High level (L1 flowchart), Concepts, Components (L2), Module reference, Flows (L3, `stateDiagram-v2` for state machines drawn from the real enum/match), Data, Limits and failure modes, Tests, Doc drift.
 
@@ -15,7 +15,7 @@ After code changes: `python3 .claude/skills/dat-docs-reference/remap-lines.py <c
 
 ## Validate
 
-1. Once: `mkdir -p /tmp/mmv && cd /tmp/mmv && npm init -y && npm i playwright-core mermaid@11` (Chromium from `~/.cache/ms-playwright/chromium-*/chrome-linux64/chrome`; set `CHROME=` if the version dir differs, `MMV=` for another scratch dir).
+1. Once: `mkdir -p /tmp/mmv && cd /tmp/mmv && npm init -y && npm i playwright-core mermaid@11` (Chromium: `CHROME=` if set, else the newest `~/.cache/ms-playwright/chromium-*`, else `/usr/bin/chromium-browser`/`chromium`/`google-chrome`; `MMV=` for another scratch dir).
 2. `node .claude/skills/dat-docs-reference/check-mermaid.mjs docs/reference/*.md` (prints `file:line: parse error` per broken block, exit 1 on errors).
 3. Link check: every `](../../path#LN)` target must exist and have at least N lines; every `](NN-*.md)` must exist.
 

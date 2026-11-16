@@ -1091,7 +1091,7 @@ mod tests {
         let d = repo();
         fs::write(d.path().join("tests/b.php"), "B").unwrap();
         let s = take(d.path(), &ro(&["tests"]), false, &[]);
-        fs::set_permissions(d.path().join("tests/a.php"), fs::Permissions::from_mode(0)).unwrap();
+        fs::set_permissions(d.path().join("tests/a.php"), fs::Permissions::from_mode(0o0)).unwrap();
         fs::write(d.path().join("tests/b.php"), "X").unwrap();
         assert_eq!(ok(s.restore(d.path())), ["tests/a.php", "tests/b.php"]);
         assert_eq!(fs::read_to_string(d.path().join("tests/b.php")).unwrap(), "B");

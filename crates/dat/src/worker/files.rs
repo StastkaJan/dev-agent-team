@@ -94,6 +94,13 @@ pub fn staged_dir(root: &Path, key: &str) -> Result<PathBuf> {
     Ok(root.join("data/worker/files").join(key))
 }
 
+/// `data/worker/files-peers/<key>/<repo>`: a peer's staged files, apart from the primary's.
+pub fn staged_peer_dir(root: &Path, key: &str, repo: &str) -> Result<PathBuf> {
+    crate::stack::check_key(key)?;
+    ensure!(crate::peers::name_ok(repo), "peer {repo:?}: invalid repository name");
+    Ok(root.join("data/worker/files-peers").join(key).join(repo))
+}
+
 /// The lock a key's staged files are written, removed and copied into a box under: the daemon's
 /// `box_files`, teardown, forget and reap, and a worker box's `stack::ensure`. One per staging
 /// dir in this process, so the daemon and its executor share it without knowing each other.
@@ -163,10 +170,21 @@ fn names(files: &[ShippedFile]) -> Vec<(String, u64, u32)> {
 /// Writes one shipment, all or nothing: file `i` of the manifest as `<i>`, plus the manifest.
 /// A previous shipment of `key` is replaced; a box already made from it keeps its own copies.
 pub fn stage(root: &Path, key: &str, files: &[ShippedFile], data: &[u8]) -> Result<()> {
+    stage_into(root, key, staged_dir(root, key)?, files, data)
+}
+
+/// `stage` for one peer: replaces only `files-peers/<key>/<repo>`, never the primary's or
+/// another peer's.
+pub fn stage_peer(root: &Path, key: &str, repo: &str, files: &[ShippedFile], data: &[u8]) -> Result<()> {
+    let dest = staged_peer_dir(root, key, repo)?;
+    private_dir(&root.join("data/worker/files-peers"))?;
+    stage_into(root, key, dest, files, data)
+}
+
+fn stage_into(root: &Path, key: &str, dest: PathBuf, files: &[ShippedFile], data: &[u8]) -> Result<()> {
     check_manifest(files)?;
     let total: u64 = files.iter().map(|f| f.size).sum();
     ensure!(data.len() as u64 == total, "files: {} bytes arrived, the manifest has {total}", data.len());
-    let dest = staged_dir(root, key)?;
     let incoming = root.join("data/worker/files-incoming");
     private_dir(dest.parent().context("staging dir")?)?;
     private_dir(&incoming)?;
@@ -235,10 +253,11 @@ pub fn sweep_incoming(root: &Path) {
     let _ = std::fs::remove_dir_all(root.join("data/worker/files-incoming"));
 }
 
-/// Drops a run's staged files (box teardown, forget, reap).
+/// Drops a run's staged files, its peers' too (box teardown, forget, reap).
 pub fn remove_staged(root: &Path, key: &str) {
     if let Ok(d) = staged_dir(root, key) {
         let _ = std::fs::remove_dir_all(d);
+        let _ = std::fs::remove_dir_all(root.join("data/worker/files-peers").join(key));
     }
 }
 
@@ -253,6 +272,25 @@ mod tests {
 
     fn mode(p: &Path) -> u32 {
         std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn peer_files_stage_in_their_own_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (a, b) = ([f(".env", 1)], [f("x.env", 2)]);
+        stage(tmp.path(), "K-1", &a, b"P").unwrap();
+        stage_peer(tmp.path(), "K-1", "c", &a, b"C").unwrap();
+        stage_peer(tmp.path(), "K-1", "b", &b, b"B1").unwrap();
+        // Staging peer `b` again replaces only `b`.
+        stage_peer(tmp.path(), "K-1", "b", &b, b"B2").unwrap();
+        let read = |d: PathBuf| std::fs::read(d.join("0")).unwrap();
+        assert_eq!(read(staged_dir(tmp.path(), "K-1").unwrap()), b"P");
+        assert_eq!(read(staged_peer_dir(tmp.path(), "K-1", "c").unwrap()), b"C");
+        assert_eq!(read(staged_peer_dir(tmp.path(), "K-1", "b").unwrap()), b"B2");
+        assert!(verify_staged(&staged_peer_dir(tmp.path(), "K-1", "b").unwrap(), &b).is_ok());
+        assert!(staged_peer_dir(tmp.path(), "K-1", "../x").is_err() && staged_peer_dir(tmp.path(), "../K", "b").is_err());
+        remove_staged(tmp.path(), "K-1");
+        assert!(!staged_dir(tmp.path(), "K-1").unwrap().exists() && !tmp.path().join("data/worker/files-peers/K-1").exists());
     }
 
     #[test]

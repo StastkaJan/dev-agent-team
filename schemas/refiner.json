@@ -39,6 +39,23 @@
     },
     "existing_pr": {
      "type": "integer"
+    },
+    "peers": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "repo": {
+        "type": "string"
+       },
+       "ref": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "repo"
+      ]
+     }
     }
    },
    "required": [

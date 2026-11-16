@@ -1,5 +1,7 @@
 # stack.rs integration test: one app, one dependency, unmodified compose.
 # The app mounts the worktree like a real project's compose does (gate commands write into it).
+# `built` is built in the box: its RUN step marks the image when it reached dat-proxy (proxy
+# boxes give builds dat-proxy's address; open boxes have no dat-proxy).
 services:
   app:
     image: busybox:1.36
@@ -9,3 +11,10 @@ services:
       - .:/work
   redis:
     image: redis:7-alpine
+  built:
+    build:
+      context: .
+      dockerfile_inline: |
+        FROM busybox:1.36
+        RUN if grep -q dat-proxy /etc/hosts && nc -w 5 dat-proxy 3128 </dev/null; then touch /reached-proxy; fi
+    command: "true"

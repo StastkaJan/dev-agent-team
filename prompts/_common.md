@@ -10,4 +10,7 @@
 - Severity: `blocker` = wrong behaviour, data loss, security; `major` = clear
   defect or maintainability problem worth a fix round; `nit` = style/taste.
   Never inflate severity.
+- In a run with several repositories (input `repos`), each peer's checkout for
+  this run is at /peers/<repo>, read-only; read its files there. In a chunk
+  in a peer, that peer's checkout is /work, and the primary is read at /refs.
 - If you cannot do the job, return status `blocked` with the reason in summary.

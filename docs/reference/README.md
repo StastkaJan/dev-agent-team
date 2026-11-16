@@ -31,6 +31,7 @@ Limits and failure modes, Tests, Doc drift (where docs and code disagree).
 | 05 | [Remote access: phone, Noise channel, relay](05-remote-and-relay.md) | `crates/remote`, `crates/relay`, `crates/dat/src/remote_cli.rs`, `app/src-tauri/src/phone*.rs` |
 | 06 | [Desktop app and `dat-api`](06-desktop-app.md) | `app/src`, `app/src-tauri`, `crates/api` |
 | 07 | [Configuration, profiles, settings, chat, MCP](07-config-chat-mcp.md) | `crates/dat/src/{config,settings,profile,chat,mcp}.rs`, `crates/mcp-gateway`, `profiles/` |
+| 08 | [Peer repos and their sandboxing](08-peer-repos.md): multi-repo runs, read-only and writable peers | `crates/dat/src/peers.rs`, peer parts of `flow.rs`, `stack.rs`, `runner.rs`, `worker/` |
 
 ## High level
 
@@ -295,3 +296,6 @@ Places where the user docs say something the code does not do. Each page's
 - Config: containers can get API keys and Codex auth, not only the OAuth token.
   `mcp.yaml` edits do not trigger a serve reload. Some default profile keys are
   unread. ([07](07-config-chat-mcp.md))
+- Peers: the spec's agents read peers only through `/refs`; jobs now also mount
+  them read-only at `/peers/<repo>`, and the job input and prompts point there.
+  ([08](08-peer-repos.md))

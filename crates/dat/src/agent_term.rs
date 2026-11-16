@@ -99,15 +99,33 @@ impl Workdir {
     }
 }
 
-/// The dat worktree `cwd` is in: `data/worktrees/<key>` or `data/worktrees/chat/<repo>`, a
-/// folder with a `.git`. Never the collections themselves: they hold every job's files and the
-/// `.gitdir` pins host git trusts.
-fn dat_worktree_of(cwd: &Path, worktrees: &Path) -> Option<PathBuf> {
+/// The dat worktree `cwd` is in: `data/worktrees/<key>`, `data/worktrees/chat/<repo>` or a
+/// writable peer's `data/worktrees/peers/<repo>/<key>` (spec §8), a folder with a `.git`. Never
+/// the collections themselves: they hold every job's files and the `.gitdir` pins host git
+/// trusts. Nor a read-only peer's: it belongs to the run's box.
+fn dat_worktree_of(cwd: &Path, worktrees: &Path, root: &Path) -> Option<PathBuf> {
     let rel = cwd.strip_prefix(worktrees).ok()?;
     let mut parts = rel.components();
     let first = parts.next()?.as_os_str();
-    let wt = if first == "chat" { worktrees.join("chat").join(parts.next()?.as_os_str()) } else { worktrees.join(first) };
+    let wt = if first == "chat" {
+        worktrees.join("chat").join(parts.next()?.as_os_str())
+    } else if first == "peers" {
+        let (repo, key) = (parts.next()?.as_os_str().to_str()?, parts.next()?.as_os_str().to_str()?);
+        if !writable_peer(root, repo, key) { return None; }
+        worktrees.join("peers").join(repo).join(key)
+    } else {
+        worktrees.join(first)
+    };
     std::fs::symlink_metadata(wt.join(".git")).is_ok().then_some(wt)
+}
+
+/// Run `key` has peer `repo` writable (its ctx in the dat root's database, opened read-only).
+fn writable_peer(root: &Path, repo: &str, key: &str) -> bool {
+    let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(c) = rusqlite::Connection::open_with_flags(root.join("data/state.db"), flags) else { return false };
+    let ctx = c.query_row("SELECT ctx FROM issues WHERE key = ?1", [key], |r| r.get::<_, String>(0));
+    ctx.ok().and_then(|t| serde_json::from_str::<crate::flow::Ctx>(&t).ok())
+        .is_some_and(|ctx| ctx.peers.iter().any(|p| p.repo == repo && p.state.is_some()))
 }
 
 /// Where an agent terminal may open: in one dat worktree, or in a folder of `grants` (the
@@ -140,7 +158,7 @@ pub fn check_cwd(cwd: &Path, root: &Path, homes: &[PathBuf], from_env: &[PathBuf
     if inside {
         let worktrees = root.join("data/worktrees");
         let worktrees = std::fs::canonicalize(&worktrees).unwrap_or(worktrees);
-        let wt = dat_worktree_of(&cwd, &worktrees).with_context(|| format!(
+        let wt = dat_worktree_of(&cwd, &worktrees, &root).with_context(|| format!(
             "{} is inside dat's own folder: an agent terminal opens there only in a dat worktree", cwd.display()))?;
         // A credential folder moved into it (~/.ssh a symlink to it) stays out. One holding the
         // dat root (~/.local/share holds a release install) doesn't close its worktrees.
@@ -507,6 +525,40 @@ mod tests {
         // a folder without a .git aren't worktrees. A grant changes none of that.
         for cwd in ["dat/data/worktrees", "dat/data/worktrees/chat", "dat/data/worktrees/junk", "dat/data/repos/gitlab/r2b2/aym.git", "dat/data"] {
             assert!(err(&l, cwd, &["dat/data", "dat/data/repos/gitlab/r2b2/aym.git"]).contains("inside dat's own folder"), "{cwd}");
+        }
+    }
+
+    /// Peer worktrees (`data/worktrees/peers/<repo>/<key>`) belong to a run's box, not to an
+    /// agent terminal: neither one nor the collection opens.
+    #[test]
+    fn a_peer_worktree_does_not_open() {
+        let l = layout();
+        std::fs::create_dir_all(l.root.join("data/worktrees/peers/pr/ABC-1/.git")).unwrap();
+        for cwd in ["dat/data/worktrees/peers/pr/ABC-1", "dat/data/worktrees/peers/pr", "dat/data/worktrees/peers"] {
+            assert!(err(&l, cwd, &[]).contains("inside dat's own folder"), "{cwd}");
+        }
+    }
+
+    /// Spec §8: a writable peer's worktree opens (to resolve a conflict there); a read-only
+    /// one of the same run, or one of a run that doesn't have it writable, stays refused.
+    #[test]
+    fn a_terminal_opens_in_a_writable_peer_worktree() {
+        let l = layout();
+        for (repo, key) in [("pr", "ABC-1"), ("ro", "ABC-1"), ("pr", "ABC-2")] {
+            std::fs::create_dir_all(l.root.join(format!("data/worktrees/peers/{repo}/{key}/src"))).unwrap();
+            std::fs::create_dir_all(l.root.join(format!("data/worktrees/peers/{repo}/{key}/.git"))).unwrap();
+        }
+        let c = crate::db::open(&l.root.join("data/state.db")).unwrap();
+        let ctx = |writable: bool| serde_json::json!({"repo": "aym", "peers": [
+            {"repo": "pr", "ref": "master", "state": if writable { serde_json::json!({"branch": "feat/x"}) } else { serde_json::Value::Null }},
+            {"repo": "ro", "ref": "master"}]}).to_string();
+        c.execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('ABC-1', 'CHUNKS', 0, 0, ?1), ('ABC-2', 'CHUNKS', 0, 0, ?2)",
+            [ctx(true), ctx(false)]).unwrap();
+        drop(c);
+        let pr = l.root.join("data/worktrees/peers/pr/ABC-1");
+        assert_eq!(check(&l, "dat/data/worktrees/peers/pr/ABC-1/src", &[]).unwrap(), Workdir { mount: Mount::DatWorktree(pr), rel: "src".into() });
+        for cwd in ["dat/data/worktrees/peers/ro/ABC-1", "dat/data/worktrees/peers/pr/ABC-2", "dat/data/worktrees/peers/pr", "dat/data/worktrees/peers"] {
+            assert!(err(&l, cwd, &[]).contains("inside dat's own folder"), "{cwd}");
         }
     }
 

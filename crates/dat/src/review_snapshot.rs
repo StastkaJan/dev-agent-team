@@ -94,13 +94,13 @@ mod tests {
         let (clone, base, first, head) = pr_repo(tmp.path());
         let review = crate::review::Review { head: head.clone(), merge_base: base.clone(), since: Some(first), ..Default::default() };
         let gone = tmp.path().join("gone");
-        let ctx = Ctx { source: Some(clone.clone()), worktree: Some(gone.clone()), review: Some(review.clone()), ..Default::default() };
+        let ctx = Ctx { review: Some(review.clone()), main: crate::flow::RepoState { source: Some(clone.clone()), worktree: Some(gone.clone()), ..Default::default() }, ..Default::default() };
         let s = App::snapshot(&ctx).unwrap();
         assert_eq!(s, take(&clone, &head, &base, review.since.as_deref()).unwrap());
         // A run from before Plan 2 has only its worktree here.
         let wt = tmp.path().join("wt");
         git(&clone, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap(), &head]);
-        let old = Ctx { worktree: Some(wt), review: Some(review.clone()), ..Default::default() };
+        let old = Ctx { review: Some(review.clone()), main: crate::flow::RepoState { worktree: Some(wt), ..Default::default() }, ..Default::default() };
         assert_eq!(App::snapshot(&old).unwrap(), s);
         assert!(App::snapshot(&Ctx { review: Some(review), ..Default::default() }).is_err());
     }

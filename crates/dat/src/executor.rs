@@ -62,6 +62,10 @@ pub struct JobSpec {
     /// This machine's view of the job's MCP access: key, servers and, for a worker job, the laptop's grant record. Never serialized: a worker gets `worker_mcp`.
     #[serde(skip)]
     pub mcp: Option<runner::McpJob>,
+    /// A run's peer repos (protocol 6): the runner mounts only their checkouts at /peers, never
+    /// one a dropped peer left on disk. `None`: a job outside a run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peers: Option<Vec<String>>,
 }
 
 /// A worker job's MCP access (run host spec §6.2): its key and the servers it may name. No grant
@@ -81,6 +85,33 @@ impl std::fmt::Debug for WorkerMcp {
     }
 }
 
+/// A peer's code at one commit, for a run's peer worktrees on a worker (peer repos spec §7).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerCheckout {
+    pub repo: String,
+    pub sha: String,
+    /// A writable peer's run branch in the worker's clone of the repo, checked out. `None`: a
+    /// detached checkout at `sha`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    /// With `branch`: the switch (the laptop has checked the branch's reuse against its clone
+    /// and the remote), so `branch` is put at `sha` whatever the worker's cache of it holds.
+    /// Otherwise an existing `branch` is kept as it is (the run's commits), a missing one made at `sha`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reset: bool,
+}
+
+/// Run `key`'s peer worktrees: one checkout per peer at its `sha`, detached unless it names a branch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PeerWorktreeSpec {
+    pub key: String,
+    pub peers: Vec<PeerCheckout>,
+    /// Peers whose worktrees already exist: left as they are, not removed as stale.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub keep: Vec<String>,
+}
+
+
 /// A gate run's inputs; the executor adds its own root, box limits and event sink.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GateSpec {
@@ -94,6 +125,20 @@ pub struct GateSpec {
     /// `RemoteExecutor::gate` ships the contents first. Empty for runs on this machine.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<ShippedFile>,
+    /// Other repositories' stacks in the run's box (peer repos spec §6). Since protocol 6 a
+    /// worker gate carries them too; the daemon checks each against its own peer worktrees.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peers: Vec<crate::stack::PeerTarget>,
+    /// The checkout the gate runs in: a repo name (the primary's or a peer's); `None`: the primary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+}
+
+impl GateSpec {
+    /// The target checkout's worktree (`wt` when the target is the primary).
+    pub fn job_wt(&self) -> Result<PathBuf> {
+        Ok(crate::stack::target_peer(&self.repo_name, self.target.as_deref(), &self.peers)?.map_or_else(|| self.wt.clone(), |p| p.wt.clone()))
+    }
 }
 
 /// One `files:` match a worker's box gets (spec §6.1). Only its name, size and mode travel in
@@ -123,7 +168,8 @@ pub enum GateKind {
 #[serde(rename_all = "snake_case")]
 pub enum GitOp {
     Head,
-    Diff { base: String, stat: bool },
+    /// `prefix`: the repo's name, put in front of every path (multi-repo runs).
+    Diff { base: String, stat: bool, #[serde(default, skip_serializing_if = "Option::is_none")] prefix: Option<String> },
     CommitAll { message: String },
     ResetTo { sha: String },
     Squash { base: String, message: String },
@@ -134,6 +180,8 @@ pub enum GitOp {
     PutBack { base: String, paths: Vec<String> },
     /// `git::changed_files`: the names in `base...HEAD`.
     ChangedFiles { base: String },
+    /// `git::is_clean`: no change in the worktree (a peer's, for the refresh check).
+    IsClean,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -142,6 +190,7 @@ pub enum GitOut {
     Text(String),
     Commit(Option<String>),
     Files(Vec<String>),
+    Bool(bool),
     Done,
 }
 
@@ -197,6 +246,10 @@ pub struct SyncSpec {
     /// in `data/repos/refs/<repo>.git`. `None` is code sync.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub branches: Option<BTreeMap<String, String>>,
+    /// A `/refs` sync only: commits besides the branch tips (peers' commits, spec §7), each kept
+    /// under `refs/dat-peer/<sha>` so `git show <sha>:<path>` works on the shallow copy.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra: Vec<String>,
 }
 
 /// Worker → laptop: the run branch into the laptop's `refs/dat/run/<key>`.
@@ -252,6 +305,16 @@ pub trait Executor: Send + Sync {
     fn teardown<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()>;
     /// Removes every box except those of `keep`.
     fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped>;
+    /// Makes `spec`'s peer worktrees on the executing machine (moving existing ones, removing
+    /// those of peers no longer listed): repo → worktree path there.
+    fn prepare_peer_worktrees<'a>(&'a self, _spec: &'a PeerWorktreeSpec) -> BoxFut<'a, Vec<(String, PathBuf)>> {
+        Box::pin(async { bail!("peer worktrees are not available through this executor") })
+    }
+    /// Moves peer `repo` of `spec`'s run to `sha`, in its box too (peer repos spec §6.5).
+    /// Only an executor with a stack has peers: every other one refuses.
+    fn refresh_peer<'a>(&'a self, _spec: &'a GateSpec, _repo: &'a str, _sha: &'a str, _sink: stack::Sink) -> BoxFut<'a, ()> {
+        Box::pin(async { bail!("peer refreshes are not available through this executor") })
+    }
 }
 
 impl<'e> dyn Executor + 'e {
@@ -260,13 +323,25 @@ impl<'e> dyn Executor + 'e {
     }
 
     pub async fn diff(&self, wt: &Path, base: &str, stat: bool) -> Result<String> {
-        self.git(wt, GitOp::Diff { base: base.into(), stat }).await?.text()
+        self.git(wt, GitOp::Diff { base: base.into(), stat, prefix: None }).await?.text()
+    }
+
+    pub async fn diff_prefixed(&self, wt: &Path, base: &str, prefix: &str) -> Result<String> {
+        self.git(wt, GitOp::Diff { base: base.into(), stat: false, prefix: Some(prefix.into()) }).await?.text()
     }
 
     pub async fn changed_files(&self, wt: &Path, base: &str) -> Result<Vec<String>> {
         match self.git(wt, GitOp::ChangedFiles { base: base.into() }).await? {
             GitOut::Files(f) => Ok(f),
             other => bail!("git changed_files: unexpected {other:?}"),
+        }
+    }
+
+    /// `git::is_clean` of `wt`.
+    pub async fn is_clean(&self, wt: &Path) -> Result<bool> {
+        match self.git(wt, GitOp::IsClean).await? {
+            GitOut::Bool(b) => Ok(b),
+            other => bail!("git is_clean: unexpected {other:?}"),
         }
     }
 
@@ -487,7 +562,7 @@ fn key_of(spec: &JobSpec) -> String {
 fn git_op(wt: &Path, op: GitOp) -> Result<GitOut> {
     Ok(match op {
         GitOp::Head => GitOut::Text(git::head(wt)?),
-        GitOp::Diff { base, stat } => GitOut::Text(git::diff(wt, &base, stat)?),
+        GitOp::Diff { base, stat, prefix } => GitOut::Text(git::diff(wt, &base, stat, prefix.as_deref())?),
         GitOp::CommitAll { message } => GitOut::Commit(git::commit_all(wt, &message)?),
         GitOp::ResetTo { sha } => {
             git::reset_to(wt, &sha)?;
@@ -501,6 +576,7 @@ fn git_op(wt: &Path, op: GitOp) -> Result<GitOut> {
         GitOp::SnapshotTree => GitOut::Text(git::snapshot_tree(wt)?),
         GitOp::PutBack { base, paths } => GitOut::Text(git::put_back(wt, &base, &paths)?.to_string()),
         GitOp::ChangedFiles { base } => GitOut::Files(git::changed_files(wt, &base)?),
+        GitOp::IsClean => GitOut::Bool(git::is_clean(wt)?),
     })
 }
 
@@ -553,12 +629,14 @@ impl LocalExecutor {
                 staged: crate::worker::files::staged_dir(&self.root, &spec.key)?,
                 files: spec.files.clone(),
                 bare: self.bare_repo(&spec.repo_name)?,
+                peer_bares: spec.peers.iter().map(|p| Ok((p.repo_name.clone(), self.bare_repo(&p.repo_name)?))).collect::<Result<_>>()?,
             }),
             false => None,
         };
         Ok(stack::Target {
             root: self.root.clone(), key: spec.key.clone(), repo_name: spec.repo_name.clone(), repo: spec.repo.clone(),
             wt: spec.wt.clone(), base_sha: spec.base_sha.clone(), boxes: self.boxes.clone(), managed: spec.managed, sink, shipped,
+            peers: spec.peers.clone(), target: spec.target.clone(),
         })
     }
 
@@ -621,6 +699,7 @@ impl LocalExecutor {
             refs: &spec.refs,
             box_socket: shell.as_ref().map(BoxShell::sock),
             mcp: spec.mcp.as_ref(),
+            peers: spec.peers.as_deref(),
         };
         let out = runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await;
         let out = match shell {
@@ -691,6 +770,47 @@ impl Executor for LocalExecutor {
         })
     }
 
+    fn prepare_peer_worktrees<'a>(&'a self, spec: &'a PeerWorktreeSpec) -> BoxFut<'a, Vec<(String, PathBuf)>> {
+        Box::pin(async move {
+            // Only a worker has no profile to name sources: the laptop's flow makes its own.
+            ensure!(self.owned_only, "peer worktrees on this machine are made by the flow");
+            stack::check_key(&spec.key)?;
+            // Every name is checked before anything moves.
+            for b in spec.peers.iter().filter_map(|p| p.branch.as_deref()) {
+                git::check_branch(b)?;
+            }
+            let names: Vec<String> = spec.peers.iter().map(|p| p.repo.clone()).chain(spec.keep.iter().cloned()).collect();
+            for wt in crate::peers::stale_worktrees(&self.root, &spec.key, &names) {
+                git::remove_worktree(&wt)?;
+            }
+            let mut out = Vec::new();
+            for p in &spec.peers {
+                ensure!(crate::peers::name_ok(&p.repo), "peer {:?}: invalid repository name", p.repo);
+                let bare = self.bare_repo(&p.repo)?;
+                ensure!(bare.join("HEAD").is_file(), "repository {} was never synced to this worker", p.repo);
+                let wt = crate::peers::worktree(&self.root, &p.repo, &spec.key);
+                let common = git::common_dir(&bare)?;
+                // Where the checkout ends: a kept branch's own tip, else `sha`.
+                let kept = p.branch.as_ref().filter(|_| !p.reset)
+                    .and_then(|b| git::rev_parse(&common, &format!("refs/heads/{b}^{{commit}}")).ok());
+                let at = kept.unwrap_or_else(|| p.sha.clone());
+                // A checkout already there that only gets its branch moves no file: its box stays.
+                if !(p.branch.is_some() && git::head(&wt).is_ok_and(|h| h == at)) {
+                    // An old checkout moves under a running box (its services write as root): the box goes first.
+                    if std::fs::symlink_metadata(&wt).is_ok() && self.has_box(&spec.key) {
+                        stack::teardown(&self.root, &spec.key).await?;
+                    }
+                    git::prepare_detached(&common, &wt, &at)?;
+                }
+                if let Some(branch) = &p.branch {
+                    git::set_branch(&wt, branch, &at)?;
+                }
+                out.push((p.repo.clone(), wt));
+            }
+            Ok(out)
+        })
+    }
+
     fn restart<'a>(&'a self, wt: &'a Path, branch: &'a str, base: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move {
             self.settle(wt).await?;
@@ -709,11 +829,22 @@ impl Executor for LocalExecutor {
                 stack::teardown(&self.root, key).await?;
             }
             git::remove_worktree(&wt)?;
+            // Its peers' worktrees too (teardown verified them with the box): each one tried,
+            // the first failure reported once the rest is done.
+            let mut failed = None;
+            for peer in crate::peers::stale_worktrees(&self.root, key, &[]) {
+                if let Err(e) = git::remove_worktree(&peer) {
+                    failed.get_or_insert(e.context(format!("removing peer worktree {}", peer.display())));
+                }
+                // A writable peer's box shells leave their markers beside it too.
+                let _ = std::fs::remove_file(crate::boxshell::shell_marker(&peer));
+                let _ = std::fs::remove_file(crate::boxshell::taint_marker(&peer));
+            }
             let _ = std::fs::remove_file(gates::marker(&wt));
             // The worktree is gone: so is whatever its box shells left to do.
             let _ = std::fs::remove_file(crate::boxshell::shell_marker(&wt));
             let _ = std::fs::remove_file(crate::boxshell::taint_marker(&wt));
-            Ok(())
+            failed.map_or(Ok(()), Err)
         })
     }
 
@@ -731,7 +862,10 @@ impl Executor for LocalExecutor {
 
     fn gate<'a>(&'a self, spec: &'a GateSpec, kind: GateKind, sink: stack::Sink) -> BoxFut<'a, Vec<GateResult>> {
         Box::pin(async move {
-            scrubbed(&self.root, &spec.key, crate::boxshell::settle_worktree(&self.root, &spec.key, &spec.wt).await)?;
+            // Every checkout of the box: a writable peer's box shell may not have closed either.
+            for wt in std::iter::once(&spec.wt).chain(spec.peers.iter().map(|p| &p.wt)) {
+                scrubbed(&self.root, &spec.key, crate::boxshell::settle_worktree(&self.root, &spec.key, wt).await)?;
+            }
             let t = self.target(spec, sink)?;
             let out = async {
                 Ok(match kind {
@@ -759,6 +893,13 @@ impl Executor for LocalExecutor {
 
     fn teardown<'a>(&'a self, key: &'a str) -> BoxFut<'a, ()> {
         Box::pin(async move { stack::teardown(&self.root, key).await })
+    }
+
+    fn refresh_peer<'a>(&'a self, spec: &'a GateSpec, repo: &'a str, sha: &'a str, sink: stack::Sink) -> BoxFut<'a, ()> {
+        Box::pin(async move {
+            let t = self.target(spec, sink)?;
+            scrubbed(&self.root, &spec.key, stack::refresh_peer(&t, repo, sha).await)
+        })
     }
 
     fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> {
@@ -797,7 +938,7 @@ mod tests {
 
     #[test]
     fn git_ops_round_trip_as_json() {
-        for op in [GitOp::Head, GitOp::Diff { base: "b".into(), stat: true },
+        for op in [GitOp::Head, GitOp::Diff { base: "b".into(), stat: true, prefix: Some("r".into()) },
             GitOp::CommitAll { message: "m".into() }, GitOp::ResetTo { sha: "s".into() }, GitOp::Squash { base: "b".into(), message: "m".into() },
             GitOp::ChangedFiles { base: "b".into() }] {
             let back: GitOp = serde_json::from_value(serde_json::to_value(&op).unwrap()).unwrap();
@@ -938,8 +1079,81 @@ mod tests {
 
     fn shell_spec(wt: &Path) -> crate::boxshell::ShellSpec {
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, agent_shell: true}").unwrap();
-        let gate = GateSpec { key: "K-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None, managed: true, files: vec![] };
+        let gate = GateSpec { target: None, key: "K-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None, managed: true, files: vec![], peers: vec![] };
         crate::boxshell::ShellSpec { gate, readonly: vec!["tests".into()], whole_ro: false, writable: vec![] }
+    }
+
+    #[test]
+    fn gate_specs_without_peers_serialize_as_before() {
+        let v = serde_json::to_value(GateSpec { peers: vec![], ..shell_spec(Path::new("/wt/K-1")).gate }).unwrap();
+        assert!(v.get("peers").is_none(), "{v}");
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: serde_yaml::from_str("vcs: local").unwrap(), wt: "/r/data/worktrees/peers/pr/K-1".into() , files: vec![], sha: None };
+        let v = serde_json::to_value(GateSpec { peers: vec![peer], ..shell_spec(Path::new("/wt/K-1")).gate }).unwrap();
+        let back: GateSpec = serde_json::from_value(v).unwrap();
+        assert_eq!((back.peers[0].repo_name.as_str(), back.peers[0].wt.as_path()), ("pr", Path::new("/r/data/worktrees/peers/pr/K-1")));
+    }
+
+    /// The trait default (an executor without boxes, as tests' fakes) refuses.
+    #[tokio::test]
+    async fn the_trait_default_refuses_peer_refreshes() {
+        let spec = shell_spec(Path::new("/wt/K-1")).gate;
+        let e = crate::worker::testing::FakeExecutor.refresh_peer(&spec, "pr", "abc", crate::stack::noop_sink()).await.unwrap_err();
+        assert!(e.to_string().contains("not available through this executor"), "{e}");
+    }
+
+    /// A worker daemon's `LocalExecutor` no longer refuses a peered spec up front: it checks the peer itself.
+    #[tokio::test]
+    async fn a_workers_local_executor_takes_a_peered_spec() {
+        let tmp = tempfile::tempdir().unwrap();
+        let worker = LocalExecutor { owned_only: true, ..LocalExecutor::new(tmp.path(), Boxes::default()) };
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: serde_yaml::from_str("vcs: local").unwrap(), wt: tmp.path().join("data/worktrees/peers/pr/K-1") , files: vec![], sha: None };
+        let spec = GateSpec { peers: vec![peer], ..shell_spec(&tmp.path().join("data/worktrees/K-1")).gate };
+        let e = worker.refresh_peer(&spec, "pr", "abc", crate::stack::noop_sink()).await.unwrap_err();
+        assert!(e.to_string().contains("has no compose `stack:`"), "{e}");
+    }
+
+    /// `forget` removes the run's peer worktrees with its own, and no other run's.
+    #[tokio::test]
+    async fn forget_removes_the_runs_peer_worktrees() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        git(tmp.path(), &["init", "-q", "-b", "main", src.to_str().unwrap()]);
+        std::fs::write(src.join("a"), "1").unwrap();
+        git(&src, &["add", "."]);
+        git(&src, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init"]);
+        let sha = git(&src, &["rev-parse", "HEAD"]);
+        let e = LocalExecutor::new(tmp.path(), Boxes::default());
+        let wt = e.worktree("K-1");
+        git::prepare_detached(&src, &wt, &sha).unwrap();
+        let (mine, other) = (crate::peers::worktree(tmp.path(), "pr", "K-1"), crate::peers::worktree(tmp.path(), "pr", "K-2"));
+        git::prepare_detached(&src, &mine, &sha).unwrap();
+        git::prepare_detached(&src, &other, &sha).unwrap();
+        e.forget("K-1").await.unwrap();
+        assert!(!wt.exists() && !mine.exists() && !git::pin_path(&mine).exists());
+        assert!(other.exists(), "another run's peer worktree is kept");
+    }
+
+    /// A peer worktree that can't be removed doesn't stop the others or the marker cleanup;
+    /// its error comes back at the end.
+    #[tokio::test]
+    async fn forget_tries_every_peer_worktree_and_reports_the_first_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let e = LocalExecutor::new(tmp.path(), Boxes::default());
+        let wt = e.worktree("K-1");
+        std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
+        std::fs::write(gates::marker(&wt), "x").unwrap();
+        let (stuck, pr) = (crate::peers::worktree(tmp.path(), "aym", "K-1"), crate::peers::worktree(tmp.path(), "pr", "K-1"));
+        std::fs::create_dir_all(stuck.join("d")).unwrap();
+        std::fs::create_dir_all(&pr).unwrap();
+        let locked = stuck.parent().unwrap().to_path_buf();
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let r = e.forget("K-1").await;
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let err = format!("{:#}", r.unwrap_err());
+        assert!(err.contains("removing peer worktree") && err.contains("aym"), "{err}");
+        assert!(!pr.exists(), "the next peer worktree is still removed");
+        assert!(!gates::marker(&wt).exists(), "the markers are still cleaned up");
     }
 
     /// A shell travels to a worker in the job's arguments; a job without one is sent as before
@@ -1434,7 +1648,7 @@ mod tests {
         let repo: crate::profile::Repo = serde_yaml::from_str(
             "vcs: local\ncommands: {setup: 'true'}\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
         let files = vec![ShippedFile { rel: ".env.local".into(), size: 3, mode: 0o644, src: PathBuf::new() }];
-        let spec = GateSpec { key: key.clone(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true, files: files.clone() };
+        let spec = GateSpec { target: None, key: key.clone(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true, files: files.clone(), peers: vec![] };
         let gate = |owned_only| {
             let exec = LocalExecutor { root: tmp.path().to_path_buf(), boxes: Default::default(), owned_only };
             let spec = spec.clone();

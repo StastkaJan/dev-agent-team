@@ -13,6 +13,7 @@ mod gates;
 mod git;
 mod mcp;
 mod org;
+mod peers;
 mod pool;
 mod profile;
 mod remote_cli;
@@ -152,6 +153,12 @@ enum Cmd {
         /// Without it, the repo's or profile's `run_on` applies.
         #[arg(long)]
         on: Option<String>,
+        /// Bring another repo's stack up in this run's box (`<repo>` or `<repo>@<branch>`, `:rw` to make it writable at plan approval); repeatable. Overrides the refiner's choice.
+        #[arg(long = "peer")]
+        peer: Vec<String>,
+        /// No peers, whatever the refiner says.
+        #[arg(long, conflicts_with = "peer")]
+        no_peers: bool,
     },
     /// Hand a chat thread to the dev team as a ticket-less run; the conversation comes on stdin.
     StartChat {
@@ -261,6 +268,9 @@ enum StackCmd {
         /// Base commit for image resolution; default: merge-base with the repo's base branch.
         #[arg(long)]
         base: Option<String>,
+        /// A peer repo's worktree to bring up in the box too: `<repo>=<worktree>` (repeatable).
+        #[arg(long)]
+        peer: Vec<String>,
     },
     /// Boxes on this machine.
     Ls,
@@ -1023,6 +1033,7 @@ async fn main() -> Result<()> {
                 cleaning: Default::default(),
                 cleanup_turns: Default::default(),
                 gateway: std::sync::Arc::new(mcp::Docker),
+                local: None,
                 root: root.clone(),
                 profile,
                 agents,
@@ -1067,7 +1078,7 @@ async fn main() -> Result<()> {
         Cmd::Stack { action } => {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             match action {
-                StackCmd::Gate { repo, gate, worktree, key, base } => {
+                StackCmd::Gate { repo, gate, worktree, key, base, peer } => {
                     let r = profile.repos.get(&repo).with_context(|| format!("unknown repository {repo}"))?.clone();
                     anyhow::ensure!(r.stack.is_some(), "{repo} has no `stack:`");
                     let wt = std::fs::canonicalize(&worktree).with_context(|| format!("worktree {}", worktree.display()))?;
@@ -1077,8 +1088,9 @@ async fn main() -> Result<()> {
                         Some(b) => Some(b),
                         None => r.base_branch().ok().and_then(|b| git::merge_base(&wt, &b).ok()),
                     };
+                    let peers = gate_peers(&profile, &repo, &peer)?;
                     let t = stack::Target { root: root.clone(), key, repo_name: repo, repo: r, wt, base_sha: base,
-                        boxes: profile.boxes.clone(), managed: false, shipped: None,
+                        boxes: profile.boxes.clone(), managed: false, shipped: None, peers, target: None,
                         sink: std::sync::Arc::new(|kind, data| eprintln!("{kind} {data}")) };
                     let results = match gate.as_str() {
                         "setup" => gates::setup(&t).await?.into_iter().collect::<Vec<_>>(),
@@ -1147,16 +1159,18 @@ async fn main() -> Result<()> {
             flow::move_run(&root, &profile::active_name(&root), &conn, &key, &on)?;
             println!("Move of {key} to {on} requested; `dat serve` applies it between steps");
         }
-        Cmd::Start { key, package, subagents, instructions, on } => {
+        Cmd::Start { key, package, subagents, instructions, on, peer, no_peers } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
             let choice = host::HostChoice::from_on(on.as_deref());
+            let light = selection.package(&root)?.engine == packages::Engine::SingleAgent;
+            let peers = start_peers(&profile, &peer, no_peers, light)?;
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
             let instructions = instructions.filter(|s| !s.trim().is_empty());
             flow::start_run(&root, &profile.name, &conn, &choice, |c| {
-                flow::enqueue_with_package(c, &issue, "manual", Some(selection), instructions, &choice)?;
+                flow::enqueue_with_package(c, &issue, "manual", Some(selection), instructions, &choice, peers)?;
                 Ok(issue.key.clone())
             })?;
             println!("{key} handed to the team{}; `dat serve` picks it up within seconds", placement(&choice));
@@ -1177,7 +1191,7 @@ async fn main() -> Result<()> {
             let choice = host::HostChoice::from_on(on.as_deref());
             let instructions = instructions.filter(|s| !s.trim().is_empty());
             flow::start_run(&root, &profile.name, &conn, &choice, |c| {
-                flow::enqueue_with_package(c, &issue, "chat", Some(selection), instructions, &choice)?;
+                flow::enqueue_with_package(c, &issue, "chat", Some(selection), instructions, &choice, None)?;
                 Ok(issue.key.clone())
             })?;
             println!("{}", issue.key);
@@ -1456,6 +1470,7 @@ async fn main() -> Result<()> {
                     refs: &[],
                     box_socket: None,
                     mcp: mcp_job.as_ref(),
+                    peers: None,
                 };
                 let out = runner::run(&job, |sig| pool::apply(&mut state, sig, db::now())).await?;
                 db::save_cred_state(&conn, &state)?;
@@ -1491,6 +1506,36 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
+/// `dat stack gate --peer <repo>=<worktree>`: configured compose repos, canonical worktrees.
+fn gate_peers(profile: &profile::Profile, primary: &str, peer: &[String]) -> Result<Vec<stack::PeerTarget>> {
+    let mut args = Vec::new();
+    let mut wts = Vec::new();
+    for p in peer {
+        let (name, wt) = p.split_once('=').with_context(|| format!("invalid --peer {p:?}: expected `<repo>=<worktree>`"))?;
+        args.push(peers::PeerArg { repo: name.trim().to_string(), r#ref: None, rw: false });
+        let canon = std::fs::canonicalize(wt).with_context(|| format!("peer {name}: worktree {wt}"))?;
+        anyhow::ensure!(canon.is_dir(), "peer {name}: worktree {wt} is not a directory");
+        wts.push(canon);
+    }
+    peers::validate(profile, primary, &args)?;
+    Ok(args.into_iter().zip(wts).map(|(a, wt)| stack::PeerTarget { repo: profile.repos[&a.repo].clone(), repo_name: a.repo, wt, files: vec![], sha: None }).collect())
+}
+
+/// `dat start`'s peers: `None` = the refiner chooses, `Some(v)` = fixed (empty = `--no-peers`).
+/// An invalid, unknown or repeated `--peer` is a start error; so is `:rw` with a light
+/// (single-agent) package (P12).
+fn start_peers(profile: &profile::Profile, peer: &[String], no_peers: bool, light: bool) -> Result<Option<Vec<peers::PeerArg>>> {
+    let peers = if no_peers { Some(vec![]) } else if peer.is_empty() { None }
+        else { Some(peer.iter().map(|s| peers::parse_arg(s)).collect::<Result<Vec<_>>>()?) };
+    if let Some(p) = &peers {
+        peers::check_known(profile, p)?;
+        if let (Some(rw), true) = (p.iter().find(|a| a.rw), light) {
+            anyhow::bail!("writable peers need a team package: drop `:rw` from --peer {}", rw.repo);
+        }
+    }
+    Ok(peers)
+}
+
 /// What `--on` did, for the line printed after a start.
 fn placement(choice: &host::HostChoice) -> String {
     match choice {
@@ -1503,6 +1548,59 @@ fn placement(choice: &host::HostChoice) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_gate_takes_peer_worktrees() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["dat", "stack", "gate", "calcstack", "test", "--worktree", "w", "--peer", "calcpeer=data/worktrees/peers/calcpeer/w"]).unwrap();
+        let Cmd::Stack { action: StackCmd::Gate { peer, .. } } = cli.cmd else { panic!() };
+        assert_eq!(peer, ["calcpeer=data/worktrees/peers/calcpeer/w"]);
+    }
+
+    #[test]
+    fn a_gate_peer_worktree_must_be_a_directory() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        let p = profile::load(tmp.path(), "t").unwrap();
+        let file = tmp.path().join("not-a-dir");
+        std::fs::write(&file, "x").unwrap();
+        let e = gate_peers(&p, "aym", &[format!("pr={}", file.display())]).unwrap_err().to_string();
+        assert!(e.contains("peer pr") && e.contains("is not a directory"), "{e}");
+        let dir = tmp.path().join("wt");
+        std::fs::create_dir(&dir).unwrap();
+        let t = gate_peers(&p, "aym", &[format!("pr={}", dir.display())]).unwrap();
+        assert_eq!(t[0].wt, std::fs::canonicalize(&dir).unwrap());
+    }
+
+    #[test]
+    fn start_peers_are_validated_at_start() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        let p = profile::load(tmp.path(), "t").unwrap();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        let err = |v: &[&str]| start_peers(&p, &s(v), false, false).unwrap_err().to_string();
+        assert!(err(&["nope"]).contains("not a configured repository"));
+        assert!(err(&["pr", "pr@x"]).contains("listed twice"));
+        assert!(err(&["@x"]).contains("invalid peer"));
+        assert_eq!(start_peers(&p, &s(&["pr"]), false, false).unwrap().unwrap().len(), 1);
+        assert_eq!(start_peers(&p, &[], true, false).unwrap(), Some(vec![]));
+        assert_eq!(start_peers(&p, &[], false, false).unwrap(), None);
+        // `:rw` needs a team package (P12); a plain peer doesn't.
+        assert!(start_peers(&p, &s(&["pr:rw"]), false, false).unwrap().unwrap()[0].rw);
+        let e = start_peers(&p, &s(&["pr@x:rw"]), false, true).unwrap_err().to_string();
+        assert_eq!(e, "writable peers need a team package: drop `:rw` from --peer pr");
+        assert!(start_peers(&p, &s(&["pr"]), false, true).is_ok());
+    }
+
+    #[test]
+    fn start_takes_peers_or_no_peers() {
+        use clap::Parser;
+        let cli = Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr", "--peer", "aym@feat/x"]).unwrap();
+        let Cmd::Start { peer, no_peers, .. } = cli.cmd else { panic!() };
+        assert_eq!((peer, no_peers), (vec!["pr".to_string(), "aym@feat/x".into()], false));
+        assert!(Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr", "--no-peers"]).is_err());
+        assert!(Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr:rw", "--no-peers"]).is_err(), "`:rw` with --no-peers");
+    }
 
     #[test]
     fn connector_commands_run_on_the_worker() {

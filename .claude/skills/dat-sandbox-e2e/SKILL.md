@@ -118,6 +118,83 @@ git add . && git commit -q -m "chore: sandbox repo" && cd -
    (box gone from `dat stack ls`) when the run reaches `CI_WAIT`.
 For the full aym check run `scripts/box-acceptance.sh`.
 
+## Peer repos
+Checks that a run brings other repos' stacks (peers) up in its box (spec 2026-11-11-peer-repos).
+Needs what Stack box needs, plus the `calcstack` sandbox above.
+1. Sandbox repos under `data/sandbox/` (give each `git config user.name/user.email`: agents commit there):
+   - `calcpeer`: `docker-compose.yml` with a service `echo` (`image: node:24-alpine`,
+     `command: ["node", "/srv/echo.js"]`, `volumes: [.:/srv]`,
+     `networks: {default: {}, e2epeer: {aliases: [peer-echo]}}`) and top-level
+     `networks: {e2epeer: {external: true}}`, plus a service `app` (`node:24-alpine`, `command: sleep
+     infinity`, `volumes: [.:/srv]`, `working_dir: /srv`) that the test gate runs in, so a test
+     may start echo.js on 7000 without colliding with `echo`; `echo.js` is
+     `require('node:net').createServer((s) => s.pipe(s)).listen(7000)` inside
+     `if (require.main === module)` (a test that requires it unguarded hangs its red gate for the
+     whole gate timeout). Commit on master, then a
+     branch `broken` that sets `image: does-not-exist:1`.
+   - `calcstack2`: `git clone data/sandbox/calcstack`, `git remote remove origin`; its `app` gets
+     `networks: {default: {}, e2epeer: {}}` plus the same external `e2epeer`, and `test.js` a
+     third test that writes `hello-peer` to `peer-echo:7000` and expects it back.
+2. `profiles/e2e/repos.yaml` has both. Only calcpeer has a `prepare`
+   (`docker network create e2epeer || true`), so calcstack2's `up` works only when the peer's
+   prepare ran first. Box memory is the sum of the checkouts' `stack.memory` (default 8g each),
+   so they set `memory: 2g` / `4g`; with the defaults a 2-repo box exceeds a 16 GB laptop's budget.
+3. Box only (free):
+```
+cargo build -q
+git -C data/sandbox/calcstack2 worktree add --detach $PWD/data/worktrees/peere2e-1
+git -C data/sandbox/calcpeer worktree add --detach $PWD/data/worktrees/peers/calcpeer/peere2e-1
+DAT_PROFILE=e2e target/debug/dat stack gate calcstack2 test --worktree data/worktrees/peere2e-1 --peer calcpeer=data/worktrees/peers/calcpeer/peere2e-1
+```
+   Exit 0, three tests pass (`peer-echo echoes` among them). Then `dat stack down peere2e-1`
+   (a running box is reused as is, so a compose edit needs a fresh box), set
+   `image: does-not-exist:1` in the peer worktree's compose and rerun: exit 1,
+   `Error: box setup failed: peer calcpeer: compose up failed: …`, `box_failed` and no `test`
+   result. Clean up: `dat stack down peere2e-1`, `git worktree remove --force` both worktrees,
+   `docker volume rm dat-boxcache-calcstack2-0`.
+4. Full flow (Haiku, team package). Tickets in `data/local/issues/`: keep the code under test in a
+   module (e.g. a new `calc.js` that `test.js` requires), not in `test.js`: a function added to
+   `test.js` passes before any implementation and the run escalates
+   `new tests still pass before any implementation`.
+   - `dat start PEER-1 --peer calcpeer`, serve `--model haiku`. Expect `peers`
+     (`calcpeer @ default branch`), `peer_checked_out {repo: calcpeer, ref: master, sha}`,
+     `box_up`, `gate {name: baseline, ok: true, peers: {calcpeer: <sha>}}`, then a `plan_review`
+     card with `peers: "calcpeer @ master"` (peers always ask): `dat answer <id> approve`. The
+     box goes (`box_down`) while the card waits and comes back at the first chunk gate. Every
+     `gate` event carries `peers.calcpeer`; the MR record `data/local/prs/calcstack2/<id>.json`
+     body ends with `### Tested with` / `- calcpeer @ master (<12-char sha>)`.
+   - `dat start PEER-2 --peer calcpeer@broken`: the first box fails (`box_failed`), `ESCALATED`
+     with `box setup failed: peer calcpeer: compose up failed: …`; only the refiner ran.
+   - `dat start CALC-<n> --no-peers` on `calcstack`: no `peers`/`peer_checked_out` events, no
+     `peers` key in `gate` events, no `Tested with` in the MR body, no plan card for a small
+     plan (ctx gets `peers_fixed: true` from `--no-peers`).
+   - Writable peer (spec 2026-11-11-writable-peers): `dat start WP-1` on `calcstack2` with a
+     ticket whose plan needs a change in both repos (a small `calc.js` in calcstack2 that calls a
+     new `echo-client.js`-style helper, and a change to `echo.js` in calcpeer), serve `--model
+     haiku`, no `--peer` flag needed (the refiner picks calcpeer) or `--peer calcpeer:rw` to
+     pre-mark it. Expect the `plan_review` card line `MRs in: calcstack2, calcpeer · running
+     only: …`; approve it (`readonly: calcpeer` would keep the peer read-only). Then: a peer run
+     branch at the peer's sha, chunks working in their repo, every writable repo green before
+     code review, and at publish two local MRs `data/local/prs/calcstack2/<id>.json` and
+     `data/local/prs/calcpeer/<id>.json`. Each body has `Related MRs` (links the other),
+     `Merge order` only when the plan gave one, `Tested with` only for read-only peers; one tracker comment lists both MRs (merge order in it) and
+     there is one `pr_ready` inbox item with `prs`. Set both PR records `state: MERGED`/`CLOSED`:
+     the run reaches DONE with a `done {merged, closed}` event. The peer MR needs `calcpeer` to
+     have a remote-less local VCS like calcstack2; agents commit there, so give it
+     `git config user.name/user.email`. Needs `dat/agent-base` rebuilt (`dat-box` sends its
+     cwd, so a command reaches the peer's checkout): `docker build -t dat/agent-base
+     images/agent-base`, which retags the image the app's serve uses; tell the owner.
+   Steering a team run by answers is costly: each direction re-plans, and after 4 planning rounds
+   the run escalates `planning re-entered 4 times` again on every answer (team runs don't reset the
+   count); `stop` it and start a new key with a better ticket.
+5. Cleanup as in Gotchas, plus `data/worktrees/peers/<repo>/<key>` worktrees (`git -C
+   data/sandbox/calcpeer worktree prune`) and the `dat-boxcache-calcstack2-*` volumes.
+   From a git worktree (not the app's checkout): run in its own root, hold
+   `<app root>/data/boxes/<KEY>.lock` per run key, link `data/proxy` to the app root's, copy only
+   the `CLAUDE_TOKEN_*` lines into `.env` (0600), and if `data/worktrees` isn't on a
+   `nosuid,nodev` mount, make it a link to a dir on one (e.g. `/run/user/$UID/…`); no need to stop
+   the app's serve then.
+
 ## LAN worker loopback
 Checks that an issue-track run works on a worker (spec 2026-10-27-lan-workers-design.md §10),
 with a second dat root on this machine instead of SSH. Needs everything the Stack box section

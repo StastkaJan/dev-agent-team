@@ -650,14 +650,25 @@ fn remove_stale_with(docker: &str, root: &Path, restarted: &[(String, Meta)]) {
 /// Box shells the dead daemon never closed may have left writers in their boxes: stopped
 /// before any op uses those worktrees again (`boxshell::stop_after_crash`).
 async fn stop_crashed_shells(root: &Path) {
-    let dir = root.join("data/worktrees");
-    for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let name = e.file_name().to_string_lossy().into_owned();
-        let Some(key) = name.strip_suffix(".box-shell") else { continue };
-        if let Err(err) = crate::boxshell::stop_after_crash(root, key, &dir.join(key)).await {
+    for (key, wt) in crashed_shells(root) {
+        if let Err(err) = crate::boxshell::stop_after_crash(root, &key, &wt).await {
             eprintln!("worker daemon: stopping the box a crashed box shell of {key} left: {err:#}");
         }
     }
+}
+
+/// Each `<key>.box-shell` marker's run key and worktree: beside `data/worktrees/<key>`, and beside
+/// a writable peer's `data/worktrees/peers/<repo>/<key>`.
+fn crashed_shells(root: &Path) -> Vec<(String, PathBuf)> {
+    let top = root.join("data/worktrees");
+    let peers = std::fs::read_dir(top.join("peers")).into_iter().flatten().flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir())).map(|e| e.path());
+    std::iter::once(top.clone()).chain(peers).flat_map(|dir| {
+        std::fs::read_dir(&dir).into_iter().flatten().flatten().filter_map(move |e| {
+            let key = e.file_name().to_str()?.strip_suffix(".box-shell")?.to_string();
+            Some((key.clone(), dir.join(key)))
+        })
+    }).collect()
 }
 
 /// Each box's stop of leftover gates: a kill pass per inner container, a second apart.
@@ -704,6 +715,13 @@ struct GateArgs {
 }
 
 #[derive(Deserialize)]
+struct RefreshPeerArgs {
+    spec: GateSpec,
+    repo: String,
+    sha: String,
+}
+
+#[derive(Deserialize)]
 struct GitArgs {
     wt: PathBuf,
     op: GitOp,
@@ -730,6 +748,9 @@ struct ReapArgs {
 struct BoxFilesArgs {
     key: String,
     files: Vec<crate::executor::ShippedFile>,
+    /// A peer's files; none: the primary's.
+    #[serde(default)]
+    repo: Option<String>,
 }
 
 fn args<T: serde::de::DeserializeOwned>(op: &str, v: Value) -> Result<T> {
@@ -841,8 +862,13 @@ fn commit_id(rev: &str) -> Result<()> {
     Ok(())
 }
 
-/// A `/refs` sync names at most `MAX_REF_BRANCHES` valid branches, and wants exactly their tips.
-fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String]) -> Result<()> {
+/// A `/refs` sync names at most `MAX_REF_BRANCHES` valid branches and as many `extra` commits
+/// (peers'), and wants exactly the tips and the extras.
+fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String], extra: &[String]) -> Result<()> {
+    ensure!(extra.len() <= crate::executor::MAX_REF_BRANCHES, "refs: {} extra commits; at most {}", extra.len(), crate::executor::MAX_REF_BRANCHES);
+    for sha in extra {
+        commit_id(sha)?;
+    }
     ensure!(branches.len() <= crate::executor::MAX_REF_BRANCHES, "refs: {} branches; at most {}", branches.len(), crate::executor::MAX_REF_BRANCHES);
     for (b, sha) in branches {
         crate::git::check_branch(b)?;
@@ -851,10 +877,10 @@ fn check_ref_branches(branches: &BTreeMap<String, String>, wants: &[String]) -> 
     let mut want: Vec<&String> = wants.iter().collect();
     want.sort();
     want.dedup();
-    let mut named: Vec<&String> = branches.values().collect();
+    let mut named: Vec<&String> = branches.values().chain(extra).collect();
     named.sort();
     named.dedup();
-    ensure!(want == named, "refs: the wanted commits are not the branches' tips");
+    ensure!(want == named, "refs: the wanted commits are not the branches' tips and the extra commits");
     Ok(())
 }
 
@@ -1425,9 +1451,16 @@ impl Daemon {
     async fn own_worktree(&self, wt: &Path, key: Option<&str>, client: &str) -> Result<String> {
         let not = || format!("{} is not a worktree of this worker", wt.display());
         let plain = wt.components().all(|c| matches!(c, Component::RootDir | Component::Normal(_)));
-        ensure!(plain && wt.parent().is_some_and(|p| self.worktrees.iter().any(|d| d == p)), not());
+        let up = |p: &Path, n: usize| -> Option<PathBuf> { p.ancestors().nth(n).map(Path::to_path_buf) };
+        let in_worktrees = |p: Option<PathBuf>| p.is_some_and(|p| self.worktrees.contains(&p));
+        let real_dir = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+        // `data/worktrees/<key>`, or a peer's: `data/worktrees/peers/<repo>/<key>`.
+        let peer = plain && wt.parent().and_then(Path::file_name).and_then(|n| n.to_str()).is_some_and(crate::peers::name_ok)
+            && wt.ancestors().nth(2).and_then(Path::file_name).is_some_and(|n| n == "peers")
+            && in_worktrees(up(wt, 3));
+        ensure!(plain && (peer || in_worktrees(wt.parent().map(Path::to_path_buf))), not());
         let name = wt.file_name().and_then(|n| n.to_str()).filter(|n| crate::stack::valid_key(n) && *n != "chat").ok_or_else(|| anyhow!(not()))?;
-        ensure!(std::fs::symlink_metadata(wt).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()), not());
+        ensure!(real_dir(wt) && (!peer || [1, 2].iter().all(|n| up(wt, *n).is_some_and(|p| real_dir(&p)))), not());
         if let Some(k) = key {
             ensure!(k == name, "{} is not the worktree of {k}", wt.display());
         }
@@ -1459,16 +1492,20 @@ impl Daemon {
     /// Staged files no box was made from: keys this reap doesn't keep, without a box dir,
     /// untouched for `STAGED_STALE` (a shipment the gate then refused, or a run that ended).
     async fn drop_stale_staged(&self, keep: &[String]) {
+        // The primary's staging and the key's peer staging: stale when none of them is fresh.
         let stale = |key: &str| {
-            let dir = self.root.join("data/worker/files").join(key);
-            let old = std::fs::symlink_metadata(&dir).and_then(|m| m.modified())
-                .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= STAGED_STALE));
+            let dirs = ["data/worker/files", "data/worker/files-peers"].map(|d| self.root.join(d).join(key));
+            let old = dirs.iter().filter_map(|d| std::fs::symlink_metadata(d).and_then(|m| m.modified()).ok())
+                .all(|t| t.elapsed().is_ok_and(|age| age >= STAGED_STALE));
             old && !self.root.join("data/boxes").join(key).exists()
         };
-        let keys: Vec<String> = std::fs::read_dir(self.root.join("data/worker/files")).into_iter().flatten().flatten()
+        let mut keys: Vec<String> = ["data/worker/files", "data/worker/files-peers"].iter()
+            .flat_map(|d| std::fs::read_dir(self.root.join(d)).into_iter().flatten().flatten())
             .filter_map(|e| e.file_name().to_str().map(String::from))
             .filter(|k| crate::stack::valid_key(k) && !keep.contains(k))
             .collect();
+        keys.sort();
+        keys.dedup();
         for key in keys {
             let _staging = self.staging_lock(&key).await;
             if stale(&key) {
@@ -1489,6 +1526,7 @@ impl Daemon {
                 .filter_map(|e| e.file_name().to_str().map(String::from)).collect()
         };
         let mut keys = names("data/worker/files");
+        keys.extend(names("data/worker/files-peers"));
         keys.extend(names("data/boxes"));
         keys.sort();
         keys.dedup();
@@ -1496,12 +1534,11 @@ impl Daemon {
             let lock = self.turns.lock().unwrap().entry(key.clone()).or_default().clone();
             let Ok(_turn) = lock.try_lock_owned() else { continue };
             let _staging = self.staging_lock(&key).await;
-            if old(&self.root.join("data/worker/files").join(&key)) {
-                super::files::remove_staged(&self.root, &key);
-            }
-            let copies = self.root.join("data/boxes").join(&key).join("files");
-            if old(&copies) {
-                let _ = std::fs::remove_dir_all(&copies);
+            for dir in [self.root.join("data/worker/files").join(&key), self.root.join("data/worker/files-peers").join(&key),
+                self.root.join("data/boxes").join(&key).join("files"), self.root.join("data/boxes").join(&key).join("files-peers")] {
+                if old(&dir) {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
             }
         }
     }
@@ -1680,10 +1717,37 @@ impl Daemon {
                         commit_id(from)?;
                         commit_id(onto)?;
                     }
-                    GitOp::Head | GitOp::CommitAll { .. } | GitOp::SnapshotTree => {}
+                    GitOp::Head | GitOp::CommitAll { .. } | GitOp::SnapshotTree | GitOp::IsClean => {}
                 }
                 let _turn = self.turn(&key).await;
                 serde_json::to_value(exec.git(&g.wt, g.op).await?)?
+            }
+            "refresh_peer" => {
+                let mut r: RefreshPeerArgs = args(&op, a)?;
+                ensure!(crate::peers::name_ok(&r.repo), "peer {:?}: invalid repository name", r.repo);
+                commit_id(&r.sha)?;
+                self.check_gate(&mut r.spec, &owner.client).await?;
+                ensure!(r.spec.peers.iter().any(|p| p.repo_name == r.repo), "peer {}: not part of this run", r.repo);
+                let _turn = self.turn(&r.spec.key).await;
+                exec.refresh_peer(&r.spec, &r.repo, &r.sha, self.box_sink(&id)).await?;
+                Value::Null
+            }
+            "prepare_peer_worktrees" => {
+                let spec: crate::executor::PeerWorktreeSpec = args(&op, a)?;
+                crate::stack::check_key(&spec.key)?;
+                for p in &spec.peers {
+                    ensure!(crate::peers::name_ok(&p.repo), "peer {:?}: invalid repository name", p.repo);
+                    commit_id(&p.sha)?;
+                    if let Some(b) = &p.branch {
+                        crate::git::check_branch(b)?;
+                    }
+                }
+                for repo in &spec.keep {
+                    ensure!(crate::peers::name_ok(repo), "peer {repo:?}: invalid repository name");
+                }
+                self.claim(&spec.key, &owner.client).await?;
+                let _turn = self.turn(&spec.key).await;
+                serde_json::to_value(exec.prepare_peer_worktrees(&spec).await?)?
             }
             "prepare_worktree" => {
                 let mut spec: WorktreeSpec = args(&op, a)?;
@@ -1816,6 +1880,35 @@ impl Daemon {
         crate::stack::check_key(&spec.key)?;
         super::files::check_manifest(&spec.files)?;
         self.own_worktree(&spec.wt, Some(&spec.key), client).await?;
+        if let Some(t) = &spec.target {
+            ensure!(*t == spec.repo_name || spec.peers.iter().any(|p| p.repo_name == *t), "gate target {t:?} is neither the run's repository nor one of its peers");
+        }
+        for p in &mut spec.peers {
+            ensure!(crate::peers::name_ok(&p.repo_name), "peer {:?}: invalid repository name", p.repo_name);
+            self.own_worktree(&p.wt, Some(&spec.key), client).await?;
+            ensure!(p.wt.parent().and_then(Path::file_name).is_some_and(|n| *n == *p.repo_name), "peer {}: worktree {} is another repository's", p.repo_name, p.wt.display());
+            p.repo.source = None;
+            ensure!(p.repo.commands.setup_host.is_none(), "peer {}: `setup_host` runs with the laptop's credentials; not on a worker", p.repo_name);
+            super::files::check_manifest(&p.files).with_context(|| format!("peer {}", p.repo_name))?;
+            // A peer's `files:` patterns are present exactly when the files it names were shipped.
+            let patterns = p.repo.stack.as_ref().is_some_and(|s| !s.files.is_empty());
+            ensure!(patterns != p.files.is_empty(),
+                "peer {}: stack `files:` must come with the files the laptop shipped ({} patterns, {} files)", p.repo_name,
+                p.repo.stack.as_ref().map_or(0, |s| s.files.len()), p.files.len());
+            if let Some(sha) = &p.sha {
+                commit_id(sha)?;
+            }
+            if let Some(st) = &p.repo.stack {
+                for entry in &st.preload_images {
+                    check_image("preload", entry.image())?;
+                    super::images::check_entry(entry)?;
+                    ensure!(spec.base_sha.is_some() || matches!(entry, PreloadImage::Plain(_)),
+                        "peer {}: preload image {} is built at the run's base commit, and this gate names no base commit", p.repo_name, entry.image());
+                }
+            }
+            p.repo.check_stack()?;
+            check_image("peer", &p.repo.image)?;
+        }
         let repo = &mut spec.repo;
         repo.source = None; // the laptop's checkout; nothing of it is here
         ensure!(repo.commands.setup_host.is_none(), "`setup_host` runs with the laptop's credentials; not on a worker");
@@ -1848,7 +1941,7 @@ impl Daemon {
     /// worktree, guarding the job's own workspace paths, for a role the laptop gives one to.
     async fn check_shell(&self, job: &mut JobSpec, client: &str) -> Result<()> {
         let Some(shell) = job.shell.as_mut() else { return Ok(()) };
-        ensure!(job.worktree.as_ref() == Some(&shell.gate.wt), "a box shell runs on the job's worktree");
+        ensure!(job.worktree.as_ref() == Some(&shell.gate.job_wt()?), "a box shell runs on the job's worktree");
         self.check_gate(&mut shell.gate, client).await?;
         let a = &job.agent;
         ensure!(crate::boxshell::enabled(&shell.gate.repo), "a box shell needs `agent_shell` or configured plain-repository checks");
@@ -2056,7 +2149,7 @@ impl Daemon {
             None => local.bare_repo(&spec.repo)?,
             Some(b) => {
                 ensure!(spec.depth == crate::executor::REFS_DEPTH, "refs: depth must be {}", crate::executor::REFS_DEPTH);
-                check_ref_branches(b, &spec.wants)?;
+                check_ref_branches(b, &spec.wants, &spec.extra)?;
                 let dir = local.refs_repo(&spec.repo)?;
                 _turn = Some(self.turn(&format!("refs:{}", spec.repo)).await);
                 dir
@@ -2086,6 +2179,7 @@ impl Daemon {
         }
         if let Some(b) = &spec.branches {
             tunnel::set_origin_branches(&bare, b)?;
+            tunnel::set_peer_refs(&bare, &spec.extra)?;
         }
         Ok(json!({"fetched": missing.len()}))
     }
@@ -2124,6 +2218,9 @@ impl Daemon {
     async fn box_files(&self, id: &str, a: BoxFilesArgs, owner: Session) -> Result<Value> {
         crate::stack::check_key(&a.key)?;
         super::files::check_manifest(&a.files)?;
+        if let Some(repo) = &a.repo {
+            ensure!(crate::peers::name_ok(repo), "peer {repo:?}: invalid repository name");
+        }
         ensure!(super::ops::valid_id(id), "invalid tunnel id {id:?}");
         self.claim(&a.key, &owner.client).await?;
         let total: u64 = a.files.iter().map(|f| f.size).sum();
@@ -2140,12 +2237,15 @@ impl Daemon {
             .map_err(|_| anyhow!("box files: {} stayed busy with a gate or job for {} s", a.key, FILES_DEADLINE.as_secs()))?;
         let staging = self.staging_lock(&a.key).await;
         let (root, key, n) = (self.root.clone(), a.key.clone(), a.files.len());
-        let files = a.files;
+        let (files, repo) = (a.files, a.repo);
         // Disk work off the runtime. The locks and the slot go with it: they are held until it
         // is done, even if this op is cancelled meanwhile.
         tokio::task::spawn_blocking(move || {
             let _held = (turn, staging, slot);
-            super::files::stage(&root, &key, &files, &data)
+            match repo {
+                Some(repo) => super::files::stage_peer(&root, &key, &repo, &files, &data),
+                None => super::files::stage(&root, &key, &files, &data),
+            }
         }).await??;
         Ok(json!({"files": n, "bytes": total}))
     }
@@ -2292,6 +2392,17 @@ mod tests {
         std::fs::create_dir_all(&wt).unwrap();
         let repo: crate::profile::Repo = serde_yaml::from_str(repo_yaml).unwrap();
         json!({"spec": {"key": spec_key, "repo_name": "calc", "repo": repo, "wt": wt, "base_sha": null, "managed": true}, "kind": "tests"})
+    }
+
+    #[test]
+    fn crashed_shells_are_stopped_in_every_writable_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wts = tmp.path().join("data/worktrees");
+        for d in ["K-1", "peers/pr/K-2", "peers/pr/K-3"] { std::fs::create_dir_all(wts.join(d)).unwrap(); }
+        for m in ["K-1.box-shell", "peers/pr/K-2.box-shell", "K-9.setup-done"] { std::fs::write(wts.join(m), "").unwrap(); }
+        let mut found = crashed_shells(tmp.path());
+        found.sort();
+        assert_eq!(found, [("K-1".to_string(), wts.join("K-1")), ("K-2".to_string(), wts.join("peers/pr/K-2"))]);
     }
 
     fn start(id: &str, op: &str, args: Value) -> Msg {
@@ -2886,6 +2997,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn own_worktree_accepts_a_peer_worktree_of_its_key() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let d = &d.daemon;
+        let peer = |repo: &str, key: &str| tmp.path().join("data/worktrees/peers").join(repo).join(key);
+        std::fs::create_dir_all(peer("pr", "K-1")).unwrap();
+        assert_eq!(d.own_worktree(&peer("pr", "K-1"), Some("K-1"), "c").await.unwrap(), "K-1");
+        let refused = |r: Result<String>| r.unwrap_err().to_string();
+        // Another run's key, a name that isn't a repo, a path that climbs, a peer collection that isn't `peers`.
+        assert!(refused(d.own_worktree(&peer("pr", "K-1"), Some("K-2"), "c").await).contains("is not the worktree of K-2"));
+        std::fs::create_dir_all(peer("Bad Name", "K-1")).unwrap();
+        assert!(refused(d.own_worktree(&peer("Bad Name", "K-1"), None, "c").await).contains("not a worktree"));
+        std::fs::create_dir_all(tmp.path().join("data/worktrees/x")).unwrap();
+        let up = tmp.path().join("data/worktrees/peers/../x");
+        assert!(refused(d.own_worktree(&up, None, "c").await).contains("not a worktree"));
+        std::fs::create_dir_all(tmp.path().join("data/other/pr/K-1")).unwrap();
+        assert!(refused(d.own_worktree(&tmp.path().join("data/other/pr/K-1"), None, "c").await).contains("not a worktree"));
+        // A symlink in the leaf or in the repo directory is no worktree.
+        std::os::unix::fs::symlink("/etc", peer("pr", "K-3")).unwrap();
+        assert!(refused(d.own_worktree(&peer("pr", "K-3"), None, "c").await).contains("not a worktree"));
+        let outside = tmp.path().join("outside/K-4");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(tmp.path().join("outside"), tmp.path().join("data/worktrees/peers/linked")).unwrap();
+        assert!(refused(d.own_worktree(&peer("linked", "K-4"), None, "c").await).contains("not a worktree"));
+        // Another laptop's run stays theirs.
+        assert!(d.own_worktree(&peer("pr", "K-1"), Some("K-1"), "other").await.is_err());
+    }
+
+    /// A gate that names peers runs on a worker when their worktrees are the run's own.
+    #[tokio::test]
+    async fn a_peered_gate_runs_on_a_worker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let mut gate = gate_args(tmp.path(), "K-1", "K-1", "vcs: local");
+        let wt = tmp.path().join("data/worktrees/peers/pr/K-1");
+        std::fs::create_dir_all(&wt).unwrap();
+        let peer = |wt: &Path, repo: Value| json!({"repo_name": "pr", "repo": repo, "wt": wt});
+        gate["spec"]["peers"] = json!([peer(&wt, json!({"vcs": "local"}))]);
+        assert!(c.run("g1", "gate", gate.clone()).await.is_ok());
+        gate["spec"]["peers"] = json!([peer(Path::new("/etc"), json!({"vcs": "local"}))]);
+        assert!(c.run("g2", "gate", gate.clone()).await.unwrap_err().contains("is not a worktree of this worker"));
+        // The primary worktree isn't the run's peer worktree.
+        gate["spec"]["peers"] = json!([peer(&tmp.path().join("data/worktrees/K-1"), json!({"vcs": "local"}))]);
+        assert!(c.run("g3", "gate", gate.clone()).await.unwrap_err().contains("another repository's"));
+        gate["spec"]["peers"] = json!([peer(&wt, json!({"vcs": "local", "commands": {"setup_host": "npm ci"}}))]);
+        assert!(c.run("g4", "gate", gate.clone()).await.unwrap_err().contains("setup_host"));
+        let files = json!({"vcs": "local", "stack": {"compose": "c.yml", "files": ["secrets/*"]}});
+        // Patterns without a shipped manifest (and a manifest without patterns) are refused;
+        // the stack's `files:` and the shipped files come together.
+        gate["spec"]["peers"] = json!([peer(&wt, files.clone())]);
+        let e = c.run("g5", "gate", gate.clone()).await.unwrap_err();
+        assert!(e.contains("peer pr: stack `files:` must come with the files the laptop shipped"), "{e}");
+        let mut shipped = peer(&wt, files);
+        shipped["files"] = json!([{"rel": "secrets/a", "size": 1, "mode": 420}]);
+        gate["spec"]["peers"] = json!([shipped.clone()]);
+        let e = c.run("g6", "gate", gate.clone()).await.unwrap_err();
+        assert!(!e.contains("must come with"), "a shipped manifest passes the check: {e}");
+        shipped["repo"] = json!({"vcs": "local"});
+        gate["spec"]["peers"] = json!([shipped]);
+        assert!(c.run("g7", "gate", gate.clone()).await.unwrap_err().contains("must come with"));
+        let mut bad = peer(&wt, json!({"vcs": "local"}));
+        bad["sha"] = json!("not-a-sha");
+        gate["spec"]["peers"] = json!([bad]);
+        assert!(c.run("g8", "gate", gate).await.is_err());
+    }
+
+    #[tokio::test]
     async fn tokens_never_reach_the_op_dir_or_the_laptop() {
         let tmp = tempfile::tempdir().unwrap();
         let _d = up(tmp.path()).await;
@@ -2923,6 +3102,9 @@ mod tests {
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {setup_host: npm ci}").unwrap();
         let gate = json!({"spec": {"key": "K-1", "repo_name": "web", "repo": repo, "wt": wt, "base_sha": null, "managed": true}, "kind": "setup"});
         assert!(err(c.run("b6", "gate", gate).await).contains("setup_host"));
+        let peer = json!({"repo_name": "pr", "repo": {"vcs": "local"}, "wt": "/etc"});
+        let gate = json!({"spec": {"key": "K-1", "repo_name": "web", "repo": {"vcs": "local"}, "wt": wt, "base_sha": null, "managed": true, "peers": [peer]}, "kind": "setup"});
+        assert!(err(c.run("b6p", "gate", gate).await).contains("is not a worktree of this worker"));
         let mut job = fake_job(&["x"], 0);
         job.refs = vec![("ui".into(), "/src/ui.git".into())];
         assert!(err(c.run("b7", "agent_job", serde_json::to_value(&job).unwrap()).await).contains("/refs"));
@@ -2972,6 +3154,21 @@ mod tests {
         shell(&mut job).gate.wt = tmp.path().join("data/worktrees/K-2");
         let e = run(&job).await.unwrap_err();
         assert!(e.contains("the job's worktree"), "{e}");
+        // A gate target names the primary or a peer; the job's worktree is the target's.
+        let peer_wt = tmp.path().join("data/worktrees/peers/pr/K-1");
+        std::fs::create_dir_all(&peer_wt).unwrap();
+        let mut job = shell_job(&wt, vec![]);
+        let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: shell(&mut job).gate.repo.clone(), wt: peer_wt.clone(), files: vec![], sha: None };
+        shell(&mut job).gate.peers = vec![peer];
+        shell(&mut job).gate.target = Some("pr".into());
+        let e = run(&job).await.unwrap_err();
+        assert!(e.contains("the job's worktree"), "the job still sits in the primary's: {e}");
+        job.worktree = Some(peer_wt);
+        assert_eq!(run(&job).await.unwrap()["output"]["status"], "done");
+        shell(&mut job).gate.target = Some("nope".into());
+        job.worktree = Some(wt.clone());
+        let e = run(&job).await.unwrap_err();
+        assert!(e.contains("not a peer of this run"), "{e}");
         let mut job = shell_job(&wt, vec![]);
         shell(&mut job).gate.key = "K-2".into();
         let e = run(&job).await.unwrap_err();
@@ -4067,6 +4264,40 @@ exit 0
         assert!(!staged("K-old").exists(), "an hour old, no box: gone");
         assert!(staged("K-new").exists(), "a fresh shipment stays for its gate");
         assert!(staged("K-box").exists(), "a box's files stay while it lives");
+    }
+
+    #[tokio::test]
+    async fn stale_peer_staging_is_swept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = up(tmp.path()).await;
+        let mut c = Client::hello(&socket_path(tmp.path())).await;
+        let f = [crate::executor::ShippedFile { rel: ".env".into(), size: 3, mode: 0o644, src: PathBuf::new() }];
+        let peers = |k: &str| tmp.path().join("data/worker/files-peers").join(k);
+        let age = |p: &Path, secs: u64| {
+            let t = std::time::SystemTime::now() - Duration::from_secs(secs);
+            std::fs::File::open(p).unwrap().set_modified(t).unwrap();
+        };
+        // Peer files alone (no primary staging) count too; a box's peer copies go when old.
+        for k in ["K-old", "K-new", "K-box", "K-torn"] {
+            crate::worker::files::stage_peer(tmp.path(), k, "pr", &f, b"A=1").unwrap();
+        }
+        crate::worker::files::stage(tmp.path(), "K-torn", &f, b"A=1").unwrap();
+        age(&peers("K-old"), 2 * 3600);
+        age(&peers("K-box"), 2 * 3600);
+        age(&peers("K-torn"), 2 * 3600); // the primary's staging is fresh: the key stays
+        std::fs::create_dir_all(tmp.path().join("data/boxes/K-box")).unwrap();
+        c.run("r1", "reap", json!({"keep": []})).await.unwrap();
+        assert!(!peers("K-old").exists(), "peer staging an hour old, no box: gone");
+        assert!(peers("K-new").exists() && peers("K-box").exists() && peers("K-torn").exists());
+        // Teardown drops the whole key dir; a day-old box copy of a peer goes with the orphans.
+        d.daemon.drop_staged("K-new").await;
+        assert!(!peers("K-new").exists());
+        let copies = tmp.path().join("data/boxes/K-box/files-peers/pr");
+        std::fs::create_dir_all(&copies).unwrap();
+        age(&tmp.path().join("data/boxes/K-box/files-peers"), 25 * 3600);
+        age(&peers("K-box"), 25 * 3600);
+        d.daemon.drop_orphaned_files(&[]).await;
+        assert!(!copies.exists() && !peers("K-box").exists());
     }
 
     /// A laptop that never comes back sends no reap, and the others' reaps keep its keys: the

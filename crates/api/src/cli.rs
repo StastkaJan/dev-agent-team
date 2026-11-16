@@ -96,6 +96,13 @@ fn on_arg(host: Option<String>) -> Option<String> {
     host.as_deref().map(str::trim).filter(|h| !h.is_empty()).map(|h| format!("--on={h}"))
 }
 
+/// `--no-peers`, or one `--peer=<repo[@branch]>` per item of the comma-separated list
+/// (trimmed, empties dropped).
+fn peers_args(peers: Option<String>, no_peers: Option<bool>) -> Vec<String> {
+    if no_peers == Some(true) { return vec!["--no-peers".into()]; }
+    peers.iter().flat_map(|p| p.split(',')).map(str::trim).filter(|p| !p.is_empty()).map(|p| format!("--peer={p}")).collect()
+}
+
 /// How much of a chat's stderr is kept for its error.
 const STDERR_TAIL: usize = 8 << 10;
 
@@ -400,11 +407,13 @@ impl Host {
         Ok(())
     }
 
-    pub async fn start_ticket(&self, key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>) -> Result<(), String> {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start_ticket(&self, key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>, peers: Option<String>, no_peers: Option<bool>) -> Result<(), String> {
         let mut args = vec!["start".into(), package_arg(package)];
         if subagents == Some(true) { args.push("--subagents".into()); }
         args.extend(instructions_arg(instructions));
         args.extend(on_arg(host));
+        args.extend(peers_args(peers, no_peers));
         args.extend(["--".into(), key]);
         self.dat(args).await.map(|_| ())
     }
@@ -701,9 +710,9 @@ mod tests {
         let t = TestHost::new();
         t.fake_dat_recording("");
         // Blank instructions are dropped.
-        t.host.start_ticket("T-1".into(), None, Some(true), Some("  ".into()), Some(" ".into())).await.unwrap();
+        t.host.start_ticket("T-1".into(), None, Some(true), Some("  ".into()), Some(" ".into()), None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--subagents", "--", "T-1"]);
-        t.host.start_ticket("T-1".into(), Some("qa".into()), Some(true), Some("be brief\nplease".into()), None).await.unwrap();
+        t.host.start_ticket("T-1".into(), Some("qa".into()), Some(true), Some("be brief\nplease".into()), None, None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=qa", "--subagents", "--instructions=be brief\nplease", "--", "T-1"]);
         t.host.start_review("app".into(), 7, None, None, Some(false), Some(true), Some("look at x y".into()), None).await.unwrap();
         assert_eq!(t.argv(), ["review", "--package=team", "--codex", "--no-claude", "--instructions=look at x y", "--", "app", "7"]);
@@ -713,7 +722,7 @@ mod tests {
         assert_eq!(t.argv(), ["ticket", "--", "T-1"]);
         t.host.start_chat("- fix it".into(), "conv".into(), None, None, Some("-v".into()), None).await.unwrap();
         assert_eq!(t.argv(), ["start-chat", "--summary=- fix it", "--package=team", "--instructions=-v"]);
-        t.host.start_ticket("T-1".into(), None, None, None, Some("desk".into())).await.unwrap();
+        t.host.start_ticket("T-1".into(), None, None, None, Some("desk".into()), None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--on=desk", "--", "T-1"]);
         t.host.start_review("app".into(), 7, None, None, None, None, None, Some("local".into())).await.unwrap();
         assert_eq!(t.argv(), ["review", "--package=team", "--on=local", "--", "app", "7"]);
@@ -726,8 +735,17 @@ mod tests {
         // Blank values are no choice: no `--repo=`, a trimmed `--on`, no move to nowhere.
         t.host.hosts(Some(" ".into()), None).await.unwrap_err();
         assert_eq!(t.argv(), ["hosts", "--json"]);
-        t.host.start_ticket("T-1".into(), None, None, None, Some(" desk ".into())).await.unwrap();
+        t.host.start_ticket("T-1".into(), None, None, None, Some(" desk ".into()), None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--on=desk", "--", "T-1"]);
+        // Peers: comma-separated, trimmed, empties dropped; one `--peer=` each.
+        t.host.start_ticket("T-1".into(), None, None, None, None, Some(" pr@feat/x , aym ,, ".into()), None).await.unwrap();
+        assert_eq!(t.argv(), ["start", "--package=team", "--peer=pr@feat/x", "--peer=aym", "--", "T-1"]);
+        t.host.start_ticket("T-1".into(), None, None, None, None, Some(" , ".into()), Some(false)).await.unwrap();
+        assert_eq!(t.argv(), ["start", "--package=team", "--", "T-1"]);
+        t.host.start_ticket("T-1".into(), None, None, None, None, Some("pr".into()), Some(true)).await.unwrap();
+        assert_eq!(t.argv(), ["start", "--package=team", "--no-peers", "--", "T-1"]);
+        t.host.start_ticket("T-1".into(), None, None, None, None, Some("--help".into()), None).await.unwrap();
+        assert_eq!(t.argv(), ["start", "--package=team", "--peer=--help", "--", "T-1"]);
         t.host.move_run("T-1".into(), "local".into()).await.unwrap();
         let e = t.host.move_run("T-2".into(), " ".into()).await.unwrap_err();
         assert!(e.contains("machine"), "{e}");
@@ -762,7 +780,7 @@ mod tests {
     async fn option_like_values_stay_data() {
         let t = TestHost::new();
         t.fake_dat_recording("");
-        t.host.start_ticket("--help".into(), Some("--help".into()), None, Some("--help".into()), Some("--help".into())).await.unwrap();
+        t.host.start_ticket("--help".into(), Some("--help".into()), None, Some("--help".into()), Some("--help".into()), None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=--help", "--instructions=--help", "--on=--help", "--", "--help"]);
         t.host.start_review("--help".into(), 7, None, None, None, None, Some("- a\n-b".into()), None).await.unwrap();
         assert_eq!(t.argv(), ["review", "--package=team", "--instructions=- a\n-b", "--", "--help", "7"]);

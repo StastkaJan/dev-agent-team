@@ -15,16 +15,21 @@ pub fn git_cmd(dir: &Path) -> Result<Command> {
     Ok(dat_core::git::cmd_in(dir, pinned_git_dir(dir)?.as_deref())?)
 }
 
-/// `data/worktrees/chat` holds the chat's worktrees (and their pins): no run may use it.
+/// `data/worktrees/chat` holds the chat's worktrees and `data/worktrees/peers` the peer
+/// worktrees (and their pins): no run may use either.
 fn check_run_worktree(wt: &Path) -> Result<()> {
-    let reserved = wt.parent().is_some_and(|p| p.ends_with("data/worktrees")) && wt.file_name().is_some_and(|n| n == "chat");
-    ensure!(!reserved, "the key `chat` is reserved for dat's chat worktrees");
+    if !wt.parent().is_some_and(|p| p.ends_with("data/worktrees")) { return Ok(()); }
+    for (key, what) in [("chat", "chat"), ("peers", "peer")] {
+        ensure!(wt.file_name().is_none_or(|n| n != key), "the key `{key}` is reserved for dat's {what} worktrees");
+    }
     Ok(())
 }
 
-/// A worktree dat creates: `data/worktrees/<key>` or `data/worktrees/chat/<repo>`.
+/// A worktree dat creates: `data/worktrees/<key>`, `data/worktrees/chat/<repo>` or
+/// `data/worktrees/peers/<repo>/<key>`.
 fn dat_worktree(dir: &Path) -> bool {
-    dir.parent().is_some_and(|p| p.ends_with("data/worktrees") || p.ends_with("data/worktrees/chat"))
+    dir.parent().is_some_and(|p| p.ends_with("data/worktrees") || p.ends_with("data/worktrees/chat")
+        || p.parent().is_some_and(|d| d.ends_with("data/worktrees/peers")))
 }
 
 /// The pinned git dir of `wt`; None for anything but a dat worktree.
@@ -201,7 +206,7 @@ pub fn restart(wt: &Path, branch: &str, base: &str) -> Result<()> {
 }
 
 fn fetch_start(repo: &Path, base: &str) -> Result<String> {
-    if !git(repo, &["remote"])?.lines().any(|r| r == "origin") {
+    if !has_origin(repo)? {
         return Ok(base.to_string());
     }
     git(repo, &["fetch", "origin", &format!("+refs/heads/{base}:refs/remotes/origin/{base}")])?;
@@ -343,13 +348,20 @@ pub fn reset_to(wt: &Path, sha: &str) -> Result<()> {
 
 /// Every diff of an agent-written tree passes `--no-ext-diff --no-textconv`: its
 /// `.gitattributes` could otherwise pick any diff driver the host user's git config defines.
-pub fn diff(wt: &Path, base: &str, stat: bool) -> Result<String> {
+/// With a `prefix`, every path sits under it (`a/<prefix>/…`, `b/<prefix>/…`): the repo's name
+/// in a multi-repo run, so a file is unique across repos.
+pub fn diff(wt: &Path, base: &str, stat: bool, prefix: Option<&str>) -> Result<String> {
     let range = format!("{base}...HEAD");
+    let mut args = vec!["diff".to_string(), "--no-ext-diff".into(), "--no-textconv".into()];
     if stat {
-        git(wt, &["diff", "--no-ext-diff", "--no-textconv", "--stat", &range])
-    } else {
-        git(wt, &["diff", "--no-ext-diff", "--no-textconv", &range])
+        args.push("--stat".into());
     }
+    if let Some(p) = prefix {
+        args.push(format!("--src-prefix=a/{p}/"));
+        args.push(format!("--dst-prefix=b/{p}/"));
+    }
+    args.push(range);
+    git(wt, &args.iter().map(String::as_str).collect::<Vec<_>>())
 }
 
 /// Diff of `branch` against its merge base with `base`, from any checkout of the repo.
@@ -446,8 +458,7 @@ pub fn fetch_pr(source: &Path, key: &str, gen: u32, provider_ref: &str, dest: &s
         check_branch(provider_ref)?;
         format!("refs/heads/{provider_ref}")
     };
-    let has_origin = git(source, &["remote"])?.lines().any(|r| r == "origin");
-    if has_origin {
+    if has_origin(source)? {
         git(source, &["fetch", "-q", "origin", &format!("+{branch}:{head_ref}"), &format!("+refs/heads/{dest}:{base_ref}")])?;
     } else {
         update_ref(source, &head_ref, &git(source, &["rev-parse", "--verify", "-q", &format!("{branch}^{{commit}}")])?)?;
@@ -479,6 +490,35 @@ pub fn prepare_detached(source: &Path, wt: &Path, sha: &str) -> Result<()> {
     let at = head(wt)?;
     ensure!(at == sha, "the checkout is at {at}, not {sha}");
     Ok(())
+}
+
+/// Creates `branch` at `sha` in the worktree, or reuses an existing branch that equals `sha` or is an
+/// ancestor of it (moved up to `sha`); the worktree ends on the branch. Files stay as they are:
+/// the worktree is at `sha` already. Err "branch {branch} already exists in {repo} at {tip}, not
+/// on this run's base {sha}", `repo` read from a peer worktree's path (`peers/<repo>/<key>`).
+pub fn start_run_branch(wt: &Path, branch: &str, sha: &str) -> Result<()> {
+    check_branch(branch)?;
+    ensure!(valid_sha(sha), "{sha:?} is not a commit id");
+    if let Ok(tip) = git(wt, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}^{{commit}}")]) {
+        if !is_ancestor(wt, &tip, sha) {
+            let repo = wt.parent().and_then(|p| p.file_name()).map_or_else(|| wt.display().to_string(), |n| n.to_string_lossy().into_owned());
+            bail!("branch {branch} already exists in {repo} at {tip}, not on this run's base {sha}");
+        }
+    }
+    set_branch(wt, branch, sha)
+}
+
+/// Puts `branch` at `sha` (made, or moved whatever it held) and checks it out in the worktree.
+pub fn set_branch(wt: &Path, branch: &str, sha: &str) -> Result<()> {
+    check_branch(branch)?;
+    ensure!(valid_sha(sha), "{sha:?} is not a commit id");
+    git(wt, &["checkout", "-q", "-B", branch, sha])?;
+    Ok(())
+}
+
+/// `repo` has a remote named `origin`.
+pub fn has_origin(repo: &Path) -> Result<bool> {
+    Ok(git(repo, &["remote"])?.lines().any(|r| r == "origin"))
 }
 
 /// A review key names one directory under `refs/dat/`: `a/7` would pin inside key `a`'s
@@ -627,6 +667,27 @@ pub fn update_ref(dir: &Path, name: &str, target: &str) -> Result<()> {
     git(dir, &["update-ref", name, target]).map(drop)
 }
 
+/// Deletes local branch `branch` of `source`; one already gone is fine.
+pub fn delete_branch(source: &Path, branch: &str) -> Result<()> {
+    check_branch(branch)?;
+    if git(source, &["rev-parse", "--verify", "-q", &format!("refs/heads/{branch}")]).is_err() {
+        return Ok(());
+    }
+    git(source, &["branch", "-D", branch]).map(drop)
+}
+
+/// Detaches `wt` at its commit (files untouched) when it is a worktree of `source` on `branch`,
+/// so the branch can be deleted. Anything else (gone, another repository's) is left alone.
+pub fn detach_from(source: &Path, wt: &Path, branch: &str) -> Result<()> {
+    if std::fs::symlink_metadata(wt).is_err() || common_dir(wt).ok() != Some(common_dir(source)?) {
+        return Ok(());
+    }
+    if git(wt, &["symbolic-ref", "-q", "HEAD"]).ok() == Some(format!("refs/heads/{branch}")) {
+        git(wt, &["checkout", "-q", "--detach"])?;
+    }
+    Ok(())
+}
+
 pub fn delete_ref(dir: &Path, name: &str) -> Result<()> {
     check_own_ref(name)?;
     git(dir, &["update-ref", "-d", name]).map(drop)
@@ -644,6 +705,34 @@ pub fn fresh_start(source: &Path, base: &str) -> Result<String> {
     check_branch(base)?;
     let start = fetch_start(source, base)?;
     git(source, &["rev-parse", "--verify", "-q", &format!("{start}^{{commit}}")])
+}
+
+/// `fresh_start` for a peer's branch: `None` when `base` names no commit after the fetch. A
+/// failed fetch is an error, as there (peer repos ruling F20).
+pub fn branch_start(source: &Path, base: &str) -> Result<Option<String>> {
+    check_branch(base)?;
+    let start = fetch_start(source, base)?;
+    let out = git_cmd(source)?.args(["rev-parse", "--verify", "-q", &format!("{start}^{{commit}}")]).output()?;
+    if out.status.success() {
+        return Ok(Some(String::from_utf8(out.stdout)?.trim().to_string()));
+    }
+    // `-q`: a name that doesn't resolve fails silently; anything else says why.
+    ensure!(out.stderr.is_empty(), "git rev-parse {start}: {}", String::from_utf8_lossy(&out.stderr).trim());
+    Ok(None)
+}
+
+/// Origin answers that it has no branch `name` (`ls-remote --exit-code` exits 2); `false` for
+/// one that has it, or that couldn't be asked. Locale-independent, unlike a fetch's message.
+pub fn origin_lacks_branch(source: &Path, name: &str) -> Result<bool> {
+    check_branch(name)?;
+    let out = git_cmd(source)?.args(["ls-remote", "--exit-code", "origin", &format!("refs/heads/{name}")]).output()?;
+    Ok(out.status.code() == Some(2))
+}
+
+/// Nothing to show in `git status --porcelain` (ignored files don't count). Bounded: box
+/// services may have written anything there.
+pub fn is_clean(wt: &Path) -> Result<bool> {
+    Ok(git_within(wt, &["status", "--porcelain"])?.is_empty())
 }
 
 /// Pushes a laptop ref (a worker run's `refs/dat/run/<key>`) to origin's `remote` branch.
@@ -1082,8 +1171,9 @@ mod tests {
         std::fs::write(repo.join(".gitattributes"), "* diff=evil\n").unwrap();
         std::fs::write(repo.join("f"), "2").unwrap();
         commit_all(&repo, "agent").unwrap();
-        assert!(diff(&repo, &base, false).unwrap().contains("+2"));
-        diff(&repo, &base, true).unwrap();
+        assert!(diff(&repo, &base, false, None).unwrap().contains("+2"));
+        diff(&repo, &base, true, None).unwrap();
+        assert!(diff(&repo, &base, false, Some("r")).unwrap().contains("+++ b/r/"));
         diff_refs(&repo, &base, "HEAD").unwrap();
         changed_files(&repo, &base).unwrap();
         assert!(path_changed(&repo, &base, "f").unwrap());
@@ -1371,7 +1461,7 @@ mod tests {
         std::fs::write(wt.join("b.txt"), "2").unwrap();
         let c = commit_all(&wt, "add b").unwrap().unwrap();
         assert_eq!(rev_parse(&src, "dat-K-1").unwrap(), c, "the commit landed in the real repository");
-        assert!(diff(&wt, &real_head, true).unwrap().contains("b.txt"));
+        assert!(diff(&wt, &real_head, true, None).unwrap().contains("b.txt"));
         assert!(!path_dirty(&wt, "b.txt").unwrap());
         assert!(!marker.exists(), "pinned git never read the planted config");
     }
@@ -1494,6 +1584,69 @@ mod tests {
         let master = git(&src, &["rev-parse", "master"]).unwrap();
         assert!(prepare_detached(&src, &chat, &master).unwrap_err().to_string().contains("reserved"));
         prepare(&src, &chat.join("repo"), "dat-chat", "master").unwrap();
+    }
+
+    /// `data/worktrees/peers` holds the peer worktrees (`peers/<repo>/<key>`): no run may use it.
+    #[test]
+    fn the_peers_key_is_reserved() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (src, wt) = source_and_wt(tmp.path());
+        let peers = wt.parent().unwrap().join("peers");
+        let e = prepare(&src, &peers, "dat-peers", "master").unwrap_err().to_string();
+        assert!(e.contains("`peers` is reserved"), "{e}");
+        let master = git(&src, &["rev-parse", "master"]).unwrap();
+        assert!(prepare_detached(&src, &peers, &master).unwrap_err().to_string().contains("reserved"));
+        // A peer worktree itself is made there, and pinned like any dat worktree.
+        let pr = peers.join("pr/K-1");
+        prepare_detached(&src, &pr, &master).unwrap();
+        assert!(pin_path(&pr).exists());
+    }
+
+    #[test]
+    fn start_run_branch_reuses_only_an_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        crate::worker::testing::repo_with_commits(&src, 3);
+        let at = |r: &str| git(&src, &["rev-parse", r]).unwrap();
+        let (old, mid, top) = (at("master~2"), at("master~1"), at("master"));
+        let wt = tmp.path().join("data/worktrees/peers/pr/K-1");
+        let on = |wt: &Path| (git(wt, &["symbolic-ref", "--short", "HEAD"]).unwrap(), head(wt).unwrap());
+        // New: made at the sha, the worktree on it.
+        prepare_detached(&src, &wt, &mid).unwrap();
+        start_run_branch(&wt, "feat/K-1", &mid).unwrap();
+        assert_eq!(on(&wt), ("feat/K-1".into(), mid.clone()));
+        // Existing and equal (a resumed switch, detached again by a refresh): reused.
+        prepare_detached(&src, &wt, &mid).unwrap();
+        start_run_branch(&wt, "feat/K-1", &mid).unwrap();
+        assert_eq!(on(&wt), ("feat/K-1".into(), mid.clone()));
+        // Existing and an ancestor (an earlier run of the key): moved up to the sha.
+        prepare_detached(&src, &wt, &top).unwrap();
+        start_run_branch(&wt, "feat/K-1", &top).unwrap();
+        assert_eq!(on(&wt), ("feat/K-1".into(), top.clone()));
+        // Existing and not an ancestor: refused, the branch left alone.
+        prepare_detached(&src, &wt, &old).unwrap();
+        let e = start_run_branch(&wt, "feat/K-1", &old).unwrap_err().to_string();
+        assert_eq!(e, format!("branch feat/K-1 already exists in pr at {top}, not on this run's base {old}"));
+        assert_eq!(at("feat/K-1"), top);
+    }
+
+    /// Ruling F20: only a name that resolves to nothing is "not found"; a failed fetch is an error.
+    #[test]
+    fn a_peer_branch_is_found_missing_or_unfetchable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("src");
+        let head = crate::worker::testing::repo_with_commits(&src, 1);
+        assert_eq!(branch_start(&src, "master").unwrap(), Some(head));
+        assert_eq!(branch_start(&src, "nope").unwrap(), None);
+        crate::worker::testing::git(&src, &["remote", "add", "origin", &tmp.path().join("gone").display().to_string()]);
+        let e = branch_start(&src, "master").unwrap_err().to_string();
+        assert!(e.starts_with("git fetch origin"), "{e}");
+    }
+
+    #[test]
+    fn peer_worktrees_are_dat_worktrees() {
+        assert!(dat_worktree(Path::new("/r/data/worktrees/peers/pr/K-1")));
+        assert!(!dat_worktree(Path::new("/r/data/elsewhere/pr/K-1")));
     }
 
     #[test]

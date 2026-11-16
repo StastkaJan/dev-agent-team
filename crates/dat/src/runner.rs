@@ -25,6 +25,9 @@ pub struct Job<'a> {
     /// The job's box shell socket (`boxshell::Gateway`); its directory is mounted at /run/dat.
     pub box_socket: Option<&'a Path>,
     pub mcp: Option<&'a McpJob>,
+    /// The run's peer repos: only their checkouts are mounted at /peers. `None`: every peer
+    /// checkout beside the worktree (jobs outside a run have none).
+    pub peers: Option<&'a [String]>,
 }
 
 /// MCP access for one job attempt (spec §5.2).
@@ -112,6 +115,23 @@ pub(crate) fn worktree_git_dir(wt: &Path) -> Option<PathBuf> {
     (dir.file_name()? == "worktrees").then(|| dir.parent().map(Path::to_path_buf)).flatten()
 }
 
+/// The run's peer checkouts beside the job's worktree (`peers::worktree_beside`, on a laptop or
+/// a worker alike), as (repo, dir): read-only /peers/<repo> mounts, so roles without Bash can
+/// read a peer's code. From a peer's own worktree (`.../peers/<repo>/<key>`) the others. With
+/// `only`, just those repos': a checkout a dropped peer left on disk is not the run's any more.
+fn peer_checkouts(wt: &Path, only: Option<&[String]>) -> Vec<(String, PathBuf)> {
+    let (Some(key), Some(parent)) = (wt.file_name(), wt.parent()) else { return vec![] };
+    let in_peer = parent.parent().filter(|p| p.file_name().is_some_and(|n| n == "peers"));
+    let peers = in_peer.map_or_else(|| parent.join("peers"), Path::to_path_buf);
+    let Ok(entries) = std::fs::read_dir(&peers) else { return vec![] };
+    let mut out: Vec<(String, PathBuf)> = entries.flatten()
+        .map(|e| (e.file_name().to_string_lossy().into_owned(), e.path().join(key)))
+        .filter(|(name, dir)| dir != wt && dir.is_dir() && only.is_none_or(|o| o.contains(name)))
+        .collect();
+    out.sort();
+    out
+}
+
 /// System-prompt note on how to read the /refs mounts.
 pub fn refs_note(refs: &[(String, PathBuf)]) -> String {
     let names: Vec<&str> = refs.iter().map(|(n, _)| n.as_str()).collect();
@@ -183,6 +203,11 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     // at the same path so git (log, diff against the base) works in /work.
     if let (Some(common), true) = (job.worktree.and_then(worktree_git_dir), a.workspace.mode != "none") {
         args.extend(mount(&common, &common.display().to_string(), "ro"));
+    }
+    if let (Some(wt), true) = (job.worktree, a.workspace.mode != "none") {
+        for (name, dir) in peer_checkouts(wt, job.peers) {
+            args.extend(mount(&dir, &format!("/peers/{name}"), "ro"));
+        }
     }
     let refs = if a.workspace.mode == "none" { &[][..] } else { job.refs };
     for (name, dir) in refs {
@@ -1349,7 +1374,7 @@ mod tests {
             model_override: None,
             proxy_key: "k1",
             refs: &[],
-            box_socket: None, mcp: None,
+            box_socket: None, mcp: None, peers: None,
         };
         docker_args(&job, "1000:1000", "{}", "role").join(" ")
     }
@@ -1436,10 +1461,37 @@ mod tests {
     }
 
     #[test]
+    fn docker_args_mount_the_runs_peer_checkouts_read_only() {
+        let d = tempfile::tempdir().unwrap();
+        let wt = d.path().join("K-1");
+        for p in [wt.clone(), d.path().join("peers/pr/K-1"), d.path().join("peers/lib/K-1"), d.path().join("peers/lib/K-2")] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        let token = ("T".to_string(), "v".to_string());
+        let job = |a, wt| Job { id: "j1", agent: a, worktree: Some(wt), job_dir: Path::new("/d/jobs/j1"),
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None, peers: None };
+        let peer = |repo: &str| d.path().join("peers").join(repo).join("K-1").display().to_string();
+        let a = agent("ro", &[], &[]);
+        let s = docker_args(&job(&a, &wt), "1000:1000", "{}", "role").join(" ");
+        assert!(s.contains(&format!("-v {}:/peers/pr:ro", peer("pr"))) && s.contains(&format!("-v {}:/peers/lib:ro", peer("lib"))), "{s}");
+        assert!(!s.contains("K-2"), "another run's peer: {s}");
+        // A chunk in a peer: /work is that peer, the other peers are still beside it.
+        let pr_wt = d.path().join("peers/pr/K-1");
+        let s = docker_args(&job(&a, &pr_wt), "1000:1000", "{}", "role").join(" ");
+        assert!(s.contains(&format!("-v {}:/peers/lib:ro", peer("lib"))) && !s.contains("/peers/pr:"), "{s}");
+        let none = agent("none", &[], &[]);
+        assert!(!docker_args(&job(&none, &wt), "1000:1000", "{}", "role").join(" ").contains("/peers/"));
+        // The run's peers named: a checkout of a peer the run dropped (still on disk) is not mounted.
+        let names = ["pr".to_string()];
+        let s = docker_args(&Job { peers: Some(&names), ..job(&a, &wt) }, "1000:1000", "{}", "role").join(" ");
+        assert!(s.contains(&format!("-v {}:/peers/pr:ro", peer("pr"))) && !s.contains("/peers/lib"), "{s}");
+    }
+
+    #[test]
     fn docker_args_mount_box_socket() {
         let token = ("T".to_string(), "v".to_string());
         let job = |a, sock| Job { id: "j1", agent: a, worktree: Some(Path::new("/wt")), job_dir: Path::new("/d/jobs/j1"),
-            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: sock, mcp: None };
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: sock, mcp: None, peers: None };
         let a = agent("rw", &["tests"], &[]);
         let sock = Path::new("/d/jobs/j1.box/box.sock");
         let s = docker_args(&job(&a, Some(sock)), "1000:1000", "{}", "role").join(" ");
@@ -1520,7 +1572,7 @@ mod tests {
         let refs = [("ui".to_string(), PathBuf::from("/src/ui.git"))];
         let token = ("T".to_string(), "v".to_string());
         let job = |a| Job { id: "j1", agent: a, worktree: Some(Path::new("/wt")), job_dir: Path::new("/d/jobs/j1"),
-            token: &token, model_override: None, proxy_key: "k1", refs: &refs, box_socket: None, mcp: None };
+            token: &token, model_override: None, proxy_key: "k1", refs: &refs, box_socket: None, mcp: None, peers: None };
         let a = agent("rw", &[], &[]);
         let s = docker_args(&job(&a), "1000:1000", "{}", "role").join(" ");
         assert!(s.contains("-v /src/ui.git:/refs/ui:ro") && s.contains("/refs/<repo> for: ui."));
@@ -1752,7 +1804,7 @@ exit 0
     async fn run_fake_token(docker: &str, limits: FreezeLimits, wt: &Path, job_dir: &Path, token: (String, String)) -> Result<Outcome> {
         let a = agent("rw", &["ro"], &[]);
         let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(wt), job_dir,
-            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None };
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None, peers: None };
         run_with_docker(docker, limits, &job, "{}", "p", |_, _| {}).await
     }
 
@@ -1802,7 +1854,7 @@ exit 0
         let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "tok-0123456789".to_string());
         let mcp = McpJob { key: key.into(), servers: vec!["loki".into()], endpoint: Some("http://dat-mcp-fwd-ab12:8080".into()), grant: None };
         let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(&wt), job_dir: &job_dir,
-            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp) };
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp), peers: None };
         let mut seen = String::new();
         let out = run_with_docker(&docker, FAST, &job, "{}", "p", |l, _| seen.push_str(l)).await.unwrap();
         let transcript = std::fs::read_to_string(job_dir.join("stream.jsonl")).unwrap();
@@ -2022,7 +2074,7 @@ exit 0
         for var in ["LD_PRELOAD", "PATH", ""] {
             let token = (var.to_string(), "v".to_string());
             let job = Job { id: "j1", agent: &a, worktree: None, job_dir: Path::new("/nonexistent/data/jobs/j1"),
-                token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None };
+                token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None, peers: None };
             let e = run_with(&job, "{}", "p", |_, _| {}).await.unwrap_err();
             assert!(e.to_string().contains("token variable"), "{var}: {e}");
         }
@@ -2032,7 +2084,7 @@ exit 0
     fn containers_carry_their_root() {
         let a = agent("rw", &[], &[]);
         let job = Job { id: "j1", agent: &a, worktree: None, job_dir: Path::new("/r/data/jobs/j1"),
-            token: &("T".to_string(), "v".to_string()), model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None };
+            token: &("T".to_string(), "v".to_string()), model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None, peers: None };
         assert!(docker_args(&job, "1000:1000", "{}", "role").join(" ").contains("--label dat.root=/r "));
     }
 
@@ -2066,7 +2118,7 @@ exit 0
         let mcp = McpJob { key: "k".into(), servers: vec!["loki".into()], endpoint: Some("http://dat-mcp-fwd-ab12:8080".into()), grant: None };
         let token = ("T".to_string(), "v".to_string());
         let job = Job { id: "j", agent: &a, worktree: Some(wt.path()), job_dir: jd.path(), token: &token,
-            model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp) };
+            model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp), peers: None };
         let args = docker_args(&job, "1:1", "{}", "p");
         let s = args.join(" ");
         assert!(s.contains("NO_PROXY=dat-mcp-fwd-ab12") && s.contains("no_proxy=dat-mcp-fwd-ab12") && !s.contains("NO_PROXY=dat-mcp "), "{s}");
@@ -2082,7 +2134,7 @@ exit 0
         let dir = std::path::PathBuf::from("/tmp/j");
         let mcp = McpJob::local("secret-key-1".into(), vec!["loki".into()]);
         let job = Job { id: "j", agent: &a, worktree: None, job_dir: &dir, token: &token,
-            model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp) };
+            model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp), peers: None };
         let args = docker_args(&job, "1:1", "{}", "p");
         let s = args.join(" ");
         assert!(!s.contains("secret-key-1"));

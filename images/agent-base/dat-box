@@ -11,18 +11,23 @@ const HEADROOM = 120;
 const DEFAULT_TIMEOUT = 600 - HEADROOM;
 const MAX_TIMEOUT = 1800 - HEADROOM;
 
-const USAGE = 'usage: dat-box [--service <svc>] [--timeout <secs>] -- \'<shell command>\'\n' +
+const USAGE = 'usage: dat-box [--repo <peer>] [--service <svc>] [--timeout <secs>] -- \'<shell command>\'\n' +
   '  Runs <shell command> (one quoted argument) with sh -c in the project\'s stack (default service unless --service).\n' +
+  '  --repo <peer>: run in that peer repo\'s stack instead (its default service unless --service).\n' +
   `  Default timeout ${DEFAULT_TIMEOUT} s, at most ${MAX_TIMEOUT} s. Exit code is the command's; 124 timed out, 125 dat error.\n`;
 
 function fail(msg) { process.stderr.write(`dat-box: ${msg}\n${USAGE}`); process.exit(2); }
 
 const argv = process.argv.slice(2);
-let service = null, timeout = null, cmd = null;
+let repo = null, service = null, timeout = null, cmd = null;
 for (let i = 0; i < argv.length; i++) {
   const a = argv[i];
   if (a === '--help' || a === '-h') { process.stdout.write(USAGE); process.exit(0); }
   else if (a === '--') { cmd = argv.slice(i + 1).join(' '); break; }
+  else if (a === '--repo') {
+    repo = argv[++i];
+    if (!repo || repo.startsWith('-')) fail('--repo needs a name');
+  }
   else if (a === '--service') {
     service = argv[++i];
     if (!service || service.startsWith('-')) fail('--service needs a name');
@@ -59,7 +64,8 @@ c.on('error', (e) => {
     end(2);
   }
 });
-c.on('connect', () => c.write(JSON.stringify({ command: cmd, service, timeout }) + '\n'));
+// cwd: the gateway runs the call from the same folder of the checkout (under /work).
+c.on('connect', () => c.write(JSON.stringify({ command: cmd, repo, service, timeout, cwd: process.cwd() }) + '\n'));
 
 c.setEncoding('utf8');
 c.on('data', (d) => {

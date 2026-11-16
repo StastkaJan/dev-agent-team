@@ -56,9 +56,9 @@ const MAX_COMPOSE: u64 = 1024 * 1024;
 /// Service names of the repo's compose file in `wt`; `None` when it can't be read. The file is
 /// the agent's to change: one that isn't a regular file (a fifo would block the read), is
 /// reached through a symlink or is over 1 MiB is skipped.
-pub fn compose_services(wt: &Path, repo: &crate::profile::Repo) -> Option<Vec<String>> {
-    let compose = repo.stack.as_ref()?.compose.as_ref()?;
-    let text = guard::read_regular(wt, Path::new(compose), MAX_COMPOSE).ok()??;
+pub fn compose_services(c: &crate::stack::Checkout) -> Option<Vec<String>> {
+    let compose = c.stack.compose.as_ref()?;
+    let text = guard::read_regular(&c.wt, Path::new(compose), MAX_COMPOSE).ok()??;
     let v: serde_yaml::Value = serde_yaml::from_str(&text).ok()?;
     Some(v.get("services")?.as_mapping()?.keys().filter_map(|k| k.as_str().map(String::from)).collect())
 }
@@ -66,7 +66,7 @@ pub fn compose_services(wt: &Path, repo: &crate::profile::Repo) -> Option<Vec<St
 /// System-prompt instructions for a stack shell or plain repository check gateway. `shell`:
 /// the job has a box shell socket. `codex`: a Codex agent, whose commands are cut at 600 s
 /// (`DAT_BOX_CAP`), so `dat-box` calls are too, and which has no Bash tool timeout to set.
-pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shell: bool, codex: bool) -> String {
+pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shell: bool, codex: bool, peers: &[String]) -> String {
     let Some(st) = &repo.stack else {
         if !shell || crate::gates::check_commands(repo).next().is_none() { return String::new(); }
         let checks: Vec<String> = crate::gates::check_commands(repo)
@@ -102,6 +102,10 @@ pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shel
         "`--timeout` defaults to 480 s, at most 1680 s. Calls run one at a time, and a cold box can take minutes to start \
         on the first call: for `--timeout N`, set your Bash tool timeout to at least (N+120)*1000 ms (at most 1800000). "
     });
+    if !peers.is_empty() {
+        note.push_str(&format!("`dat-box --repo <peer> …` runs in a peer's stack (its default service unless `--service`): {}. \
+            Only this job's repository may change: whatever a call changes in another repository's checkout is put back after it. ", peers.join(", ")));
+    }
     note.push_str("Files you may not edit are put back after each call.");
     let c = &repo.commands;
     let checks: Vec<String> = [&c.test, &c.lint, &c.typecheck, &c.build].into_iter().flatten().map(|cmd| format!("`dat-box -- '{cmd}'`")).collect();
@@ -114,7 +118,11 @@ pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shel
 /// One call as the runner gets it; `target.sink` also feeds the client's progress lines.
 pub struct ShellCall {
     pub target: Target,
+    /// A peer repo (or the primary by name); `None`: the target's (`Target::target_checkout`).
+    pub repo: Option<String>,
     pub service: Option<String>,
+    /// The box folder the call runs from (`work_dir`); `None`: its checkout's mount.
+    pub workdir: Option<String>,
     pub command: String,
     pub timeout: Duration,
     pub on_out: Box<dyn FnMut(&[u8]) + Send>,
@@ -128,9 +136,23 @@ pub type Runner = Arc<dyn Fn(ShellCall) -> RunFut + Send + Sync>;
 struct Request {
     command: String,
     #[serde(default)]
+    repo: Option<String>,
+    #[serde(default)]
     service: Option<String>,
     #[serde(default)]
     timeout: Option<u64>,
+    /// The client's folder (`/work…`); missing from an old `dat-box`.
+    #[serde(default)]
+    cwd: Option<String>,
+}
+
+/// The box folder for a call from `cwd` (P11): `/work` or `/work/<rel>` is `<mount>/<rel>` of
+/// the call's checkout. Anything else, or no `cwd` (an old `dat-box`): the mount, as before.
+fn work_dir(cwd: Option<&str>, mount: &str) -> String {
+    let rel = cwd.and_then(|c| Path::new(c).strip_prefix("/work").ok())
+        .filter(|r| r.components().all(|c| matches!(c, std::path::Component::Normal(_))))
+        .and_then(Path::to_str).filter(|r| !r.is_empty());
+    rel.map_or_else(|| mount.into(), |r| format!("{mount}/{r}"))
 }
 
 /// Stops everything in the box that can write the worktree, then sweeps the worktree
@@ -149,12 +171,17 @@ static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::ne
 
 struct Ctx {
     job_id: String,
+    /// The target checkout's worktree (`Target::job_wt`), checked when the gateway starts.
+    job_wt: PathBuf,
     target: Target,
     run: Runner,
     stop: Stopper,
     /// The read-only paths at job start: every call and the shutdown restore against it, so a
     /// background writer that outlives its call is still caught.
     baseline: guard::Snapshot,
+    /// Every other checkout of the run's box (`others`), whole, at job start: restored with
+    /// `baseline`, so a job changes only its target's repo.
+    others: Vec<Other>,
     /// One call at a time, from its start through its restore. Lock order: this, then the key lock.
     turn: tokio::sync::Mutex<()>,
     /// The secrets the last call redacted with: the close's fallback.
@@ -165,8 +192,28 @@ struct Ctx {
     put_back: Mutex<std::collections::BTreeSet<String>>,
     /// Every call's secrets: the close redacts the job's names with these too (Round 6, M1).
     call_secrets: Mutex<std::collections::BTreeSet<String>>,
-    /// The worktree's (`worktree_turn`): held until this gateway is gone, closed or not.
-    _worktree: tokio::sync::OwnedMutexGuard<()>,
+    /// The worktrees' (`worktree_lock`), the target's and the others': held until this gateway
+    /// is gone, closed or not.
+    _worktrees: Vec<tokio::sync::OwnedMutexGuard<()>>,
+}
+
+/// A checkout of the box that isn't the job's target: the primary's in a peer chunk, every
+/// other peer's. The box mounts it read-write and a call can reach it (`--repo`, or its path),
+/// but a chunk changes one repo (writable peers spec D3; a read-only peer, a frozen or
+/// requester-read-only repo never): its whole tree, tracked and untracked files, goes back to
+/// the job's start after each call and at the close, like the target's read-only paths.
+struct Other {
+    repo: String,
+    wt: PathBuf,
+    snap: guard::Snapshot,
+}
+
+/// The checkouts of `t`'s box besides `job_wt`, as (repo, worktree): those there on disk.
+fn other_checkouts(t: &Target, job_wt: &Path) -> Vec<(String, PathBuf)> {
+    std::iter::once((t.repo_name.clone(), t.wt.clone()))
+        .chain(t.peers.iter().map(|p| (p.repo_name.clone(), p.wt.clone())))
+        .filter(|(_, wt)| wt != job_wt && std::fs::symlink_metadata(wt).is_ok_and(|m| m.is_dir()))
+        .collect()
 }
 
 impl Drop for Ctx {
@@ -269,9 +316,9 @@ impl Gateway {
         let run: Runner = Arc::new(|c: ShellCall| Box::pin(async move {
             let mut on_out = c.on_out;
             if c.target.repo.stack.is_some() {
-                stack::shell(&c.target, c.service.as_deref(), &c.command, c.timeout, &mut *on_out).await
+                stack::shell(&c.target, c.repo.as_deref(), c.service.as_deref(), c.workdir.as_deref(), &c.command, c.timeout, &mut *on_out).await
             } else {
-                anyhow::ensure!(c.service.is_none(), "plain repository checks do not accept --service");
+                anyhow::ensure!(c.service.is_none() && c.repo.is_none(), "plain repository checks do not accept --service or --repo");
                 crate::gates::check(&c.target, &c.command, c.timeout, &mut *on_out).await
             }
         }));
@@ -284,38 +331,62 @@ impl Gateway {
 
     pub async fn start_with(sock: &Path, job_id: String, target: Target, spec: ShellSpec, run: Runner, stop: Stopper) -> Result<Gateway> {
         use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-        // An earlier gateway on this worktree (a cancelled job's) may still be closing.
-        let worktree = worktree_lock(&target.wt).lock_owned().await;
+        // An earlier gateway on these worktrees (a cancelled job's) may still be closing. Locked
+        // in path order: two gateways never wait on each other.
+        let job_wt = target.job_wt()?;
+        let others = other_checkouts(&target, &job_wt);
+        let mut all: Vec<&Path> = std::iter::once(job_wt.as_path()).chain(others.iter().map(|(_, w)| w.as_path())).collect();
+        all.sort();
+        let mut worktrees = vec![];
+        for wt in &all {
+            worktrees.push(worktree_lock(wt).lock_owned().await);
+        }
         // The baseline must never be taken from a failed job's tampered read-only paths, nor
-        // from a tree that a crashed box shell's leftovers may still be writing.
-        let crashed = std::fs::symlink_metadata(shell_marker(&target.wt)).is_ok();
-        if crashed || std::fs::symlink_metadata(taint_marker(&target.wt)).is_ok() {
+        // from a tree that a crashed box shell's leftovers may still be writing: that goes for
+        // every checkout a box shell guarded.
+        let marked: Vec<PathBuf> = all.iter().filter(|wt| [shell_marker(wt), taint_marker(wt)].iter().any(|m| std::fs::symlink_metadata(m).is_ok()))
+            .map(|wt| wt.to_path_buf()).collect();
+        if !marked.is_empty() {
             {
                 let _lock = stack::lock_key(&target.root, &target.key).await?;
                 stop(target.clone()).await.context("an earlier box shell on this worktree did not close, and its box can't be stopped: not starting")?;
             }
-            let wt = target.wt.clone();
-            tokio::task::spawn_blocking(move || discard_work(&wt)).await?.context(
-                "an earlier box shell could not put this worktree's read-only paths back, and resetting it to HEAD fails: not starting")?;
+            for wt in marked {
+                tokio::task::spawn_blocking(move || discard_work(&wt)).await?.context(
+                    "an earlier box shell could not put this worktree's read-only paths back, and resetting it to HEAD fails: not starting")?;
+            }
         }
-        let (wt, s, store) = (target.wt.clone(), spec.clone(), guard_store(sock)?);
+        let (wt, s, store) = (job_wt.clone(), spec.clone(), guard_store(sock)?);
         let baseline = tokio::task::spawn_blocking(move || guard::take(&wt, &s.readonly, s.whole_ro, &s.writable, &store)).await?
             .context("recording read-only paths")?;
+        // After the baseline: its `take` makes the store afresh.
+        let store = guard_store(sock)?;
+        let others = tokio::task::spawn_blocking(move || others.into_iter().enumerate().map(|(i, (repo, wt))| {
+            let snap = guard::take(&wt, &[], true, &[], &store.join(format!("o{i}"))).with_context(|| format!("recording {repo}'s checkout"))?;
+            Ok(Other { repo, wt, snap })
+        }).collect::<Result<Vec<_>>>()).await??;
         if std::fs::symlink_metadata(sock).is_ok_and(|m| m.file_type().is_socket()) {
             std::fs::remove_file(sock).with_context(|| format!("removing stale {}", sock.display()))?;
         }
-        let marker = shell_marker(&target.wt);
-        std::fs::write(&marker, b"").with_context(|| marker.display().to_string())?;
+        // Each guarded checkout: a crash before the close leaves it to be reset.
+        let markers: Vec<PathBuf> = std::iter::once(&job_wt).chain(others.iter().map(|o| &o.wt)).map(|w| shell_marker(w)).collect();
+        let unmark = || for m in &markers { let _ = std::fs::remove_file(m); };
+        for m in &markers {
+            if let Err(e) = std::fs::write(m, b"") {
+                unmark();
+                return Err(e).with_context(|| m.display().to_string());
+            }
+        }
         let listener = match UnixListener::bind(sock) {
             Ok(l) => l,
             Err(e) => {
-                let _ = std::fs::remove_file(&marker);
+                unmark();
                 return Err(e).with_context(|| format!("binding {}", sock.display()));
             }
         };
         std::fs::set_permissions(sock, std::fs::Permissions::from_mode(0o600))?;
         LIVE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let ctx = Arc::new(Ctx { job_id, target, run, stop, baseline, turn: Default::default(), secrets: Default::default(), called: Default::default(), put_back: Default::default(), call_secrets: Default::default(), _worktree: worktree });
+        let ctx = Arc::new(Ctx { job_id, job_wt, target, run, stop, baseline, others, turn: Default::default(), secrets: Default::default(), called: Default::default(), put_back: Default::default(), call_secrets: Default::default(), _worktrees: worktrees });
         let (stop, mut stopped) = tokio::sync::oneshot::channel::<()>();
         let c = ctx.clone();
         let accept = tokio::spawn(async move {
@@ -403,7 +474,7 @@ impl Drop for Gateway {
                 // box shell on this worktree stops it and resets the worktree first.
                 let t = &ctx.target;
                 let failed = match stack::lock_key_blocking(&t.root, &t.key) {
-                    Ok(_lock) => ctx.baseline.restore(&t.wt).1.map(|e| format!("{e:#}")),
+                    Ok(_lock) => restore_now(&ctx).2.map(|e| format!("{e:#}")),
                     Err(e) => Some(format!("box lock: {e:#}; read-only paths not restored")),
                 };
                 if let Some(e) = failed {
@@ -417,23 +488,37 @@ impl Drop for Gateway {
 
 /// `close`; when it fails, none of the job's work may stay: the worktree goes back to HEAD
 /// (`discard_work`), or stays marked for the next use of it to retry.
+/// The other checkouts too: none of them holds work of its own between jobs (each job's is
+/// committed in its own worktree).
 async fn finish(ctx: &Arc<Ctx>) -> Result<Closed> {
     let e = match close(ctx).await {
         Ok(c) => return Ok(c),
         Err(e) => e,
     };
-    let wt = ctx.target.wt.clone();
-    Err(match tokio::task::spawn_blocking(move || discard_work(&wt)).await {
+    let c = ctx.clone();
+    Err(match tokio::task::spawn_blocking(move || discard_all(&c)).await {
         Ok(Ok(())) => e.context("the worktree was reset to HEAD"),
         Ok(Err(r)) => e.context(format!("resetting the worktree failed too: {r:#}")),
         Err(r) => e.context(format!("resetting the worktree failed too: {r}")),
     })
 }
 
+/// `discard_work` on the target's worktree and every other checkout; each one tried, the
+/// first failure returned.
+fn discard_all(ctx: &Ctx) -> Result<()> {
+    let mut first = None;
+    for wt in std::iter::once(&ctx.job_wt).chain(ctx.others.iter().map(|o| &o.wt)) {
+        if let Err(e) = discard_work(wt) {
+            first.get_or_insert(e.context(wt.display().to_string()));
+        }
+    }
+    first.map_or(Ok(()), Err)
+}
+
 /// A dropped gateway (a cancelled or stopped job) whose read-only paths couldn't be put back:
-/// as after a failed close, the worktree goes back to HEAD, or stays marked for the next start.
+/// as after a failed close, the worktrees go back to HEAD, or stay marked for the next start.
 fn discard_after_drop(ctx: &Ctx) {
-    if let Err(e) = discard_work(&ctx.target.wt) {
+    if let Err(e) = discard_all(ctx) {
         eprintln!("box shell {}: {e:#}", ctx.job_id);
     }
 }
@@ -480,10 +565,12 @@ pub fn discard_work(wt: &Path) -> Result<()> {
 /// What `shutdown` did.
 #[derive(Debug)]
 pub struct Closed {
-    /// Read-only paths put back, as they are (the `box_shell_closed` event has them redacted).
+    /// Read-only paths put back, as they are (the `box_shell_closed` event has them redacted),
+    /// then other checkouts' paths as `<repo>:<path>`.
     #[allow(dead_code)]
     pub reverted: Vec<String>,
-    /// Every path put back during the job (each call's and the close's), counted once.
+    /// Every read-only path of the target put back during the job (each call's and the
+    /// close's), counted once.
     pub put_back: usize,
     /// Those paths as the events show them (redacted); empty when the names are withheld.
     pub put_back_names: Vec<String>,
@@ -498,18 +585,32 @@ fn guard_store(sock: &Path) -> Result<PathBuf> {
     Ok(dir.with_file_name(name))
 }
 
-/// `baseline.restore`, off the async runtime: it reads and writes files.
-async fn restore(ctx: &Arc<Ctx>) -> (Vec<String>, Option<anyhow::Error>) {
+/// `restore_now`, off the async runtime: it reads and writes files.
+async fn restore(ctx: &Arc<Ctx>) -> (Vec<String>, Vec<String>, Option<anyhow::Error>) {
     let c = ctx.clone();
-    tokio::task::spawn_blocking(move || c.baseline.restore(&c.target.wt)).await
-        .unwrap_or_else(|e| (vec![], Some(anyhow::anyhow!("restoring: {e}"))))
+    tokio::task::spawn_blocking(move || restore_now(&c)).await
+        .unwrap_or_else(|e| (vec![], vec![], Some(anyhow::anyhow!("restoring: {e}"))))
+}
+
+/// The target's read-only paths (`baseline`), then every other checkout whole. Returns the
+/// target's paths put back, the others' as `<repo>:<path>`, and the errors.
+fn restore_now(ctx: &Ctx) -> (Vec<String>, Vec<String>, Option<anyhow::Error>) {
+    let (own, err) = ctx.baseline.restore(&ctx.job_wt);
+    let mut errs: Vec<String> = err.into_iter().map(|e| format!("{e:#}")).collect();
+    let mut others = vec![];
+    for o in &ctx.others {
+        let (paths, err) = o.snap.restore(&o.wt);
+        others.extend(paths.into_iter().map(|p| format!("{}:{p}", o.repo)));
+        if let Some(e) = err { errs.push(format!("{}: {e:#}", o.repo)); }
+    }
+    (own, others, (!errs.is_empty()).then(|| anyhow::anyhow!("{}", errs.join("; "))))
 }
 
 /// `stack::box_secrets` for `t`, off the async runtime: it runs git.
 async fn secrets_off_runtime(t: &Target) -> Result<Vec<String>> {
     if t.repo.stack.is_none() { return Ok(vec![]); }
     let t = t.clone();
-    tokio::task::spawn_blocking(move || stack::box_secrets(&t, t.repo.stack.as_ref().context("repository has no stack")?)).await?
+    tokio::task::spawn_blocking(move || stack::box_secrets(&t)).await?
 }
 
 /// Paths as the agent and the events see them: a file name may hold a mounted value.
@@ -546,7 +647,8 @@ async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
         (Err(e), _) => Some(Err(anyhow::anyhow!("box lock: {e:#}"))),
     };
     if let Some(Err(e)) = &stopped { errs.push(format!("stopping the box: {e:#}")); }
-    let (reverted, err) = restore(ctx).await;
+    let (own, others, err) = restore(ctx).await;
+    let reverted = [own.clone(), others].concat();
     drop(lock);
     if let Some(e) = err { errs.push(format!("restoring read-only paths: {e:#}")); }
     let shown = match &secrets {
@@ -555,8 +657,8 @@ async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
         None => vec![format!("{} paths (names withheld: the mounted files could not be read)", reverted.len())],
     };
     // The whole job's, for the role's next job (glob layouts spec §5.2): named as the events
-    // name them, or not at all.
-    let all: Vec<String> = { let mut a = ctx.put_back.lock().unwrap(); a.extend(reverted.iter().cloned()); a.iter().cloned().collect() };
+    // name them, or not at all. Its layout's paths only: another checkout's are not the role's.
+    let all: Vec<String> = { let mut a = ctx.put_back.lock().unwrap(); a.extend(own.iter().cloned()); a.iter().cloned().collect() };
     let put_back_names = secrets.as_ref().map(|s| shown_paths(&all, &every_secret(&ctx.call_secrets.lock().unwrap(), s))).unwrap_or_default();
     (t.sink)("box_shell_closed", json!({"job_id": ctx.job_id, "reverted": shown,
         "stopped": stopped.as_ref().map(Result::is_ok)}));
@@ -567,7 +669,9 @@ async fn close(ctx: &Arc<Ctx>) -> Result<Closed> {
     };
     anyhow::ensure!(errs.is_empty(), "closing the box shell: {errs}");
     // Closed cleanly: nothing of this shell runs any more.
-    let _ = std::fs::remove_file(shell_marker(&t.wt));
+    for wt in std::iter::once(&ctx.job_wt).chain(ctx.others.iter().map(|o| &o.wt)) {
+        let _ = std::fs::remove_file(shell_marker(wt));
+    }
     Ok(Closed { reverted, put_back: all.len(), put_back_names })
 }
 
@@ -667,13 +771,17 @@ async fn send(wr: &mut tokio::net::unix::OwnedWriteHalf, b: &[u8]) -> bool {
     matches!(tokio::time::timeout(CALL_GRACE, wr.write_all(b)).await, Ok(Ok(())))
 }
 
+/// A service or repo name that can't pass for a flag or a path.
+fn name_ok(s: &str) -> bool {
+    s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+}
+
 /// The service a call runs in: `None` for the stack's own (named or not), so its `user` and
 /// `workdir` apply; else the name, checked so it can't pass for a `docker compose` flag.
 fn call_service(asked: Option<&str>, default: Option<&str>) -> std::result::Result<Option<String>, String> {
     let Some(s) = asked else { return Ok(None) };
-    let ok = s.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-        && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-    if !ok { return Err(format!("bad service name {s:?}: letters, digits, `_`, `.` and `-` only")); }
+    if !name_ok(s) { return Err(format!("bad service name {s:?}: letters, digits, `_`, `.` and `-` only")); }
     Ok((Some(s) != default).then(|| s.to_string()))
 }
 
@@ -685,11 +793,25 @@ fn add_error(d: &mut Done, e: String) {
 async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemaphorePermit) {
     let (rd, mut wr) = conn.into_split();
     let mut rd = BufReader::new(rd);
-    let default = ctx.target.repo.stack.as_ref().and_then(|s| s.service.clone());
     let read = tokio::time::timeout(REQUEST_TIMEOUT, read_request(&mut rd)).await
         .unwrap_or_else(|_| Err(format!("no request within {} s", REQUEST_TIMEOUT.as_secs())));
-    let (req, service) = match read.and_then(|r| Ok((call_service(r.service.as_deref(), default.as_deref())?, r))) {
-        Ok((service, r)) => (r, service),
+    // The default service is the named repo's own; an unknown repo is `stack::shell`'s to refuse.
+    let parsed = read.and_then(|r| {
+        if let Some(n) = r.repo.as_deref() {
+            if !name_ok(n) { return Err(format!("bad repo name {n:?}: letters, digits, `_`, `.` and `-` only")); }
+        }
+        // No `--repo`: the job's own checkout (its target).
+        let peer = r.repo.as_deref().or(ctx.target.target.as_deref()).filter(|n| *n != ctx.target.repo_name);
+        let stack = match peer {
+            Some(n) => ctx.target.peers.iter().find(|p| p.repo_name == n).and_then(|p| p.repo.stack.as_ref()),
+            None => ctx.target.repo.stack.as_ref(),
+        };
+        let workdir = work_dir(r.cwd.as_deref(), &peer.map_or_else(|| "/work".to_string(), stack::peer_mount));
+        let default = stack.and_then(|s| s.service.clone());
+        Ok((call_service(r.service.as_deref(), default.as_deref())?, default, workdir, r))
+    });
+    let (req, service, default, workdir) = match parsed {
+        Ok((service, default, workdir, r)) => (r, service, default, workdir),
         Err(e) => { send(&mut wr, Done { error: Some(e), ..Done::default() }.line().as_bytes()).await; return; }
     };
     ctx.called.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -712,7 +834,9 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemapho
             let o = out.clone();
             let call = ShellCall {
                 target: Target { sink: progress_sink(t.sink.clone(), tx.clone(), secrets_.clone()), ..t.clone() },
+                repo: req.repo.clone(),
                 service: service.clone(),
+                workdir: Some(workdir.clone()),
                 command: req.command.clone(),
                 timeout: Duration::from_secs(req.timeout.map_or(DEFAULT_TIMEOUT.as_secs(), |s| s.clamp(1, MAX_TIMEOUT.as_secs()))),
                 on_out: Box::new(move |b| o.lock().unwrap().push(b)),
@@ -740,18 +864,18 @@ async fn serve(conn: UnixStream, ctx: Arc<Ctx>, _slot: tokio::sync::OwnedSemapho
             // A cancelled call frees the key lock only once it is killed: restore after that.
             let lock = stack::lock_key(&t.root, &t.key).await;
             if let Err(e) = &lock { add_error(&mut d, format!("box lock: {e:#}")); }
-            let (reverted, err) = restore(&ctx).await;
+            let (own, others, err) = restore(&ctx).await;
             drop(lock);
-            ctx.put_back.lock().unwrap().extend(reverted.iter().cloned());
+            ctx.put_back.lock().unwrap().extend(own.iter().cloned());
             ctx.call_secrets.lock().unwrap().extend(secrets_.iter().cloned());
-            d.reverted = shown_paths(&reverted, &secrets_);
+            d.reverted = shown_paths(&[own, others].concat(), &secrets_);
             if let Some(e) = err { add_error(&mut d, format!("restoring read-only paths: {e:#}")); }
         }
     }
     if d.secs == 0.0 { d.secs = started.elapsed().as_secs_f64(); }
     d.error = d.error.map(|e| redact(&e, &secrets_));
     (t.sink)("box_exec", json!({
-        "job_id": ctx.job_id, "service": svc_name.map(|s| redact(&s, &secrets_)),
+        "job_id": ctx.job_id, "repo": req.repo, "service": svc_name.map(|s| redact(&s, &secrets_)),
         "command": redact(&req.command, &secrets_).chars().take(MAX_EVENT_COMMAND).collect::<String>(),
         "exit": d.exit, "timed_out": d.timed_out, "secs": d.secs, "output_bytes": output_bytes, "reverted": d.reverted,
     }));
@@ -810,14 +934,14 @@ mod tests {
         let repo: crate::profile::Repo = serde_yaml::from_str(&format!(
             "vcs: local\nsource: {}\nstack: {{compose: c.yml, service: app{stack_extra}}}", wt.display())).unwrap();
         // Key lock files go under .git, out of the worktree's listings.
-        let t = Target { root: wt.join(".git"), key: "BS-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None,
-            boxes: Default::default(), managed: false, sink, shipped: None };
+        let t = Target { target: None, root: wt.join(".git"), key: "BS-1".into(), repo_name: "r".into(), repo, wt: wt.into(), base_sha: None,
+            boxes: Default::default(), managed: false, sink, shipped: None, peers: vec![] };
         (t, events)
     }
 
     fn spec(t: &Target, ro: &[&str]) -> ShellSpec {
-        let gate = crate::executor::GateSpec { key: t.key.clone(), repo_name: t.repo_name.clone(), repo: t.repo.clone(),
-            wt: t.wt.clone(), base_sha: None, managed: false, files: vec![] };
+        let gate = crate::executor::GateSpec { target: None, key: t.key.clone(), repo_name: t.repo_name.clone(), repo: t.repo.clone(),
+            wt: t.wt.clone(), base_sha: None, managed: false, files: vec![], peers: vec![] };
         ShellSpec { gate, readonly: ro.iter().map(|s| s.to_string().into()).collect(), whole_ro: false, writable: vec![] }
     }
 
@@ -894,25 +1018,25 @@ mod tests {
     #[test]
     fn note_with_and_without_shell() {
         let services = ["app".to_string(), "db".into()];
-        let on = stack_note(&aym(true), Some(&services), true, false);
+        let on = stack_note(&aym(true), Some(&services), true, false, &[]);
         for want in ["dat-box", "codecept", "`app`", "/var/www/backend", "db", "--service", "--timeout",
             "ONE quoted argument", "`dat-box -- 'composer install && vendor/bin/phpunit'`", "`dat-box -- 'vendor/bin/codecept run unit'`",
             "cold box can take minutes to start", "(N+120)*1000", "1800000", "480 s", "1680 s"] {
             assert!(on.contains(want), "{want}: {on}");
         }
         assert!(!on.contains("600 s") && !on.contains("at most 1800 s"), "{on}");
-        let off = stack_note(&aym(false), None, false, false);
+        let off = stack_note(&aym(false), None, false, false, &[]);
         assert!(off.contains("gate_failure") && !off.contains("dat-box"), "{off}");
         assert!(off.contains("blocked"), "{off}");
         let plain: crate::profile::Repo = serde_yaml::from_str("vcs: local").unwrap();
-        assert_eq!(stack_note(&plain, None, false, false), "");
-        assert_eq!(stack_note(&plain, None, true, false), "");
+        assert_eq!(stack_note(&plain, None, false, false, &[]), "");
+        assert_eq!(stack_note(&plain, None, true, false, &[]), "");
         let checks: crate::profile::Repo = serde_yaml::from_str("vcs: local\nimage: node:20\ncommands: {typecheck: yarn ts-check}").unwrap();
-        let note = stack_note(&checks, None, true, false);
+        let note = stack_note(&checks, None, true, false, &[]);
         assert!(note.contains("node:20") && note.contains("dat-box -- 'typecheck'") && note.contains("yarn ts-check"), "{note}");
         assert!(note.contains("local overrides") && note.contains("not shell commands"), "{note}");
         // Grill C-M7: a Codex job's calls end at 480 s, and it has no Bash timeout to set.
-        let codex = stack_note(&aym(true), Some(&services), true, true);
+        let codex = stack_note(&aym(true), Some(&services), true, true, &[]);
         assert!(codex.contains("480 s") && !codex.contains("1680") && !codex.contains("1800000") && !codex.contains("Bash"), "{codex}");
     }
 
@@ -963,7 +1087,7 @@ mod tests {
         let s = spec(&t, &["tests"]);
         let gw = Gateway::start(&sock, "plain-check".into(), t, s).await.unwrap();
         let client = concat!(env!("CARGO_MANIFEST_DIR"), "/../../images/agent-base/dat-box");
-        let command = async |name: &str| tokio::process::Command::new("node").arg(client).args(["--", name])
+        let command = async |name: &str| node_dat_box(client).args(["--", name])
             .env("DAT_BOX_SOCK", &sock).output().await.unwrap();
         let out = command("lint").await;
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -978,11 +1102,18 @@ mod tests {
             assert!(!out.status.success());
             assert!(String::from_utf8_lossy(&out.stderr).contains("unknown or unconfigured check"));
         }
-        let out = tokio::process::Command::new("node").arg(client).args(["--timeout", "1", "--", "build"])
+        let out = node_dat_box(client).args(["--timeout", "1", "--", "build"])
             .env("DAT_BOX_SOCK", &sock).output().await.unwrap();
         assert_eq!(out.status.code(), Some(124), "timed-out check is killed and reported");
         gw.shutdown().await.unwrap();
         assert!(!shell_marker(wt.path()).exists());
+    }
+
+    /// The image's `dat-box` as a job runs it: from `/work/src` (this host has no /work).
+    fn node_dat_box(client: &str) -> tokio::process::Command {
+        let mut c = tokio::process::Command::new("node");
+        c.args(["-e", &format!("process.cwd = () => '/work/src'; process.argv.splice(1, 0, 'dat-box'); require({client:?})"), "--"]);
+        c
     }
 
     /// The image's `dat-box` client against a real gateway (fake runner); skipped without node.
@@ -1006,7 +1137,7 @@ mod tests {
             })
         });
         let (gw, sock, events, _d) = start(wt.path(), "", &["tests"], run).await;
-        let dat_box = |args: &[&str]| tokio::process::Command::new("node").arg(client).args(args).env("DAT_BOX_SOCK", &sock).output();
+        let dat_box = |args: &[&str]| node_dat_box(client).args(args).env("DAT_BOX_SOCK", &sock).output();
         let out = dat_box(&["--service", "db", "--timeout", "5", "--", "echo", "hi"]).await.unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout), "hello world\n");
         assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
@@ -1017,6 +1148,10 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), [("echo hi".to_string(), Some("db".to_string()), Duration::from_secs(5)),
             ("echo x > tests/a.php".to_string(), None, Duration::from_secs(480))]);
         assert_eq!(box_exec(&events).len(), 2);
+        // Run outside /work, the call still runs (from the checkout's mount).
+        let out = tokio::process::Command::new("node").arg(client).args(["--", "true"]).current_dir("/").env("DAT_BOX_SOCK", &sock).output().await.unwrap();
+        assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+        assert_eq!(box_exec(&events).len(), 3);
         gw.shutdown().await.unwrap();
         let out = dat_box(&["--", "true"]).await.unwrap();
         assert_eq!(out.status.code(), Some(2));
@@ -1408,6 +1543,173 @@ mod tests {
         assert_eq!(named, [json!("app"), json!("app"), json!("db"), json!("my_db.2-x")]);
     }
 
+    #[tokio::test]
+    async fn a_call_can_name_a_peer_repo() {
+        let wt = repo();
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        let run = runner(move |c| { s.lock().unwrap().push(c.repo.clone()); Box::pin(async { ok(0) }) });
+        let (_gw, sock, events, _d) = start(wt.path(), "", &[], run).await;
+        for bad in ["-x", "a b", "", "a/b"] {
+            let lines = call(&sock, json!({"command": "id", "repo": bad})).await;
+            assert!(lines[0]["error"].as_str().unwrap().contains("bad repo name"), "{bad}: {lines:?}");
+        }
+        call(&sock, json!({"command": "id"})).await;
+        call(&sock, json!({"command": "id", "repo": "pr"})).await;
+        assert_eq!(*seen.lock().unwrap(), [None, Some("pr".to_string())]);
+        assert_eq!(box_exec(&events).last().unwrap()["repo"], "pr");
+    }
+
+    /// A gateway whose target is peer `pr` (a chunk in a peer), beside the primary `r` and a
+    /// read-only peer `lib`: (gateway, socket, events, primary, pr, lib, socket dir).
+    async fn peer_chunk(run: Runner) -> (Gateway, PathBuf, Events, Wt, Wt, Wt, tempfile::TempDir) {
+        let (wt, pr, lib) = (repo(), repo(), repo());
+        let (mut t, events) = target(wt.path(), "");
+        let peer = |n: &str, w: &Wt| crate::stack::PeerTarget { repo_name: n.into(), repo: t.repo.clone(), wt: w.path().into(), files: vec![], sha: None };
+        t.peers = vec![peer("pr", &pr), peer("lib", &lib)];
+        t.target = Some("pr".into());
+        let mut sp = spec(&t, &["tests"]);
+        (sp.gate.peers, sp.gate.target) = (t.peers.clone(), t.target.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("box.sock");
+        let gw = Gateway::start_with(&sock, "job-1".into(), t, sp, run, no_stop()).await.unwrap();
+        (gw, sock, events, wt, pr, lib, dir)
+    }
+
+    /// Everything a call could do to a checkout: change and remove tracked files, add an
+    /// untracked one.
+    fn scribble(wt: &Path) {
+        std::fs::write(wt.join("src/b.php"), "changed").unwrap();
+        std::fs::remove_file(wt.join("tests/a.php")).unwrap();
+        std::fs::write(wt.join("new.txt"), "n").unwrap();
+    }
+
+    fn pristine(wt: &Path) -> bool {
+        std::fs::read_to_string(wt.join("src/b.php")).unwrap() == "B" && wt.join("tests/a.php").exists() && !wt.join("new.txt").exists()
+    }
+
+    /// The box mounts every checkout of the run read-write, and a call can reach any of them
+    /// (`--repo`, or a path): only the target's may change in a job. The others go back whole
+    /// after each call, and at the close for a writer that outlived its call.
+    #[tokio::test]
+    async fn a_call_cannot_change_another_checkout() {
+        let paths: Arc<Mutex<Vec<PathBuf>>> = Arc::default();
+        let p = paths.clone();
+        let run = runner(move |_| { let p = p.lock().unwrap().clone(); Box::pin(async move {
+            for w in &p { scribble(w); }
+            // The target's own work, outside its read-only paths.
+            std::fs::write(p[1].join("src/b.php"), "mine").unwrap();
+            ok(0)
+        }) });
+        let (gw, sock, events, wt, pr, lib, _d) = peer_chunk(run).await;
+        *paths.lock().unwrap() = vec![wt.path().into(), pr.path().into(), lib.path().into()];
+        assert!(shell_marker(wt.path()).exists() && shell_marker(lib.path()).exists(), "a crash leaves every guarded checkout marked");
+        let last = call(&sock, json!({"command": "edit", "repo": "r"})).await.pop().unwrap();
+        assert!(pristine(wt.path()) && pristine(lib.path()), "the primary and the other peer are as they were");
+        assert_eq!(std::fs::read_to_string(pr.path().join("src/b.php")).unwrap(), "mine", "the target's edit stays");
+        assert!(pr.path().join("new.txt").exists(), "and its new file");
+        assert!(pr.path().join("tests/a.php").exists(), "its read-only paths are still guarded");
+        let reverted: Vec<&str> = last["reverted"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        for want in ["tests/a.php", "r:src/b.php", "r:new.txt", "r:tests/a.php", "lib:src/b.php"] {
+            assert!(reverted.contains(&want), "{want}: {reverted:?}");
+        }
+        assert_eq!(box_exec(&events)[0]["reverted"], last["reverted"]);
+        // A writer that outlived its call: the close puts the checkout back too.
+        scribble(wt.path());
+        let closed = gw.shutdown().await.unwrap();
+        assert!(pristine(wt.path()), "restored at the close");
+        assert!(closed.reverted.iter().any(|r| r == "r:src/b.php"), "{:?}", closed.reverted);
+        assert_eq!(closed.put_back, 1, "only the target's read-only path counts for the role");
+        assert_eq!(std::fs::read_to_string(pr.path().join("src/b.php")).unwrap(), "mine");
+        for w in [wt.path(), pr.path(), lib.path()] { assert!(!shell_marker(w).exists(), "{}", w.display()); }
+    }
+
+    /// A box shell that never closed (dat died) may have changed any checkout it guarded, and
+    /// left it marked: the next one on the run stops the box and resets each marked checkout
+    /// before it records it.
+    #[tokio::test]
+    async fn a_crashed_shell_leaves_no_change_in_another_checkout() {
+        let stops = Arc::new(Mutex::new(0));
+        let n = stops.clone();
+        let stop: Stopper = Arc::new(move |_| { *n.lock().unwrap() += 1; Box::pin(async { Ok(()) }) });
+        let (wt, pr, lib) = (repo(), repo(), repo());
+        // What a dead gateway targeting `lib` left: its markers, and a change in the primary.
+        for w in [wt.path(), lib.path()] { std::fs::write(shell_marker(w), b"").unwrap(); }
+        scribble(wt.path());
+        let (mut t, _ev) = target(wt.path(), "");
+        let peer = |n: &str, w: &Wt| crate::stack::PeerTarget { repo_name: n.into(), repo: t.repo.clone(), wt: w.path().into(), files: vec![], sha: None };
+        t.peers = vec![peer("pr", &pr), peer("lib", &lib)];
+        t.target = Some("pr".into());
+        let mut sp = spec(&t, &[]);
+        (sp.gate.peers, sp.gate.target) = (t.peers.clone(), t.target.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let gw = Gateway::start_with(&dir.path().join("box.sock"), "job-2".into(), t, sp, runner(|_| Box::pin(async { ok(0) })), stop).await.unwrap();
+        assert!(pristine(wt.path()), "the crashed shell's change in another checkout is gone before anything uses it");
+        assert_eq!(*stops.lock().unwrap(), 1, "the box is stopped once");
+        gw.shutdown().await.unwrap();
+        for w in [wt.path(), pr.path(), lib.path()] { assert!(!shell_marker(w).exists(), "{}", w.display()); }
+    }
+
+    /// P11: `dat-box` sends its folder; `/work/<rel>` runs from that folder of the call's
+    /// checkout (a peer chunk's target is its peer); any other folder, or an old client
+    /// without one, runs from the checkout's mount as before.
+    #[tokio::test]
+    async fn dat_box_maps_work_paths_into_the_checkout() {
+        let (wt, peer) = (repo(), repo());
+        let seen = Arc::new(Mutex::new(vec![]));
+        let s = seen.clone();
+        let run = runner(move |c| { s.lock().unwrap().push(c.workdir.clone()); Box::pin(async { ok(0) }) });
+        let (mut t, _events) = target(wt.path(), "");
+        t.peers = vec![crate::stack::PeerTarget { repo_name: "pr".into(), repo: t.repo.clone(), wt: peer.path().into(), files: vec![], sha: None }];
+        t.target = Some("pr".into());
+        let mut sp = spec(&t, &[]);
+        (sp.gate.peers, sp.gate.target) = (t.peers.clone(), t.target.clone());
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("box.sock");
+        let _gw = Gateway::start_with(&sock, "job-1".into(), t, sp, run, no_stop()).await.unwrap();
+        call(&sock, json!({"command": "ls", "cwd": "/work/src"})).await;
+        call(&sock, json!({"command": "ls", "cwd": "/work"})).await;
+        call(&sock, json!({"command": "ls"})).await;
+        call(&sock, json!({"command": "ls", "cwd": "/work/src", "repo": "r"})).await;
+        // Outside /work: from the mount, as an old client (never refused).
+        for other in ["/etc", "/workx", "/work/../etc", "work/src"] {
+            let lines = call(&sock, json!({"command": "ls", "cwd": other})).await;
+            assert_eq!(lines.last().unwrap()["error"], Value::Null, "{other}");
+        }
+        let at = |w: &str| Some(w.to_string());
+        assert_eq!(*seen.lock().unwrap(), [at("/peers/pr/src"), at("/peers/pr"), at("/peers/pr"), at("/work/src"),
+            at("/peers/pr"), at("/peers/pr"), at("/peers/pr"), at("/peers/pr")]);
+        // The folder is where compose runs in the box; its file then goes by its full path.
+        let stack: crate::profile::Stack = serde_yaml::from_str("{compose: c.yml, service: app}").unwrap();
+        let c = crate::stack::Checkout::peer("pr", peer.path(), &stack);
+        let a = crate::stack::exec_args("K", &c, "ls", "g", None, Some("/peers/pr/src"));
+        assert_eq!(a[..10], ["exec", "-w", "/peers/pr/src", "dat-box-K", "docker", "compose", "-p", "pr", "-f", "/peers/pr/c.yml"]);
+        assert_eq!(crate::stack::exec_args("K", &c, "ls", "g", None, Some("/peers/pr")), crate::stack::exec_args("K", &c, "ls", "g", None, None));
+    }
+
+    #[test]
+    fn the_note_names_the_peers() {
+        let peers = ["pr".to_string(), "lib".into()];
+        let on = stack_note(&aym(true), None, true, false, &peers);
+        assert!(on.contains("dat-box --repo <peer>") && on.contains("pr, lib"), "{on}");
+        assert!(on.contains("on the first call: for `--timeout N`, set your Bash tool timeout to at least (N+120)*1000 ms (at most 1800000). \
+            `dat-box --repo <peer> …` runs in a peer's stack (its default service unless `--service`): pr, lib. \
+            Only this job's repository may change: whatever a call changes in another repository's checkout is put back after it. \
+            Files you may not edit are put back after each call. Run the checks"), "{on}");
+        let one = stack_note(&aym(true), None, true, false, &[]);
+        // Byte for byte the single-repo note before peers (5d5ecfb).
+        assert_eq!(one, "This repository's stack runs in a box next to this container, which has no project runtime \
+            (don't install one). Run commands in the stack with `dat-box`:\n\
+            `dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'`\n\
+            Pass the shell command as ONE quoted argument, e.g. `dat-box -- 'composer install && vendor/bin/phpunit'` \
+            (unquoted, `&&` and the rest would run here). It runs `sh -c <shell command>` in service `app` (workdir `/var/www/backend`), \
+            or in the one `--service` names. Output streams back and it exits with the command's exit code (124: timed out; 125: dat's error). \
+            `--timeout` defaults to 480 s, at most 1680 s. Calls run one at a time, and a cold box can take minutes to start \
+            on the first call: for `--timeout N`, set your Bash tool timeout to at least (N+120)*1000 ms (at most 1800000). \
+            Files you may not edit are put back after each call. \
+            Run the checks dat runs after your job the same way: `dat-box -- 'vendor/bin/codecept run unit'`, `dat-box -- 'composer lint'`.");
+    }
+
     /// Final review M4: a gateway dropped outside a runtime restores only once it holds the
     /// box lock (a cancelled call may still be running until then).
     #[test]
@@ -1668,12 +1970,12 @@ mod tests {
         let wt = repo();
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app}").unwrap();
         std::fs::write(wt.path().join("c.yml"), "services:\n  app: {}\n  db: {}\n").unwrap();
-        assert_eq!(compose_services(wt.path(), &repo), Some(vec!["app".to_string(), "db".into()]));
+        assert_eq!(compose_services(&crate::stack::Checkout::primary("r", wt.path(), repo.stack.as_ref().unwrap())), Some(vec!["app".to_string(), "db".into()]));
         std::fs::remove_file(wt.path().join("c.yml")).unwrap();
         assert!(std::process::Command::new("mkfifo").arg(wt.path().join("c.yml")).status().unwrap().success());
         let (tx, rx) = std::sync::mpsc::channel();
-        let w = wt.path().to_path_buf();
-        std::thread::spawn(move || { let _ = tx.send(compose_services(&w, &repo)); });
+        let c = crate::stack::Checkout::primary("r", wt.path(), repo.stack.as_ref().unwrap());
+        std::thread::spawn(move || { let _ = tx.send(compose_services(&c)); });
         assert_eq!(rx.recv_timeout(Duration::from_secs(5)).expect("blocked on the fifo"), None);
     }
 
