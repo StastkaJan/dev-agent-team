@@ -333,7 +333,7 @@ against planning rounds.
 ## Port from `main`
 `flow.rs` (handlers per state), `review.rs`, `review_snapshot.rs`, `gates.rs`, `packages.rs`,
 `prompts/`, `schemas/`, `config/agents.yaml` roles, `profiles/*/templates/`. Scaffolding
-(`package new`) and the `create-package` GitHub workflow that shares a package as a draft PR. Order: [roadmap M1](../roadmap.md#m1-local-end-to-end-no-network).
+(`package new`) and the `create-package` GitHub workflow that shares a package as a draft PR. Order: [roadmap](../roadmap.md).
 
 ## Open questions
 - `route_limits` defaults (`max_diff_lines`) are guesses until the eval set tunes them (ADR 0022).

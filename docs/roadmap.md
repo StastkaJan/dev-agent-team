@@ -1,158 +1,122 @@
 # Roadmap
 
-Rebuild in milestones. Each ends in something runnable with a pass/fail **exit check**. Code is
-ported from `main` per part ([ADR 0001](adr/0001-rebuild-and-port-per-part.md)); port its tests
-with it. Durations are not estimated until M0 shows the pace.
+`main` is refactored in place, one extraction at a time ([ADR 0025](adr/0025-refactor-main-in-place.md),
+which supersedes the rebuild of ADR 0001). The design in these docs is the direction; this file is
+the order. Every step is merged to `main` and ends in a pass/fail **exit check**. Durations are
+not estimated until E1 shows the pace.
 
-## M0. Skeleton and harness
-- Cargo workspace with empty crates from [02-containers](architecture/02-containers.md).
-- `scripts/check`: `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, dependency-rule
-  test (`cargo metadata`), `cargo deny check`.
-- `clippy.toml` with `disallowed_methods`/`disallowed_types` and lint messages naming the fix;
-  `allow_attributes_without_reason` on; each `AGENTS.md` rule a tool can check is marked
-  `(enforced: …)` and has its check (ADR 0024): clippy `unwrap_used` (outside tests) and
-  `wildcard_enum_match_arm`; `anyhow` only in `dat` in the dependency-rule test; workspace
-  members match the crate table in 02-containers; no `Manager`/`Helper`/`Util` names; no
-  `hack|workaround|for now|XXX` comments outside tests. These land before the first port, so
-  ported code meets them from the start.
-- CI runs `scripts/check`; `AGENTS.md` in place.
-- **Exit:** a fresh agent clones, runs `scripts/check`, gets green; breaking a dependency rule or
-  any `(enforced: …)` rule turns it red.
+Rules for every step:
+- The app stays usable daily: no second install, no fresh `state.db`, no behaviour change unless
+  the step says so. Every feature of `main` is kept unless [parity.md](parity.md) lists it.
+- Refactor commits and behaviour commits are separate; e2e green before and after.
+- "Not worse than the baseline" means the E0 numbers, re-run on the same tickets.
 
-## M1. Local end to end (no network)
-- `core` types, `workflow` state machine (issue track, routes on team + single-agent engines,
-  suspension, checks from package), `store` (schema, migrations, transactional save).
-- Local tracker and local VC connectors; `repo` runtime on this machine (Docker), egress proxy,
-  gates; agent runner (Claude CLI stream parsing); model subscription pool.
-- CLI only: the M1 commands of [cli.md](parts/cli.md) (`serve`, `start`, `inbox`, `answer`, `stop`, `creds`, …).
-- Model subscriptions per [subscriptions.md](parts/subscriptions.md); PR pipeline (rebase, squash,
-  CI failure card, templates) per [workflows.md](parts/workflows.md#pr-pipeline), against the local VC.
-- Port from `main`: `crates/core`, `flow.rs` handlers (decide/execute split), `runner.rs`,
-  `gates.rs`, `git.rs`, `pool.rs`, `crates/proxy`, `tracker.rs`/`vcs.rs` local parts,
-  `prompts/`, `schemas/`, `config/agents.yaml` (roles move to `claude-opus-5-5` with an explicit
-  `effort` per [workflows.md](parts/workflows.md#packages), `pr_writer` stays `claude-haiku-5-5`).
-- Role definitions for every M1 role (`mode`, `tools`, `skills`; `mcp` stays empty until M2) and
-  one distilled skill per role in `packages/team/skills/`
-  ([knowledge.md](parts/knowledge.md#skills-for-roles)); `plan_reviewer` on the `full` route
-  ([workflows.md](parts/workflows.md#plan-review-team-engine)).
-- **Eval set (Q0):** 25 tickets taken from `main`'s run history (6 small, 15 multi-chunk,
-  4 review-track; multi-chunk weighted so `full`-route roles like `plan_reviewer` can be judged), frozen with their repo SHA and acceptance criteria, replayed
-  against the local tracker/VC. `dat eval <package@version>` records pass rate (Q0 definition),
-  cost per run and checks answered with "changes"; results kept per package version and compared
-  on every prompt, role or package change. The M8 judge experiment uses the same set.
-- Spike: Claude/Codex CLIs behind the proxy with an injected credential (result into ADR 0012);
-  the same spike confirms the Codex flags for model ID and effort and their level mapping (Claude
-  confirmed 2026-11-15; result into [runtimes.md](parts/runtimes.md#agent-cli-invocation)).
-- **Exit:** sandbox e2e: a local ticket reaches a local PR through plan approve and local review,
-  using Haiku; restart mid-run resumes; transition-table test walks every edge; the eval set runs
-  and records a baseline for `team` and `light` with each run forced to its heaviest route, then
-  with routes picked by triage, and on `full` with and without `plan_reviewer`; `package check`
-  refuses a role with an unknown skill or a write tool on a `mode: ro` role (test); a recorded
-  stream whose `init` or `assistant` model differs from the role's, or whose `init` lists an MCP
-  server, plugin or skill the job wasn't given, fails the job (test, from fixtures).
+## E0. Baseline and harness
+- **Eval set:** 5 to 8 tickets frozen from `main`'s run history with their repo SHA and
+  acceptance criteria: 4 review-track, the rest issue-track (the history of 2026-10-19 to
+  2026-11-14 holds 37 review and 11 issue runs, one of them on `team`). Replayed against the
+  local tracker and local VC.
+- `dat eval <package>` runs the set once and records, per run: reached its end state without an
+  escalation (yes/no), escalation count and reasons, cost, checks answered with "changes". The
+  member labels each result pass/fail; no model judge until labels exist to calibrate one.
+- `scripts/check`: `cargo fmt --check`, `cargo clippy -D warnings` at today's lint level,
+  `cargo test`, and a dependency-rule test (`cargo metadata`) with the rules that hold today.
+  No new lint bans on existing code; a new crate may opt into stricter lints for itself.
+- Wrong-repo guard at triage (behaviour change, own commit): a run whose brief names paths that
+  don't exist in the chosen repo asks "Which repo?" instead of starting the lead. About 7 of the
+  65 escalations in the history were this.
+- **Exit:** the set has run once on `main` for `team` and `opus-light` and the numbers are
+  recorded in this repo; `scripts/check` is green in CI; breaking a dependency rule turns it red.
 
-## M2. Real connectors and the review track
-- Connections model, auth resolution, whoami + scope tests, `dat doctor`.
-- Jira (API + `acli`), hosted VC (GitHub, GitLab, Bitbucket), CI status, write-back.
-- Review track (context, loop, my review, watch), `review.auto`; nit backlog and `cleanup_proposal`;
-  `rule_key` on findings (category from a fixed list + free sub-key) counted per repo; no
-  proposals yet (ADR 0024).
-- MCP gateway ([gateway.md](parts/gateway.md)): servers, grants, OAuth login, prefetch, optional
-  `log_checker` role. Port: `crates/mcp-gateway`, `mcp.rs`.
-- Role definitions and distilled skills for the review-track roles; M1 roles get their `mcp:`
-  lists ([knowledge.md](parts/knowledge.md#skills-for-roles)).
-- **Exit:** one real ticket → draft PR on a test repo per VC provider; one real review drafted
-  and submitted; expired token shows `expired` before a run starts.
+## E1. `crates/workflow`: pure step and transition table
+[ADR 0003](adr/0003-deterministic-workflows-stateless-agents.md), [workflows.md](parts/workflows.md#responsibility).
+- New crate `workflow`, depending only on `core`, no I/O: `step(run, outcome) -> Decision` and
+  `allowed(track, from)`. Strict lints apply inside it.
+- Moved out of `flow.rs` / `review.rs` one state at a time; the handler keeps doing the I/O and
+  calls `step` for the decision. Old and new handlers coexist until the last state moves.
+- Order: review track first (`REVIEW_CONTEXT`, `REVIEW_LOOP`, `MY_REVIEW`, `REVIEW_WATCH`): it is
+  most of the use and the smaller file. Then the PR pipeline states, then Triage and Planning,
+  the chunk loop last.
+- State names, `state.db` and packages don't change in this step.
+- **Exit:** every state decides through `step`; a test walks every edge of the transition table;
+  `flow.rs` holds no decision logic outside tests (the handler `impl` is execute-only); sandbox
+  e2e (issue and review track) green; baseline not worse.
+- **Checkpoint:** after the review track is moved, if `workflow` can't stay free of I/O without
+  rewriting more than half of what remains, stop and revisit ADR 0025.
 
-## M3. UI
-- `api` crate, Tauri shell, hash routes, Needs you, Runs, Run detail, Start, Usage, Settings
-  (Connections with repo picker, Subscriptions, Packages).
-- ESLint in `scripts/check` for `app/`, with the restricted hooks/timers rule from `AGENTS.md`
-  (warning while porting, error once the replacement hooks exist).
-- dat's own feature map (`docs/feature-map.md`): every screen and action, used by agents to name
-  screenshots and verify UI changes by driving the app.
-- Usage shows the repeat-finding rate per repo (kept findings whose `rule_key` already occurred)
-  and the escape rate (CI failures, reverts, remote "changes requested" after local approve).
-- Inbox items rendered from data; tray, notifications; profile `features:`; Settings → Packages
-  with per-package state diagrams and run counts.
-- Spike: the `api` socket crossing into WSL2 stays owner-only (result into threat model #16).
-- Review screen ([review.md](parts/review.md)): risk tiers by rule, trace, verified findings,
-  evidence pack (gates, red → green, screenshots); approval requires every `must-read` hunk opened.
-- **Exit:** a new member connects Jira + VC and starts a run without editing YAML; an approval
-  missing a `must-read` hunk is refused, and a deleted assert, a lockfile change, a new lint
-  suppression and an untraced hunk each land in `must-read` (tests); axe passes on
-  every screen; app RSS measured and recorded in ADR 0005.
+## E2. Effects outbox
+[ADR 0013](adr/0013-effects-outbox.md).
+- Before code: ADR 0013 gets the idempotency-key formula per effect kind, the ordering rule
+  (push → open PR → comment) and how an effect's result becomes an `Outcome`. Jobs are not
+  effects in this step; only outbound writes are (push, PR create/update, review comments,
+  tracker comments, cleanup).
+- The existing `cleanup` table becomes the first effect kind; the others follow one at a time.
+- **Exit:** crash-injection tests: kill between save and execute, and between execute and
+  acknowledge, for a push, a PR create and a review comment; nothing is lost and nothing is
+  posted twice. `worker-review-loopback-e2e.sh` green; baseline not worse.
 
-## M4. Compute units
-- Compute daemon with tmux sessions (local first, then remote over LAN and relay), placement,
-  move, drain, update; Terminals shows all sessions; attach to running jobs.
-- `box` runtime (compose stacks) on any unit.
-- Pairing only, no ssh transport; self-update from minisign-signed releases
-  ([04-deployment](architecture/04-deployment.md#updates-and-releases)).
-- Port: `worker/`, `crates/remote`, `crates/relay`, `stack.rs`, `boxshell/`, `agent_term.rs`, `update/`, `release/`.
-- **Exit:** a job on a remote worker survives a dropped link and returns its result; member
-  attaches to it from the phone.
+## E3. One suspension
+[ADR 0004](adr/0004-checks-in-packages-one-suspension.md), [workflows.md](parts/workflows.md#suspension).
+- `WAITING_QUOTA`, `WAITING_HOST` and `ESCALATED` become a `suspension` on the run with the state
+  to resume. Forward migration of `state.db`, numbered, tested on a copy of a real DB with runs
+  in each of the three states.
+- Escalation answer rules stay as on `main` (re-triage when nothing was built, review track
+  treats text as retry, planning budget per engine): they move, they don't change.
+- **Exit:** migration test passes on the copy; a run suspended before the upgrade resumes after
+  it; the "invisible escalation" case (`prev_state` `ESCALATED` with no inbox card) can no longer
+  be represented; baseline not worse.
 
-## M5. Chat
-- Conversations, model adapters, read-only chat runtime, start/follow runs, answer checks in chat,
-  draft a package → `asset_approve` → install; chat tools via the gateway, read-only dat debug tools
-  (`run_timeline`, `job_log`, `ticket_status`, …) served by `api`.
-- Role definitions and distilled skills for the chat roles
-  ([knowledge.md](parts/knowledge.md#skills-for-roles)).
-- **Exit:** a chat request becomes a run that reaches local review; a chat-drafted package passes
-  `package check` and installs after approval; chat explains a stuck test run from `run_timeline` and
-  its proposed `retry` needs a click.
+## E4. Connections
+[ADR 0006](adr/0006-connections-cli-logins-no-oauth.md), [connectors.md](parts/connectors.md).
+- One auth resolution (secret store → vendor CLI → actionable error) used by tracker and VC
+  code; Bitbucket joins the hosted VC path; a whoami + scope test with a status in Settings and
+  `dat doctor`.
+- Lost-connection handling moves into the one place too (about 17 of the 65 escalations in the
+  history were connection errors to Bitbucket; some predate the 30-minute retry).
+- **Exit:** an expired token shows `expired` before a run starts; one real ticket → PR and one
+  real review per VC provider in use; no auth code left outside the connections module (grep
+  test); baseline not worse.
 
-## M6. Team layer
-- org (members, tokens, scopes, audit), hosted relay (admission, room quotas), shared machines with
-  admission and per-member usage.
-- Team profile and workflow catalogue start as **git repos** (ADR 0015); signed tags and
-  `allowed_signers`/`revoked` for executable assets (ADR 0016).
-- Port: `crates/org`, org-relay deploy.
-- **Exit:** two members share one machine; neither can attach to or read the other's sessions;
-  a team profile change reaches both.
+## Later, each needing evidence first
+Not scheduled. Each is its own change after E1, starts only when its entry condition holds, and
+is compared against the baseline. Specs stay in these docs as proposals.
 
-## M7. Knowledge server
-- The server is an MCP server; starts as a small MCP server over the git catalogue + grep, behind the gateway; a server only when numbers call for it.
-- Asset manifest (`manifest: 1`), gateway tools (`search_assets`, `get_asset`, `get_facts`, `propose_fact`,
-  `search_code`), assets mounted at job start with pinned versions, signed hooks/MCP configs.
-- Learned facts with 3-confirmation rule; `tool_stats` for gateway pruning and the judge prompt shared
-  through the server.
-- Code index: access per ADR 0014 (confirm at M7); storage chosen after repo count/size are known.
-- **Exit:** an agent finds a function in another company repo via `search_code`; a hook returned
-  by `get_asset` is never executed (test); unsigned or revoked hook refused (test); jobs record
-  assets used.
+| Change | Spec | Starts when |
+|---|---|---|
+| Split `crates/dat` further (`worker`, `update` as crates, moved unchanged) | [02-containers](architecture/02-containers.md) | a dependency rule needs it |
+| Checks declared by packages, check floor | ADR 0004 | a package needs a check `main` hard-codes |
+| Routes and promotion | ADR 0022 | baseline shows small tickets cost much more on `team` than on `opus-light`, and picking the package at triage isn't enough |
+| `chunk_lead`, `plan_reviewer` | ADR 0021, workflows.md | baseline has enough multi-chunk runs to compare (today: one) |
+| Review tiers: `must-read` path rules first; trace, mutation, `skip` later | ADR 0018 | review time or escape rate is measured and shows the need |
+| Credential-injecting proxy | ADR 0012 | the CLI spike succeeds (can run any time) |
+| Registry mirror, private registries | ADR 0023 | a repo can't install through `setup_host`; ADR 0023 is first corrected (it misdescribes `main`) |
+| One compute daemon, tmux sessions for jobs | ADR 0007 | attach-to-job is asked for; worker jobs in tmux first |
+| Protocol version ranges | ADR 0017 | two releases must share a machine |
+| Chat: start/follow runs, answer checks, debug tools, package authoring | chat.md | one at a time, on request |
+| `Uat` doing real work, crawl runtimes | workflows.md, runtimes.md | a repo with `uat:` needs the check |
+| Guardrail counting and proposals | ADR 0024 | a query over stored findings shows repeats |
+| Team layer additions (catalogue repo, signing, shared-machine slots) | team.md, ADR 0015/0016 | a second member installs dat |
+| Knowledge server, code index, learned facts | knowledge.md, ADR 0008/0014 | `/refs` + grep is shown not to be enough |
+| Failure-loop judge, tool pruning, design-first package | VISION.md | baseline shows the cost they target |
+| Hash routes, navigation by intent, inbox rendered from data | ui.md | with the next UI change that touches them |
 
-## M8. Crawl runtimes and borrowed ideas
-- `own-site-crawl` and `web-crawl` runtimes (Playwright image); the `Uat` state and `uat` role on
-  `own-site-crawl` ([workflows.md](parts/workflows.md#pr-pipeline)), walking the repo's feature
-  map ([knowledge.md](parts/knowledge.md#feature-map)).
-- EGM: skills in chat (can start at M5), design-first package, drift check before local review.
-- TokenEconomizer: failure-loop judge behind a measurement, gateway tool pruning.
-- Guardrails: `guardrail_proposal` on 3 kept findings with the same `rule_key` from distinct runs,
-  turned on only if the M2–M7 counts show real repeats (ADR 0024).
-- Review: mutation testing on changed lines; trust per package/repo (sampled `skim` hunks only
-  with a good measured record).
-- **Exit:** judge kept only if the eval set (Q0) shows lower cost per run at equal or better pass rate.
+## Superseded milestones
+Other docs still say "M1" to "M8"; those were the rebuild's milestones. Read them as:
 
-## Threat-model checks per milestone
-| Check (threat model #) | Milestone |
+| Old | Now |
 |---|---|
-| Runtime holds no credential; proxy injects the model credential (CLI OAuth spike result in ADR 0012) (1, 11) | M1 |
-| Egress denied outside allowlist; foreign model key refused; registries only via mirror (2) | M1 |
-| Private registry token only in the mirror; other repos' jobs get 403; publish refused; `registries:` in a worktree ignored (25, ADR 0023) | M1 |
-| Edits to gate-executed files become a local-review finding (12) | M1 |
-| Package below the check floor refused (14) | M1 |
-| Fact needs distinct-source confirmations + approval for team-wide (13) | M7 |
-| No outbound write outside allowed states (3) | M1 |
-| Gates come from profile, not worktree (4) | M1 |
-| Pairing and attach scope (6, 7) | M4, M6 |
-| Box `open` mode only from profile, no private addresses (24) | M4 |
-| Hooks never fetched by agents (5) | M7 |
-| Knowledge filtered by repo access, checked server-side (9) | M7 |
-| Indexing credential only on the team server (15) | M7 |
-| Every check answer evented (10) | M1 |
-| Proxy job keys scoped and expiring (17); intent text redacted (18); size limits (8) | M1 |
-| `api` socket owner-only + install token (16); phone limited to shared commands (19); `skip` only tool-verified (21) | M3 |
-| Team profile commits signed and verified (20) | M6 |
-| Chat debug tools read-only, fixes only by member click; gateway token read-only (22); MCP write tools in chat confirmed (23) | M5 |
+| M0 skeleton and harness | E0 (`scripts/check` only; no empty workspace) |
+| M1 local end to end | E1 + E2 + E3; its new mechanisms are in "Later" |
+| M2 real connectors, review track, gateway | already on `main`; E4 for connections |
+| M3 UI | already on `main`; changes in "Later" |
+| M4 compute units | already on `main`; daemon merge in "Later" |
+| M5 chat | already on `main`; additions in "Later" |
+| M6 team layer | already on `main` (`org`, `relay`); additions in "Later" |
+| M7 knowledge server | "Later" |
+| M8 crawl runtimes and borrowed ideas | "Later" |
+
+## Threat-model checks
+Each check in [06-threat-model](architecture/06-threat-model.md) that names a mechanism from
+"Later" is an exit check of that change. Checks for behaviour `main` already has (gates from the
+profile, outbound writes only in allowed states, redaction, pairing scope) need a test on `main`
+before an extraction touches that code, and stay green through E1 to E4.

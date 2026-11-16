@@ -1,10 +1,11 @@
-# Parity with `main`
+# Changes against `main`
 
-Every user-facing feature of `main` (its `docs/features/`, `docs/reference/` and code) and where
-the rebuild covers it. **Kept** = same behaviour, ported; **changed** = new design, linked;
-**dropped** = not carried over, with the reason. Update the row in the same change as the spec.
+`main` is refactored in place ([ADR 0025](adr/0025-refactor-main-in-place.md)), so **every
+feature of `main` is kept unless this file lists it**. This file lists only what the design
+deliberately changes, drops or adds, and when ([roadmap.md](roadmap.md): E0 to E4, or "later").
+A change not listed here is a regression. Add the row in the same change as the spec.
 
-Compared up to `main` at `5d5ecfb` (2026-11-11).
+Checked against `main` at `0659c35` (2026-11-13) by the audit of 2026-11-16.
 
 ## Decisions (Jan Šťástka, 2026-11-10)
 | Question | Decision |
@@ -20,7 +21,6 @@ Compared up to `main` at `5d5ecfb` (2026-11-11).
 | Boxes off Linux | `box` runtime needs Sysbox: Linux, or WSL2 when `dat doctor`'s Sysbox probe starts a test box; other units take `repo` and `chat` jobs. |
 | Box `open` network | Kept, set only in the profile's repo entry; shown in the review evidence ([ADR 0020](adr/0020-box-open-network-mode.md), threat model #24). |
 | Release signing | Releases stay minisign-signed (pinned key; manifest built from `policy.json`); ADR 0016 covers catalogue assets only. |
-| Old `state.db` | No import; finish or stop runs on `main`, start fresh ([data-model.md](data-model.md#migration-from-main)). |
 | Per-run budget | None by default; the team profile may set one; hitting it escalates. |
 | Worktree retention | 7 days after Done, then a `cleanup` effect. |
 | Refresh intervals | Connection test cached 10 min; team profile fetched on start and every 10 min. |
@@ -31,136 +31,113 @@ Compared up to `main` at `5d5ecfb` (2026-11-11).
 | Shared machines | Per-member slots; team view shows run key, member, machine, state, since only. |
 | Review evidence | Mutation testing bounded at 10 min; sampling `skim` hunks opt-in per member at M8. |
 | `tests_approve` check | Not now; revisit with eval data. |
-| Eval set (Q0) | 25 tickets from `main`'s history: 6 small, 15 multi-chunk, 4 review-track. |
 | Targets | Q6 setup within 15 min; Q7 attach within 2 s. |
 | Timeouts | Tracker/VC API 30 s; push 5 min + 1 min per 100 MiB; gateway tool call 60 s; relay keepalive 30 s. |
 | Crawl runtimes | Playwright image; `own-site-crawl` hits a preview only after CI is green on that SHA. |
-| Rebuild checkpoint | 8 weeks to a working M1 (ADR 0001's revisit bound; that ADR is accepted, so it isn't edited). |
 | Thresholds | Q2 recovery ≤ 1 poll interval; catalogue becomes a server at 200 assets or search > 2 s (ADR 0015); protocol scheme revisited past two supported versions (ADR 0017). |
 | Spikes | CLI token injection behind the proxy (ADR 0012) in M1; `api` socket into WSL2 owner-only (#16) in M3. |
 
-## Ticket → PR
-| Feature on `main` | Status | Where |
-|---|---|---|
-| "My tickets" from Jira / local tracker, search and filters | kept | [connectors.md](parts/connectors.md#ticket-connector), [ui.md](parts/ui.md) Start |
-| Start from app, `dat start`, trigger comment (`@claude`) | kept | [connectors.md](parts/connectors.md#ticket-connector), [cli.md](parts/cli.md) |
-| Triage with questions (`needs_info`) | kept | [workflows.md](parts/workflows.md#tracks-and-states) |
-| Planning; plan approval for big tickets (>3 chunks, >1 repo, schema/API change, label) | changed: `plan_approve` declared by the package | [workflows.md](parts/workflows.md#user-checks) |
-| Tests-first chunk loop, red check, dispute + manager tiebreak, gate fix rounds | kept | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
-| Findings routed to the role that owns the fix (`fix_by`); tiebreak instruction re-reviewed; an escalation answer buys a replan; setup blocks only before the baseline (`main`, 2026-11-13) | kept | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
-| `chunk_lead` at the loop's escalation points (`retry`, `route`, `reclassify`, `request_replan`, `escalate`) | new, proposed (ADR 0021) | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
-| Replans get `done_chunks`; finished chunks are never planned again (`main`, 2026-11-12) | kept | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
-| Implementer can't edit tests, test author can't edit src | kept | [runtimes.md](parts/runtimes.md#mounts-per-role) |
-| Self code review per lens + verifier | kept | [workflows.md](parts/workflows.md#routes), [review.md](parts/review.md) |
-| `VERIFY` (QA, pentest roles) | dropped: configured on `main` but never called; folded into `CodeReview` | [workflows.md](parts/workflows.md#tracks-and-states) |
-| Local review before push (`review_before_pr`) | changed: `local_review` check, risk tiers | [review.md](parts/review.md) |
-| Rebase on newest base, gates after rebase, squash, push, draft PR | kept | [workflows.md](parts/workflows.md#pr-pipeline) |
-| Push lease from the run's own known tip (not the tracking ref); continue someone's existing PR branch; crash-safe push adoption | kept | [workflows.md](parts/workflows.md#pr-pipeline) |
-| Lost connection to tracker/VC retried up to 30 min before escalating; escalated run stays resumable | kept | [05-crosscutting](architecture/05-crosscutting.md#errors-bounds-and-suspension) |
-| Coverage-only chunks count as `refactor`; a behaviour chunk whose tests can't fail escalates | kept | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
-| CI wait, fix from failing log, `ci_failure` card when the log is unreadable | kept | [workflows.md](parts/workflows.md#pr-pipeline) |
-| "Known flaky: rerun once" | dropped: in `main`'s feature doc only, not in its code | — |
-| UAT on a testing URL, `ready_check`, `draft_until_uat` | changed: M8, `own-site-crawl` | [workflows.md](parts/workflows.md#pr-pipeline) |
-| PR ready, tracker comment once (`comment_on_pr`), inbox ping | kept | [workflows.md](parts/workflows.md#pr-pipeline) |
-| PR monitor: new review comments re-plan, merge → done | changed: `remote_review` check | [workflows.md](parts/workflows.md#user-checks) |
-| Templates: PR body, commit message, tracker comment; required PR sections/fields | kept | [workflows.md](parts/workflows.md#pr-pipeline) |
-| Nit backlog → cleanup issue proposal | kept; new code (`main` has the profile key, its code never read it) | [workflows.md](parts/workflows.md#findings-and-nits) |
-| Ticket-less runs from chat (`start-chat`) | changed: `start_run` intent | [chat.md](parts/chat.md) |
+Void since ADR 0025: "no import of the old `state.db`" (E3 migrates it), the 8-week rebuild
+checkpoint, and the 25-ticket eval set (now 5 to 8 tickets, roadmap E0). Milestone names in the
+rows above ("M8") read as "later" ([roadmap](roadmap.md#superseded-milestones)).
 
-## PR review (review track)
-| Feature on `main` | Status | Where |
+## Changes in the scheduled steps
+| On `main` | Change | Step |
 |---|---|---|
-| Open PRs where I'm a requested reviewer, all repos | kept | [connectors.md](parts/connectors.md#vc-connector) |
-| Lenses, verifier, gap hunter, min/max rounds, "needs rework" flag | kept | [workflows.md](parts/workflows.md#review-track) |
-| Drafted inline comments, edit, Approve / Request changes / Comment / Skip | kept | [workflows.md](parts/workflows.md#review-track) |
-| Nothing posted before submit; per-comment idempotent posting; stale submission refused | kept (effects outbox) | [workflows.md](parts/workflows.md#review-track), ADR 0013 |
-| Incremental pass on new commits | kept | [workflows.md](parts/workflows.md#review-track) |
-| `review.auto` | kept, off by default | [workflows.md](parts/workflows.md#review-track) |
-| `light` engine review: one reviewer (+ Codex reviewer), no verifier | kept as the `standard` route | [workflows.md](parts/workflows.md#routes) |
+| A brief naming paths the chosen repo doesn't have starts the lead, which then escalates | triage asks "Which repo?" | E0 |
+| Decisions inside `flow.rs` / `review.rs` handlers | pure `workflow::step` + transition table; behaviour unchanged | E1 |
+| Outbound writes made inline, each with its own crash guard | effects outbox with idempotency keys (ADR 0013) | E2 |
+| States `WAITING_QUOTA`, `WAITING_HOST`, `ESCALATED` | one suspension with the state to resume; `state.db` migrated (ADR 0004) | E3 |
+| Auth resolved in four files; Bitbucket outside the hosted VC path | one resolution, whoami + scope test, status chip (ADR 0006) | E4 |
+| An invalid subscription only flips to `invalid` | `relogin` inbox item (new; earlier listed as "kept", but `main` has no such item) | E4 |
 
-## Chat
-| Feature on `main` | Status | Where |
-|---|---|---|
-| Claude/Codex via subscriptions; OpenAI, Gemini, Mistral, Groq, xAI, DeepSeek, OpenRouter, Ollama | kept (OpenAI-compatible adapter) | [chat.md](parts/chat.md#models) |
-| Streaming, thinking level, stop button | kept | [chat.md](parts/chat.md#models) |
-| Skills menu (repo `.claude/skills`, `skills/`) | changed: AI assets | [chat.md](parts/chat.md), [knowledge.md](parts/knowledge.md) |
-| Hand a thread to the team as a run | kept | [chat.md](parts/chat.md) |
-| Chat proposes settings changes | changed: only as confirm cards; chat never edits settings | [chat.md](parts/chat.md#rules) |
+## Proposed changes, not scheduled
+Each needs its entry condition from the [roadmap](roadmap.md#later-each-needing-evidence-first).
 
-## Inbox, runs, usage
-| Feature on `main` | Status | Where |
+| On `main` | Proposed change | Spec |
 |---|---|---|
-| One inbox: needs info, plan review, escalation, PR ready, PR review, re-login, MCP login/down | changed: rendered from data | [workflows.md](parts/workflows.md#user-checks), [ui.md](parts/ui.md#inbox-items) |
-| Desktop notification per item, tray count, stays in tray on close | kept | [ui.md](parts/ui.md#tray-and-notifications) |
-| `dat answer` with approve / retry / stop / free text | kept | [cli.md](parts/cli.md) |
-| Run detail: timeline, jobs with live transcript, findings, cost, tokens, quota | kept | [ui.md](parts/ui.md#run-detail-runskey) |
-| Stop | kept | [workflows.md](parts/workflows.md#suspension) |
-| Move a run to another worker | kept | [compute-units.md](parts/compute-units.md#placement) |
-| Workflows tab | changed: Settings → Packages | [ui.md](parts/ui.md#settings--packages) |
-| Usage: cost/tokens per model, quota over time, spend per run and role | kept | [ui.md](parts/ui.md), [subscriptions.md](parts/subscriptions.md) |
+| Plan approval hard-coded for big tickets | `plan_approve` declared by the package; check floor | [workflows.md](parts/workflows.md#user-checks) |
+| Local review before push (`review_before_pr`) | `local_review` check with risk tiers | [review.md](parts/review.md) |
+| `PR_READY` / `PR_MONITOR` | `remote_review` check | [workflows.md](parts/workflows.md#user-checks) |
+| Every run of a package takes its whole path | per-run route picked at triage, promoted on evidence (ADR 0022) | [workflows.md](parts/workflows.md#routes) |
+| `team` and `opus-light` packages | `opus-light` renamed `light`; needs a rule for runs pinned to the old id | [workflows.md](parts/workflows.md#packages) |
+| Single-agent ticket runs skip `CODE_REVIEW` | `quick` / `standard` go through `CodeReview` | [workflows.md](parts/workflows.md#routes) |
+| Team `CODE_REVIEW` is one self-review pass | runs the review track's loop as a sub-flow | [workflows.md](parts/workflows.md#engines) |
+| Codex reviewer only when chosen at start (`--codex`) | added whenever a Codex credential exists | [workflows.md](parts/workflows.md#routes) |
+| — | `chunk_lead` (ADR 0021), `plan_reviewer` | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
+| Model aliases (`opus`, `haiku`), no effort setting | exact model IDs and `effort` per role | [workflows.md](parts/workflows.md#packages) |
+| PR opened as draft only with `uat` + `draft_until_uat` | always draft until CI is green | [workflows.md](parts/workflows.md#pr-pipeline) |
+| `UAT` state is a pass-through (`draft_until_uat` and UAT-provided fields are live) | `uat` role in `own-site-crawl` | [workflows.md](parts/workflows.md#pr-pipeline) |
+| CI fix always returns to `PLANNING` | `full` route returns to `Chunks` | [workflows.md](parts/workflows.md#tracks-and-states) |
+| `nit_batch_threshold` in the profile, never read | nit backlog → `cleanup_proposal` (new code) | [workflows.md](parts/workflows.md#findings-and-nits) |
+| `start-chat` | `start_run` intent from chat; follow and answer in chat | [chat.md](parts/chat.md) |
+| Chat skills from `skills/` and repo `.claude/skills`; "save skill" writes `skills/<name>` | AI assets from the catalogue; `asset_approve` | [chat.md](parts/chat.md), [knowledge.md](parts/knowledge.md) |
+| Chat MCP: per-thread server ticks, allowed tools run freely | non-read-only calls need a confirm card | [chat.md](parts/chat.md#rules) |
+| Chat threads in localStorage (100) | in `state.db`, with export | [chat.md](parts/chat.md) |
+| Inbox cards hard-coded per kind | rendered from the item's actions | [ui.md](parts/ui.md#inbox-items) |
+| Workflows tab | Settings → Packages | [ui.md](parts/ui.md#settings--packages) |
+| App packages (Coding / Reviews / Chat) | profile `features:` | [ui.md](parts/ui.md#features) |
+| Settings sections; explicit "Save changes" | Connections wizard, Machines; instant apply | [ui.md](parts/ui.md) |
+| Phone tabs Inbox / Reviews / Workflows / Terminals | Needs you / Runs / Chat / Terminals; **Reviews must stay** (spec to fix) | [ui.md](parts/ui.md) |
+| Model token inside the runtime | proxy injects it (ADR 0012, spike first) | [runtimes.md](parts/runtimes.md) |
+| Gates, boxes and writing roles reach public registries directly; private deps via `setup_host` with the app's VC login | read-only mirror (ADR 0023) | [runtimes.md](parts/runtimes.md) |
+| Worker daemon and `dat remote serve` are two systems; terminals `dat-<n>` | one compute daemon, jobs in tmux sessions (ADR 0007) | [compute-units.md](parts/compute-units.md) |
+| A run moves only before it has a worktree | move with worktree sync | [compute-units.md](parts/compute-units.md#placement) |
+| Exact protocol number per hello | version range (ADR 0017) | [compute-units.md](parts/compute-units.md) |
+| Job cap per worker set on the laptop | per-member slots set on the machine | [team.md](parts/team.md) |
+| `dat creds --refresh` only; add/replace/remove in the app | `creds ls|add|replace|rm` | [cli.md](parts/cli.md) |
+| CLI and app read `state.db` directly | everything through `api` | [cli.md](parts/cli.md) |
 
-## Subscriptions and quota
-| Feature on `main` | Status | Where |
+## Dropped
+| On `main` | Why | When |
 |---|---|---|
-| Pool of Claude/Codex subscriptions + optional API key, 5 h / 7 d usage | kept | [subscriptions.md](parts/subscriptions.md) |
-| Sticky credential, auto-switch, quota wait, reset to checkpoint | changed: `quota` suspension | [subscriptions.md](parts/subscriptions.md) |
-| Re-login item for an invalid credential | kept | [subscriptions.md](parts/subscriptions.md) |
-| Add / replace / remove / refresh in app or `dat creds` | kept | [subscriptions.md](parts/subscriptions.md), [cli.md](parts/cli.md) |
+| `VERIFY` state, `qa` and `pentester` roles | configured, never reached (0 entries in the run history) | E1, when the state enum moves |
+| "Known flaky: rerun once" | in `main`'s feature doc only, not in its code | doc fix on `main` |
+| ssh workers | one pairing path ([ADR 0019](adr/0019-pairing-only-no-ssh-workers.md)) | later, own change |
 
-## Isolation, gates, boxes
-| Feature on `main` | Status | Where |
-|---|---|---|
-| One container per agent call, non-root, limits, no Docker socket | kept | [runtimes.md](parts/runtimes.md) |
-| Only the model token enters; tracker/VC credentials stay on the host | changed: proxy injects the model credential | ADR 0012 |
-| Per-job egress allowlist via proxy | kept | [runtimes.md](parts/runtimes.md#kinds) |
-| Read-only refs of all profile repos (`/refs/<repo>`) | kept | [runtimes.md](parts/runtimes.md#mounts-per-role) |
-| Gates on the host: setup (with stamp), test, lint, typecheck, build | kept | [runtimes.md](parts/runtimes.md#gates) |
-| Sysbox boxes, compose stack, `proxy`/`open` network, admission, reaper, sweeps, fixer | kept | [runtimes.md](parts/runtimes.md#box) |
-| Box secret files (`files:`) | kept, dev/test only | [runtimes.md](parts/runtimes.md#box) |
-| Agent box shell (`agent_shell`, guard restores read-only paths) | kept | [runtimes.md](parts/runtimes.md#box) |
-| Glob test layouts (tests beside the code), guard put-back with `put_back` feedback | kept | [runtimes.md](parts/runtimes.md#mounts-per-role) |
-| Agent terminal (interactive Claude/Codex in a hardened container) | kept | [runtimes.md](parts/runtimes.md#kinds) |
-| `dat stack gate / ls / down / images` | kept | [cli.md](parts/cli.md) |
+## Spec errors found by the audit (fix before the change they belong to starts)
+- **Trigger** ([connectors.md](parts/connectors.md#ticket-connector)): says query match *or*
+  trigger comment. `main` needs both, and only the member's own comments count. Keep `main`'s rule.
+- **ADR 0023** says private dependencies today need a token in the box or `open`. `main` installs
+  them on the host through `setup_host` with the app's login or the member's SSH key; the ADR
+  rejects that path and git dependencies while [runtimes.md](parts/runtimes.md#gates) keeps
+  `setup_host`. The mirror list also lacks Composer.
+- **ADR 0020 / threat #24**: "agent sessions never get `open` egress" is not true when the agent
+  box shell runs in an `open` box.
+- **Phone transport** ([04-deployment](architecture/04-deployment.md)): "through the relay only"
+  and "same commands as desktop". `main` dials direct first and serves a fixed shared command set.
+- **Chat settings proposals**: `main` already applies them only on a click; chat.md lists no
+  settings intent, so the feature would vanish. Keep it.
+- **Bounds** ([workflows.md](parts/workflows.md#packages)): `planning_rounds: 3` (`main`: 4),
+  `chunk_review_rounds: 2` (`main`: 3 passes); disputes escalate on the third, not the second;
+  `required_fields` are asked at triage, not checked before the PR.
+- **Model errors** ([04-deployment](architecture/04-deployment.md)): retries are not only the
+  CLI's; `main` retries transient errors 3 times (30/60/90 s) from the checkpoint.
+- **Data model**: `runs.key` as primary key collides on a re-run; `inbox.run NOT NULL` can't hold
+  `relogin`, `mcp_login`, `cleanup_proposal`.
+- **Eval numbers** differ between ADR 0021 (5 multi-chunk), ADR 0022 (15 tickets) and the roadmap.
 
-## Workers, remote, relay, org
-| Feature on `main` | Status | Where |
-|---|---|---|
-| ssh workers (`dat worker rpc` over ssh, setup over ssh) | dropped: one pairing path | [compute-units.md](parts/compute-units.md#transport-and-pairing) |
-| Paired workers via relay or direct, fingerprint check, `--replace`, `--update-endpoints` | kept | [compute-units.md](parts/compute-units.md#transport-and-pairing) |
-| Drain, remove (refused while runs/cleanups use it), controllers list, pending cancel | kept | [compute-units.md](parts/compute-units.md#machine-lifecycle) |
-| Worker self-update: signed release, drain, swap, health check, rollback, downgrade guard | kept | [compute-units.md](parts/compute-units.md#self-update), [04-deployment](architecture/04-deployment.md#updates-and-releases) |
-| Laptop status messages per worker condition | kept | [compute-units.md](parts/compute-units.md#status-shown-to-the-member) |
-| Supported link envelope (1 Mbit/s, 300 ms, blob and tunnel limits, `history_depth`) | kept | [compute-units.md](parts/compute-units.md#supported-envelope) |
-| Phone app: Noise pairing (QR), inbox, answers, reviews, terminals; direct or relay | kept | [ui.md](parts/ui.md), [compute-units.md](parts/compute-units.md) |
-| Phone pairs with several hosts and switches between them | kept | [ui.md](parts/ui.md#phone-hosts) |
-| Pairing code uses the Tailscale IP on a wildcard listener | kept | [compute-units.md](parts/compute-units.md#transport-and-pairing), [ui.md](parts/ui.md#phone-hosts) |
-| Host terminals (tmux) from desktop and phone | kept | [compute-units.md](parts/compute-units.md#model) |
-| `dat-relay` self-hosted (room allowlist) and hosted (token admission, room quotas) | kept | [team.md](parts/team.md#relay) |
-| `dat-org`: orgs, handles, member/machine tokens, scopes, expiry, revocation, audit, retention | kept | [team.md](parts/team.md) |
-| Org + relay deploy script (systemd, Caddy, journald 14 days) | kept | [team.md](parts/team.md#relay), [04-deployment](architecture/04-deployment.md) |
-
-## MCP
-| Feature on `main` | Status | Where |
-|---|---|---|
-| `dat mcp add / tools / allow / login` (bearer or OAuth) | kept | [gateway.md](parts/gateway.md) |
-| Grants per job, tool allowlist, `deny_args`, arg and time-range limits, result cap, redaction, audit | kept | [gateway.md](parts/gateway.md) |
-| Prefetch sets (e.g. Loki snapshots) into `/job/input.json` | kept | [gateway.md](parts/gateway.md#prefetch) |
-| `log_checker` role | kept as an optional role | [gateway.md](parts/gateway.md#prefetch) |
-| Worker jobs reach the gateway through the forwarder | kept | [gateway.md](parts/gateway.md#jobs-on-other-machines) |
-| Repo-level `mcp:` tools for every job of the repo | kept | [gateway.md](parts/gateway.md#grants) |
-
-## Packages, config, CLI, release
-| Feature on `main` | Status | Where |
-|---|---|---|
-| `team` and `opus-light` packages | changed: `light` | [workflows.md](parts/workflows.md#packages) |
-| Every run of a package takes its whole path | changed: per-run route (`quick`/`standard`/`full`) picked at triage, promoted on evidence (ADR 0022) | [workflows.md](parts/workflows.md#routes) |
-| Install from Git, scaffold (`package-new`), validate, share as draft PR | kept | [workflows.md](parts/workflows.md#packages), [cli.md](parts/cli.md) |
-| Run keeps its package version | kept | [workflows.md](parts/workflows.md#packages) |
-| Profiles with per-user local overlay | kept | [team.md](parts/team.md#team-profile-flow) |
-| App packages (Coding / Reviews / Chat toggles) | changed: `features:` | [ui.md](parts/ui.md#features) |
-| Settings: profile, setup check, tracker, packages, secrets, repos, workers | changed: Connections, Machines | [ui.md](parts/ui.md) |
-| `dat doctor` | kept | [cli.md](parts/cli.md), [connectors.md](parts/connectors.md) |
-| `dat run ROLE --input FILE` (one role, for testing) | kept | [cli.md](parts/cli.md) |
-| Releases: tarball, minisign manifest, `policy.json`, desktop install, Android build | kept | [04-deployment](architecture/04-deployment.md#updates-and-releases) |
-| Services run from a `bin/` copy so a rebuild can't crash them | kept | [04-deployment](architecture/04-deployment.md#updates-and-releases) |
-| Dev scripts (Jira snapshot import, event watcher, quota summary, e2e and acceptance scripts) | port per part with their tests | [roadmap.md](roadmap.md) |
+## Behaviour of `main` the specs never mention
+Kept by default. Listed so a later spec change doesn't remove it by omission.
+- Flow: no-CI fallback (30 min without any CI status → continue); ticket edits re-enter the run
+  (content hash; `NEEDS_INFO → TRIAGE`); triage picks the repo and adopts an existing PR;
+  "request changes" from the app after the push, also on a finished run; finalize follow-up job;
+  `review.self_review: false`; draft PRs left out of review requests; lockfiles and generated
+  files excluded from "every file opened".
+- Start options: package, `--instructions`, `--subagents`, `--codex` / `--no-claude`,
+  `serve --max-jobs`, `--model` override for cheap e2e.
+- Reviews: personal review without agents (`review-preview`, `review-submit`).
+- Runtime: `dat-box -- test|lint|typecheck|build` in repos without a stack; repo `egress:` and
+  `hosts:`; role keys `timeout_secs`, `image`, `mcp_max_calls`, `prefetch`, `egress`; box freeze
+  while an agent container starts; Docker ≥ 28 and the isolated `dat-agents` network; static
+  `dat-mcp` / `dat-proxy` and the glibc guard; `stack.max_boxes`; rules for box `files:`.
+- Config and app: several profiles and switching, "Reset to team profile", "Update dat" from a
+  source checkout, "Open config file", ticket list sorting and filters, package removal guards,
+  chat thread options (system prompt, history, subscription choice, any model ID).
+- Machines: `dat remote serve|pair|devices|relay`, paired-phone list and revoke, terminal folder
+  allowlist (`remote.agent_terminal_dirs`, `max_terminals`), `worker check|status`, `hosts`,
+  `drain --undo`, `connector rekey`, pre-auth flood limits, `setup_host` repos refused on workers,
+  box files shipped to workers, release key rotation.
+- Org and relay: `dat-org admin …`, `token self|recover`, `revoke --compromised`, the org↔relay
+  service key, default quotas and retention.
+- Not on `main` yet: `feat/peer-repos` (peer repositories in a run); no spec covers it.

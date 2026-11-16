@@ -1,6 +1,8 @@
 # Documentation
 
-Design docs for the rebuild on the `refactor` branch. The previous app and its docs stay on `main`.
+Target design for `main`, which is refactored in place ([ADR 0025](adr/0025-refactor-main-in-place.md));
+this branch holds docs only. Where a doc says "rebuild", "port" or a milestone "M0" to "M8", read
+[roadmap.md](roadmap.md): the app's code and its own docs stay on `main`.
 Everything here is a draft (2026-11-09); measures marked **(confirm)** are proposals, not agreed.
 
 Reading order:
@@ -29,8 +31,8 @@ Reading order:
    - [cli.md](parts/cli.md): the `dat` commands.
 5. [data-model.md](data-model.md): stores, tables, events, run context.
 6. [adr/](adr/README.md): decisions that are hard to reverse.
-7. [roadmap.md](roadmap.md): milestones, exit checks, what to port from `main`.
-8. [parity.md](parity.md): every `main` feature and where the rebuild keeps, changes or drops it.
+7. [roadmap.md](roadmap.md): the extraction steps on `main` with exit checks, and what waits for evidence.
+8. [parity.md](parity.md): what the design changes or drops against `main`; everything else is kept.
 
 Rules for these docs: one topic per file; decisions go in an ADR, never edited once accepted
 (supersede instead); diagrams are Mermaid next to the text; "Today" means the `main` branch.

@@ -3,16 +3,18 @@
 Instructions for coding agents working in this repo. Humans: start at [docs/README.md](docs/README.md).
 
 ## State of the repo
-`refactor` branch = rebuild from the design in `docs/`. The previous working app is on `main`;
-port code from it per part (`git show main:<path>`), never copy whole mixed files. Current
-milestone and exit checks: [docs/roadmap.md](docs/roadmap.md).
+`refactor` branch = target design in `docs/`, no code, never merged into `main`. The app is on
+`main` and is refactored there in place (ADR 0025). Current step and exit checks:
+[docs/roadmap.md](docs/roadmap.md). The rules below describe the target; on `main` they bind new
+crates (`workflow` first) and code a step moves, not code a step doesn't touch. A proposed ADR is
+a direction, not a rule: don't build on one before it is accepted.
 
 ## Before you change anything
 - Read the part spec in `docs/parts/` for the area you touch, and the ADRs it links.
 - A change that contradicts a spec or ADR: stop and propose an ADR update; don't build it.
 
 ## Commands
-- Full check (run before claiming done): `scripts/check` (lands in M0: fmt, clippy, tests,
+- Full check (run before claiming done): `scripts/check` (lands in E0: fmt, clippy, tests,
   dependency rules, cargo deny).
 - Single test: `cargo test -p <crate> <name>`.
 
@@ -110,7 +112,7 @@ Detail: the `ui-design`, `ux-design` and `web-accessibility` skills.
 `.claude/skills/` holds copies of the maintainer's global skills that fit this codebase: `code-design`,
 `software-architecture`, `databases`, `agentic-engineering`, `agent-trust-harness`, `ui-design`, `ux-design`,
 `web-accessibility`. Paths inside them to `*-kb` folders exist only on the maintainer's machine; the skills work
-without them. At M7 they move to the knowledge server as the first catalogue assets.
+without them. Later they may move to the knowledge server as the first catalogue assets.
 Where a skill says `CLAUDE.md`, it means this file. Never add a `CLAUDE.md`: Claude Code reads
 `AGENTS.md` only when no `CLAUDE.md` exists. Area rules go in `.claude/rules/` (loaded alongside).
 

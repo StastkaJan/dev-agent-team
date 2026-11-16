@@ -130,5 +130,6 @@ rows is ever needed.
 `hunk_opened`, `guardrail_proposed`, `guardrail_dismissed`, `route_promoted`.
 
 ## Migration from `main`
-No import of old `state.db` (decided 2026-11-10): finish or stop in-flight runs on `main`, start the
-rebuild with a fresh DB. Subscriptions and connections are re-entered (secrets stay where they are).
+Superseded by [ADR 0025](adr/0025-refactor-main-in-place.md): there is no fresh DB. The schema
+above is the direction; `main`'s `state.db` reaches it by numbered forward migrations, the first
+in roadmap step E3, each tested on a copy of a real DB.
