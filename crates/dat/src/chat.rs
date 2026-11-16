@@ -253,10 +253,6 @@ fn docker_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &str, root
     let budget = match req.thinking.as_str() { "low" => "4000", "medium" => "16000", "high" => "32000", _ => "0" };
     // Agent: subagents to read several repos in parallel; they get the same tools and model.
     // Bash: git on /refs (other branches); the container is read-only and only reaches the Claude API.
-    // $HOME is /tmp: user-level skills, read-only like every chat mount
-    for (id, dir) in skills {
-        args.extend(["-v".into(), format!("{}:/tmp/.claude/skills/{}:ro", dir.display(), id.replace(':', "-"))]);
-    }
     let (tools, turns) = if repos.is_empty() && refs.is_empty() && config.is_empty() && skills.is_empty() { ("", if mcp.is_empty() { "1" } else { "20" }) }
         else if skills.is_empty() { ("Read,Grep,Glob,Bash,Agent", "40") } else { ("Read,Grep,Glob,Bash,Agent,Skill", "40") };
     if !tools.is_empty() {
@@ -549,6 +545,7 @@ mod tests {
         assert!(!s.contains("/tmp/.claude/skills") && !off.join(" ").contains("/tmp/.claude"), "Codex gets no skills: {s}");
         let skills = docker_args("c", "1:1", "V", "k", &[], &req("sonnet", "off"), false, &[], Path::new("/w"), &[], &[], &[],
             &[("app:review".into(), PathBuf::from("/r/data/worktrees/chat/app/.claude/skills/review"))]).join(" ");
+        assert_eq!(skills.matches(":/tmp/.claude/skills/app-review:ro").count(), 1, "one mount per skill: {skills}");
         assert!(skills.contains("-v /r/data/worktrees/chat/app/.claude/skills/review:/tmp/.claude/skills/app-review:ro")
             && skills.contains("--tools Read,Grep,Glob,Bash,Agent,Skill"), "{skills}");
     }
