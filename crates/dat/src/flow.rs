@@ -2650,10 +2650,15 @@ impl App {
     async fn implement(&self, key: &str, ctx: &mut Ctx, chunk: &Value, repo: &profile::Repo) -> Result<()> {
         let failing = self.run_gate(key, ctx, GateKind::Tests).await?.into_iter().next().map(|r| r.output).unwrap_or_default();
         let mut input = json!({"chunk": chunk, "brief": ctx.brief, "failing": failing});
-        for _ in 0..MAX_DEBATE_ROUNDS {
+        // Each dispute ends with a ruling (and maybe fixed tests); the implementer always gets
+        // another attempt after it, so only a dispute on the last attempt escalates.
+        for round in 0..=MAX_DEBATE_ROUNDS {
             let out = self.agent(key, ctx, "implementer", input.clone()).await?;
             if out["status"] != "dispute" {
                 return self.green_fix(key, ctx, chunk, repo).await;
+            }
+            if round == MAX_DEBATE_ROUNDS {
+                break;
             }
             let t = self.agent(key, ctx, "manager_tiebreak",
                 json!({"chunk": chunk, "dispute": out["payload"]["dispute"], "kind": "test disputed by implementer"})).await?;
