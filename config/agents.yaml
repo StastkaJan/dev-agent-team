@@ -9,40 +9,40 @@ defaults:
   workspace: { mode: ro }
 
 agents:
-  refiner:        { model: sonnet }
-  scout:          { model: sonnet, max_turns: 30 }
+  refiner:        { model: opus }
+  scout:          { model: opus, max_turns: 30 }
   manager:        { model: opus }
   manager_tiebreak: { model: opus, max_turns: 20 }
   test_author:
-    model: sonnet
+    model: opus
     tools: [Read, Grep, Glob, Edit, Write, Bash]
     workspace: { mode: rw, readonly: ["{src}"] }
     egress: [+registry.npmjs.org, +repo.packagist.org]
-  test_reviewer:  { model: sonnet }
+  test_reviewer:  { model: opus }
   implementer:
-    model: sonnet
+    model: opus
     tools: [Read, Grep, Glob, Edit, Write, Bash]
     workspace: { mode: rw, readonly: ["{tests}"] }
     egress: [+registry.npmjs.org, +repo.packagist.org]
-  chunk_reviewer: { model: sonnet }
+  chunk_reviewer: { model: opus }
   code_reviewer:  { model: opus, max_turns: 120 }
   gap_hunter:     { model: opus, output_schema: schemas/code_reviewer.json }
-  verifier:       { model: sonnet, max_turns: 20 }
+  verifier:       { model: opus, max_turns: 20 }
   qa:
-    model: sonnet
+    model: opus
     tools: [Read, Grep, Glob, Edit, Write, Bash]
     workspace: { mode: ro, writable: ["{tests}/qa"] }
     egress: [+registry.npmjs.org, +repo.packagist.org]
   pentester:      { model: opus, tools: [Read, Grep, Glob, Bash], egress: [] }
   uat:
-    model: sonnet
+    model: opus
     image: dat/agent-playwright
     tools: [Bash]
     workspace: { mode: none }
   pr_writer:      { model: haiku, max_turns: 15 }
-  curator:        { model: sonnet }
+  curator:        { model: opus }
   log_checker:
-    model: sonnet
+    model: opus
     tools: [Read]
     workspace: { mode: none }
     egress: [api.anthropic.com]

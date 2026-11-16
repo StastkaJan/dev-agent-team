@@ -273,21 +273,21 @@ No agent holds a service secret (VCS, Jira, KB). Egress below is in addition to
 
 | agent | model | job | workspace | egress |
 |---|---|---|---|---|
-| refiner | sonnet | ticket readiness, asks for missing info | ro | — |
-| scout | sonnet | compact brief: relevant files, similar PRs, KB hits | ro | — |
+| refiner | opus | ticket readiness, asks for missing info | ro | — |
+| scout | opus | compact brief: relevant files, similar PRs, KB hits | ro | — |
 | manager | opus | architecture, plan, chunk specs, tiebreaks; never writes code | ro | — |
-| test_author | sonnet | failing tests first | rw, `src/` ro | package registries |
-| test_reviewer | sonnet | reviews tests before implementation | ro | — |
-| implementer | sonnet | code to make tests pass | rw, `tests/` ro | package registries |
-| chunk_reviewer | sonnet | per-chunk review | ro | — |
+| test_author | opus | failing tests first | rw, `src/` ro | package registries |
+| test_reviewer | opus | reviews tests before implementation | ro | — |
+| implementer | opus | code to make tests pass | rw, `tests/` ro | package registries |
+| chunk_reviewer | opus | per-chunk review | ro | — |
 | code_reviewer | opus | whole-change review vs plan and ticket; lens passes in the review track (§3.5) | ro | — |
 | gap_hunter | opus | review track rounds 2+: what earlier passes missed | ro | — |
-| verifier | sonnet | real / relevant / important gates per finding | ro | — |
-| qa | sonnet | code-level edge cases, writes `tests/qa/` | rw only `tests/qa/` | package registries |
+| verifier | opus | real / relevant / important gates per finding | ro | — |
+| qa | opus | code-level edge cases, writes `tests/qa/` | rw only `tests/qa/` | package registries |
 | pentester | opus | exploit attempts on sandbox; rule-triggered | ro | sandbox network only |
-| uat | sonnet | acceptance criteria in real env via Playwright, evidence, stats; no code | none | lab/staging hosts |
+| uat | opus | acceptance criteria in real env via Playwright, evidence, stats; no code | none | lab/staging hosts |
 | pr_writer | haiku | PR title + body from profile template | ro | — |
-| curator | sonnet | post-DONE learnings → KB change proposal | ro | — |
+| curator | opus | post-DONE learnings → KB change proposal | ro | — |
 
 Pure code (no model): issue poller, PR poller, gates, watchdog, scheduler, and
 the **executors**: git push, create/update PR, flip draft→ready, Jira comment, KB
@@ -316,7 +316,7 @@ defaults:
 
 agents:
   implementer:
-    model: sonnet
+    model: opus
     prompt: prompts/implementer.md
     tools: [Read, Edit, Write, Bash, Grep, Glob]
     workspace: { mode: rw, readonly: [tests/] }

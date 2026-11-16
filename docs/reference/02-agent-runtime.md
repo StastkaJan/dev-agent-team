@@ -459,19 +459,19 @@ Team engine roles come from `config/agents.yaml` (defaults: `dat/agent-base`, eg
 
 | role | model | prompt | schema | key output fields | workspace / extra | called from |
 |---|---|---|---|---|---|---|
-| refiner | sonnet | `prompts/refiner.md` | `refiner.json` | `ready`, `repo`, `acceptance_criteria`, `questions`, `fields`, `existing_pr` | ro (no worktree yet) | `triage` [`flow.rs:1429`](../../crates/dat/src/flow.rs#L1429) |
-| scout | sonnet, 30 turns | `prompts/scout.md` | `scout.json` | `files[]`, `reuse`, `commands`, `risks` | ro | `planning` [`flow.rs:1574`](../../crates/dat/src/flow.rs#L1574) |
+| refiner | opus | `prompts/refiner.md` | `refiner.json` | `ready`, `repo`, `acceptance_criteria`, `questions`, `fields`, `existing_pr` | ro (no worktree yet) | `triage` [`flow.rs:1429`](../../crates/dat/src/flow.rs#L1429) |
+| scout | opus, 30 turns | `prompts/scout.md` | `scout.json` | `files[]`, `reuse`, `commands`, `risks` | ro | `planning` [`flow.rs:1574`](../../crates/dat/src/flow.rs#L1574) |
 | manager | opus | `prompts/manager.md` | `manager.json` | `approach`, `size`, `chunks[]`, `risks` | ro | `planning` [`flow.rs:1582`](../../crates/dat/src/flow.rs#L1582) |
 | manager_tiebreak | opus, 20 turns | `prompts/manager_tiebreak.md` | `manager_tiebreak.json` | `decision` (author/reviewer), `instruction` | ro | `implement` [`flow.rs:2403`](../../crates/dat/src/flow.rs#L2403), `review_loop` [`flow.rs:2470`](../../crates/dat/src/flow.rs#L2470) |
-| test_author | sonnet | `prompts/test_author.md` | `test_author.json` | `tests_written`, `responses[]` | rw, `{src}` ro; +npm, +packagist | `chunks` [`flow.rs:2350`](../../crates/dat/src/flow.rs#L2350), [`flow.rs:2408`](../../crates/dat/src/flow.rs#L2408) |
-| test_reviewer | sonnet | `prompts/test_reviewer.md` | `test_reviewer.json` | `verdict`, `findings[]`, `withdrawn` | ro | `review_loop` via [`flow.rs:2378`](../../crates/dat/src/flow.rs#L2378) |
-| implementer | sonnet | `prompts/implementer.md` | `implementer.json` | status `dispute`, `files_changed`, `responses[]`, `dispute` | rw, `{tests}` ro; +npm, +packagist | `implement` [`flow.rs:2399`](../../crates/dat/src/flow.rs#L2399), [`flow.rs:2427`](../../crates/dat/src/flow.rs#L2427) |
-| chunk_reviewer | sonnet | `prompts/chunk_reviewer.md` | `chunk_reviewer.json` | `verdict`, `findings[]`, `withdrawn` | ro | `review_loop` via [`flow.rs:2386`](../../crates/dat/src/flow.rs#L2386) |
+| test_author | opus | `prompts/test_author.md` | `test_author.json` | `tests_written`, `responses[]` | rw, `{src}` ro; +npm, +packagist | `chunks` [`flow.rs:2350`](../../crates/dat/src/flow.rs#L2350), [`flow.rs:2408`](../../crates/dat/src/flow.rs#L2408) |
+| test_reviewer | opus | `prompts/test_reviewer.md` | `test_reviewer.json` | `verdict`, `findings[]`, `withdrawn` | ro | `review_loop` via [`flow.rs:2378`](../../crates/dat/src/flow.rs#L2378) |
+| implementer | opus | `prompts/implementer.md` | `implementer.json` | status `dispute`, `files_changed`, `responses[]`, `dispute` | rw, `{tests}` ro; +npm, +packagist | `implement` [`flow.rs:2399`](../../crates/dat/src/flow.rs#L2399), [`flow.rs:2427`](../../crates/dat/src/flow.rs#L2427) |
+| chunk_reviewer | opus | `prompts/chunk_reviewer.md` | `chunk_reviewer.json` | `verdict`, `findings[]`, `withdrawn` | ro | `review_loop` via [`flow.rs:2386`](../../crates/dat/src/flow.rs#L2386) |
 | code_reviewer | opus | `prompts/code_reviewer.md` | `code_reviewer.json` | `findings[]` (severity, file, line, claim, evidence, suggestion) | ro | `self_review` [`review.rs:299`](../../crates/dat/src/review.rs#L299), `review_loop_rounds` [`review.rs:550`](../../crates/dat/src/review.rs#L550) |
 | gap_hunter | opus | `prompts/gap_hunter.md` | `code_reviewer.json` (override) | as code_reviewer | ro | `review_loop_rounds` rounds 1+ [`review.rs:555`](../../crates/dat/src/review.rs#L555) |
-| verifier | sonnet, 20 turns | `prompts/verifier.md` | `verifier.json` | `real`, `relevant`, `duplicate_of`, `severity`, `file`, `line`, `comment`, `reason` | ro | `self_review` [`review.rs:324`](../../crates/dat/src/review.rs#L324), `verify_round` [`review.rs:681`](../../crates/dat/src/review.rs#L681) |
+| verifier | opus, 20 turns | `prompts/verifier.md` | `verifier.json` | `real`, `relevant`, `duplicate_of`, `severity`, `file`, `line`, `comment`, `reason` | ro | `self_review` [`review.rs:324`](../../crates/dat/src/review.rs#L324), `verify_round` [`review.rs:681`](../../crates/dat/src/review.rs#L681) |
 | pr_writer | haiku, 15 turns | `prompts/pr_writer.md` | `pr_writer.json` | `title`, `summary`, `changes`, `testing`, `sections` | ro | `pr_draft` [`flow.rs:2535`](../../crates/dat/src/flow.rs#L2535) |
-| log_checker | sonnet | `prompts/log_checker.md` | `log_checker.json` | `status` (ok/findings/monitoring_gap), `findings[]` (no payload envelope) | none, tools Read, MCP `loki:*`, prefetch `log_snapshot` | no production caller (tests and `scripts/mcp-e2e.sh` only) |
+| log_checker | opus | `prompts/log_checker.md` | `log_checker.json` | `status` (ok/findings/monitoring_gap), `findings[]` (no payload envelope) | none, tools Read, MCP `loki:*`, prefetch `log_snapshot` | no production caller (tests and `scripts/mcp-e2e.sh` only) |
 | qa, pentester, uat, curator | see yaml | none on disk | none on disk | — | configured only | not called |
 
 Single-agent engine roles (`packages/<id>`):

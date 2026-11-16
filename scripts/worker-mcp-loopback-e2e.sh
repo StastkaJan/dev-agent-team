@@ -187,8 +187,8 @@ for d in prompts schemas packages profiles; do ln -s "$ROOT/$d" "$L/$d"; done
 (umask 077 && grep -E '^(CLAUDE_TOKEN_|MCP_LOKI_TOKEN=)' "$APP/.env" > "$L/.env")
 mkdir -p "$L/config/local/e2e" "$L/data/local/issues" "$L/data/sandbox"
 cp "$ROOT/config/agents.yaml" "$L/config/agents.yaml"
-sed -i 's/^  refiner: *{ model: sonnet }$/  refiner: { model: sonnet, prefetch: log_snapshot }/' "$L/config/agents.yaml"
-grep -q 'refiner: { model: sonnet, prefetch: log_snapshot }' "$L/config/agents.yaml" || die "config/agents.yaml has no one-line refiner to give a prefetch"
+sed -i 's/^  refiner: *{ model: opus }$/  refiner: { model: opus, prefetch: log_snapshot }/' "$L/config/agents.yaml"
+grep -q 'refiner: { model: opus, prefetch: log_snapshot }' "$L/config/agents.yaml" || die "config/agents.yaml has no one-line refiner to give a prefetch"
 echo e2e > "$L/config/active_profile"
 # Run B's refiner prompt: the refiner's own, plus a request for the live call. Only a role prompt
 # can ask for it: issue text is data, not instructions (prompts/_common.md), so an agent declines a
@@ -276,7 +276,7 @@ run_check
 # Run B: the refiner, with a live MCP tool, on the worker.
 run_live() {
   KEY=MCPB-$(date +%s)
-  sed -i 's|^  refiner: { model: sonnet, prefetch: log_snapshot }$|  refiner: { model: sonnet, mcp: ["loki:loki_label_names"], prompt: e2e-prompts/refiner.md }|' "$L/config/agents.yaml"
+  sed -i 's|^  refiner: { model: opus, prefetch: log_snapshot }$|  refiner: { model: opus, mcp: ["loki:loki_label_names"], prompt: e2e-prompts/refiner.md }|' "$L/config/agents.yaml"
   grep -q 'mcp: \["loki:loki_label_names"\], prompt: e2e-prompts/refiner.md' "$L/config/agents.yaml" || die "could not give the refiner a live MCP tool"
   # Before a job is spent: the refiner's prompt (not the issue) asks for the call.
   grep -qF 'call the MCP tool `mcp__loki__loki_label_names`' "$L/e2e-prompts/refiner.md" || die "the refiner's prompt asks for no live call"
