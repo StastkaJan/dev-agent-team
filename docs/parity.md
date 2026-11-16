@@ -5,7 +5,8 @@ feature of `main` is kept unless this file lists it**. This file lists only what
 deliberately changes, drops or adds, and when ([roadmap.md](roadmap.md): E0 to E4, or "later").
 A change not listed here is a regression. Add the row in the same change as the spec.
 
-Checked against `main` at `0659c35` (2026-11-13) by the audit of 2026-11-16.
+Checked against `main` at `0659c35` (2026-11-13) by the audit of 2026-11-16; `main` has since
+added the refactor triage gate, `/grill-me` and a third-dispute rule (`13971ad`..`f03726e`), all kept.
 
 ## Decisions (Jan Šťástka, 2026-11-10)
 | Question | Decision |
@@ -44,7 +45,7 @@ rows above ("M8") read as "later" ([roadmap](roadmap.md#superseded-milestones)).
 ## Changes in the scheduled steps
 | On `main` | Change | Step |
 |---|---|---|
-| A brief naming paths the chosen repo doesn't have starts the lead, which then escalates | triage asks "Which repo?" | E0 |
+| The refiner must name a repo from the list even when none fits; the run starts in a wrong one | it may return none; triage asks "Which repo?" | E0 |
 | Decisions inside `flow.rs` / `review.rs` handlers | pure `workflow::step` + transition table; behaviour unchanged | E1 |
 | Outbound writes made inline, each with its own crash guard | effects outbox with idempotency keys (ADR 0013) | E2 |
 | States `WAITING_QUOTA`, `WAITING_HOST`, `ESCALATED` | one suspension with the state to resume; `state.db` migrated (ADR 0004) | E3 |
@@ -91,7 +92,7 @@ Each needs its entry condition from the [roadmap](roadmap.md#later-each-needing-
 ## Dropped
 | On `main` | Why | When |
 |---|---|---|
-| `VERIFY` state, `qa` and `pentester` roles | configured, never reached (0 entries in the run history) | E1, when the state enum moves |
+| `VERIFY` state, `qa` and `pentester` roles | configured, never reached (0 entries in the run history) | own commit after E1 |
 | "Known flaky: rerun once" | in `main`'s feature doc only, not in its code | doc fix on `main` |
 | ssh workers | one pairing path ([ADR 0019](adr/0019-pairing-only-no-ssh-workers.md)) | later, own change |
 
@@ -109,7 +110,7 @@ Each needs its entry condition from the [roadmap](roadmap.md#later-each-needing-
 - **Chat settings proposals**: `main` already applies them only on a click; chat.md lists no
   settings intent, so the feature would vanish. Keep it.
 - **Bounds** ([workflows.md](parts/workflows.md#packages)): `planning_rounds: 3` (`main`: 4),
-  `chunk_review_rounds: 2` (`main`: 3 passes); disputes escalate on the third, not the second;
+  `chunk_review_rounds: 2` (`main`: 3 passes); disputes escalate on the third, not the second (`13971ad`);
   `required_fields` are asked at triage, not checked before the PR.
 - **Model errors** ([04-deployment](architecture/04-deployment.md)): retries are not only the
   CLI's; `main` retries transient errors 3 times (30/60/90 s) from the checkpoint.

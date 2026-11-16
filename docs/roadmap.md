@@ -8,63 +8,138 @@ not estimated until E1 shows the pace.
 Rules for every step:
 - The app stays usable daily: no second install, no fresh `state.db`, no behaviour change unless
   the step says so. Every feature of `main` is kept unless [parity.md](parity.md) lists it.
-- Refactor commits and behaviour commits are separate; e2e green before and after.
-- "Not worse than the baseline" means the E0 numbers, re-run on the same tickets.
+- Refactor commits and behaviour commits are separate. An extraction commit doesn't edit the
+  assertions of an existing test; a test that must change shape moves in an earlier commit that
+  is green on the old code.
+- A step is verified by deterministic checks (tests, the scripted sandbox e2e), not by model-run
+  statistics: 11 issue runs can't show a 1-in-10 regression. The live numbers below are watched
+  after each step, not used as a gate.
+- A fix to a state that is being moved lands after the move, in `workflow`, or blocks the move.
+- A step that rests on a proposed ADR starts by getting that ADR accepted with its scope cut to
+  the step.
 
 ## E0. Baseline and harness
-- **Eval set:** 5 to 8 tickets frozen from `main`'s run history with their repo SHA and
-  acceptance criteria: 4 review-track, the rest issue-track (the history of 2026-10-19 to
-  2026-11-14 holds 37 review and 11 issue runs, one of them on `team`). Replayed against the
-  local tracker and local VC.
-- `dat eval <package>` runs the set once and records, per run: reached its end state without an
-  escalation (yes/no), escalation count and reasons, cost, checks answered with "changes". The
-  member labels each result pass/fail; no model judge until labels exist to calibrate one.
-- `scripts/check`: `cargo fmt --check`, `cargo clippy -D warnings` at today's lint level,
-  `cargo test`, and a dependency-rule test (`cargo metadata`) with the rules that hold today.
-  No new lint bans on existing code; a new crate may opt into stricter lints for itself.
-- Wrong-repo guard at triage (behaviour change, own commit): a run whose brief names paths that
-  don't exist in the chosen repo asks "Which repo?" instead of starting the lead. About 7 of the
-  65 escalations in the history were this.
-- **Exit:** the set has run once on `main` for `team` and `opus-light` and the numbers are
-  recorded in this repo; `scripts/check` is green in CI; breaking a dependency rule turns it red.
+**Baseline (recorded 2026-11-16 from the live `state.db`, runs of 2026-10-19 to 2026-11-14,
+with `scripts/eval_summary.py` on `main`):**
+
+| Track | Runs | Without escalation | Escalations | Checks answered with changes | Cost median / total |
+|---|---|---|---|---|---|
+| issue | 11 | 1 | 50 | 7 | $3.31 / $192 |
+| review | 37 | 27 | 15 | 0 | $1.07 / $132 |
+
+Escalations by cause: connection 21 (10 issue + 11 review), agent gave up 15, wrong or missing
+repo 8, package or config 7, red check 5, setup or push 3, other 6. Re-run the script after each
+step over the runs since that step; a cause that grows is investigated before the next step.
+
+Work:
+- `scripts/sandbox-e2e.sh {issue|review}`: the `dat-sandbox-e2e` skill as a script with an
+  asserted end (`DONE` / `REVIEW_WATCH`, no `ESCALATED` state event), in its own `DAT_ROOT`.
+- `scripts/check` and `.github/workflows/check.yml` (pull requests and pushes to `main`,
+  default members only). Measured on `main` 2026-11-16:
+  - clippy: 14 warnings, all in `dat`. Fix them, then `-D warnings` at clippy's defaults.
+  - rustfmt: 131 files differ. Not checked on existing crates; `cargo fmt --check -p <crate>`
+    only for crates created from E1 on.
+  - `cargo test -p dat`: 5 to 6 tests fail locally, a different set per run (`stack`,
+    `update::engine`, `worker::daemon`, `worker::connector`, `boxshell`). Each is fixed or
+    marked `#[ignore]` with its reason before `scripts/check` can gate anything.
+  - dependency-rule test (`crates/dat/tests/deps.rs` over `cargo metadata`): today's edges as a
+    table (crate → allowed workspace deps), plus `dat-workflow → dat-model` only, so E1
+    inherits it. A unit case feeds it a forbidden edge and expects failure.
+- Numbered migrations: `PRAGMA user_version` in `dat`'s DB open, today's schema as version 1
+  (`db.rs` is `CREATE TABLE IF NOT EXISTS` plus ignored `ALTER`s). `state.db` is copied to
+  `state.db.v<N>` before a migration runs.
+- Characterisation data: every `from → to` of the `state` events in the live DB, exported to a
+  fixture. E1's table must allow all of them.
+- Threat-model tests for behaviour `main` has: for gates from the profile, outbound writes only
+  in allowed states, redaction and pairing scope, name the existing test or write it.
+- Wrong-repo escalations (behaviour change, own commit; done on branch `e0-baseline`): the
+  refiner had to return a repo from the list "best guess", with no checkout, so a ticket whose
+  repo is missing from the profile started in a wrong one. It may now return `""`, which asks
+  "Which repo?" and says to add a missing repo to the profile. A path check at triage isn't
+  possible (no checkout yet).
+- **Exit:** `scripts/check` green in CI on two consecutive runs; both sandbox e2e scripts exit 0;
+  the edge fixture and the baseline table are committed.
+
+Not in E0: a replayed eval set (`dat eval`). It is a subsystem of its own (frozen repos, PR
+fixtures for the review track, scripted check answers) and refactor steps don't need it; it is
+in "Later" for the first change that compares prompts or packages.
 
 ## E1. `crates/workflow`: pure step and transition table
-[ADR 0003](adr/0003-deterministic-workflows-stateless-agents.md), [workflows.md](parts/workflows.md#responsibility).
-- New crate `workflow`, depending only on `core`, no I/O: `step(run, outcome) -> Decision` and
-  `allowed(track, from)`. Strict lints apply inside it.
-- Moved out of `flow.rs` / `review.rs` one state at a time; the handler keeps doing the I/O and
-  calls `step` for the decision. Old and new handlers coexist until the last state moves.
-- Order: review track first (`REVIEW_CONTEXT`, `REVIEW_LOOP`, `MY_REVIEW`, `REVIEW_WATCH`): it is
-  most of the use and the smaller file. Then the PR pipeline states, then Triage and Planning,
-  the chunk loop last.
-- State names, `state.db` and packages don't change in this step.
-- **Exit:** every state decides through `step`; a test walks every edge of the transition table;
-  `flow.rs` holds no decision logic outside tests (the handler `impl` is execute-only); sandbox
-  e2e (issue and review track) green; baseline not worse.
-- **Checkpoint:** after the review track is moved, if `workflow` can't stay free of I/O without
-  rewriting more than half of what remains, stop and revisit ADR 0025.
+[ADR 0003](adr/0003-deterministic-workflows-stateless-agents.md), [workflows.md](parts/workflows.md#responsibility)
+(its state names, routes and removed states are the later target, not E1).
+
+Shape on `main`'s types:
+- `dat-core` has I/O (`rusqlite`, filesystem), so `IssueState` and the types `step` needs move
+  to a new serde-only crate `dat-model`; `dat-core` re-exports them. `dat-workflow` depends on
+  `dat-model` only; the dependency test also forbids `tokio`, `rusqlite`, `reqwest`, `std::fs`
+  and `std::process` in it.
+- `Ctx` stays in `crates/dat`. Per state: `step(state, prev, facts, outcome) -> Decision
+  { next, prev }`, where `facts` is a small struct of what that decision reads and `outcome` is
+  what the handler observed. No `effects` in `Decision` until E2.
+- Handlers return an `Outcome`, not an `IssueState`: only `workflow` can name the next state, so
+  "execute-only" is checked by the compiler. Loops inside a handler (chunk sub-steps, review
+  rounds, gate fix rounds) count as decisions and get their own `step` functions.
+- `Track` is derived from `ctx.review`. `allowed(track, from)` is first written down from the
+  handlers, including the cross-state edges; `save` debug-asserts it on every write.
+
+Sub-steps, each merged on its own with `scripts/check` and the sandbox e2e of the touched track:
+- **E1a. The outer step.** What `App::step`, `handle`'s guards and `waiting_for_me` decide for
+  every state: review verdict shortcuts, error → `WAITING_QUOTA` / `WAITING_HOST` / `ESCALATED`,
+  offline retry, closed PR, answer rules, the `prev_state` rule. The three waiting states are
+  wrapped as they are; E3 later changes only this function.
+- **E1b. Review track** (`REVIEW_CONTEXT`, `REVIEW_LOOP`, `MY_REVIEW`, `REVIEW_WATCH`), posting
+  left as it is. Plus a spike: one chunk-loop sub-step (gate fix rounds) moved, to meet the hard
+  case before the checkpoint.
+- **Checkpoint** after E1b, countable: non-test lines changed in `flow.rs` / `review.rs` per
+  state moved, and existing tests whose assertions had to change. If the spike needed more than
+  **(confirm)** 300 changed lines or any changed assertion, stop and revisit ADR 0025.
+- **E1c. Triage, planning, plan review, local review, code review.**
+- **E1d. Chunk loop.**
+- **E1e. PR pipeline** (`PR_DRAFT`, `CI_WAIT`, `UAT`, `PR_READY`, `PR_MONITOR`): decisions only;
+  the outbound calls stay untouched until E2 so they are restructured once.
+
+State names, `state.db` and packages don't change in E1. `VERIFY` keeps its arm; dropping it is
+a separate behaviour commit after E1, with a rule for a stored row in `VERIFY`.
+
+- **Exit:** no function outside `#[cfg(test)]` in `flow.rs` or `review.rs` returns `IssueState`
+  (grep test in `scripts/check`); every edge in the E0 fixture is allowed by the table; every
+  table edge is produced by some `step` input and every edge `step` can produce is in the table
+  (walk test); both sandbox e2e scripts and `worker-loopback-e2e.sh`,
+  `worker-review-loopback-e2e.sh` exit 0.
 
 ## E2. Effects outbox
 [ADR 0013](adr/0013-effects-outbox.md).
-- Before code: ADR 0013 gets the idempotency-key formula per effect kind, the ordering rule
+- Entry: no lost or doubled outbound write is recorded in the history, and `main` has crash
+  guards (`intend_push`, `adopt_interrupted_push`, `finish_review` in one transaction). So E2
+  starts only when E1e is next (the PR pipeline is then restructured once, into effect form) and
+  is skipped if E1e shows the guards are simple to keep.
+- Before code: ADR 0013 is accepted with job effects cut from its scope, and gets the idempotency-key formula per effect kind, the ordering rule
   (push → open PR → comment) and how an effect's result becomes an `Outcome`. Jobs are not
   effects in this step; only outbound writes are (push, PR create/update, review comments,
   tracker comments, cleanup).
-- The existing `cleanup` table becomes the first effect kind; the others follow one at a time.
+- The existing `cleanup` table becomes the first effect kind, with a migration; the others
+  follow one at a time.
 - **Exit:** crash-injection tests: kill between save and execute, and between execute and
-  acknowledge, for a push, a PR create and a review comment; nothing is lost and nothing is
-  posted twice. `worker-review-loopback-e2e.sh` green; baseline not worse.
+  acknowledge, for a push, a PR create and a review comment, against a scripted VC fake that
+  fails mid-call; nothing is lost and nothing is posted twice. Pending `cleanup` rows from a
+  copy of a real DB run after the upgrade. `worker-review-loopback-e2e.sh` green
 
 ## E3. One suspension
 [ADR 0004](adr/0004-checks-in-packages-one-suspension.md), [workflows.md](parts/workflows.md#suspension).
+- Entry: ADR 0004 split; its suspension half accepted, package-declared checks stay proposed.
 - `WAITING_QUOTA`, `WAITING_HOST` and `ESCALATED` become a `suspension` on the run with the state
-  to resume. Forward migration of `state.db`, numbered, tested on a copy of a real DB with runs
-  in each of the three states.
+  to resume. Only E1a's function changes. Forward migration of `state.db`, tested on a copy of a
+  real DB plus fixtures for the nested cases: escalated out of `WAITING_HOST` with `host_wait`
+  set; escalated out of `WAITING_QUOTA`; `WAITING_QUOTA` with `prev_state` NULL (falls back to
+  `TRIAGE`); `ESCALATED` with an open card and with none.
+- Readers of the three state names are in scope: `crates/api/src/db.rs`, `app/src/types.ts`,
+  `Workflows.tsx`, `IssueDetail.tsx`, `worker/cli.rs`, `host.rs`, the e2e scripts. For one
+  release `api` keeps reporting the three old names, derived from the suspension.
 - Escalation answer rules stay as on `main` (re-triage when nothing was built, review track
   treats text as retry, planning budget per engine): they move, they don't change.
 - **Exit:** migration test passes on the copy; a run suspended before the upgrade resumes after
   it; the "invisible escalation" case (`prev_state` `ESCALATED` with no inbox card) can no longer
-  be represented; baseline not worse.
+  be represented; restoring `state.db.v<N>` with the previous binary works (documented, tried once).
 
 ## E4. Connections
 [ADR 0006](adr/0006-connections-cli-logins-no-oauth.md), [connectors.md](parts/connectors.md).
@@ -75,7 +150,7 @@ Rules for every step:
   history were connection errors to Bitbucket; some predate the 30-minute retry).
 - **Exit:** an expired token shows `expired` before a run starts; one real ticket → PR and one
   real review per VC provider in use; no auth code left outside the connections module (grep
-  test); baseline not worse.
+  test); connection escalations per 20 real runs lower than the baseline's (21 in 48).
 
 ## Later, each needing evidence first
 Not scheduled. Each is its own change after E1, starts only when its entry condition holds, and
@@ -85,20 +160,22 @@ is compared against the baseline. Specs stay in these docs as proposals.
 |---|---|---|
 | Split `crates/dat` further (`worker`, `update` as crates, moved unchanged) | [02-containers](architecture/02-containers.md) | a dependency rule needs it |
 | Checks declared by packages, check floor | ADR 0004 | a package needs a check `main` hard-codes |
-| Routes and promotion | ADR 0022 | baseline shows small tickets cost much more on `team` than on `opus-light`, and picking the package at triage isn't enough |
-| `chunk_lead`, `plan_reviewer` | ADR 0021, workflows.md | baseline has enough multi-chunk runs to compare (today: one) |
-| Review tiers: `must-read` path rules first; trace, mutation, `skip` later | ADR 0018 | review time or escape rate is measured and shows the need |
-| Credential-injecting proxy | ADR 0012 | the CLI spike succeeds (can run any time) |
+| Routes and promotion | ADR 0022 | the eval set shows small tickets cost at least 2× on `team` vs `opus-light` at an equal pass rate; first try picking the package at triage |
+| Replayed eval set (`dat eval`): frozen tickets and PRs, isolated root, scripted check answers, 3 runs each for the spread | this file, E0 note | the first change below that compares prompts, roles or packages |
+| `chunk_lead`, `plan_reviewer` | ADR 0021, workflows.md | 5 or more multi-chunk `team` runs in the live history (today: one) and the eval set exists |
+| Review tiers: `must-read` path rules first; trace, mutation, `skip` later | ADR 0018 | first record them: minutes from `local_review` shown to answered (in `inbox` today: 2.2 h mean wait), and CI failures or remote "changes requested" after a local approve |
+| Credential-injecting proxy | ADR 0012 | not needed by any step; a spike on request |
 | Registry mirror, private registries | ADR 0023 | a repo can't install through `setup_host`; ADR 0023 is first corrected (it misdescribes `main`) |
 | One compute daemon, tmux sessions for jobs | ADR 0007 | attach-to-job is asked for; worker jobs in tmux first |
 | Protocol version ranges | ADR 0017 | two releases must share a machine |
 | Chat: start/follow runs, answer checks, debug tools, package authoring | chat.md | one at a time, on request |
 | `Uat` doing real work, crawl runtimes | workflows.md, runtimes.md | a repo with `uat:` needs the check |
-| Guardrail counting and proposals | ADR 0024 | a query over stored findings shows repeats |
+| Guardrail counting and proposals | ADR 0024 | a manual read of the kept findings of one repo (172 stored today, no `rule_key`) finds the same problem in 3 runs |
 | Team layer additions (catalogue repo, signing, shared-machine slots) | team.md, ADR 0015/0016 | a second member installs dat |
 | Knowledge server, code index, learned facts | knowledge.md, ADR 0008/0014 | `/refs` + grep is shown not to be enough |
 | Failure-loop judge, tool pruning, design-first package | VISION.md | baseline shows the cost they target |
 | Hash routes, navigation by intent, inbox rendered from data | ui.md | with the next UI change that touches them |
+| No condition yet, not planned: `opus-light` → `light`, always-draft PRs, exact model IDs and `effort`, CI fix → `Chunks`, Codex reviewer by default, `api`-only DB access, chat threads in `state.db`, dropping ssh workers, `creds` subcommands, phone tab changes, move with worktree sync | [parity.md](parity.md) | someone asks for one |
 
 ## Superseded milestones
 Other docs still say "M1" to "M8"; those were the rebuild's milestones. Read them as:

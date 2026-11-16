@@ -131,5 +131,5 @@ rows is ever needed.
 
 ## Migration from `main`
 Superseded by [ADR 0025](adr/0025-refactor-main-in-place.md): there is no fresh DB. The schema
-above is the direction; `main`'s `state.db` reaches it by numbered forward migrations, the first
-in roadmap step E3, each tested on a copy of a real DB.
+above is the direction; `main`'s `state.db` reaches it by numbered forward migrations (`PRAGMA user_version`, set up in
+roadmap step E0), each tested on a copy of a real DB, with `state.db` copied aside before it runs.
