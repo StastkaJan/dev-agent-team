@@ -230,10 +230,10 @@ Responsibility: list chat providers and stream one reply.
 - `transcript` [chat.rs:182](../../crates/dat/src/chat.rs#L182): single message as is, else `<user>`/`<assistant>` tagged history.
 - `next` [chat.rs:201](../../crates/dat/src/chat.rs#L201): a chosen subscription once (must match Claude vs Codex), else `agent_term::automatic` over the untried ones (reserved-for-human first).
 - `docker_args` [chat.rs:217](../../crates/dat/src/chat.rs#L217): starts from `runner::base_args` (read-only, cap-drop, `dat-agents` network, proxy), mounts `/work` (chat worktrees), `/refs/<repo>`, `/config/profiles` and `/config/local`, and on Claude each skill at `/tmp/.claude/skills/<id>` (`:` becomes `-`; `$HOME` is `/tmp`) with the `Skill` tool added, all `:ro`.
-- `skills` [chat.rs:294](../../crates/dat/src/chat.rs#L294): `skills/<name>/SKILL.md` (id `<name>`, source `dat`) and each chat checkout's `.claude/skills/<name>` (id `<repo>:<name>`). Skips entries that resolve outside their checkout, lack `SKILL.md` or have names outside `[A-Za-z0-9_.-]`; reads `description:` from the frontmatter. Listed by `dat chat --skills`; `subscription` filters out `skills_off` on each request ([chat.rs:385](../../crates/dat/src/chat.rs#L385)).
-- `notes` [chat.rs:323](../../crates/dat/src/chat.rs#L323), `CONFIG_NOTE` [chat.rs:338](../../crates/dat/src/chat.rs#L338), `SKILL_NOTE` [chat.rs:347](../../crates/dat/src/chat.rs#L347): tells the model where repos and settings are, to propose changes as a fenced block with info string `dat-config:<file>`, and to write skills as `dat-skill:<name>`.
-- `codex_prompt` [chat.rs:353](../../crates/dat/src/chat.rs#L353): Codex has no system prompt flag, so system and notes lead the prompt in `<instructions>`.
-- `subscription` [chat.rs:362](../../crates/dat/src/chat.rs#L362): see [Chat flow](#chat-request-routing-and-streaming).
+- `skills` [chat.rs:290](../../crates/dat/src/chat.rs#L290): `skills/<name>/SKILL.md` (id `<name>`, source `dat`) and each chat checkout's `.claude/skills/<name>` (id `<repo>:<name>`). Skips entries that resolve outside their checkout, lack `SKILL.md` or have names outside `[A-Za-z0-9_.-]`; reads `description:` from the frontmatter. Listed by `dat chat --skills`; `subscription` filters out `skills_off` on each request ([chat.rs:381](../../crates/dat/src/chat.rs#L381)).
+- `notes` [chat.rs:319](../../crates/dat/src/chat.rs#L319), `CONFIG_NOTE` [chat.rs:334](../../crates/dat/src/chat.rs#L334), `SKILL_NOTE` [chat.rs:343](../../crates/dat/src/chat.rs#L343): tells the model where repos and settings are, to propose changes as a fenced block with info string `dat-config:<file>`, and to write skills as `dat-skill:<name>`.
+- `codex_prompt` [chat.rs:349](../../crates/dat/src/chat.rs#L349): Codex has no system prompt flag, so system and notes lead the prompt in `<instructions>`.
+- `subscription` [chat.rs:358](../../crates/dat/src/chat.rs#L358): see [Chat flow](#chat-request-routing-and-streaming).
 
 ### crates/dat/src/mcp.rs
 
@@ -532,7 +532,7 @@ sequenceDiagram
 - Codex: `codex exec --json --ephemeral --dangerously-bypass-approvals-and-sandbox`, `model_reasoning_effort` for low/medium/high, prompt from stdin; only whole `item.completed` messages are emitted; cost is `null`.
 - A retry on another subscription emits `reset` first. Whole history is resent each turn. Each read is bounded by 600 s.
 - `_cleanup` removes the container, the proxy allow file and the chat grant on drop.
-Refs: `reply` [chat.rs:92](../../crates/dat/src/chat.rs#L92), `subscription` [chat.rs:362](../../crates/dat/src/chat.rs#L362), `docker_args` [chat.rs:217](../../crates/dat/src/chat.rs#L217), `compatible` [chat.rs:102](../../crates/dat/src/chat.rs#L102), `Cmd::Chat` in [`main.rs:1263`](../../crates/dat/src/main.rs#L1263).
+Refs: `reply` [chat.rs:92](../../crates/dat/src/chat.rs#L92), `subscription` [chat.rs:358](../../crates/dat/src/chat.rs#L358), `docker_args` [chat.rs:217](../../crates/dat/src/chat.rs#L217), `compatible` [chat.rs:102](../../crates/dat/src/chat.rs#L102), `Cmd::Chat` in [`main.rs:1263`](../../crates/dat/src/main.rs#L1263).
 
 ### Chat settings proposal
 
@@ -555,7 +555,7 @@ sequenceDiagram
 ```
 
 The model sees `/config/profiles` and `/config/local` read-only; `.env` is never mounted
-or writable through this action. Refs: `CONFIG_NOTE` [chat.rs:338](../../crates/dat/src/chat.rs#L338), overlay action [settings.rs:737](../../crates/dat/src/settings.rs#L737).
+or writable through this action. Refs: `CONFIG_NOTE` [chat.rs:334](../../crates/dat/src/chat.rs#L334), overlay action [settings.rs:737](../../crates/dat/src/settings.rs#L737).
 
 A `dat-skill:<name>` block works the same way with action `skill` ([settings.rs:785](../../crates/dat/src/settings.rs#L785)): name must be letters, digits, `-`, `_`; content needs frontmatter with `description:` and at most 64 KiB; a symlinked `skills/<name>` is refused. It writes `skills/<name>/SKILL.md` (tracked, shared once committed) with no rollback, and Claude chats mount it from the next message.
 

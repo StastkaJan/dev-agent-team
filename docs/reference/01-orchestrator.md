@@ -185,10 +185,10 @@ The issue-track state machine, the `dat serve` tick loop, job execution with cre
 - Jobs: `agent` [:1045](../../crates/dat/src/flow.rs#L1045), `agent_job` [:1051](../../crates/dat/src/flow.rs#L1051) (refuses a writable role on a review; on a worker checks `images_ready` before the op is recorded; an unplaced run's op is saved under the settings lock), `mcp_prepare` (`mcp::prepare` on `App.gateway`, plus the `mcp_down`/`mcp_login` Inbox items) [:1378](../../crates/dat/src/flow.rs#L1378); a worker job gets `mcp::worker_grant`, a local one `grant_for` [:1228](../../crates/dat/src/flow.rs#L1228); `job_images` adds `dat/mcp` for a role with live calls [:2608](../../crates/dat/src/flow.rs#L2608), `mcp_recheck` [:1392](../../crates/dat/src/flow.rs#L1392).
 - Step machinery: `take_reviews` (issue track: closes as taken) [:1418](../../crates/dat/src/flow.rs#L1418), `pending_reviews` (review track: left open) [:1431](../../crates/dat/src/flow.rs#L1431), `finish_review` (closes one submission with the state it leads to, one transaction) [:1445](../../crates/dat/src/flow.rs#L1445), `step_cancellable` [:1462](../../crates/dat/src/flow.rs#L1462), `step` (runs `apply_move` first; host-wait errors go to `WAITING_HOST`) [:1547](../../crates/dat/src/flow.rs#L1547), `handle` (`waiting_host`, then `resolve_host` and `check_host`, then the state dispatch `match`) [:1638](../../crates/dat/src/flow.rs#L1638), `is_light` [:1689](../../crates/dat/src/flow.rs#L1689).
 - Host: `start_default_run` (poller starts) [:2484](../../crates/dat/src/flow.rs#L2484), `run_host` [:2493](../../crates/dat/src/flow.rs#L2493), `resolve_host` [:2504](../../crates/dat/src/flow.rs#L2504), `check_loaded_worker` (the worker as settings have it now equals the loaded one, else wait for the reload) [:2538](../../crates/dat/src/flow.rs#L2538), `check_host` [:2553](../../crates/dat/src/flow.rs#L2553), `host_ready` [:2563](../../crates/dat/src/flow.rs#L2563), `images_ready` [:2597](../../crates/dat/src/flow.rs#L2597), `waiting_host` [:2619](../../crates/dat/src/flow.rs#L2619), `switch_repo` (a `Default` run without work is un-placed when triage changes its repo) [:2672](../../crates/dat/src/flow.rs#L2672), `apply_move` [:2685](../../crates/dat/src/flow.rs#L2685), `refuse_move` [:2759](../../crates/dat/src/flow.rs#L2759), `check_move` [:2774](../../crates/dat/src/flow.rs#L2774).
-- Issue states: `light_work` [:1694](../../crates/dat/src/flow.rs#L1694), `before_pr` [:1742](../../crates/dat/src/flow.rs#L1742), `quota_available` [:1752](../../crates/dat/src/flow.rs#L1752), `waiting_for_me` [:1760](../../crates/dat/src/flow.rs#L1760), `triage` [:2094](../../crates/dat/src/flow.rs#L2094), `adopt_pr` [:2140](../../crates/dat/src/flow.rs#L2140), `untouched` [:2173](../../crates/dat/src/flow.rs#L2173), `ensure_worktree` [:2183](../../crates/dat/src/flow.rs#L2183), `planning` [:2256](../../crates/dat/src/flow.rs#L2256), `chunks` [:2363](../../crates/dat/src/flow.rs#L2363), `chunk` [:3384](../../crates/dat/src/flow.rs#L3384), `implement` [:3453](../../crates/dat/src/flow.rs#L3453), `green_fix` [:3475](../../crates/dat/src/flow.rs#L3475), `defer_nits` [:3500](../../crates/dat/src/flow.rs#L3500), `review_loop` [:3515](../../crates/dat/src/flow.rs#L3515), `rebase` [:3594](../../crates/dat/src/flow.rs#L3594), `pr_draft` [:3658](../../crates/dat/src/flow.rs#L3658), `ci_wait` [:3844](../../crates/dat/src/flow.rs#L3844), `pr_ready` [:4059](../../crates/dat/src/flow.rs#L4059), `pr_monitor` [:4088](../../crates/dat/src/flow.rs#L4088).
+- Issue states: `light_work` [:1694](../../crates/dat/src/flow.rs#L1694), `before_pr` [:1742](../../crates/dat/src/flow.rs#L1742), `quota_available` [:1752](../../crates/dat/src/flow.rs#L1752), `waiting_for_me` [:1760](../../crates/dat/src/flow.rs#L1760), `triage` [:2094](../../crates/dat/src/flow.rs#L2094), `adopt_pr` [:2140](../../crates/dat/src/flow.rs#L2140), `untouched` [:2173](../../crates/dat/src/flow.rs#L2173), `ensure_worktree` [:2183](../../crates/dat/src/flow.rs#L2183), `planning` [:2256](../../crates/dat/src/flow.rs#L2256), `chunks` [:2363](../../crates/dat/src/flow.rs#L2363), `chunk` [:3384](../../crates/dat/src/flow.rs#L3384), `implement` [:3453](../../crates/dat/src/flow.rs#L3453), `green_fix` [:3480](../../crates/dat/src/flow.rs#L3480), `defer_nits` [:3505](../../crates/dat/src/flow.rs#L3505), `review_loop` [:3520](../../crates/dat/src/flow.rs#L3520), `rebase` [:3599](../../crates/dat/src/flow.rs#L3599), `pr_draft` [:3663](../../crates/dat/src/flow.rs#L3663), `ci_wait` [:3849](../../crates/dat/src/flow.rs#L3849), `pr_ready` [:4064](../../crates/dat/src/flow.rs#L4064), `pr_monitor` [:4093](../../crates/dat/src/flow.rs#L4093).
 - Executor glue: `executor` (picks by `run_host`) [:2793](../../crates/dat/src/flow.rs#L2793), `remote` [:2804](../../crates/dat/src/flow.rs#L2804), `box_shell` (raises job timeout to at least 2700 s when a shell is granted) [:2821](../../crates/dat/src/flow.rs#L2821), `gate_spec` [:2863](../../crates/dat/src/flow.rs#L2863), `run_gate` [:2897](../../crates/dat/src/flow.rs#L2897), `readonly_base` [:2951](../../crates/dat/src/flow.rs#L2951), `put_back_readonly` [:2970](../../crates/dat/src/flow.rs#L2970), `sweep_box` [:3001](../../crates/dat/src/flow.rs#L3001), `checkpoint` [:3194](../../crates/dat/src/flow.rs#L3194), `publish` [:3324](../../crates/dat/src/flow.rs#L3324).
 - Worker settling: `forget_op` [:3011](../../crates/dat/src/flow.rs#L3011), `discard_work` [:3024](../../crates/dat/src/flow.rs#L3024), `settle_op` [:3037](../../crates/dat/src/flow.rs#L3037), `settle_remote` [:3151](../../crates/dat/src/flow.rs#L3151), `fetch_back` [:3203](../../crates/dat/src/flow.rs#L3203), `start_point` [:3233](../../crates/dat/src/flow.rs#L3233), `sync_refs` [:3283](../../crates/dat/src/flow.rs#L3283), `prepare_review_checkout` (detached checkout at the pinned head, `worktree_intent` around it) [:3083](../../crates/dat/src/flow.rs#L3083), `drop_stale_op` [:3125](../../crates/dat/src/flow.rs#L3125), `op_executor` (the op's recorded worker, else the run's executor) [:3115](../../crates/dat/src/flow.rs#L3115); `settle_op` calls `mcp_restore` before `resume_job` [:3044](../../crates/dat/src/flow.rs#L3044). Details in [04-workers.md](04-workers.md).
-- Loop and housekeeping: `poll` [:4163](../../crates/dat/src/flow.rs#L4163), `sweep_surviving_boxes` [:4202](../../crates/dat/src/flow.rs#L4202), `thaw_stranded_boxes` [:4238](../../crates/dat/src/flow.rs#L4238), `stop_crashed_shells` [:4249](../../crates/dat/src/flow.rs#L4249), `recover` [:4273](../../crates/dat/src/flow.rs#L4273), `reap_boxes` [:4307](../../crates/dat/src/flow.rs#L4307), `serve` [:4355](../../crates/dat/src/flow.rs#L4355), `box_keep` (`REAP_ASK_SECS = 86400`) [:721-743](../../crates/dat/src/flow.rs#L721), `jobs_to_recover` [:4644](../../crates/dat/src/flow.rs#L4644).
+- Loop and housekeeping: `poll` [:4168](../../crates/dat/src/flow.rs#L4168), `sweep_surviving_boxes` [:4207](../../crates/dat/src/flow.rs#L4207), `thaw_stranded_boxes` [:4243](../../crates/dat/src/flow.rs#L4243), `stop_crashed_shells` [:4254](../../crates/dat/src/flow.rs#L4254), `recover` [:4278](../../crates/dat/src/flow.rs#L4278), `reap_boxes` [:4312](../../crates/dat/src/flow.rs#L4312), `serve` [:4360](../../crates/dat/src/flow.rs#L4360), `box_keep` (`REAP_ASK_SECS = 86400`) [:721-743](../../crates/dat/src/flow.rs#L721), `jobs_to_recover` [:4649](../../crates/dat/src/flow.rs#L4649).
 
 Invariants:
 - HEAD of a run's worktree is always the last finished job's commit; uncommitted work belongs to a job that did not finish and is discarded on recovery.
@@ -396,7 +396,7 @@ flowchart TD
   O --> R["sleep 5 s"] --> I
 ```
 
-`App::serve` is at [flow.rs:4355](../../crates/dat/src/flow.rs#L4355). The settings revision hashes the profile, repos, agents, credentials and `.env` files ([settings.rs:1000](../../crates/dat/src/settings.rs#L1000)); a change returns from `serve` once no step is active, and `main.rs` rebuilds the `App` ([main.rs:1020](../../crates/dat/src/main.rs#L1020)), handing it the same `ServeShared` so an old cleanup pass and a new one never overlap. The cleanup pass is spawned at [flow.rs:4394](../../crates/dat/src/flow.rs#L4394). Runs are visited in `created_at` order ([flow.rs:4403](../../crates/dat/src/flow.rs#L4403)).
+`App::serve` is at [flow.rs:4360](../../crates/dat/src/flow.rs#L4360). The settings revision hashes the profile, repos, agents, credentials and `.env` files ([settings.rs:1000](../../crates/dat/src/settings.rs#L1000)); a change returns from `serve` once no step is active, and `main.rs` rebuilds the `App` ([main.rs:1020](../../crates/dat/src/main.rs#L1020)), handing it the same `ServeShared` so an old cleanup pass and a new one never overlap. The cleanup pass is spawned at [flow.rs:4399](../../crates/dat/src/flow.rs#L4399). Runs are visited in `created_at` order ([flow.rs:4408](../../crates/dat/src/flow.rs#L4408)).
 
 ### Job dispatch and concurrency
 
@@ -557,7 +557,7 @@ stateDiagram-v2
   DONE --> [*]
 ```
 
-Not drawn to keep it readable: `ESCALATED` with `retry` and `WAITING_QUOTA` with quota available both return to `prev_state` ([flow.rs:1810](../../crates/dat/src/flow.rs#L1810), [flow.rs:1675-1678](../../crates/dat/src/flow.rs#L1675)). `VERIFY` is handled (`before_pr`) but no code transitions into it. `UAT` passes straight to `PR_READY` ([flow.rs:1672](../../crates/dat/src/flow.rs#L1672)). A tracker update with a new content hash moves `NEEDS_INFO` back to `TRIAGE` ([flow.rs:4186](../../crates/dat/src/flow.rs#L4186)).
+Not drawn to keep it readable: `ESCALATED` with `retry` and `WAITING_QUOTA` with quota available both return to `prev_state` ([flow.rs:1810](../../crates/dat/src/flow.rs#L1810), [flow.rs:1675-1678](../../crates/dat/src/flow.rs#L1675)). `VERIFY` is handled (`before_pr`) but no code transitions into it. `UAT` passes straight to `PR_READY` ([flow.rs:1672](../../crates/dat/src/flow.rs#L1672)). A tracker update with a new content hash moves `NEEDS_INFO` back to `TRIAGE` ([flow.rs:4191](../../crates/dat/src/flow.rs#L4191)).
 
 ### Triage and planning
 
@@ -584,7 +584,7 @@ flowchart TD
   P7 -- no --> CH["CHUNKS"]
 ```
 
-`triage` [flow.rs:2094](../../crates/dat/src/flow.rs#L2094), `adopt_pr` (only OPEN PRs with a branch) [flow.rs:2140](../../crates/dat/src/flow.rs#L2140), `ensure_worktree` [flow.rs:2183](../../crates/dat/src/flow.rs#L2183), `planning` [flow.rs:2256](../../crates/dat/src/flow.rs#L2256). The branch name is `vcs_defaults.branch` rendered with `issue_key` ([profile.rs:1032](../../crates/dat/src/profile.rs#L1032)). A re-triage onto another repo drops the untouched worktree ([flow.rs:2105](../../crates/dat/src/flow.rs#L2105)). A failing setup gate fails the step only before the baseline has run (`baseline_ok` unset): then the environment itself is broken and a person must look. Once work has started, a red setup is the run's own doing (a bad manifest), so planning goes on and the gates, which rerun setup, hand it to the agents ([flow.rs:2243](../../crates/dat/src/flow.rs#L2243)). A failing baseline only sets `baseline_ok = false`. A replan does not restart from scratch: `done_chunks` (earlier plans' finished chunks plus the current plan's chunks before `chunk_idx`, [flow.rs:4459](../../crates/dat/src/flow.rs#L4459)) goes to the manager, which plans only the remaining work, and is kept in `Ctx.done_chunks` for the next replan and for `pr_writer` ([flow.rs:2272](../../crates/dat/src/flow.rs#L2272), [flow.rs:2297](../../crates/dat/src/flow.rs#L2297)).
+`triage` [flow.rs:2094](../../crates/dat/src/flow.rs#L2094), `adopt_pr` (only OPEN PRs with a branch) [flow.rs:2140](../../crates/dat/src/flow.rs#L2140), `ensure_worktree` [flow.rs:2183](../../crates/dat/src/flow.rs#L2183), `planning` [flow.rs:2256](../../crates/dat/src/flow.rs#L2256). The branch name is `vcs_defaults.branch` rendered with `issue_key` ([profile.rs:1032](../../crates/dat/src/profile.rs#L1032)). A re-triage onto another repo drops the untouched worktree ([flow.rs:2105](../../crates/dat/src/flow.rs#L2105)). A failing setup gate fails the step only before the baseline has run (`baseline_ok` unset): then the environment itself is broken and a person must look. Once work has started, a red setup is the run's own doing (a bad manifest), so planning goes on and the gates, which rerun setup, hand it to the agents ([flow.rs:2243](../../crates/dat/src/flow.rs#L2243)). A failing baseline only sets `baseline_ok = false`. A replan does not restart from scratch: `done_chunks` (earlier plans' finished chunks plus the current plan's chunks before `chunk_idx`, [flow.rs:4464](../../crates/dat/src/flow.rs#L4464)) goes to the manager, which plans only the remaining work, and is kept in `Ctx.done_chunks` for the next replan and for `pr_writer` ([flow.rs:2272](../../crates/dat/src/flow.rs#L2272), [flow.rs:2297](../../crates/dat/src/flow.rs#L2297)).
 
 ### Chunk loop
 
@@ -600,7 +600,7 @@ stateDiagram-v2
   review_code --> [*]: chunk_reviewer approves or tiebreak
 ```
 
-`chunk` stores its position in `Ctx.chunk_step` and saves after each sub-step, so a restart resumes inside the chunk ([flow.rs:3392-3451](../../crates/dat/src/flow.rs#L3392)). `chunk_base` (HEAD at chunk start) is the diff base for reviewers. Red check: a behaviour change must make the suite fail when the baseline was green; a refactor (`chunk.refactor`) must pass ([flow.rs:3422-3423](../../crates/dat/src/flow.rs#L3422)). `implement` lets the implementer return `status: dispute`; `manager_tiebreak` decides and, if the reviewer side wins, `test_author` fixes the test first; two disputes fail the step ([flow.rs:3461](../../crates/dat/src/flow.rs#L3461)). `review_loop` runs up to 3 reviewer rounds; nits go to `findings` as `deferred` and never block; unresolved blocking findings go to `manager_tiebreak` ([flow.rs:3526](../../crates/dat/src/flow.rs#L3526)). Findings are routed by `route_findings` ([flow.rs:510](../../crates/dat/src/flow.rs#L510)): those the reviewer marks `fix_by: test_author` (a missing or wrong test, which the implementer can't edit) go to the test author, the rest to the author, both in the rounds and when the tiebreak sides with the reviewer ([flow.rs:3531](../../crates/dat/src/flow.rs#L3531)). After a tiebreak for the reviewer, the reviewer checks the applied instruction once; still blocking escalates ([flow.rs:3552](../../crates/dat/src/flow.rs#L3552)).
+`chunk` stores its position in `Ctx.chunk_step` and saves after each sub-step, so a restart resumes inside the chunk ([flow.rs:3392-3451](../../crates/dat/src/flow.rs#L3392)). `chunk_base` (HEAD at chunk start) is the diff base for reviewers. Red check: a behaviour change must make the suite fail when the baseline was green; a refactor (`chunk.refactor`) must pass ([flow.rs:3422-3423](../../crates/dat/src/flow.rs#L3422)). `implement` lets the implementer return `status: dispute`; `manager_tiebreak` decides and, if the reviewer side wins, `test_author` fixes the test first; two disputes fail the step ([flow.rs:3466](../../crates/dat/src/flow.rs#L3466)). `review_loop` runs up to 3 reviewer rounds; nits go to `findings` as `deferred` and never block; unresolved blocking findings go to `manager_tiebreak` ([flow.rs:3531](../../crates/dat/src/flow.rs#L3531)). Findings are routed by `route_findings` ([flow.rs:510](../../crates/dat/src/flow.rs#L510)): those the reviewer marks `fix_by: test_author` (a missing or wrong test, which the implementer can't edit) go to the test author, the rest to the author, both in the rounds and when the tiebreak sides with the reviewer ([flow.rs:3536](../../crates/dat/src/flow.rs#L3536)). After a tiebreak for the reviewer, the reviewer checks the applied instruction once; still blocking escalates ([flow.rs:3557](../../crates/dat/src/flow.rs#L3557)).
 
 ```mermaid
 flowchart LR
@@ -615,7 +615,7 @@ flowchart LR
   G7 -- no --> G0
 ```
 
-`green_fix` [flow.rs:3475](../../crates/dat/src/flow.rs#L3475): the initial run plus up to `MAX_GATE_FIXES = 3` fix jobs. A failure in a test file the implementer can't edit (e.g. lint that only shows once the imported code exists) comes back as `status: dispute`; the test author then fixes it in the tests, keeping what they assert ([flow.rs:3490](../../crates/dat/src/flow.rs#L3490)).
+`green_fix` [flow.rs:3480](../../crates/dat/src/flow.rs#L3480): the initial run plus up to `MAX_GATE_FIXES = 3` fix jobs. A failure in a test file the implementer can't edit (e.g. lint that only shows once the imported code exists) comes back as `status: dispute`; the test author then fixes it in the tests, keeping what they assert ([flow.rs:3495](../../crates/dat/src/flow.rs#L3495)).
 
 ### Self-review (CODE_REVIEW)
 
@@ -672,7 +672,7 @@ sequenceDiagram
   F->>V: pr_state and pr_comments every 600 s
 ```
 
-`rebase` [flow.rs:3629](../../crates/dat/src/flow.rs#L3629), `pr_draft` [flow.rs:3658](../../crates/dat/src/flow.rs#L3658), `publish` [flow.rs:3324](../../crates/dat/src/flow.rs#L3324), `ci_wait` [flow.rs:3899](../../crates/dat/src/flow.rs#L3899), `pr_ready` [flow.rs:4059](../../crates/dat/src/flow.rs#L4059), `pr_monitor` [flow.rs:4088](../../crates/dat/src/flow.rs#L4088).
+`rebase` [flow.rs:3634](../../crates/dat/src/flow.rs#L3634), `pr_draft` [flow.rs:3663](../../crates/dat/src/flow.rs#L3663), `publish` [flow.rs:3324](../../crates/dat/src/flow.rs#L3324), `ci_wait` [flow.rs:3904](../../crates/dat/src/flow.rs#L3904), `pr_ready` [flow.rs:4064](../../crates/dat/src/flow.rs#L4064), `pr_monitor` [flow.rs:4093](../../crates/dat/src/flow.rs#L4093).
 
 An unreadable CI log retains its retrieval error in the `ci_failure` card instead of sending
 an agent to guess at source changes. DAT polls the published commit every 60 seconds and
@@ -682,12 +682,12 @@ The last attempted commit/execution is persisted as `ctx.ci_fix`, so a restart d
 repeat the same repair. A known failure is never treated as absent CI after the 30-minute grace period.
 
 Idempotency:
-- `pushed_sha` records what the last push put on the branch; later rounds squash only commits after it, so pushed history is kept. A rebase clears it ([flow.rs:4433](../../crates/dat/src/flow.rs#L4433), [flow.rs:3688-3690](../../crates/dat/src/flow.rs#L3688)).
-- A known `ctx.pr` is updated, never re-created; a continued PR (`existing_pr`) keeps its description ([flow.rs:3697-3705](../../crates/dat/src/flow.rs#L3697)).
-- `pr_commented` stops a retry from posting the tracker comment twice ([flow.rs:4075-4082](../../crates/dat/src/flow.rs#L4075)).
-- `pr_seen` holds comment ids already handled; only new non-empty comments re-plan ([flow.rs:4110-4119](../../crates/dat/src/flow.rs#L4110)).
+- `pushed_sha` records what the last push put on the branch; later rounds squash only commits after it, so pushed history is kept. A rebase clears it ([flow.rs:4438](../../crates/dat/src/flow.rs#L4438), [flow.rs:3693-3695](../../crates/dat/src/flow.rs#L3693)).
+- A known `ctx.pr` is updated, never re-created; a continued PR (`existing_pr`) keeps its description ([flow.rs:3702-3710](../../crates/dat/src/flow.rs#L3702)).
+- `pr_commented` stops a retry from posting the tracker comment twice ([flow.rs:4080-4087](../../crates/dat/src/flow.rs#L4080)).
+- `pr_seen` holds comment ids already handled; only new non-empty comments re-plan ([flow.rs:4115-4124](../../crates/dat/src/flow.rs#L4115)).
 - Push uses `--force-with-lease` ([git.rs:406](../../crates/dat/src/git.rs#L406)). A worker's fetched commit must contain the run's start before it is published ([flow.rs:3359](../../crates/dat/src/flow.rs#L3359)).
-- PR is opened as draft only if the repo has UAT and `vcs_defaults.draft_until_uat` ([flow.rs:3686](../../crates/dat/src/flow.rs#L3686)).
+- PR is opened as draft only if the repo has UAT and `vcs_defaults.draft_until_uat` ([flow.rs:3691](../../crates/dat/src/flow.rs#L3691)).
 - Local VCS: PR files under `data/local/prs/<repo>/`, CI always `Success`.
 
 ### Review state machine
@@ -825,7 +825,7 @@ flowchart TD
   F -- no --> G["ctx.issue updated, NEEDS_INFO becomes TRIAGE, event issue_updated"]
 ```
 
-`poll` [flow.rs:4163](../../crates/dat/src/flow.rs#L4163). The hash covers summary, description and my comments only, so others' comments never re-trigger ([tracker.rs:58](../../crates/dat/src/tracker.rs#L58)). A known `DONE` run with a new hash only gets its ctx and hash refreshed; it is not re-enqueued (only `dat start` re-runs a finished key via `enqueue_with_package`). `poll_reviews` enqueues every new non-draft review request when `review.auto` is on ([review.rs:1019](../../crates/dat/src/review.rs#L1019)).
+`poll` [flow.rs:4168](../../crates/dat/src/flow.rs#L4168). The hash covers summary, description and my comments only, so others' comments never re-trigger ([tracker.rs:58](../../crates/dat/src/tracker.rs#L58)). A known `DONE` run with a new hash only gets its ctx and hash refreshed; it is not re-enqueued (only `dat start` re-runs a finished key via `enqueue_with_package`). `poll_reviews` enqueues every new non-draft review request when `review.auto` is on ([review.rs:1019](../../crates/dat/src/review.rs#L1019)).
 
 ### Startup recovery and box reaping
 
@@ -844,7 +844,7 @@ flowchart TD
   F1 --> F2["stack::reap locally, RemoteExecutor reap per worker, 60 s timeout"]
 ```
 
-`recover` [flow.rs:4273](../../crates/dat/src/flow.rs#L4273), `reap_boxes` [flow.rs:4307](../../crates/dat/src/flow.rs#L4307), `box_keep` [flow.rs:721](../../crates/dat/src/flow.rs#L721). Worker runs are never reset here; their first step after a restart runs `settle_remote` ([flow.rs:3151](../../crates/dat/src/flow.rs#L3151)), see [04-workers.md](04-workers.md). Workers are asked to reap for 24 h after a run is `DONE`.
+`recover` [flow.rs:4278](../../crates/dat/src/flow.rs#L4278), `reap_boxes` [flow.rs:4312](../../crates/dat/src/flow.rs#L4312), `box_keep` [flow.rs:721](../../crates/dat/src/flow.rs#L721). Worker runs are never reset here; their first step after a restart runs `settle_remote` ([flow.rs:3151](../../crates/dat/src/flow.rs#L3151)), see [04-workers.md](04-workers.md). Workers are asked to reap for 24 h after a run is `DONE`.
 
 ### Redaction
 
@@ -965,15 +965,15 @@ Files on disk (relative to the bundle root unless noted):
 | `data/cache/jira-me` | cached Jira accountId (acli) | [tracker.rs:87](../../crates/dat/src/tracker.rs#L87) |
 | source checkout `refs/dat/run/<key>` | worker run commits fetched back | [flow.rs:3359](../../crates/dat/src/flow.rs#L3359) |
 | source checkout `refs/dat/<key>/<gen>/head`, `/base`, `/since` | review pass pins (older generations dropped on activation, all at cleanup) | [git.rs:440](../../crates/dat/src/git.rs#L440) |
-| profile templates `pr_body.md`, `jira_comment.md` | PR body and tracker comment | [flow.rs:3711](../../crates/dat/src/flow.rs#L3711), [flow.rs:4070](../../crates/dat/src/flow.rs#L4070) |
+| profile templates `pr_body.md`, `jira_comment.md` | PR body and tracker comment | [flow.rs:3716](../../crates/dat/src/flow.rs#L3716), [flow.rs:4075](../../crates/dat/src/flow.rs#L4075) |
 
 ## Limits and failure modes
 
 | Limit | Value | Where | On hit |
 |---|---|---|---|
-| Serve tick | 5 s | [flow.rs:4419](../../crates/dat/src/flow.rs#L4419) | |
+| Serve tick | 5 s | [flow.rs:4424](../../crates/dat/src/flow.rs#L4424) | |
 | Tracker and review poll | 300 s | [flow.rs:27](../../crates/dat/src/flow.rs#L27) | |
-| Box reaper, MCP recheck | 60 s | [flow.rs:4388-4418](../../crates/dat/src/flow.rs#L4388) | |
+| Box reaper, MCP recheck | 60 s | [flow.rs:4393-4423](../../crates/dat/src/flow.rs#L4393) | |
 | Concurrent local jobs | `--max-jobs`, default 3 | [main.rs:114](../../crates/dat/src/main.rs#L114) | step waits for a permit |
 | Planning rounds | 4 | [flow.rs:26](../../crates/dat/src/flow.rs#L26) | ESCALATED |
 | Debate rounds | 2 (3 reviewer passes) | [flow.rs:24](../../crates/dat/src/flow.rs#L24) | manager_tiebreak, or ESCALATED for red tests and disputes |
@@ -1012,7 +1012,7 @@ Other failure behaviour:
 - Tracker connect failure at serve start pauses the issue track (local placeholder tracker) but reviews still run ([main.rs:1012-1018](../../crates/dat/src/main.rs#L1012)).
 - A crash mid-job leaves uncommitted work; `recover` resets local worktrees to HEAD and removes this root's job containers; `close_orphan_jobs` closes their events.
 - A stop cancels the step future (and its containers), writes `job_finished` "stopped by user" for open jobs, and saves `DONE` ([flow.rs:1462-1524](../../crates/dat/src/flow.rs#L1462)).
-- A failed box teardown is retried with backoff; the event is written only when the error changes ([flow.rs:4326-4330](../../crates/dat/src/flow.rs#L4326)).
+- A failed box teardown is retried with backoff; the event is written only when the error changes ([flow.rs:4331-4335](../../crates/dat/src/flow.rs#L4331)).
 - A review submission made on an older head, or while the PR moved, is never posted (`review_stale` event, comments carried). A forge outage while posting keeps the submission open for the retry.
 - `prepare_worktree` that never answers leaves `worktree_intent` set: the run counts as having work on that machine (cannot move) until a retry settles it.
 - A read-only path that could not be put back at box shell close fails the job and resets the worktree ([executor.rs:444](../../crates/dat/src/executor.rs#L444)).
@@ -1052,7 +1052,7 @@ Some executor tests skip themselves without Docker. For an end-to-end check of b
 - `docs/HOW_IT_WORKS.md` and `docs/ARCHITECTURE.md` §3 draw `CODE_REVIEW --> VERIFY --> LOCAL_REVIEW`. In code `CODE_REVIEW` goes straight to `LOCAL_REVIEW` or `PR_DRAFT` (`before_pr`); nothing transitions into `VERIFY`, it is only handled.
 - ARCHITECTURE §3/§3.2 describe UAT (testing URL resolution, readiness probe, UAT findings back to `PLANNING`). In code `UAT` immediately becomes `PR_READY` ([flow.rs:1672](../../crates/dat/src/flow.rs#L1672)).
 - HOW_IT_WORKS says the host "pushes and opens a draft PR". It is a draft only when the repo has UAT and `draft_until_uat` is on; otherwise a normal PR.
-- ARCHITECTURE §7: the PR poller "Haiku classifies each comment" and both pollers keep cursors in `seen`. In code every new non-empty PR comment re-plans (`ponytail` note at [flow.rs:4104](../../crates/dat/src/flow.rs#L4104)), comment ids are kept in `Ctx.pr_seen`, and `seen`, `teams` and `jobs` tables are never used. ARCHITECTURE §6's `credentials` columns (`kind`, `label`, `max_concurrent`, `reserve_for_human`) are not in the schema; those come from config.
+- ARCHITECTURE §7: the PR poller "Haiku classifies each comment" and both pollers keep cursors in `seen`. In code every new non-empty PR comment re-plans (`ponytail` note at [flow.rs:4109](../../crates/dat/src/flow.rs#L4109)), comment ids are kept in `Ctx.pr_seen`, and `seen`, `teams` and `jobs` tables are never used. ARCHITECTURE §6's `credentials` columns (`kind`, `label`, `max_concurrent`, `reserve_for_human`) are not in the schema; those come from config.
 - ARCHITECTURE §3 "big ticket": "> 3 chunks, touches > 1 repo, changes DB schema / public API". Code checks `plan.size == "big"`, `chunks > plan_review.max_chunks`, or the configured label ([flow.rs:2335](../../crates/dat/src/flow.rs#L2335)).
 - `flow.rs` module doc says "Code review, QA, UAT: later phases"; `CODE_REVIEW` (self-review) is implemented.
 - ARCHITECTURE §6 schema (updated by af3c47e) lists `cleanup` but not `move_requests`, labels `cleanup` "(§3.5)" where the design is run host spec §5.6, and its inbox kinds lack `host_wait`, `pr_review` and `review`.
