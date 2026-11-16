@@ -139,6 +139,11 @@ impl GateSpec {
     pub fn job_wt(&self) -> Result<PathBuf> {
         Ok(crate::stack::target_peer(&self.repo_name, self.target.as_deref(), &self.peers)?.map_or_else(|| self.wt.clone(), |p| p.wt.clone()))
     }
+
+    /// The target checkout's repository configuration (`repo` when the target is the primary).
+    pub fn target_repo(&self) -> Result<&Repo> {
+        Ok(crate::stack::target_peer(&self.repo_name, self.target.as_deref(), &self.peers)?.map_or(&self.repo, |p| &p.repo))
+    }
 }
 
 /// One `files:` match a worker's box gets (spec §6.1). Only its name, size and mode travel in
