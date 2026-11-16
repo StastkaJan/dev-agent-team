@@ -2,7 +2,7 @@
 
 `main` is refactored in place ([ADR 0025](adr/0025-refactor-main-in-place.md)), so **every
 feature of `main` is kept unless this file lists it**. This file lists only what the design
-deliberately changes, drops or adds, and when ([roadmap.md](roadmap.md): E0 to E1, or "later").
+deliberately changes, drops or adds, and when ([roadmap.md](roadmap.md): E0 to E4, or "later").
 A change not listed here is a regression. Add the row in the same change as the spec.
 
 Checked against `main` at `0659c35` (2026-11-13) by the audit of 2026-11-16; `main` has since
@@ -39,7 +39,7 @@ added the refactor triage gate, `/grill-me` and a third-dispute rule (`13971ad`.
 | Spikes | CLI token injection behind the proxy (ADR 0012) in M1; `api` socket into WSL2 owner-only (#16) in M3. |
 
 Void since ADR 0025: "no import of the old `state.db`" (E3 migrates it), the 8-week rebuild
-checkpoint, and the 25-ticket eval set (now 5 to 8 tickets, roadmap E0). Milestone names in the
+checkpoint, and the 25-ticket eval set (a replayed set is in the roadmap's "Later"). Milestone names in the
 rows above ("M8") read as "later" ([roadmap](roadmap.md#superseded-milestones)).
 
 ## Changes in the scheduled steps
