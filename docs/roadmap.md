@@ -20,7 +20,7 @@ Rules for every step:
 
 ## E0. Baseline and harness
 **Baseline (recorded 2026-11-16 from the live `state.db`, runs of 2026-10-19 to 2026-11-14,
-with `scripts/eval_summary.py` on `main`):**
+by a read-only query over its `issues`, `events` and `inbox` tables):**
 
 | Track | Runs | Without escalation | Escalations | Checks answered with changes | Cost median / total |
 |---|---|---|---|---|---|
@@ -28,7 +28,7 @@ with `scripts/eval_summary.py` on `main`):**
 | review | 37 | 27 | 15 | 0 | $1.07 / $132 |
 
 Escalations by cause: connection 21 (10 issue + 11 review), agent gave up 15, wrong or missing
-repo 8, package or config 7, red check 5, setup or push 3, other 6. Re-run the script after each
+repo 8, package or config 7, red check 5, setup or push 3, other 6. E0 adds that query as `scripts/eval_summary.py`. Re-run it after each
 step over the runs since that step; a cause that grows is investigated before the next step.
 
 Work:
@@ -36,12 +36,20 @@ Work:
   asserted end (`DONE` / `REVIEW_WATCH`, no `ESCALATED` state event), in its own `DAT_ROOT`.
 - `scripts/check` and `.github/workflows/check.yml` (pull requests and pushes to `main`,
   default members only). Measured on `main` 2026-11-16:
-  - clippy: 14 warnings, all in `dat`. Fix them, then `-D warnings` at clippy's defaults.
+  - clippy: 14 warnings in `dat`'s non-test code, 45 more in its test targets and one
+    deny-level error there (`remote_cli.rs`, non-octal permissions). Gate non-test code first.
+    Don't apply `clippy --fix` blindly: its `cmp_owned` fix in `hosted_vcs.rs` (GitLab approver
+    id) changes the result, and its cast removals in `boxshell/guard.rs` break other targets.
   - rustfmt: 131 files differ. Not checked on existing crates; `cargo fmt --check -p <crate>`
     only for crates created from E2 on.
-  - `cargo test -p dat`: 5 to 6 tests fail locally, a different set per run (`stack`,
-    `update::engine`, `worker::daemon`, `worker::connector`, `boxshell`). Each is fixed or
-    marked `#[ignore]` with its reason before `scripts/check` can gate anything.
+  - `cargo test -p dat`: 5 to 6 tests fail locally, a different set per run. Causes found:
+    `stack::…leftover_gates…` and `worker::daemon::…a_restarted_daemon…` always fail where
+    `/bin/sh` is `dash`, because the fake docker logs with `echo`, which rewrites backslashes
+    (use `printf '%s\n'`); `update::engine` tests read "ended" before the clean-up that
+    follows it under the state lock (wait on the lock in `until_ended`). Seen once each, cause
+    unknown: `review::…manual_review_posts_once…`, a `worker::connector` rekey test, a
+    `boxshell` test. Each is fixed or marked `#[ignore]` with its reason before
+    `scripts/check` can gate anything.
   - dependency-rule test (`crates/dat/tests/deps.rs` over `cargo metadata`): today's edges as a
     table (crate → allowed workspace deps), plus `dat-workflow → dat-model` only, so E2
     inherits it. A unit case feeds it a forbidden edge and expects failure.
@@ -52,10 +60,11 @@ Work:
   fixture. E2's table must allow all of them.
 - Threat-model tests for behaviour `main` has: for gates from the profile, outbound writes only
   in allowed states, redaction and pairing scope, name the existing test or write it.
-- Wrong-repo escalations (behaviour change, own commit; done on branch `e0-baseline`): the
-  refiner had to return a repo from the list "best guess", with no checkout, so a ticket whose
-  repo is missing from the profile started in a wrong one. It may now return `""`, which asks
-  "Which repo?" and says to add a missing repo to the profile. A path check at triage isn't
+- Wrong-repo escalations (behaviour change, own commit): the refiner must return a repo from
+  the list ("best guess" in `prompts/refiner.md` and `packages/opus-light/triage.md`), with no
+  checkout, so a ticket whose repo is missing from the profile starts in a wrong one. Let it
+  return `""`: `triage` already turns an unknown repo into the "Which repo?" question, which
+  should also say to add a missing repo to the profile. A path check at triage isn't
   possible (no checkout yet).
 - **Exit:** `scripts/check` green in CI on two consecutive runs; both sandbox e2e scripts exit 0;
   the edge fixture and the baseline table are committed.

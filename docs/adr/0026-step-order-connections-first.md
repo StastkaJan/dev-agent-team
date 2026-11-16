@@ -36,7 +36,7 @@ Option 2. Roadmap numbering from now on:
 | E3 one suspension | 3 |
 | E4 effects outbox, only if E2e shows the existing guards are hard to keep | 2 |
 
-Also amended: E0 records the baseline from the live run history (`scripts/eval_summary.py`)
+Also amended: E0 records the baseline from the live run history
 instead of a replayed eval set, and steps are gated by deterministic checks, not model-run
 statistics; the replayed set waits for the first change that compares prompts or packages.
 
