@@ -10,8 +10,16 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 command -v docker >/dev/null || { echo "docker is needed to build the static binaries" >&2; exit 1; }
 mkdir -p "$root/target/alpine" "$root/target/alpine-cargo" "$root/target/static"
+# A linked target (e.g. to a build-cache disk) dangles in the container: mount its real
+# directory where the link points.
+link=()
+if [[ -L $root/target ]]; then
+    to=$(readlink "$root/target")
+    [[ $to == /* ]] || to=/src/$to
+    link=(-v "$(readlink -f "$root/target")":"$to")
+fi
 docker run --rm -u "$(id -u):$(id -g)" -e CARGO_HOME=/src/target/alpine-cargo \
-    -v "$root":/src -w /src rust:1-alpine \
+    -v "$root":/src "${link[@]}" -w /src rust:1-alpine \
     sh -c 'cargo build --release --locked -p dat-mcp -p dat-proxy --target-dir target/alpine'
 for b in dat-mcp dat-proxy; do
     src=$root/target/alpine/release/$b
