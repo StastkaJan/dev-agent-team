@@ -3433,7 +3433,14 @@ impl App {
                     ctx.chunk_step = "review_tests".into();
                 }
                 "review_tests" => {
-                    self.review_loop(key, ctx, chunk, "test_reviewer", "test_author", false).await?;
+                    // A refactor's test author may find today's tests already pin the behaviour
+                    // and write none: the reviewer would get an empty diff and block.
+                    let since = ctx.repo_state(&name).and_then(|s| s.chunk_base.clone()).context("chunk_base")?;
+                    if chunk["refactor"] == true && self.executor(ctx)?.diff(&wt, &since, false).await?.trim().is_empty() {
+                        self.db(|c| db::event(c, Some(key), None, "tests_unchanged", &json!({"chunk": chunk["id"]})))?;
+                    } else {
+                        self.review_loop(key, ctx, chunk, "test_reviewer", "test_author", false).await?;
+                    }
                     ctx.chunk_step = "tests_approved".into();
                 }
                 "tests_approved" => {
@@ -4911,6 +4918,10 @@ mod tests {
             if matches!(op, crate::executor::GitOp::Head) && w.exists() && self.0.lock().unwrap().first().is_some_and(|f| f == "real head") {
                 return Box::pin(async move { Ok(crate::executor::GitOut::Text(git::head(w)?)) });
             }
+            // "empty diff" anywhere: no changes since any base.
+            if matches!(op, crate::executor::GitOp::Diff { .. }) && self.0.lock().unwrap().iter().any(|f| f == "empty diff") {
+                return Box::pin(async { Ok(crate::executor::GitOut::Text(String::new())) });
+            }
             if matches!(op, crate::executor::GitOp::Rebase { .. }) && self.0.lock().unwrap().first().is_some_and(|f| f == "conflict rebase") {
                 return Box::pin(async { Ok(crate::executor::GitOut::Text("a.txt\nb.txt".into())) });
             }
@@ -5891,6 +5902,22 @@ mod tests {
 
     fn writes(rec: &Recording) -> Vec<String> {
         rec.0.lock().unwrap().iter().filter(|e| e.starts_with("git ") && e.contains(" in ")).cloned().collect()
+    }
+
+    #[tokio::test]
+    async fn a_refactor_chunk_without_new_tests_skips_the_test_review() {
+        let (tmp, app, rec, mut ctx) = peer_chunk_app().await;
+        let peer_wt = crate::peers::worktree(tmp.path(), "pr", "P-1");
+        let mut c = chunk("1", Some("pr"));
+        c["refactor"] = json!(true);
+        rec.0.lock().unwrap().push("empty diff".into());
+        app.chunk("P-1", &mut ctx, &c).await.unwrap();
+        let log = rec.0.lock().unwrap().clone();
+        let jobs: Vec<&String> = log.iter().filter(|e| e.starts_with("job ")).collect();
+        let at = |r: &str| format!("job {r} in {}", peer_wt.display());
+        assert_eq!(jobs, [&at("test_author"), &at("implementer"), &at("chunk_reviewer")], "{log:?}");
+        let skipped = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='tests_unchanged'", [], |r| r.get::<_, i64>(0))?)).unwrap();
+        assert_eq!(skipped, 1);
     }
 
     #[tokio::test]
