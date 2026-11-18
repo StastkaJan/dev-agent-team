@@ -1944,7 +1944,8 @@ impl Daemon {
         ensure!(job.worktree.as_ref() == Some(&shell.gate.job_wt()?), "a box shell runs on the job's worktree");
         self.check_gate(&mut shell.gate, client).await?;
         let a = &job.agent;
-        ensure!(crate::boxshell::enabled(&shell.gate.repo), "a box shell needs `agent_shell` or configured plain-repository checks");
+        // The target's repo decides, as on the laptop: a peer chunk's shell is the peer's.
+        ensure!(crate::boxshell::enabled(shell.gate.target_repo()?), "a box shell needs `agent_shell` or configured plain-repository checks");
         ensure!(a.tools.iter().any(|t| t == "Bash"), "a box shell is for roles with Bash");
         ensure!(!a.egress.is_empty(), "a box shell is for roles with egress");
         let ws = &a.workspace;
@@ -3165,6 +3166,14 @@ mod tests {
         assert!(e.contains("the job's worktree"), "the job still sits in the primary's: {e}");
         job.worktree = Some(peer_wt);
         assert_eq!(run(&job).await.unwrap()["output"]["status"], "done");
+        // The target's `agent_shell` decides, not the primary's: a peer chunk of a primary
+        // without one still gets its shell, and a peer without one doesn't.
+        shell(&mut job).gate.repo.stack.as_mut().unwrap().agent_shell = false;
+        assert_eq!(run(&job).await.unwrap()["output"]["status"], "done");
+        shell(&mut job).gate.repo.stack.as_mut().unwrap().agent_shell = true;
+        shell(&mut job).gate.peers[0].repo.stack.as_mut().unwrap().agent_shell = false;
+        assert!(run(&job).await.unwrap_err().contains("agent_shell"));
+        shell(&mut job).gate.peers[0].repo.stack.as_mut().unwrap().agent_shell = true;
         shell(&mut job).gate.target = Some("nope".into());
         job.worktree = Some(wt.clone());
         let e = run(&job).await.unwrap_err();
