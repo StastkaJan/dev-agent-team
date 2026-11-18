@@ -1394,7 +1394,7 @@ async fn exec_timeout(t: &Target, name: &str, cmd: &str, timeout: Duration) -> R
 
 /// Before a gate (spec §8): each peer project's containers. A down service (restarting,
 /// exited non-zero, or the stack's own service missing or not running) gets one `up -d`; still
-/// down, or a failed `up -d`, is an error that escalates, "peer <repo>: <service> is down",
+/// down after PEER_SETTLE, or a failed `up -d`, is an error that escalates, "peer <repo>: <service> is down",
 /// with why `up -d` failed if it did.
 /// Caller holds the key lock; the box is up.
 async fn check_peers(t: &Target) -> Result<()> {
@@ -1406,10 +1406,20 @@ async fn check_peers(t: &Target) -> Result<()> {
             Ok((false, out)) => Some(scrub(&t.root, &t.key, out.trim())),
             Err(e) => Some(scrub(&t.root, &t.key, &format!("{e:#}"))),
         };
-        recovery_verdict(&c.repo, &first, up, peer_down(t, c, compose).await?)?;
+        // `up -d` leaves a service Docker is restarting alone (aym's nginx exits until ch-1
+        // resolves): give a restart loop PEER_SETTLE to end before calling it down.
+        let mut after = peer_down(t, c, compose).await?;
+        let settle = Instant::now();
+        while up.is_none() && after.is_some() && settle.elapsed() < PEER_SETTLE {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            after = peer_down(t, c, compose).await?;
+        }
+        recovery_verdict(&c.repo, &first, up, after)?;
     }
     Ok(())
 }
+
+const PEER_SETTLE: Duration = Duration::from_secs(60);
 
 /// After one `up -d` for peer `repo`'s down service `first`: still down is an error; a failed
 /// `up -d` is one even when the second look finds nothing down (naming `first`), with why.
