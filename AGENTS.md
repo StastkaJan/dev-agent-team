@@ -21,7 +21,8 @@ a direction, not a rule: don't build on one before it is accepted.
 ## Architecture rules
 - Map: [docs/architecture/02-containers.md](docs/architecture/02-containers.md). Decisions: `docs/adr/`.
 - `core` has no I/O crates and no workspace deps. `workflow` depends only on `core` and does no I/O.
-  (enforced: dependency-rule test)
+  (target; on `main`, `workflow` starts as a module in `crates/dat` held by a source-grep test,
+  roadmap E4)
 - `connectors`, `runtime`, `compute`, `knowledge`, `chat` depend only on `core` (not `store`, not
   each other); they return values and only `dat` records events. Wiring lives in `dat`. (enforced: dependency-rule test)
 - Single writer: only `dat serve` writes state. The app/phone only call `api` (inside serve),
