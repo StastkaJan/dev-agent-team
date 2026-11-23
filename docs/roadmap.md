@@ -2,10 +2,8 @@
 
 `main` is refactored in place, one change at a time ([ADR 0025](adr/0025-refactor-main-in-place.md)).
 Step order and the extraction's shape follow [ADR 0027](adr/0027-measured-fixes-first-extraction-on-fakes.md)
-(**proposed**; until it is accepted, [ADR 0026](adr/0026-step-order-connections-first.md)'s order
-stands and nothing below starts). The design in these docs is the direction; this file is the
-order. Every step is merged to `main` and ends in a pass/fail **exit check**. Durations are not
-estimated until E2 shows the pace.
+(accepted 2026-11-23; it amends [ADR 0026](adr/0026-step-order-connections-first.md)'s order). The design in these docs is the direction; this file is the
+order. Every step is merged to `main` and ends in a pass/fail **exit check**.
 
 Code references are to `main` at `5c0429b` (2026-11-23) by function name; line numbers move.
 
@@ -49,13 +47,12 @@ Known gaps, closed by `eval_summary.py` in E1:
 - The cause classification was done by hand; its rules aren't recorded.
 
 ## Done
-The refactor is done when these hold over 20 consecutive real runs after the last step, or when
-the budget runs out, whichever is first. All **(confirm)**.
+The refactor is done when these hold over 20 consecutive real runs after the last step
+(accepted 2026-11-23). There is no time budget: progress is judged by these targets, not by dates.
 - Issue runs without escalation: at least 5 of 10 (baseline 1 of 11).
 - Connection escalations: at most 1 per 20 runs (baseline 21 in 48).
 - Modifiability (Q5): one named change after E4, e.g. a new waiting kind or a new outer-step
   rule, touches only `workflow` and its tests.
-- Budget: if E4 isn't merged 6 weeks after E0 starts, the remaining steps move to "Later".
 
 ## E0. Three behaviour fixes
 Each is its own commit with a unit test; none needs the harness.
@@ -182,7 +179,7 @@ compared against the baseline. Specs stay in these docs as proposals.
 
 | Change | Spec | Starts when |
 |---|---|---|
-| Review track, planning, chunk loop, PR pipeline through `step` (old E2b to E2e) | workflows.md, ADR 0027 | a change needs to touch the decisions of 3 or more handlers, or the Done targets are met and budget remains |
+| Review track, planning, chunk loop, PR pipeline through `step` (old E2b to E2e) | workflows.md, ADR 0027 | a change needs to touch the decisions of 3 or more handlers, or the Done targets are not met after E4 |
 | One suspension: `WAITING_QUOTA`, `WAITING_HOST`, `ESCALATED` as a `suspension` | ADR 0004 (suspension half) | a suspension defect recurs after E0, or a new waiting kind is needed. Storage is additive: keep writing the old `state` / `prev_state` for one release, so rollback is a binary swap. Readers include `styles.css`, `util.tsx`, `Reviews.tsx`, `Tickets.tsx`, `Workflows.tsx`, the e2e scripts that query `state.db` by SQL, the sandbox skill, and state names inside JSON (`host_wait.resume_state`, card bodies) |
 | Numbered migrations (`PRAGMA user_version`) | data-model.md | the first schema change. Ship the version check one release earlier, in `dat`'s open and `dat-api`'s (`api/src/lib.rs` opens read-write); refuse a higher version; back up with `VACUUM INTO`; `dat_core::schema::SCHEMA` stays the test source; pattern in `crates/org/src/db.rs` |
 | Effects outbox for outbound writes | ADR 0013 (job effects cut) | a lost or doubled write is recorded, or crash-injection tests against today's guards (`intend_push`, `adopt_interrupted_push`, `finish_review`) fail. Those tests need a scripted VC fake that fails mid-call; the live DB has 0 `cleanup` rows, so `cleanup` checks need a fixture |

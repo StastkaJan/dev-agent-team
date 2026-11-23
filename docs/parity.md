@@ -2,7 +2,7 @@
 
 `main` is refactored in place ([ADR 0025](adr/0025-refactor-main-in-place.md)), so **every
 feature of `main` is kept unless this file lists it**. This file lists only what the design
-deliberately changes, drops or adds, and when ([roadmap.md](roadmap.md): E0 to E4, or "later"; numbering of [ADR 0027](adr/0027-measured-fixes-first-extraction-on-fakes.md), proposed).
+deliberately changes, drops or adds, and when ([roadmap.md](roadmap.md): E0 to E4, or "later"; numbering of [ADR 0027](adr/0027-measured-fixes-first-extraction-on-fakes.md)).
 A change not listed here is a regression. Add the row in the same change as the spec.
 
 Checked against `main` at `0659c35` (2026-11-13) by the audit of 2026-11-16; `main` has since

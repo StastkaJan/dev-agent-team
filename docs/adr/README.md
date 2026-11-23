@@ -32,5 +32,5 @@ say who accepted them; the rest stay **proposed** until the team accepts or reje
 | [0023](0023-private-registries-via-mirror.md) | Private registries through the credentialed mirror | proposed |
 | [0024](0024-corrections-become-checks.md) | Agent corrections become deterministic checks before prose | proposed |
 | [0025](0025-refactor-main-in-place.md) | Refactor `main` in place; no rebuild | accepted |
-| [0026](0026-step-order-connections-first.md) | Step order: connections first, outbox only if needed | accepted; order amended by 0027 if accepted |
-| [0027](0027-measured-fixes-first-extraction-on-fakes.md) | Measured fixes first; extraction gated on fakes, decisions carry their writes | proposed |
+| [0026](0026-step-order-connections-first.md) | Step order: connections first, outbox only if needed | accepted; order amended by 0027 |
+| [0027](0027-measured-fixes-first-extraction-on-fakes.md) | Measured fixes first; extraction gated on fakes, decisions carry their writes | accepted |

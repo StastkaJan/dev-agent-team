@@ -1,6 +1,7 @@
 # 0027. Measured fixes first; extraction gated on fakes, decisions carry their writes
 
-- Status: proposed
+- Status: accepted
+- Accepted 2026-11-23 by Jan Šťástka (directly, with the Done targets; no time budget)
 - Date: 2026-11-23
 - Deciders: Jan Šťástka (agent-drafted from the plan audit of 2026-11-16)
 - Amends: the step order of [0026](0026-step-order-connections-first.md), the order and
@@ -107,8 +108,8 @@ they pass on their `PASS:` line, not on exit 0.
   ADR 0025's modifiability driver (Q5) is then met for the outer step only.
 - Bad: a third renumbering; other docs' step names change again.
 - Follow-up: ADR 0006 stays proposed and is not needed by E2. ADR 0004's suspension half and
-  ADR 0013 wait for their conditions in "Later". The done targets in the roadmap carry
-  "(confirm)" until accepted.
+  ADR 0013 wait for their conditions in "Later". The Done targets were accepted with this ADR;
+  there is no time budget.
 - Revisit when: E2's classification shows auth (401/403) causes most connection escalations
   after the retry commit; then auth unification comes back as a step.
 
