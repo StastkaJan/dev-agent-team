@@ -131,5 +131,6 @@ rows is ever needed.
 
 ## Migration from `main`
 Superseded by [ADR 0025](adr/0025-refactor-main-in-place.md): there is no fresh DB. The schema
-above is the direction; `main`'s `state.db` reaches it by numbered forward migrations (`PRAGMA user_version`, set up in
-roadmap step E0), each tested on a copy of a real DB, with `state.db` copied aside before it runs.
+above is the direction; `main`'s `state.db` reaches it by numbered forward migrations (`PRAGMA user_version`, set up
+with the first schema change, see the roadmap's "Later"), each tested on a copy of a real DB, with `state.db` backed up by `VACUUM INTO` before it runs. Both `dat` and
+`dat-api` refuse a DB whose version is higher than they know; that check ships one release first.

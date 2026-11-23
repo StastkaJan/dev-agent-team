@@ -168,6 +168,6 @@ routes (`#/runs/KEY`) for back button and deep links; desktop and mobile share r
 Tauri + React.
 
 ## Build order
-`main` is refactored in place in steps E0–E4 with exit checks; the rest waits for evidence
-(ADR 0025): see [roadmap.md](roadmap.md). Details per
+`main` is refactored in place in steps E0–E4 with exit checks and done targets; the rest
+waits for evidence (ADR 0025, order in ADR 0027): see [roadmap.md](roadmap.md). Details per
 part: [docs/README.md](README.md).

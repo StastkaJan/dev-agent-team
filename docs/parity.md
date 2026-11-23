@@ -2,13 +2,18 @@
 
 `main` is refactored in place ([ADR 0025](adr/0025-refactor-main-in-place.md)), so **every
 feature of `main` is kept unless this file lists it**. This file lists only what the design
-deliberately changes, drops or adds, and when ([roadmap.md](roadmap.md): E0 to E4, or "later").
+deliberately changes, drops or adds, and when ([roadmap.md](roadmap.md): E0 to E4, or "later"; numbering of [ADR 0027](adr/0027-measured-fixes-first-extraction-on-fakes.md), proposed).
 A change not listed here is a regression. Add the row in the same change as the spec.
 
 Checked against `main` at `0659c35` (2026-11-13) by the audit of 2026-11-16; `main` has since
-added the refactor triage gate, `/grill-me` and a third-dispute rule (`13971ad`..`f03726e`), all kept.
+added the refactor triage gate, `/grill-me` and a third-dispute rule (`13971ad`..`a8956d5`), every
+sonnet role on opus (`f03726e`, changes cost against the baseline), and peer repos (`7ae67a4`..`5c0429b`,
+`flow.rs` +4,000 lines), all kept.
 
 ## Decisions (Jan Šťástka, 2026-11-10)
+Decisions for the rebuild's target design. Since ADR 0025 they are proposals for `main`, not
+accepted changes: a row applies only when a step or a "Later" change takes it up.
+
 | Question | Decision |
 |---|---|
 | UAT | Optional `Uat` state after CI: a `uat` role in the `own-site-crawl` runtime against the resolved testing URL. Lands at M8; until then `CiWait → RemoteReview`. |
@@ -45,12 +50,17 @@ rows above ("M8") read as "later" ([roadmap](roadmap.md#superseded-milestones)).
 ## Changes in the scheduled steps
 | On `main` | Change | Step |
 |---|---|---|
-| The refiner must name a repo from the list even when none fits; the run starts in a wrong one | it may return none; triage asks "Which repo?" | E0 |
-| Decisions inside `flow.rs` / `review.rs` handlers | pure `workflow::step` + transition table; behaviour unchanged | E2 |
-| Outbound writes made inline, each with its own crash guard | effects outbox with idempotency keys (ADR 0013) | E4 |
-| States `WAITING_QUOTA`, `WAITING_HOST`, `ESCALATED` | one suspension with the state to resume; `state.db` migrated (ADR 0004) | E3 |
-| Auth resolved in four files; Bitbucket outside the hosted VC path | one resolution, whoami + scope test, status chip (ADR 0006) | E1 |
-| An invalid subscription only flips to `invalid` | `relogin` inbox item (new; earlier listed as "kept", but `main` has no such item) | E1 |
+| The refiner must name a repo from the list even when none fits; the run starts in a wrong one | it may return none; triage asks "Which repo?" and says to add a missing repo to the profile | E0 |
+| An error while waiting stores a waiting state as `prev`; `retry` then resumes `ESCALATED` with no card | a stored `prev` is never a waiting state | E0 |
+| `WAITING_QUOTA` with no `prev` resumes `TRIAGE` on both tracks | review track resumes `REVIEW_CONTEXT` | E0 |
+| Only `reqwest` connect/timeout errors count as offline; Bitbucket client has no timeout | 5xx, 429, body-read and `bkt`/`acli` network failures retry; 401/403 escalate with "log in again"; 45 s timeout | E2 |
+| Recurring escalation causes (package parse mid-run, …) | one behaviour commit per cause seen in 3+ runs | E3 |
+| Decisions of `App::step`, `handle`'s guards, `waiting_for_me`, `waiting_host` | `workflow::step` returning a `Decision` applied by the single writer; transition table checked there; behaviour unchanged | E4 |
+| Decisions inside the other handlers | same, per handler | later |
+| States `WAITING_QUOTA`, `WAITING_HOST`, `ESCALATED` | one suspension with the state to resume (ADR 0004) | later |
+| Outbound writes made inline, each with its own crash guard | effects outbox with idempotency keys (ADR 0013) | later |
+| Auth resolved in eight files; Bitbucket outside the hosted VC path | one resolution, whoami + scope test, status chip (ADR 0006) | later |
+| An invalid subscription only flips to `invalid` | `relogin` inbox item (new; `main` has no such item) | later |
 
 ## Proposed changes, not scheduled
 Each needs its entry condition from the [roadmap](roadmap.md#later-each-needing-evidence-first).
@@ -92,7 +102,7 @@ Each needs its entry condition from the [roadmap](roadmap.md#later-each-needing-
 ## Dropped
 | On `main` | Why | When |
 |---|---|---|
-| `VERIFY` state, `qa` and `pentester` roles | configured, never reached (0 entries in the run history) | own commit after E2 |
+| `VERIFY` state, `qa` and `pentester` roles | configured, never reached (0 entries in the run history) | own commit after E4 |
 | "Known flaky: rerun once" | in `main`'s feature doc only, not in its code | doc fix on `main` |
 | ssh workers | one pairing path ([ADR 0019](adr/0019-pairing-only-no-ssh-workers.md)) | later, own change |
 

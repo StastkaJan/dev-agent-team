@@ -14,8 +14,8 @@ a direction, not a rule: don't build on one before it is accepted.
 - A change that contradicts a spec or ADR: stop and propose an ADR update; don't build it.
 
 ## Commands
-- Full check (run before claiming done): `scripts/check` (lands in E0: fmt, clippy, tests,
-  dependency rules, cargo deny).
+- Full check (run before claiming done): `scripts/check` (lands in E1: tests, clippy as a report;
+  fmt only on crates created later).
 - Single test: `cargo test -p <crate> <name>`.
 
 ## Architecture rules
