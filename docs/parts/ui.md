@@ -1,6 +1,7 @@
 # UI (desktop and mobile)
 
-Decision: [ADR 0005](../adr/0005-keep-tauri-react.md).
+Decision: [ADR 0005](../adr/0005-keep-tauri-react.md). Mockups of every screen:
+[ui-mockups/](../ui-mockups/README.md) (illustrative; this spec wins).
 
 ## Responsibility
 Show state and collect the member's decisions. The UI never holds credentials and never
@@ -26,7 +27,8 @@ Needs you, Runs, Chat, Terminals.
 
 ## Run detail (`#/runs/<key>`)
 Header (key, title, state or suspension, route, machine, package@version, cost so far) · actions
-(stop, move, retry) · tabs: Overview (issue, plan or spec, answers) · Timeline (jobs, gates,
+(stop, move, retry) · tabs: Overview (issue, plan or spec, answers, the effective variables the next job gets: name,
+value or `••••` for secrets, source layer, where it reaches; a missing secret shown with its fix) · Timeline (jobs, gates,
 events; a job opens its transcript and live session) · Code review (during `local_review`: intent → trace → tests → must-read
 hunks → findings → evidence, per [review.md](review.md)) · Findings (review track).
 
@@ -50,6 +52,32 @@ keeps the newest of an event and a command's answer; events from a previous host
 are dropped, and the new-item notification restarts its count on a switch. The pairing code's
 address follows the same rule as machines: `--addr`, the first non-wildcard `remote.listen`, else
 the Tailscale IP on a wildcard listener's port.
+
+## Settings → Workspace
+Member (handle, org and member-token expiry, identity used on PRs and tracker comments, data
+dir) · team profile (source repo, last fetch, cached for offline, check floor and forbidden routes,
+locked values marked) · Features (`coding`, `reviews`, `chat` switches) · Repos (connection,
+default package, default machine, overrides, link to the repo's Variables).
+
+## Settings → Subscriptions
+One row per credential ([subscriptions.md](subscriptions.md)): kind, 5-hour and 7-day window
+utilization with reset time, jobs in use / `max_concurrent`, status (`available`, `saturating`,
+`exhausted`, `invalid`, `reserve`) and its action (refresh, re-login, edit). A line states the
+selection order. Quota chart per credential from `quota_samples`. Add credential (secret by
+stdin/file through `api`, never shown again).
+
+## Settings → Machines
+One row per machine ([compute-units.md](compute-units.md#status-shown-to-the-member)): link
+(local, `via direct`, `via relay`), slots in use (own slots on a shared machine), capabilities,
+version, the status line with its fix; details, remove (refused while runs use it). Add machine:
+the setup and pair commands to run on the machine, name + pairing code, then the fingerprint
+confirm on both sides.
+
+## Settings → Remote (desktop)
+Phone access: listen address, the pairing address (same rule as [Phone hosts](#phone-hosts)),
+relay status. "Pair a phone" shows a QR and code with its expiry and the fingerprint to compare.
+Paired phones with last seen and link, Revoke. On the phone, Settings → Remote is the host list
+in [Phone hosts](#phone-hosts).
 
 ## Settings → Packages
 Installed packages with version, routes, checks and `package check` result. Each package shows

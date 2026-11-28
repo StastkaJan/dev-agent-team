@@ -29,6 +29,7 @@ Reading order:
    - [subscriptions.md](parts/subscriptions.md): model subscriptions, quota, credential choice.
    - [gateway.md](parts/gateway.md): MCP gateway, grants, prefetch.
    - [cli.md](parts/cli.md): the `dat` commands.
+   - [ui-mockups/](ui-mockups/README.md): clickable HTML mockups and screenshots of every screen.
 5. [data-model.md](data-model.md): stores, tables, events, run context.
 6. [adr/](adr/README.md): decisions that are hard to reverse.
 7. [roadmap.md](roadmap.md): the extraction steps on `main` with exit checks, and what waits for evidence.

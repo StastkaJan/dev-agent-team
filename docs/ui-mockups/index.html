@@ -1,0 +1,509 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>dat — refactor mockups</title>
+<style>
+:root{color-scheme:light;--bg:#f6f7f9;--panel:#fff;--text:#1c2230;--muted:#5d6678;--line:#e1e4ea;--accent:#3b6fd8;--warn:#b93d0b;--ok:#15803d;--wait:#a16207;font:14px/1.45 system-ui,sans-serif}
+.dark{color-scheme:dark;--bg:#14171f;--panel:#1c212b;--text:#e4e7ee;--muted:#9aa2b3;--line:#2c3240;--accent:#6ea8fe;--warn:#fb923c;--ok:#4ade80;--wait:#facc15}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--text)}
+.shell{display:grid;grid-template-columns:210px 1fr;min-height:100vh}
+aside{background:var(--panel);border-right:1px solid var(--line);padding:14px 10px;display:flex;flex-direction:column;gap:2px}
+aside .brand{font-weight:700;font-size:16px;padding:4px 10px 12px}
+aside h4{margin:12px 10px 4px;font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:var(--muted)}
+aside a{display:flex;justify-content:space-between;padding:6px 10px;border-radius:6px;color:var(--text);text-decoration:none}
+aside a.on{background:var(--bg);font-weight:600}
+aside .foot{margin-top:auto;font-size:12px;color:var(--muted);padding:10px}
+.badge{background:var(--accent);color:#fff;border-radius:10px;padding:0 7px;font-size:12px}
+.dark .badge{color:#0b1220}
+main{padding:20px 24px;display:flex;flex-direction:column;gap:14px;max-width:1100px}
+h1{font-size:20px;margin:0}h2{font-size:15px;margin:0}
+.muted{color:var(--muted)}.small{font-size:12px}
+.card{background:var(--panel);border:1px solid var(--line);border-left:4px solid var(--accent);border-radius:8px;padding:12px 16px}
+.card.warn{border-left-color:var(--warn)}.card.plain{border-left-color:var(--line)}
+.card header{display:flex;justify-content:space-between;gap:12px;margin-bottom:6px}
+.actions{display:flex;justify-content:flex-end;gap:8px;margin-top:10px}
+button{font:inherit;padding:6px 14px;border-radius:6px;border:1px solid var(--line);background:var(--bg);color:var(--text)}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff}.dark button.primary{color:#0b1220}
+button.busy{opacity:.6}
+textarea,input{width:100%;font:inherit;color:inherit;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:8px}
+table{width:100%;border-collapse:collapse;background:var(--panel);border:1px solid var(--line);border-radius:8px;overflow:hidden}
+th,td{text-align:left;padding:8px 12px;border-bottom:1px solid var(--line)}th{color:var(--muted);font-weight:500;font-size:12px}
+.chip{font-size:12px;padding:1px 8px;border-radius:10px;border:1px solid var(--line);background:var(--bg);white-space:nowrap}
+.ok{color:var(--ok)}.wt{color:var(--wait)}.er{color:var(--warn)}
+.strip{display:flex;gap:16px;flex-wrap:wrap;font-size:12px;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:8px 12px}
+.group{font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:var(--muted);margin-top:6px}
+.tabs{display:flex;gap:4px;border-bottom:1px solid var(--line)}
+.tabs span{padding:6px 12px;color:var(--muted)}.tabs a{color:inherit;text-decoration:none}.tabs a:hover{color:var(--text)}a:focus-visible,button:focus-visible{outline:2px solid var(--accent);outline-offset:2px}.btnlink{display:inline-block;padding:6px 14px;border-radius:6px;text-decoration:none;background:var(--accent);color:#fff}.tabs span.on{color:var(--text);border-bottom:2px solid var(--accent);font-weight:600}
+.steps{display:flex;gap:6px;flex-wrap:wrap}.steps span{font-size:12px;padding:3px 10px;border-radius:12px;border:1px solid var(--line)}
+.steps span.done{background:var(--bg)}.steps span.cur{border-color:var(--accent);color:var(--accent);font-weight:600}
+pre{margin:0;font:12px/1.5 ui-monospace,Consolas,monospace;background:var(--bg);border-radius:6px;padding:8px;overflow:auto}
+.add{color:var(--ok)}.del{color:var(--warn)}
+.row{display:flex;gap:14px}.row>*{flex:1}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:12px}.kpi b{font-size:22px;display:block}
+.bars{display:flex;align-items:flex-end;gap:6px;height:120px;padding:8px 0}
+.bars div{flex:1;background:var(--accent);border-radius:3px 3px 0 0}.bars div.h{background:#7c9be0}
+.msg{max-width:75%;padding:10px 14px;border-radius:10px;background:var(--panel);border:1px solid var(--line)}
+.msg.me{align-self:flex-end;background:var(--accent);color:#fff;border-color:var(--accent)}
+.chatcol{display:flex;flex-direction:column;gap:10px}
+.phone{width:390px;min-height:820px;margin:0 auto;border:1px solid var(--line);background:var(--bg);display:flex;flex-direction:column}
+.phone header.top{padding:14px 16px;background:var(--panel);border-bottom:1px solid var(--line);display:flex;justify-content:space-between}
+.phone .body{flex:1;padding:12px;display:flex;flex-direction:column;gap:10px}
+.phone nav{display:grid;grid-template-columns:repeat(4,1fr);background:var(--panel);border-top:1px solid var(--line);text-align:center;font-size:12px}
+.phone nav span{padding:10px 0}.phone nav span.on{color:var(--accent);font-weight:600}
+.diagram{display:flex;gap:6px;align-items:center;flex-wrap:wrap;font-size:12px}
+.diagram .n{border:1px solid var(--line);border-radius:6px;padding:4px 8px;background:var(--bg)}
+.diagram .n b{color:var(--accent)}
+.meter{position:relative;display:inline-block;width:90px;height:9px;background:var(--bg);border:1px solid var(--line);border-radius:5px;overflow:hidden;vertical-align:middle}
+.meter span{position:absolute;inset:0 auto 0 0;background:var(--accent)}.meter span.hot{background:var(--warn)}
+a{color:var(--accent)}section{display:none}section:target{display:contents}
+</style>
+</head>
+<body>
+<script>
+// one screen per hash; `?dark` switches theme for the screenshot
+if (location.search.includes('dark')) document.documentElement.classList.add('dark');
+</script>
+<template id="nav">
+<aside aria-label="Main">
+  <div class="brand">dat</div>
+  <h4>Work</h4>
+  <a href="#inbox" data-r="inbox">Needs you <span class="badge" aria-label="3 open">3</span></a>
+  <a href="#runs" data-r="runs">Runs</a>
+  <a href="#start" data-r="start">Start</a>
+  <a href="#chat" data-r="chat">Chat</a>
+  <h4>Tools</h4>
+  <a href="#terminals" data-r="terminals">Terminals</a>
+  <h4>Admin</h4>
+  <a href="#usage" data-r="usage">Usage</a>
+  <a href="#settings" data-r="settings">Settings</a>
+  <div class="foot">● serve · home-pc<br>workspace: r2b2</div>
+</aside>
+</template>
+
+<div id="app"></div>
+
+<!-- NEEDS YOU -->
+<section id="inbox"><div class="shell" data-r="inbox"><main>
+  <h1>Needs you</h1>
+  <div class="card">
+    <header><h2>Plan review · DAT-412 Add retry to Jira write-back</h2><span class="chip wt">plan_review</span></header>
+    <div class="muted small">run dat-412 · package team@1.4.0 · route full · plan_reviewer: no blockers</div>
+    <ol>
+      <li>Wrap <code>jira::write_back</code> in the effect runner's retry owner (jittered backoff).</li>
+      <li>Idempotency key from <code>(run, effect_seq)</code>; skip if comment already posted.</li>
+      <li>Property test: N retries ⇒ at most one comment.</li>
+    </ol>
+    <textarea placeholder="Optional note for the planner" rows="2"></textarea>
+    <div class="actions"><button>Ask for changes</button><button class="primary">Approve plan</button></div>
+  </div>
+  <div class="card">
+    <header><h2>Local review · DAT-398 Usage chart per role</h2><span class="chip wt">local_review</span></header>
+    <div class="muted small">4 must-read hunks (0 opened) · 2 verified findings · evidence: gates ✓ mutants 91% screenshots 2</div>
+    <div class="actions"><a href="#review" class="btnlink primary">Open review</a></div>
+  </div>
+  <div class="card warn">
+    <header><h2>Escalation · DAT-405 Migrate tickets table</h2><span class="chip er">escalated</span></header>
+    <div class="small">Max steps (40) reached in <b>implementer</b> on chunk 2/3. Last gate: <code>cargo test</code> failed (3 tests).</div>
+    <div class="actions"><button>Stop run</button><button>Open transcript</button><button class="primary">Retry chunk</button></div>
+  </div>
+</main></div></section>
+
+<!-- RUNS -->
+<section id="runs"><div class="shell" data-r="runs"><main>
+  <h1>Runs</h1>
+  <div class="strip"><span class="ok">● Jira ok</span><span class="ok">● GitHub ok</span><span class="er">● Bitbucket expired</span><span class="ok">● home-pc 2/4 slots</span><span class="wt">● wsl-box waiting_host</span><span class="muted">updated 2 s ago</span></div>
+  <div class="group">Waiting on you · 2</div>
+  <table><tbody>
+    <tr><td><b>dat-412</b> Add retry to Jira write-back</td><td><span class="chip wt">plan_review</span></td><td class="muted">team@1.4.0 · full</td><td class="muted">home-pc</td><td>$0.84</td></tr>
+    <tr><td><a href="#run-overview"><b>dat-398</b> Usage chart per role</a></td><td><span class="chip wt">local_review</span></td><td class="muted">team@1.4.0 · standard</td><td class="muted">home-pc</td><td>$2.10</td></tr>
+  </tbody></table>
+  <div class="group">Running · 2</div>
+  <table><tbody>
+    <tr><td><b>dat-417</b> Redact tokens in gate logs</td><td><span class="chip">implement 2/3</span></td><td class="muted">team@1.4.0 · standard</td><td class="muted">home-pc</td><td>$1.32</td></tr>
+    <tr><td><b>rev-PR-88</b> Review: payments webhook</td><td><span class="chip">reviewing</span></td><td class="muted">review@1.1.0</td><td class="muted">home-pc</td><td>$0.40</td></tr>
+  </tbody></table>
+  <div class="group">Suspended · 2</div>
+  <table><tbody>
+    <tr><td><b>dat-405</b> Migrate tickets table</td><td><span class="chip er">escalated</span></td><td class="muted">max steps in implementer</td><td class="muted">home-pc</td><td>$3.95</td></tr>
+    <tr><td><b>dat-409</b> Phone pairing QR</td><td><span class="chip wt">waiting_quota</span></td><td class="muted">opus resets 14:20</td><td class="muted">wsl-box</td><td>$0.66</td></tr>
+  </tbody></table>
+  <div class="group">Recently done · 3</div>
+  <table><tbody>
+    <tr><td><b>dat-401</b> Tray badge count</td><td><span class="chip ok">done · PR #41 merged</span></td><td class="muted">light@1.0.2</td><td class="muted">home-pc</td><td>$0.22</td></tr>
+  </tbody></table>
+</main></div></section>
+
+<!-- RUN DETAIL / OVERVIEW -->
+<section id="run-overview"><div class="shell" data-r="runs"><main>
+  <div class="muted small"><a href="#runs">← Runs</a></div>
+  <div style="display:flex;justify-content:space-between;align-items:start;gap:12px">
+    <div><h1>dat-398 · Usage chart per role</h1>
+    <div class="muted small"><span class="chip wt">local_review</span> · route standard · home-pc · team@1.4.0 · $2.10 so far</div></div>
+    <div style="display:flex;gap:8px"><button>Move</button><button>Retry</button><button>Stop</button></div>
+  </div>
+  <div class="tabs" data-set="run" data-tab="0"></div>
+  <div class="row">
+    <div class="card plain"><h2>Issue DAT-398</h2><div class="small">Usage shows cost per role, so we see which role eats the budget. Acceptance: chart by role for the chosen range; zero-cost roles still listed; empty state when no runs.</div></div>
+    <div class="card plain"><h2>Approved plan</h2><ol class="small"><li>Query <code>usage</code> grouped by role.</li><li>New <code>api</code> command <code>usage_by_role</code>.</li><li>Bar chart in Usage with empty state.</li></ol><div class="small muted">approved by jan · 2026-11-27 16:02</div></div>
+  </div>
+  <div class="card plain">
+    <header><h2>Variables for the next job</h2><a class="small" href="#s-vars">Edit in Settings → dev-agent-team</a></header>
+    <table><thead><tr><th>Name</th><th>Value</th><th>From</th><th>Reaches</th></tr></thead><tbody>
+      <tr><td><code>NODE_ENV</code></td><td><code>test</code></td><td><span class="chip">team · locked</span></td><td class="small">gates · box · agent</td></tr>
+      <tr><td><code>DATABASE_URL</code></td><td><code>postgres://app@db:5432/app_test</code></td><td><span class="chip">repo</span></td><td class="small">gates · box · agent</td></tr>
+      <tr><td><code>FEATURE_NEW_USAGE</code></td><td><code>1</code></td><td><span class="chip">member</span></td><td class="small">gates · box · agent</td></tr>
+      <tr><td><code>STRIPE_KEY</code></td><td class="muted">•••• secret</td><td><span class="chip">dev_only</span></td><td class="small">gates · box</td></tr>
+      <tr><td><code>SENTRY_TEST_DSN</code></td><td class="er">✕ missing</td><td><span class="chip">dev_only</span></td><td class="small">gates · box</td></tr>
+    </tbody></table>
+    <div class="small er" style="margin-top:6px">SENTRY_TEST_DSN has no value. The next job won't start until it is set. <a href="#s-vars">Set value</a></div>
+  </div>
+</main></div></section>
+
+<!-- RUN DETAIL / TIMELINE -->
+<section id="run-timeline"><div class="shell" data-r="runs"><main>
+  <div class="muted small"><a href="#runs">← Runs</a></div>
+  <div style="display:flex;justify-content:space-between;align-items:start;gap:12px">
+    <div><h1>dat-398 · Usage chart per role</h1>
+    <div class="muted small"><span class="chip wt">local_review</span> · route standard · home-pc · team@1.4.0 · $2.10 so far</div></div>
+    <div style="display:flex;gap:8px"><button>Move</button><button>Retry</button><button>Stop</button></div>
+  </div>
+  <div class="tabs" data-set="run" data-tab="1"></div>
+  <table><thead><tr><th>When</th><th>Event</th><th>Job / gate</th><th>Cost</th></tr></thead><tbody>
+    <tr><td>16:00</td><td>run started from Start → Tickets</td><td class="muted">—</td><td></td></tr>
+    <tr><td>16:01</td><td>plan written</td><td><a href="#terminals">planner j-101</a></td><td>$0.31</td></tr>
+    <tr><td>16:02</td><td>plan approved by jan</td><td class="muted">check plan_approve</td><td></td></tr>
+    <tr><td>16:05</td><td>tests written, red ✓</td><td><a href="#terminals">test_author j-102</a></td><td>$0.42</td></tr>
+    <tr><td>16:19</td><td>implemented</td><td><a href="#terminals">implementer j-103</a></td><td>$1.05</td></tr>
+    <tr><td>16:24</td><td><span class="ok">gates passed</span> (fmt, clippy, test)</td><td class="muted">box · 3 vars + 1 secret</td><td></td></tr>
+    <tr><td>16:31</td><td>review pack built · 2 findings verified</td><td><a href="#terminals">reviewer j-104</a></td><td>$0.32</td></tr>
+    <tr><td>16:31</td><td><span class="wt">waiting on you</span>: local review</td><td><a href="#review">Open review</a></td><td></td></tr>
+  </tbody></table>
+</main></div></section>
+
+<!-- START / REVIEWS -->
+<section id="start-reviews"><div class="shell" data-r="start"><main>
+  <h1>Start</h1>
+  <div class="tabs" data-set="start" data-tab="1"></div>
+  <table><thead><tr><th>PR</th><th>Title</th><th>Repo</th><th>Author</th><th></th></tr></thead><tbody>
+    <tr><td>#88</td><td>Payments webhook retries</td><td>api-data</td><td>petr</td><td><span class="chip">run rev-PR-88</span></td></tr>
+    <tr><td>#91</td><td>Bump tokio to 1.48</td><td>dev-agent-team</td><td>renovate</td><td><button class="primary">Review</button></td></tr>
+    <tr><td>#93</td><td>Relay room rotation</td><td>infra</td><td>eva</td><td><button class="primary">Review</button></td></tr>
+  </tbody></table>
+</main></div></section>
+
+<!-- RUN DETAIL / CODE REVIEW -->
+<section id="review"><div class="shell" data-r="runs"><main>
+  <div class="muted small"><a href="#runs">← Runs</a></div>
+  <div style="display:flex;justify-content:space-between;align-items:start;gap:12px">
+    <div><h1>dat-398 · Usage chart per role</h1>
+    <div class="muted small"><span class="chip wt">local_review</span> · route standard · home-pc · team@1.4.0 · $2.10 so far</div></div>
+    <div style="display:flex;gap:8px"><button>Move</button><button>Retry</button><button>Stop</button></div>
+  </div>
+  <div class="tabs" data-set="run" data-tab="2"></div>
+  <div class="steps"><span class="done">1 Intent ✓</span><span class="done">2 Trace ✓</span><span class="done">3 Tests ✓</span><span class="cur">4 Must-read 1/4</span><span>5 Findings</span><span>6 Evidence</span></div>
+  <div class="card plain">
+    <header><h2>Must-read hunks</h2><span class="muted small">approve unlocks when all 4 are opened</span></header>
+    <table><tbody>
+      <tr><td>✓ opened</td><td><code>app/package.json</code></td><td class="muted">files gates execute · new dependency <code>uplot</code></td></tr>
+      <tr><td>○</td><td><code>crates/store/migrations/0012_usage_role.sql</code></td><td class="muted">DB migration</td></tr>
+      <tr><td>○</td><td><code>crates/api/src/usage.rs:40-71</code></td><td class="muted">public API · mutant survived (line 58)</td></tr>
+      <tr><td>○</td><td><code>app/src/Usage.tsx:12</code></td><td class="muted">new lint suppression <code>eslint-disable</code></td></tr>
+    </tbody></table>
+  </div>
+  <div class="card plain">
+    <header><h2><code>crates/api/src/usage.rs</code> 40-71</h2><span><button>Explain</button></span></header>
+<pre>  pub fn usage_by_role(db: &amp;Db, since: Day) -&gt; Result&lt;Vec&lt;RoleUsage&gt;, ApiError&gt; {
+<span class="del">-     db.query(USAGE_SQL, [since])</span>
+<span class="add">+     db.query(USAGE_BY_ROLE_SQL, [since.as_str()])</span>
+<span class="add">+         .map(|rows| rows.into_iter().filter(|r| r.usd &gt; Usd::ZERO).collect())</span>
+  }</pre>
+    <div class="small er" style="margin-top:6px">Mutant survived: <code>&gt;</code> → <code>&gt;=</code> at line 58, no test fails.</div>
+  </div>
+  <div class="row">
+    <div class="card"><h2>Findings · 2 verified</h2><div class="small">major · <code>usage.rs:58</code> zero-cost roles hidden, so a free Haiku role vanishes from the chart.<br>minor · <code>Usage.tsx:30</code> no empty state when no runs in range.</div><div class="muted small">3 unverified hidden · 4 nits collapsed</div></div>
+    <div class="card"><h2>Evidence</h2><div class="small ok">✓ gates (fmt, clippy, test)</div><div class="small ok">✓ red → green for 3 new tests</div><div class="small">mutants 91% (1 survivor)</div><div class="small">screenshots: usage/by-role before · after</div></div>
+  </div>
+  <div class="actions"><button>Request changes</button><button class="primary" disabled aria-disabled="true" style="opacity:.5">Approve (open 3 more hunks)</button></div>
+</main></div></section>
+
+<!-- START -->
+<section id="start"><div class="shell" data-r="start"><main>
+  <h1>Start</h1>
+  <div class="tabs" data-set="start" data-tab="0"></div>
+  <div style="display:flex;gap:8px"><input placeholder="Filter tickets (key, title, label)" aria-label="Filter tickets"><button>Refresh</button></div>
+  <table><thead><tr><th>Key</th><th>Title</th><th>Repo</th><th>Status</th><th></th></tr></thead><tbody>
+    <tr><td>DAT-420</td><td>Show stale banner when polling fails</td><td>dev-agent-team</td><td><span class="chip">To do</span></td><td><button class="primary">Send to team</button></td></tr>
+    <tr><td>DAT-421</td><td>Forget host on phone</td><td>dev-agent-team</td><td><span class="chip">To do</span></td><td><button class="primary">Send to team</button></td></tr>
+    <tr><td>DAT-412</td><td>Add retry to Jira write-back</td><td>dev-agent-team</td><td><span class="chip wt">run dat-412</span></td><td><a href="#review">Open run</a></td></tr>
+    <tr><td>OPS-77</td><td>Rotate relay certificate</td><td>infra</td><td><span class="chip">In progress</span></td><td><button class="primary">Send to team</button></td></tr>
+  </tbody></table>
+</main></div></section>
+
+<!-- CHAT -->
+<section id="chat"><div class="shell" data-r="chat"><main>
+  <div style="display:flex;justify-content:space-between"><h1>Why is DAT-405 stuck?</h1><span class="muted small">claude-opus-5-5 · thinking: medium · read-only</span></div>
+  <div class="chatcol">
+    <div class="msg me">why is DAT-405 stuck?</div>
+    <div class="msg"><div class="small muted">used run_timeline(dat-405), job_log(j-77, gate)</div>
+      The implementer hit its 40-step limit on chunk 2. <code>cargo test</code> fails in <code>store::migrate</code>: migration 0011 adds a <code>NOT NULL</code> column without a default, so existing rows break. Retrying the chunk with the gate output as context should fix it.</div>
+    <div class="card warn" style="max-width:75%">
+      <header><h2>Proposed: retry chunk 2 of dat-405</h2><span class="chip">intent</span></header>
+      <div class="small muted">Nothing changes until you confirm.</div>
+      <div class="actions"><button>Dismiss</button><button class="primary">Confirm retry</button></div>
+    </div>
+  </div>
+  <textarea rows="3" placeholder="Ask, explore, or ask for a run…" aria-label="Message"></textarea>
+</main></div></section>
+
+<!-- USAGE -->
+<section id="usage"><div class="shell" data-r="usage"><main>
+  <h1>Usage · last 14 days</h1>
+  <div class="row">
+    <div class="kpi"><span class="muted small">Cost</span><b>$148.20</b><span class="small muted">41 runs · $3.61/run</span></div>
+    <div class="kpi"><span class="muted small">Eval pass rate (team@1.4.0)</span><b>76%</b><span class="small ok">+8 vs 1.3.2</span></div>
+    <div class="kpi"><span class="muted small">Repeat-finding rate</span><b>12%</b><span class="small muted">dev-agent-team</span></div>
+    <div class="kpi"><span class="muted small">Escape rate</span><b>4%</b><span class="small muted">CI fails, reverts after approve</span></div>
+  </div>
+  <div class="card plain"><h2>Cost per day</h2>
+    <div class="bars" role="img" aria-label="Daily cost, peak $19 on day 9"><div style="height:30%"></div><div style="height:45%"></div><div style="height:20%"></div><div style="height:60%"></div><div style="height:55%"></div><div class="h" style="height:15%"></div><div class="h" style="height:10%"></div><div style="height:70%"></div><div style="height:100%"></div><div style="height:65%"></div><div style="height:50%"></div><div style="height:40%"></div><div class="h" style="height:12%"></div><div style="height:35%"></div></div></div>
+  <table><thead><tr><th>Role</th><th>Model</th><th>Effort</th><th>Tokens</th><th>Cost</th></tr></thead><tbody>
+    <tr><td>implementer</td><td>claude-opus-5-5</td><td>high</td><td>18.4 M</td><td>$82.10</td></tr>
+    <tr><td>planner</td><td>claude-opus-5-5</td><td>high</td><td>4.1 M</td><td>$24.30</td></tr>
+    <tr><td>reviewer</td><td>claude-opus-5-5</td><td>medium</td><td>5.2 M</td><td>$28.60</td></tr>
+    <tr><td>pr_writer</td><td>claude-haiku-5-5</td><td>low</td><td>1.0 M</td><td>$1.20</td></tr>
+  </tbody></table>
+</main></div></section>
+
+<!-- SETTINGS -->
+<section id="settings"><div class="shell" data-r="settings"><main>
+  <h1>Settings</h1>
+  <div class="tabs" data-set="settings" data-tab="1"></div>
+  <table><thead><tr><th>Connection</th><th>Kind</th><th>Login</th><th>Repos</th><th>Status</th><th></th></tr></thead><tbody>
+    <tr><td>r2b2 Jira</td><td>tracker · Jira</td><td>acli login</td><td>—</td><td><span class="chip ok">ok</span></td><td><button>Test</button></td></tr>
+    <tr><td>GitHub</td><td>VC · GitHub</td><td><code>gh</code> login</td><td>3</td><td><span class="chip ok">ok</span></td><td><button>Test</button></td></tr>
+    <tr><td>Bitbucket</td><td>VC · Bitbucket</td><td>token</td><td>1</td><td><span class="chip er">expired</span></td><td><button class="primary">Re-enter token</button></td></tr>
+  </tbody></table>
+  <div><button class="primary">Add connection</button></div>
+  <div class="small muted">Packages and their state diagrams: <a href="#s-packages">Packages &amp; workflows</a>.</div>
+</main></div></section>
+
+<!-- SETTINGS: WORKSPACE -->
+<section id="s-workspace"><div class="shell" data-r="settings"><main>
+  <h1>Settings</h1>
+  <div class="tabs" data-set="settings" data-tab="0"></div>
+  <div class="row">
+    <div class="card plain"><h2>Member</h2>
+      <table><tbody>
+        <tr><td class="muted">Handle</td><td>jan</td></tr>
+        <tr><td class="muted">Org</td><td>r2b2 · member token <span class="chip ok">valid · 41 days</span></td></tr>
+        <tr><td class="muted">Identity on PRs and comments</td><td>Jan Šťástka (GitHub, Jira)</td></tr>
+        <tr><td class="muted">Data dir</td><td><code>~/.dat/data</code></td></tr>
+      </tbody></table></div>
+    <div class="card plain"><h2>Team profile</h2>
+      <table><tbody>
+        <tr><td class="muted">Source</td><td><code>git@github.com:r2b2/dat-team-profile</code></td></tr>
+        <tr><td class="muted">Fetched</td><td>4 min ago <span class="chip ok">ok</span> · cached for offline</td></tr>
+        <tr><td class="muted">Check floor</td><td>plan_approve, local_review <span class="chip">locked</span></td></tr>
+        <tr><td class="muted">Forbidden routes</td><td>none</td></tr>
+      </tbody></table></div>
+  </div>
+  <div class="card plain"><h2>Features</h2>
+    <div class="small muted">What you use dat for. Tickets, Usage and Settings are always on.</div>
+    <div style="display:flex;gap:18px;margin-top:8px">
+      <label><input type="checkbox" checked style="width:auto"> Coding (runs, Start → send to team)</label>
+      <label><input type="checkbox" checked style="width:auto"> Reviews</label>
+      <label><input type="checkbox" checked style="width:auto"> Chat</label>
+    </div></div>
+  <div class="card plain"><h2>Repos</h2>
+    <table><thead><tr><th>Repo</th><th>Connection</th><th>Default package</th><th>Default machine</th><th>Overrides</th></tr></thead><tbody>
+      <tr><td>dev-agent-team</td><td>GitHub</td><td>team@1.4.0</td><td>home-pc</td><td class="muted">sensitive_paths +2 · <a href="#s-vars">Variables (3 + 2 secrets)</a></td></tr>
+      <tr><td>infra</td><td>Bitbucket</td><td>light@1.0.2</td><td>wsl-box</td><td class="muted">—</td></tr>
+    </tbody></table></div>
+</main></div></section>
+
+<!-- SETTINGS: WORKSPACE → REPO VARIABLES -->
+<section id="s-vars"><div class="shell" data-r="settings"><main>
+  <h1>Settings</h1>
+  <div class="tabs" data-set="settings" data-tab="0"></div>
+  <div class="muted small"><a href="#s-workspace">← Repos</a></div>
+  <div style="display:flex;justify-content:space-between;align-items:center"><h2>dev-agent-team · Variables</h2><span class="small muted">Saved values apply when each run's next job starts.</span></div>
+  <div class="card plain">
+    <header><h2>Environment</h2><span class="small muted">gates · box · agent jobs</span></header>
+    <table><thead><tr><th>Name</th><th>Value</th><th>From</th><th></th></tr></thead><tbody>
+      <tr><td><code>NODE_ENV</code></td><td><code>test</code></td><td><span class="chip">team · locked</span></td><td class="muted small">read-only</td></tr>
+      <tr><td><code>DATABASE_URL</code></td><td><code>postgres://app@db:5432/app_test</code></td><td><span class="chip">repo</span></td><td><button>Edit</button> <button>Remove</button></td></tr>
+      <tr><td><code>FEATURE_NEW_USAGE</code></td><td><code>1</code></td><td><span class="chip">member</span></td><td><button>Edit</button> <button>Remove</button></td></tr>
+      <tr><td><input value="HTTPS_PROXY" aria-label="Variable name" aria-invalid="true" style="border-color:var(--warn)"></td><td><input value="http://10.0.0.5:3128" aria-label="Variable value"></td><td></td><td><button class="primary busy" disabled>Add</button></td></tr>
+    </tbody></table>
+    <div class="small er" role="alert" style="margin-top:6px">✕ <code>HTTPS_PROXY</code> is reserved: dat routes all egress through its proxy. Remove it or pick another name.</div>
+  </div>
+  <div class="card warn">
+    <header><h2>Secrets for gates and box</h2><span class="small muted">never in the agent's env · redacted in logs</span></header>
+    <table><thead><tr><th>Name</th><th>Kind</th><th>Status</th><th></th></tr></thead><tbody>
+      <tr><td><code>STRIPE_KEY</code></td><td><span class="chip">dev_only</span></td><td><span class="chip ok">✓ set</span></td><td><button>Replace</button> <button>Remove</button></td></tr>
+      <tr><td><code>SENTRY_TEST_DSN</code></td><td><span class="chip">dev_only</span></td><td><span class="chip er">✕ missing · runs fail at start</span></td><td><button class="primary">Set value</button></td></tr>
+    </tbody></table>
+    <div class="small" style="margin-top:6px">Test credentials only. Gates run files the agent can edit, so the agent can reach these values.</div>
+  </div>
+  <div><button class="primary">Add variable</button> <button>Add secret</button></div>
+</main></div></section>
+
+<!-- SETTINGS: SUBSCRIPTIONS -->
+<section id="s-subscriptions"><div class="shell" data-r="settings"><main>
+  <h1>Settings</h1>
+  <div class="tabs" data-set="settings" data-tab="2"></div>
+  <table><thead><tr><th>Credential</th><th>Kind</th><th>5-hour window</th><th>7-day window</th><th>Jobs</th><th>Status</th><th></th></tr></thead><tbody>
+    <tr><td>claude-max (personal)</td><td>Claude subscription</td>
+      <td><span class="meter"><span style="width:62%"></span></span> 62% · resets 14:20</td>
+      <td><span class="meter"><span style="width:38%"></span></span> 38%</td><td>2 / 3</td><td><span class="chip ok">available</span></td><td><button>Refresh</button></td></tr>
+    <tr><td>claude-team</td><td>Claude subscription</td>
+      <td><span class="meter"><span class="hot" style="width:93%"></span></span> 93% · resets 13:05</td>
+      <td><span class="meter"><span style="width:71%"></span></span> 71%</td><td>1 / 2</td><td><span class="chip wt">saturating</span></td><td><button>Refresh</button></td></tr>
+    <tr><td>codex</td><td>Codex subscription</td><td class="muted">—</td><td class="muted">—</td><td>0 / 1</td><td><span class="chip er">invalid · auth error</span></td><td><button class="primary">Re-login</button></td></tr>
+    <tr><td>anthropic-api</td><td>API key · reserve</td><td class="muted">n/a</td><td class="muted">n/a</td><td>0 / 4</td><td><span class="chip">reserve</span></td><td><button>Edit</button></td></tr>
+  </tbody></table>
+  <div class="small muted">Selection: run's sticky credential → non-reserve with most free slots → reserve. None usable ⇒ run suspends <code>quota</code>. <b>reserve_for_human</b> on claude-max: one job at a time keeps headroom for you.</div>
+  <div><button class="primary">Add credential</button></div>
+  <div class="card plain"><h2>Quota over 24 h · claude-team</h2>
+    <div class="bars" role="img" aria-label="5-hour window utilization rising to 93%"><div style="height:20%"></div><div style="height:35%"></div><div style="height:50%"></div><div style="height:10%"></div><div style="height:25%"></div><div style="height:45%"></div><div style="height:70%"></div><div style="height:15%"></div><div style="height:40%"></div><div style="height:60%"></div><div style="height:80%"></div><div style="height:93%;background:var(--warn)"></div></div></div>
+</main></div></section>
+
+<!-- SETTINGS: PACKAGES -->
+<section id="s-packages"><div class="shell" data-r="settings"><main>
+  <h1>Settings</h1>
+  <div class="tabs" data-set="settings" data-tab="3"></div>
+  <table><thead><tr><th>Package</th><th>Routes</th><th>Checks</th><th>package check</th><th>Runs</th><th></th></tr></thead><tbody>
+    <tr><td><b>team@1.4.0</b> <span class="muted small">1.4.1 available</span></td><td>light · standard · full</td><td>plan_approve, local_review</td><td><span class="chip ok">✓</span></td><td>16</td><td><button class="primary">Upgrade</button> <button>Remove</button></td></tr>
+    <tr><td><b>light@1.0.2</b></td><td>light</td><td>local_review</td><td><span class="chip ok">✓</span></td><td>9</td><td><button>Remove</button></td></tr>
+    <tr><td><b>review@1.1.0</b></td><td>review</td><td>my_review</td><td><span class="chip ok">✓</span></td><td>7</td><td><button>Remove</button></td></tr>
+  </tbody></table>
+  <div><button class="primary">Install package</button> <span class="small muted">Upgrades apply to new runs only.</span></div>
+  <div class="card plain">
+    <header><h2>team@1.4.0 · state diagram</h2><span class="small muted">from the transition table · runs now in each state</span></header>
+    <svg viewBox="0 0 960 230" width="100%" role="img" aria-label="team package states: triage, plan, plan_review, implement, gates, local_review, pr, done, with suspended and escalated branches" style="font:12px system-ui">
+      <defs><marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto"><path d="M0,0L10,5L0,10z" fill="currentColor"/></marker></defs>
+      <g fill="none" stroke="currentColor" stroke-opacity=".45" marker-end="url(#a)">
+        <path d="M100,60H130"/><path d="M220,60H250"/><path d="M360,60H390"/><path d="M490,60H520"/><path d="M600,60H630"/><path d="M740,60H770"/><path d="M820,60H850"/>
+        <path d="M305,80 Q305,120 180,120 Q170,100 175,82"/><path d="M685,80 Q685,130 450,130 Q440,110 440,82"/>
+        <path d="M440,82V170"/><path d="M560,82V170"/>
+      </g>
+      <g stroke="currentColor" stroke-opacity=".3" fill="var(--panel)">
+        <rect x="20" y="40" width="80" height="40" rx="6"/><rect x="130" y="40" width="90" height="40" rx="6"/><rect x="250" y="40" width="110" height="40" rx="6" style="stroke:var(--wait);stroke-opacity:1"/>
+        <rect x="390" y="40" width="100" height="40" rx="6"/><rect x="520" y="40" width="80" height="40" rx="6"/><rect x="630" y="40" width="110" height="40" rx="6" style="stroke:var(--wait);stroke-opacity:1"/>
+        <rect x="770" y="40" width="50" height="40" rx="6"/><rect x="850" y="40" width="90" height="40" rx="6"/>
+        <rect x="380" y="170" width="120" height="40" rx="6" style="stroke:var(--warn);stroke-opacity:1"/><rect x="510" y="170" width="120" height="40" rx="6"/>
+      </g>
+      <g fill="currentColor" text-anchor="middle">
+        <text x="60" y="64">triage <tspan font-weight="700">0</tspan></text><text x="175" y="64">plan <tspan font-weight="700">1</tspan></text><text x="305" y="64">plan_review <tspan font-weight="700">1</tspan></text>
+        <text x="440" y="64">implement <tspan font-weight="700">2</tspan></text><text x="560" y="64">gates <tspan font-weight="700">0</tspan></text><text x="685" y="64">local_review <tspan font-weight="700">1</tspan></text>
+        <text x="795" y="64">pr <tspan font-weight="700">0</tspan></text><text x="895" y="64">done <tspan font-weight="700">12</tspan></text>
+        <text x="440" y="194">escalated <tspan font-weight="700">1</tspan></text><text x="570" y="194">suspended <tspan font-weight="700">1</tspan></text>
+        <text x="240" y="114" font-size="11" opacity=".7">changes</text><text x="570" y="124" font-size="11" opacity=".7">changes</text>
+      </g>
+    </svg>
+    <div class="small muted">Amber = a check that stops for you. Packages can't drop checks below the team's check floor.</div>
+  </div>
+</main></div></section>
+
+<!-- SETTINGS: MACHINES -->
+<section id="s-machines"><div class="shell" data-r="settings"><main>
+  <h1>Settings</h1>
+  <div class="tabs" data-set="settings" data-tab="4"></div>
+  <table><thead><tr><th>Machine</th><th>Link</th><th>Slots</th><th>Capabilities</th><th>Version</th><th>Status</th><th></th></tr></thead><tbody>
+    <tr><td><b>home-pc</b> <span class="small muted">this machine</span></td><td>local socket</td><td>2 / 4</td><td class="small">16 cpu · 32 GB · docker</td><td>0.9.0</td><td><span class="chip ok">ok</span></td><td><button>Details</button></td></tr>
+    <tr><td><b>wsl-box</b></td><td>via direct · 100.84.2.17</td><td>0 / 2</td><td class="small">8 cpu · 16 GB · docker</td><td>0.9.0</td><td><span class="chip wt">relay unreachable</span></td><td><button>Details</button></td></tr>
+    <tr><td><b>build-01</b> <span class="small muted">shared · r2b2</span></td><td>via relay</td><td>1 / 2 yours</td><td class="small">32 cpu · 64 GB · docker</td><td>0.8.4</td><td><span class="chip wt">updating to 0.9.0 · health check</span></td><td><button>Details</button></td></tr>
+    <tr><td><b>old-laptop</b></td><td>—</td><td>—</td><td class="small">—</td><td>0.7.1</td><td><span class="chip er">key changed · re-pair</span></td><td><button>Remove</button></td></tr>
+  </tbody></table>
+  <div class="small er">old-laptop: the machine's key no longer matches the pinned key. Compare the fingerprint on the machine before you re-pair.</div>
+  <div class="card plain"><h2>Add machine</h2>
+    <div class="small muted">On the machine: <code>dat worker setup --local --systemd</code>, then <code>dat worker pair</code>. Paste the code it prints.</div>
+    <div style="display:flex;gap:8px;margin-top:8px"><input placeholder="Name, e.g. gpu-box" aria-label="Machine name" style="max-width:220px"><input placeholder="Pairing code" aria-label="Pairing code"><button class="primary">Pair</button></div>
+    <div class="small muted" style="margin-top:6px">Next: both sides show a fingerprint; confirm they match.</div></div>
+</main></div></section>
+
+<!-- SETTINGS: REMOTE -->
+<section id="s-remote"><div class="shell" data-r="settings"><main>
+  <h1>Settings</h1>
+  <div class="tabs" data-set="settings" data-tab="5"></div>
+  <div class="row">
+    <div class="card plain"><h2>Phone access</h2>
+      <table><tbody>
+        <tr><td class="muted">Listen</td><td><code>remote.listen 0.0.0.0:7443</code></td></tr>
+        <tr><td class="muted">Pairing address</td><td>100.84.2.10:7443 <span class="small muted">(Tailscale IP)</span></td></tr>
+        <tr><td class="muted">Relay</td><td>relay.r2b2.dev · room 7f3a <span class="chip ok">connected</span></td></tr>
+      </tbody></table>
+      <div class="actions"><button class="primary">Pair a phone</button></div></div>
+    <div class="card plain" style="text-align:center"><h2>Pairing code</h2>
+      <svg viewBox="0 0 21 21" width="150" height="150" role="img" aria-label="Pairing QR code" style="margin:8px auto;display:block;shape-rendering:crispEdges"><rect width="21" height="21" fill="#fff"/><g fill="#1c2230"><rect x="0" y="0" width="7" height="7"/><rect x="14" y="0" width="7" height="7"/><rect x="0" y="14" width="7" height="7"/><rect x="1" y="1" width="5" height="5" fill="#fff"/><rect x="15" y="1" width="5" height="5" fill="#fff"/><rect x="1" y="15" width="5" height="5" fill="#fff"/><rect x="2" y="2" width="3" height="3"/><rect x="16" y="2" width="3" height="3"/><rect x="2" y="16" width="3" height="3"/><rect x="9" y="2" width="2" height="1"/><rect x="8" y="5" width="1" height="3"/><rect x="10" y="8" width="3" height="2"/><rect x="14" y="9" width="2" height="2"/><rect x="9" y="12" width="1" height="4"/><rect x="12" y="14" width="3" height="1"/><rect x="17" y="13" width="2" height="3"/><rect x="11" y="17" width="2" height="3"/><rect x="15" y="18" width="4" height="1"/><rect x="2" y="9" width="3" height="1"/><rect x="5" y="11" width="2" height="1"/></g></svg>
+      <code>dat-pair:7f3a-K9QX-2M4T</code><div class="small muted">expires in 4:52 · fingerprint <b>OTTER-LAMP-91</b></div></div>
+  </div>
+  <div class="card plain"><h2>Paired phones</h2>
+    <table><thead><tr><th>Device</th><th>Paired</th><th>Last seen</th><th></th></tr></thead><tbody>
+      <tr><td>Pixel 9</td><td>2026-11-02</td><td>3 min ago · via relay</td><td><button>Revoke</button></td></tr>
+    </tbody></table></div>
+</main></div></section>
+
+<!-- MOBILE: SETTINGS → REMOTE (hosts) -->
+<section id="mobile-remote"><div class="phone">
+  <header class="top"><b>Settings · Remote</b><span class="small ok">● home</span></header>
+  <div class="body">
+    <div class="group">Hosts</div>
+    <div class="card"><header><h2>home</h2><span class="chip ok">active</span></header><div class="small muted">connected · via relay · 0.9.0 · 3 open items</div><div class="actions"><button>Forget</button></div></div>
+    <div class="card plain"><header><h2>work</h2><span class="chip">idle</span></header><div class="small muted">last connected yesterday</div><div class="actions"><button>Forget</button><button class="primary">Connect</button></div></div>
+    <button class="primary" style="width:100%">Pair another host</button>
+  </div>
+  <nav aria-label="Main"><span>Needs you 3</span><span>Runs</span><span>Chat</span><span>Terminals</span></nav>
+</div></section>
+
+<!-- TERMINALS -->
+<section id="terminals"><div class="shell" data-r="terminals"><main>
+  <h1>Terminals</h1>
+  <table><thead><tr><th>Session</th><th>Machine</th><th>Kind</th><th>Started</th></tr></thead><tbody>
+    <tr><td>dat-417 · implementer (live)</td><td>home-pc</td><td>job</td><td>12 min ago</td></tr>
+    <tr><td>rev-PR-88 · reviewer (live)</td><td>home-pc</td><td>job</td><td>3 min ago</td></tr>
+    <tr><td>shell</td><td>wsl-box</td><td>terminal</td><td>1 h ago</td></tr>
+  </tbody></table>
+<pre>$ cargo test -p runtime redact
+running 6 tests
+test redacts_bearer_tokens_in_gate_logs ... ok
+test keeps_non_secret_hex ... ok
+...
+test result: ok. 6 passed; 0 failed</pre>
+</main></div></section>
+
+<!-- MOBILE -->
+<section id="mobile"><div class="phone">
+  <header class="top"><b>Needs you</b><span class="small ok">● home</span></header>
+  <div class="body">
+    <div class="card"><header><h2>Plan review · DAT-412</h2></header><div class="small muted">Add retry to Jira write-back · 3 steps</div><div class="actions"><button>Changes</button><button class="primary">Approve</button></div></div>
+    <div class="card"><header><h2>Local review · DAT-398</h2></header><div class="small muted">4 must-read hunks — open on desktop or here</div><div class="actions"><button class="primary">Open</button></div></div>
+    <div class="card warn"><header><h2>Escalation · DAT-405</h2></header><div class="small">Max steps in implementer</div><div class="actions"><button>Stop</button><button class="primary">Retry</button></div></div>
+  </div>
+  <nav aria-label="Main"><span class="on">Needs you 3</span><span>Runs</span><span>Chat</span><span>Terminals</span></nav>
+</div></section>
+
+<script>
+// inject the sidebar into every desktop screen and mark the active item
+const nav = document.getElementById('nav').innerHTML;
+document.querySelectorAll('.shell').forEach(s => {
+  s.insertAdjacentHTML('afterbegin', nav);
+  s.querySelector(`aside a[data-r="${s.dataset.r}"]`)?.classList.add('on');
+});
+// tab bars: one link per tab, the current one marked for screen readers too
+const tabSets = {
+  settings: [['s-workspace','Workspace'],['settings','Connections'],['s-subscriptions','Subscriptions'],['s-packages','Packages &amp; workflows'],['s-machines','Machines'],['s-remote','Remote']],
+  run: [['run-overview','Overview'],['run-timeline','Timeline'],['review','Code review']],
+  start: [['start','Tickets'],['start-reviews','Reviews']],
+};
+document.querySelectorAll('.tabs[data-set]').forEach(t => {
+  t.innerHTML = tabSets[t.dataset.set].map(([h, l], i) => i == t.dataset.tab
+    ? `<span class="on"><a href="#${h}" aria-current="page">${l}</a></span>`
+    : `<span><a href="#${h}">${l}</a></span>`).join('');
+});
+if (!location.hash) location.hash = '#inbox';
+</script>
+</body>
+</html>
