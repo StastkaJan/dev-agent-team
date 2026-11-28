@@ -201,6 +201,7 @@ compared against the baseline. Specs stay in these docs as proposals.
 | Knowledge server, code index, learned facts | knowledge.md, ADR 0008/0014 | `/refs` + grep is shown not to be enough |
 | Failure-loop judge, tool pruning, design-first package | VISION.md | E3 finds a loop pattern in "agent gave up", or the baseline shows the cost they target |
 | Hash routes, navigation by intent, inbox rendered from data | ui.md | with the next UI change that touches them |
+| Per-repo variables (`env`, dev-only `secret_env`, reserved names) | ADR 0028, connectors.md, runtimes.md, ui.md | a repo needs a variable its gates or box can't get from `files:`; exit checks are threat model #1 and #26 |
 | `VERIFY` arm dropped | parity.md | after E4c, own behaviour commit with a rule for a stored row in `VERIFY` |
 
 Proposed, no condition, not planned (from [parity.md](parity.md)): `opus-light` → `light`,

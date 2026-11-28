@@ -69,6 +69,13 @@ List of connections with status chip; "Add connection": pick kind → URL → "U
 `gh`/`acli`/`bkt` login" if detected, or paste token (link to the vendor's token page) → Test
 (whoami + scopes) → pick repos from the list the connection sees → saved.
 
+## Settings → Workspace → Repos → Variables
+Per repo ([ADR 0028](../adr/0028-per-repo-env-variables.md)): a table of `env` rows (name, value,
+the layer it comes from: team / member / repo, team-locked rows read-only) and `secret_env` rows
+(name, `dev_only`, status `set` / `missing`, never the value). Add, edit, remove; a secret value is
+entered once into the store and can only be replaced. A reserved name is refused inline with its
+reason. Run detail → Overview shows the effective set the run's next job gets.
+
 ## States every screen handles
 Loading (cached data first where it exists), empty (what to do next), error (message + retry,
 drafts kept), stale (shown when polling fails), pending action (button busy, no double submit).

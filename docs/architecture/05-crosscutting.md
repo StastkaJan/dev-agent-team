@@ -9,6 +9,7 @@
 | Knowledge member token | Secret store | Gateway | Runtimes |
 | Machine token | Compute unit | Compute daemon (relay `relay` scope only) | Orchestrator DB, runtimes |
 | Box-only secrets | Per repo secret files, marked `dev_only` | Mounted into that repo's box only; **dev/test credentials only, never production** (the agent has a shell in the box) | Agent job env, logs, other repos' boxes |
+| Repo `secret_env` | Member's secret store, referenced from the repo entry with `dev_only: true` | That repo's gate commands and box env; **dev/test only** (gates run agent-edited files) ([ADR 0028](../adr/0028-per-repo-env-variables.md)) | Agent job env, team profile, logs, other repos |
 
 Rules: secrets are passed by stdin or file, never argv; every captured log passes the redactor
 (longest secret first); tokens for people and tokens for machines are separate (a relay operator
@@ -47,6 +48,8 @@ seeing a machine token can't act in the org).
 ## Configuration
 Layers, later wins: built-in defaults → team profile (from the team server, read-only locally) →
 member profile → per-repo overrides. Connections are configuration plus a secret reference.
+Per-repo variables (`env`, `secret_env`) follow the same layers; `secret_env` values never come
+from the team profile ([ADR 0028](../adr/0028-per-repo-env-variables.md)).
 Saving settings is applied after current steps finish (no mid-step config change).
 
 ## Versioning
