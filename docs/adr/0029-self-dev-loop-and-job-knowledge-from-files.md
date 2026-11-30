@@ -20,7 +20,9 @@ itself from chat. Findings:
 **The causes moved since the baseline.** 6 escalation cards in the 11 review runs since
 2026-11-15 (small sample):
 - 3 are "ran out of turns" (`verifier` twice, `gap_hunter` once), all after `f03726e` moved every
-  sonnet role to opus. `main` writes an `out_of_turns` event, so this can be counted.
+  sonnet role to opus. `verifier` has `max_turns: 20` in `config/agents.yaml`; `gap_hunter` has the
+  default 60. The `out_of_turns` event doesn't cover them: the DB holds two, both for `lead`
+  (2026-10-24, 2026-11-06). They are counted from the escalation card's reason.
 - 2 are `docker pull dat/agent-base failed` (`runner.rs`, an `ensure!`, so a plain error).
   `offline()` never sees it.
 - 1 is a Bitbucket request in `MY_REVIEW`: `client error (SendRequest): connection error:
@@ -111,8 +113,9 @@ skill. A run or chat proposes a line as a confirm card with its evidence; the me
 The three-confirmations rule, team approval and the server stay in knowledge.md for later.
 
 Roadmap changes that follow:
-- E1: `eval_summary.py` also counts `out_of_turns` events per role and model, and turns used
-  against `max_turns` per role.
+- E1: `eval_summary.py` also counts "ran out of turns" per role and model (from the card's
+  reason; the `out_of_turns` event is written for `lead` only), and turns used against
+  `max_turns` per role.
 - E2: `docker pull` failures and request-send errors count as lost connection; states that only
   wait for the member never escalate on one.
 - E3: "ran out of turns" is the first cause read. For each card, note what the turns went on

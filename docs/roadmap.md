@@ -116,8 +116,9 @@ Each is its own commit with a unit test; none needs the harness.
   the card's `reason`, in the script), and cost per state and role. Splits connection escalations
   by 401/403, transport and CLI failure, and before/after `7a65a17`. Its output for
   2026-10-19..2026-11-14 is committed as the reference and replaces the baseline table.
-- Proposed (ADR 0029): `eval_summary.py` also counts `out_of_turns` events per role and model,
-  and turns used against `max_turns`.
+- Proposed (ADR 0029): `eval_summary.py` also counts "ran out of turns" per role and model, from
+  the card's reason (the `out_of_turns` event is written for `lead` only), and turns used against
+  `max_turns`.
 - **Exit:** `scripts/check` green in CI; `cargo test -p dat` green 20 times in a row locally; both
   scripted e2e cases green; the fixture and the reference output committed.
 
