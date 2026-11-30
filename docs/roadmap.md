@@ -65,8 +65,8 @@ The refactor is done when these hold over 20 consecutive real runs after the las
 - Connection escalations: at most 1 per 20 runs (baseline 21 in 48).
 - Modifiability (Q5): one named change after E4, e.g. a new waiting kind or a new outer-step
   rule, touches only `workflow` and its tests.
-- Proposed, not accepted (ADR 0029): one change to dat asked for in chat lands through a PR and
-  "Update dat" without an escalation; dat's own tickets supply the issue runs.
+- Self-development (ADR 0029, accepted 2026-11-30): one change to dat asked for in chat lands
+  through a PR and "Update dat" without an escalation; dat's own tickets supply the issue runs.
 
 ## E0. Three behaviour fixes
 Each is its own commit with a unit test; none needs the harness.
@@ -116,7 +116,7 @@ Each is its own commit with a unit test; none needs the harness.
   the card's `reason`, in the script), and cost per state and role. Splits connection escalations
   by 401/403, transport and CLI failure, and before/after `7a65a17`. Its output for
   2026-10-19..2026-11-14 is committed as the reference and replaces the baseline table.
-- Proposed (ADR 0029): `eval_summary.py` also counts "ran out of turns" per role and model, from
+- ADR 0029: `eval_summary.py` also counts "ran out of turns" per role and model, from
   the card's reason (the `out_of_turns` event is written for `lead` only), and turns used against
   `max_turns`.
 - **Exit:** `scripts/check` green in CI; `cargo test -p dat` green 20 times in a row locally; both
@@ -130,7 +130,7 @@ comes back instead.
   failures whose stderr matches a network pattern (listed next to `offline()`). 401/403 never
   count; they escalate at once with "log in again" in the card.
 - The Bitbucket client in `vcs.rs` gets the same 45 s timeout as `hosted_vcs.rs`.
-- Proposed (ADR 0029), from the cards since the baseline: a failed `docker pull`
+- ADR 0029, from the cards since the baseline: a failed `docker pull`
   (`runner.rs`, a plain `ensure!` today) and request-send errors (`client error (SendRequest)`)
   count too; a state that only waits for the member (`worker_free` minus the posting states)
   keeps waiting on a lost connection and never escalates on one.
@@ -146,7 +146,8 @@ Agent gave up 15, package or config 7, red check 5, setup or push 3 (baseline). 
   validate the package when the run starts.
 - "Agent gave up" is reviewed for a shared pattern before anything is built; the failure-loop
   judge (VISION.md) stays in "Later" unless the pattern is a loop.
-- Proposed (ADR 0029): "ran out of turns" is read first (3 of the 6 cards since the baseline).
+- ADR 0029: `verifier`'s `max_turns` goes 20 → 40 first, as a config commit (2 of the 3 cards;
+  the limit predates the move to opus). "Ran out of turns" is then read first (3 of the 6 cards since the baseline).
   For each card, note what the turns went on (finding the test command, the layout, a
   convention). That note decides the three job-knowledge rows in "Later".
 - **Exit:** each cause in `eval_summary.py` has a row in this section: fixed (commit) or accepted
@@ -219,9 +220,9 @@ compared against the baseline. Specs stay in these docs as proposals.
 | One compute daemon, tmux sessions for jobs | ADR 0007 | attach-to-job is asked for; worker jobs in tmux first |
 | Protocol version ranges | ADR 0017 | two releases must share a machine |
 | Chat: start/follow runs, answer checks, debug tools, package authoring | chat.md | one at a time, on request |
-| Self-development loop: dat repo entry tracked for every member, dat tickets on the issue track | ADR 0029 (proposed), chat.md | the ADR is accepted; needs E0's wrong-repo fix first |
-| Repo instructions for pipeline roles (`CLAUDE.md`, `.claude/skills` from the base branch) | ADR 0029 (proposed), knowledge.md | E3's read of "ran out of turns" shows rediscovery |
-| Skills for roles from package and `skills/` files; facts file per repo | ADR 0029 (proposed), knowledge.md | the row above changes turns used or escalations over 10 runs |
+| Self-development loop: dat tickets on the issue track; the dat repo entry in the member's overlay until the team profile repo exists, then in its repo list | ADR 0029, chat.md, team.md | after E0 (the wrong-repo fix guards it) |
+| Repo instructions for pipeline roles (`CLAUDE.md`, `.claude/skills` from the base branch) | ADR 0029, knowledge.md | E3's read of "ran out of turns" shows rediscovery |
+| Skills for roles from package and `skills/` files; facts file per repo | ADR 0029, knowledge.md | the row above changes turns used or escalations over 10 runs |
 | `Uat` doing real work, crawl runtimes | workflows.md, runtimes.md | a repo with `uat:` needs the check |
 | Guardrail counting and proposals | ADR 0024 | a manual read of the kept findings of one repo (172 stored today, no `rule_key`) finds the same problem in 3 runs |
 | Team layer additions (catalogue repo, signing, shared-machine slots) | team.md, ADR 0015/0016 | a second member installs dat |

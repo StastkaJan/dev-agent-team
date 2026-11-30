@@ -1,9 +1,10 @@
 # 0029. Self-development from chat as a target; job knowledge from files before a server
 
-- Status: proposed
+- Status: accepted
+- Accepted 2026-11-30 by Jan Šťástka (directly, with the decisions below)
 - Date: 2026-11-30
 - Deciders: Jan Šťástka (agent-drafted from the plan audit of 2026-11-30)
-- Amends (if accepted): the Done targets and steps E2 and E3 of the [roadmap](../roadmap.md),
+- Amends: the Done targets and steps E2 and E3 of the [roadmap](../roadmap.md),
   [chat.md](../parts/chat.md), [knowledge.md](../parts/knowledge.md). ADR 0027's order stands.
 
 ## Context
@@ -86,15 +87,20 @@ Option 2, in five parts. Each is its own change on `main`, compared with `eval_s
 - New target: one change to dat asked for in chat lands through a PR and "Update dat" without an
   escalation.
 - dat's own tickets run on the issue track, so the 10 issue runs the other targets need exist.
-- The dat repo entry (gates as in `packages.yml`) moves from the personal overlay to a tracked
-  place every member gets; which one is an open question below.
+- The dat repo entry (gates as in `packages.yml`) is not added to a profile tracked in the dat
+  repo: such profiles don't exist in the target. It belongs in the team profile's repo list
+  ([team.md](../parts/team.md), the team profile is its own git repo). Until that exists it stays
+  in the member's personal overlay.
 
 **B. Chat keeps its settings proposal.** chat.md gets a `settings` intent with today's scope and
-rules (personal overlay files, validated, rolled back, never secrets), and "save skill". Wider
-scope (team profile, packages, prompts, role models) is an open question below.
+rules (personal overlay files, validated, rolled back, never secrets), and "save skill". Anything
+tracked or shared (role models in `agents.yaml`, prompts, packages, the team profile) is changed
+through a run that opens a PR (part A), never written by chat's Apply.
 
 **C. Repo instructions reach pipeline roles.** The repo's `CLAUDE.md` / `AGENTS.md` and
-`.claude/skills` are given to roles that read or write code.
+`.claude/skills` are given to the code roles: `implementer`, `test_author`, `code_reviewer`,
+`chunk_reviewer`, `test_reviewer`, `verifier`, `gap_hunter`, `scout`. It is a per-role flag in
+the agents config, on for these eight; another role gets it when E3's read shows it rediscovering.
 - They are taken from the **base branch** through `/refs`, never from the worktree or a PR head,
   mounted read-only, and are named in the job input. An edit to them in a run takes effect only
   after it is merged, and lands in `must-read` when review tiers exist.
@@ -137,14 +143,14 @@ Roadmap changes that follow:
 - Revisit when: C shows no change in turns used or escalations over 10 runs (then drop it), or
   facts files grow past the size bound (then the server's search earns its place).
 
-## Open questions (the member decides)
-1. Accept the self-development Done target?
-2. Where the dat repo entry lives: the team profile, or a tracked `profiles/dat-dev`.
-3. Chat settings scope: personal overlay only (today), or also the team profile, packages,
-   prompts and role models, each as a diff the member approves.
-4. Which roles get repo instructions: all that open the repo, or only `implementer`,
-   `test_author` and the reviewers.
-5. Whether a turn limit raised for opus roles is tried before C (cheaper, but hides rediscovery).
+## Decided with the acceptance (2026-11-30)
+1. The self-development Done target is accepted.
+2. No profile tracked in the dat repo gets the dat entry; see part A.
+3. Chat's Apply stays on personal files; tracked and shared files change through a PR run.
+4. Repo instructions go to the eight code roles, as a per-role flag.
+5. `verifier`'s `max_turns` goes from 20 to 40 before part C, as a config change on `main`, with
+   turns used recorded so C still has a before-number. `gap_hunter` (60) stays; its card is read
+   in E3.
 
 ## Confirmation
 - A: the run and PR of the first chat-started dat change recorded in the roadmap.

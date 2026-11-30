@@ -152,5 +152,5 @@ Kept by default. Listed so a later spec change doesn't remove it by omission.
 - Org and relay: `dat-org admin …`, `token self|recover`, `revoke --compromised`, the org↔relay
   service key, default quotas and retention.
 - Agents: pipeline jobs start Claude with `--setting-sources user`, so no repo `CLAUDE.md`,
-  `.claude/skills` or `.claude/settings.json` is loaded; a change is proposed in ADR 0029.
+  `.claude/skills` or `.claude/settings.json` is loaded; ADR 0029 changes that for the code roles.
 - Not on `main` yet: `feat/peer-repos` (peer repositories in a run); no spec covers it.
