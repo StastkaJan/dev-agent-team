@@ -114,7 +114,8 @@ A remote team server holding everything knowledge-related; agents ask it while t
   agent-fetched mid-job.
 - Indexing runs on the team server with a read-only indexing account (or on a compute unit with a
   short-lived token from it); results filtered by each member's VC access (ADR 0014).
-- Today: `skills/` (chat loads it and repos' `.claude/skills`), `kb/` mounted at `/kb`, `prompts/`.
+- Today: `skills/` (chat loads it and repos' `.claude/skills`; pipeline jobs get neither), `prompts/`,
+  `/refs/<repo>` git dirs. No `kb/`.
   Vector search was a non-goal before; it is a goal now.
 - Missing: the server itself, the asset manifest, MCP tools (`search_assets`, `get_asset`,
   `search_code`, …), indexer, egress rule (runtimes reach it only through the gateway).

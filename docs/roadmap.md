@@ -46,6 +46,18 @@ Known gaps, closed by `eval_summary.py` in E1:
   with the table.
 - The cause classification was done by hand; its rules aren't recorded.
 
+## Since the baseline
+Read 2026-11-30 from the live `state.db`, runs created 2026-11-15 to 2026-11-30 (by hand, until
+`eval_summary.py` exists; [ADR 0029](adr/0029-self-dev-loop-and-job-knowledge-from-files.md)):
+- 11 review runs, **no issue run**; the DB holds 8 issue runs in total, the last created
+  2026-11-12. The Done targets below can't be measured until issue runs happen again.
+- 6 escalation cards: ran out of turns 3 (`verifier` 2, `gap_hunter` 1, all on opus after
+  `f03726e`), `docker pull dat/agent-base failed` 2, a Bitbucket request-send error in `MY_REVIEW`
+  1 (after `7a65a17`; that row now has `prev_state = ESCALATED`).
+- Mean wait for the member's answer: `pr_review` 5.8 h (31 cards; 10.0 h over 77 in the baseline
+  window), `pr_ready` 9.3 h and `local_review` 2.2 h in the baseline window.
+- Nothing of E0 to E4 is on `main` (`5e7acca`).
+
 ## Done
 The refactor is done when these hold over 20 consecutive real runs after the last step
 (accepted 2026-11-23). There is no time budget: progress is judged by these targets, not by dates.
@@ -53,6 +65,8 @@ The refactor is done when these hold over 20 consecutive real runs after the las
 - Connection escalations: at most 1 per 20 runs (baseline 21 in 48).
 - Modifiability (Q5): one named change after E4, e.g. a new waiting kind or a new outer-step
   rule, touches only `workflow` and its tests.
+- Proposed, not accepted (ADR 0029): one change to dat asked for in chat lands through a PR and
+  "Update dat" without an escalation; dat's own tickets supply the issue runs.
 
 ## E0. Three behaviour fixes
 Each is its own commit with a unit test; none needs the harness.
@@ -102,6 +116,8 @@ Each is its own commit with a unit test; none needs the harness.
   the card's `reason`, in the script), and cost per state and role. Splits connection escalations
   by 401/403, transport and CLI failure, and before/after `7a65a17`. Its output for
   2026-10-19..2026-11-14 is committed as the reference and replaces the baseline table.
+- Proposed (ADR 0029): `eval_summary.py` also counts `out_of_turns` events per role and model,
+  and turns used against `max_turns`.
 - **Exit:** `scripts/check` green in CI; `cargo test -p dat` green 20 times in a row locally; both
   scripted e2e cases green; the fixture and the reference output committed.
 
@@ -113,6 +129,10 @@ comes back instead.
   failures whose stderr matches a network pattern (listed next to `offline()`). 401/403 never
   count; they escalate at once with "log in again" in the card.
 - The Bitbucket client in `vcs.rs` gets the same 45 s timeout as `hosted_vcs.rs`.
+- Proposed (ADR 0029), from the cards since the baseline: a failed `docker pull`
+  (`runner.rs`, a plain `ensure!` today) and request-send errors (`client error (SendRequest)`)
+  count too; a state that only waits for the member (`worker_free` minus the posting states)
+  keeps waiting on a lost connection and never escalates on one.
 - `offline()` is a classifier, not a state, so this change lands before E4 moves `App::step`.
 - **Exit:** unit tests with a fake returning a timeout, a 503, a 429 and a `bkt` network failure:
   each is retried, not escalated; a 401 escalates at once. Connection escalations in the next
@@ -125,6 +145,9 @@ Agent gave up 15, package or config 7, red check 5, setup or push 3 (baseline). 
   validate the package when the run starts.
 - "Agent gave up" is reviewed for a shared pattern before anything is built; the failure-loop
   judge (VISION.md) stays in "Later" unless the pattern is a loop.
+- Proposed (ADR 0029): "ran out of turns" is read first (3 of the 6 cards since the baseline).
+  For each card, note what the turns went on (finding the test command, the layout, a
+  convention). That note decides the three job-knowledge rows in "Later".
 - **Exit:** each cause in `eval_summary.py` has a row in this section: fixed (commit) or accepted
   (reason).
 
@@ -195,10 +218,13 @@ compared against the baseline. Specs stay in these docs as proposals.
 | One compute daemon, tmux sessions for jobs | ADR 0007 | attach-to-job is asked for; worker jobs in tmux first |
 | Protocol version ranges | ADR 0017 | two releases must share a machine |
 | Chat: start/follow runs, answer checks, debug tools, package authoring | chat.md | one at a time, on request |
+| Self-development loop: dat repo entry tracked for every member, dat tickets on the issue track | ADR 0029 (proposed), chat.md | the ADR is accepted; needs E0's wrong-repo fix first |
+| Repo instructions for pipeline roles (`CLAUDE.md`, `.claude/skills` from the base branch) | ADR 0029 (proposed), knowledge.md | E3's read of "ran out of turns" shows rediscovery |
+| Skills for roles from package and `skills/` files; facts file per repo | ADR 0029 (proposed), knowledge.md | the row above changes turns used or escalations over 10 runs |
 | `Uat` doing real work, crawl runtimes | workflows.md, runtimes.md | a repo with `uat:` needs the check |
 | Guardrail counting and proposals | ADR 0024 | a manual read of the kept findings of one repo (172 stored today, no `rule_key`) finds the same problem in 3 runs |
 | Team layer additions (catalogue repo, signing, shared-machine slots) | team.md, ADR 0015/0016 | a second member installs dat |
-| Knowledge server, code index, learned facts | knowledge.md, ADR 0008/0014 | `/refs` + grep is shown not to be enough |
+| Knowledge server, code index, learned facts with confirmations | knowledge.md, ADR 0008/0014 | a second member installs dat, and the files of the three ADR 0029 rows are shown not to be enough (size bound hit, or search needed across repos) |
 | Failure-loop judge, tool pruning, design-first package | VISION.md | E3 finds a loop pattern in "agent gave up", or the baseline shows the cost they target |
 | Hash routes, navigation by intent, inbox rendered from data | ui.md | with the next UI change that touches them |
 | Per-repo variables (`env`, dev-only `secret_env`, reserved names) | ADR 0028, connectors.md, runtimes.md, ui.md | a repo needs a variable its gates or box can't get from `files:`; exit checks are threat model #1 and #26 |

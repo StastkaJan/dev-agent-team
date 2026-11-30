@@ -117,8 +117,8 @@ Each needs its entry condition from the [roadmap](roadmap.md#later-each-needing-
   box shell runs in an `open` box.
 - **Phone transport** ([04-deployment](architecture/04-deployment.md)): "through the relay only"
   and "same commands as desktop". `main` dials direct first and serves a fixed shared command set.
-- **Chat settings proposals**: `main` already applies them only on a click; chat.md lists no
-  settings intent, so the feature would vanish. Keep it.
+- **Chat settings proposals**: `main` already applies them only on a click. Fixed 2026-11-30:
+  chat.md now has the `settings` intent and "save skill".
 - **Bounds** ([workflows.md](parts/workflows.md#packages)): `planning_rounds: 3` (`main`: 4),
   `chunk_review_rounds: 2` (`main`: 3 passes); disputes escalate on the third, not the second (`13971ad`);
   `required_fields` are asked at triage, not checked before the PR.
@@ -151,4 +151,6 @@ Kept by default. Listed so a later spec change doesn't remove it by omission.
   box files shipped to workers, release key rotation.
 - Org and relay: `dat-org admin …`, `token self|recover`, `revoke --compromised`, the org↔relay
   service key, default quotas and retention.
+- Agents: pipeline jobs start Claude with `--setting-sources user`, so no repo `CLAUDE.md`,
+  `.claude/skills` or `.claude/settings.json` is loaded; a change is proposed in ADR 0029.
 - Not on `main` yet: `feat/peer-repos` (peer repositories in a run); no spec covers it.

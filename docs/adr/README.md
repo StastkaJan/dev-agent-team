@@ -35,3 +35,4 @@ say who accepted them; the rest stay **proposed** until the team accepts or reje
 | [0026](0026-step-order-connections-first.md) | Step order: connections first, outbox only if needed | accepted; order amended by 0027 |
 | [0027](0027-measured-fixes-first-extraction-on-fakes.md) | Measured fixes first; extraction gated on fakes, decisions carry their writes | accepted |
 | [0028](0028-per-repo-env-variables.md) | Per-repo environment variables: plain `env` and dev-only `secret_env` | proposed |
+| [0029](0029-self-dev-loop-and-job-knowledge-from-files.md) | Self-development from chat as a target; job knowledge from files before a server | proposed |

@@ -120,4 +120,16 @@ Every job records assets and facts used (`name@version`) so a run can be replaye
 asset traced.
 
 ## Today on `main`
-`skills/` (loaded by chat), repos' `.claude/skills`, `kb/` mounted at `/kb`, `prompts/`. No server.
+`skills/` and the repos' `.claude/skills`, both loaded by chat only; `prompts/` (a role prompt plus
+`_common.md` per job); `/refs/<repo>` git dirs of the profile's repos, read-only. No server, no
+`kb/`. Pipeline jobs run with `--setting-sources user`, so a repo's `CLAUDE.md` and skills don't
+reach them (checked 2026-11-30).
+
+## Before the server (proposed, ADR 0029)
+Three file-based steps, each kept only if `eval_summary.py` shows fewer turns or escalations:
+1. **Repo instructions.** `CLAUDE.md` / `AGENTS.md` and `.claude/skills` of the repo, read from the
+   base branch through `/refs` (never the worktree or a PR head), mounted read-only and named in
+   the job input. The repo's `.claude/settings.json` is never loaded.
+2. **Skills for roles** as in the section above, from `packages/<id>/skills/` and `skills/`.
+3. **Facts file.** `facts.md` beside the repo entry in the profile, mounted like a skill; new
+   lines are proposed as a confirm card with evidence. Confirmation counting waits for the server.
