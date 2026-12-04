@@ -223,7 +223,8 @@ compared against the baseline. Specs stay in these docs as proposals.
 | Self-development loop: dat tickets on the issue track; the dat repo entry in the member's overlay until the team profile repo exists, then in its repo list | ADR 0029, chat.md, team.md | after E0 (the wrong-repo fix guards it) |
 | Repo instructions for pipeline roles (`CLAUDE.md`, `.claude/skills` from the base branch) | ADR 0029, knowledge.md | E3's read of "ran out of turns" shows rediscovery |
 | Skills for roles from package and `skills/` files; facts file per repo | ADR 0029, knowledge.md | the row above changes turns used or escalations over 10 runs |
-| `Uat` doing real work, crawl runtimes | workflows.md, runtimes.md | a repo with `uat:` needs the check |
+| Browser check (`Uat`, `UatLocal`, review-track `Uat`), crawl runtimes; CI flag in `MyReview` | ADR 0030, workflows.md, runtimes.md | a repo with `uat:` needs the check: met 2026-12-02 (`integrations`, `video-player`). Start: after E4 (decided 2026-12-04) |
+| `verifier` confirms review-track findings by running code in a box | ADR 0030 option 2 | a repo on the review track has `stack.agent_shell`, and the eval set shows findings a run would have settled (verifier rejections or misses) |
 | Guardrail counting and proposals | ADR 0024 | a manual read of the kept findings of one repo (172 stored today, no `rule_key`) finds the same problem in 3 runs |
 | Team layer additions (catalogue repo, signing, shared-machine slots) | team.md, ADR 0015/0016 | a second member installs dat |
 | Knowledge server, code index, learned facts with confirmations | knowledge.md, ADR 0008/0014 | a second member installs dat, and the files of the three ADR 0029 rows are shown not to be enough (size bound hit, or search needed across repos) |

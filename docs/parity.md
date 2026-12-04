@@ -16,7 +16,7 @@ accepted changes: a row applies only when a step or a "Later" change takes it up
 
 | Question | Decision |
 |---|---|
-| UAT | Optional `Uat` state after CI: a `uat` role in the `own-site-crawl` runtime against the resolved testing URL. Lands at M8; until then `CiWait → RemoteReview`. |
+| UAT | Browser check ([ADR 0030](adr/0030-browser-check-both-tracks.md)): the `uat` role runs the repo's skill. Issue track: `UatLocal` before `CodeReview` (the run's build served into real pages) and `Uat` after CI (staging URL); review track: `Uat` beside `Loop`. Until it lands, `CiWait → RemoteReview`. |
 | Workers over ssh | Dropped ([ADR 0019](adr/0019-pairing-only-no-ssh-workers.md)). Every machine pairs (Noise over LAN or relay); ssh is only how a member may reach a machine to install dat. |
 | Production log check | `log_checker` stays an optional package role; the gateway runs its declared prefetch at job start ([gateway.md](parts/gateway.md)). |
 | App packages | Profile `features: [coding, reviews, chat]`; UI hides disabled screens, serve refuses their requests ([ui.md](parts/ui.md#features)). |
@@ -78,7 +78,7 @@ Each needs its entry condition from the [roadmap](roadmap.md#later-each-needing-
 | — | `chunk_lead` (ADR 0021), `plan_reviewer` | [workflows.md](parts/workflows.md#chunk-loop-team-engine) |
 | Model aliases (`opus`, `haiku`), no effort setting | exact model IDs and `effort` per role | [workflows.md](parts/workflows.md#packages) |
 | PR opened as draft only with `uat` + `draft_until_uat` | always draft until CI is green | [workflows.md](parts/workflows.md#pr-pipeline) |
-| `UAT` state is a pass-through (`draft_until_uat` and UAT-provided fields are live) | `uat` role in `own-site-crawl` | [workflows.md](parts/workflows.md#pr-pipeline) |
+| `UAT` state is a pass-through (`draft_until_uat` and UAT-provided fields are live) | `uat` role runs the repo's skill, in both tracks and before the PR | [workflows.md](parts/workflows.md#browser-check) |
 | CI fix always returns to `PLANNING` | `full` route returns to `Chunks` | [workflows.md](parts/workflows.md#tracks-and-states) |
 | `nit_batch_threshold` in the profile, never read | nit backlog → `cleanup_proposal` (new code) | [workflows.md](parts/workflows.md#findings-and-nits) |
 | `start-chat` | `start_run` intent from chat; follow and answer in chat | [chat.md](parts/chat.md) |

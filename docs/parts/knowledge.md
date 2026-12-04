@@ -127,7 +127,7 @@ reach them (checked 2026-11-30).
 
 ## Before the server (ADR 0029)
 Three file-based steps, each kept only if `eval_summary.py` shows fewer turns or escalations:
-1. **Repo instructions**, for the eight code roles. `CLAUDE.md` / `AGENTS.md` and `.claude/skills` of the repo, read from the
+1. **Repo instructions**, for the eight code roles. (`uat` gets only its `uat.skill` text, in the job input, ADR 0030.) `CLAUDE.md` / `AGENTS.md` and `.claude/skills` of the repo, read from the
    base branch through `/refs` (never the worktree or a PR head), mounted read-only and named in
    the job input. The repo's `.claude/settings.json` is never loaded.
 2. **Skills for roles** as in the section above, from `packages/<id>/skills/` and `skills/`.

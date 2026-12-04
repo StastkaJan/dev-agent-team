@@ -1,6 +1,6 @@
 # 0031. A review comment is posted once; open ones stay on their thread
 
-- Status: proposed
+- Status: accepted (2026-12-04)
 - Date: 2026-12-02
 - Deciders: Jan Šťástka (agent-drafted)
 

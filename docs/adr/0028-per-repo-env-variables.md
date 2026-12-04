@@ -1,6 +1,6 @@
 # 0028. Per-repo environment variables
 
-- Status: proposed
+- Status: accepted (2026-12-04)
 - Date: 2026-11-28
 - Deciders: Jan Šťástka (agent-drafted)
 

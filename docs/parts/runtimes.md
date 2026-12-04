@@ -26,12 +26,14 @@ struct RuntimeSpec {
 |---|---|---|---|
 | `repo` | Worktree of the run's branch | Model API via the proxy (credential injected, foreign keys refused); registries only through the read-only caching mirror | Worktree (rw for implementer, ro for reviewers), `/job` |
 | `box` | `repo` + the project's docker compose stack running, agent shell into it | Same + stack-internal network | Same + stack volumes, box-only secrets (dev/test only) |
-| `own-site-crawl` | Headless browser pointed at the project's site (preview/UAT URL or the box's app) | That site + model API | `/job`; worktree read-only if the role needs both |
+| `own-site-crawl` | Headless browser pointed at the project's site (preview/UAT URL or the box's app), or real pages served the run's build (`uat.local`) | That site, or the profile's `uat.local.page_hosts` + `uat.allow_hosts`; model API | `/job`; worktree read-only if the role needs both; `uat` in `local` mode: mount `built` |
 | `web-crawl` | Headless browser for the open web | Allowlist per job, or broad web with **no private mounts** | `/job` only, never repo or kb |
 | `chat` | Read-only repos, scratch dir | Model API | Repos ro, scratch rw |
 
 `web-crawl` never has private code: it reads untrusted pages, so it must not also hold private
-data (threat model #2). Results come back as JSON for another job to use.
+data (threat model #2). Results come back as JSON for another job to use. The `uat` role's
+staging mode runs here with an allowlist and the repo skill's text in the job input, never a
+mount ([ADR 0030](../adr/0030-browser-check-both-tracks.md)).
 
 **Agent terminal:** from Terminals the member can open an interactive Claude or Codex in a
 `repo`-like runtime (same hardening, proxy and mounts as an implementer, the chosen folder at
@@ -43,6 +45,7 @@ data (threat model #2). Results come back as JSON for another job to use.
 | `rw` | Worktree read-write, the role's read-only sub-paths mounted read-only | `implementer` (`{tests}` ro), `test_author` (`{src}` ro), `lead` |
 | `ro` | Worktree read-only, the role's writable sub-paths read-write | reviewers, `scout`, `manager`, `verifier` |
 | `none` | No worktree, no refs | `log_checker`, crawl roles |
+| `built` | Only the build output directory, read-only; no refs | `uat` in `local` mode |
 
 Every role with a worktree also gets the common git dir read-only and `/refs/<repo>` (read-only
 checkouts of the profile's other repos). `{src}` and `{tests}` come from the repo's `layout`.
@@ -136,4 +139,4 @@ Split `stack.rs` along naming / admit / egress / images / compose.
 
 ## Decisions (decided 2026-11-10)
 - Browser: Playwright in an image, ported from `main`'s `agent-playwright`.
-- `own-site-crawl` hits a deployed preview only once CI is green on that SHA.
+- A crawl against a deployed preview or staging build (`own-site-crawl` or `web-crawl`) starts only once CI is green on that SHA.

@@ -37,6 +37,10 @@ stateDiagram-v2
     Planning --> Chunks: full
     Planning --> CodeReview: quick, standard (gates green)
     Chunks --> CodeReview
+    Planning --> UatLocal: quick, standard, repo has uat.local
+    Chunks --> UatLocal: repo has uat.local
+    UatLocal --> CodeReview
+    UatLocal --> Planning: build fails (gate fix)
     CodeReview --> LocalReview: check enabled
     CodeReview --> PrDraft
     LocalReview --> Planning: changes
@@ -44,7 +48,7 @@ stateDiagram-v2
     PrDraft --> CiWait
     PrDraft --> Planning: gates fail after rebase
     CiWait --> RemoteReview
-    CiWait --> Uat: repo has uat
+    CiWait --> Uat: repo has uat.testing_url
     Uat --> RemoteReview
     Uat --> Planning: confirmed UAT findings
     CiWait --> Chunks: CI fix (full)
@@ -62,9 +66,11 @@ stateDiagram-v2
   state "Review track" as R {
     [*] --> Context
     Context --> Loop
+    Context --> Uat: uat.tracks has review (beside Loop)
+    Uat --> Loop: findings join the next round
     Loop --> MyReview
     MyReview --> Watch: posted
-    Watch --> Loop: new commits
+    Watch --> Context: new commits
     Watch --> Done: closed
   }
 ```
@@ -201,7 +207,7 @@ Each outbound step is an effect with an idempotency key ([ADR 0013](../adr/0013-
 |---|---|---|
 | `PrDraft` | Rebase the run's commits on the newest base (conflict → escalation; gates fail after the rebase → Planning with the output); `pr_writer` (or the `lead`'s output) writes title and body from the profile's PR template and required sections; squash commits after `pushed_sha`; push `--force-with-lease` against the tip the run itself knows (see below); open the PR as draft, or update the known one (a continued PR keeps its description) | `pushed_sha`; PR found by branch before create |
 | `CiWait` | Poll CI of the pushed commit every 60 s. Failure with a new, readable log → fix round (Chunks / Planning) with the log; unreadable log or a failure already attempted → `ci_failure` interruption (paste output · `retry` · `stop`) while polling continues; CI green closes it | Last attempted commit + execution stored, so a restart doesn't repeat a fix |
-| `Uat` (M8; only when the repo has `uat:`) | Resolve the testing URL (`uat.testing_url`: from a PR comment pattern or a command; unresolvable → `needs_info`); optional `ready_check` probe; `uat` role in `own-site-crawl` against it; findings verified like review findings | URL + head SHA |
+| `Uat` (only when the repo has `uat.testing_url`) | Resolve the testing URL (from the CI bot's PR comment or a command; unresolvable → `needs_info`); optional `ready_check` probe; [browser check](#browser-check) in `web-crawl`; findings verified like review findings | URL + head SHA |
 | leaving `CiWait`/`Uat` | Mark the PR ready (PRs stay draft until UAT when `draft_until_uat`); tracker comment from the profile template once if `comment_on_pr` (not for chat runs); open the `remote_review` check | `pr.commented`; comment marker |
 | `RemoteReview` | Poll PR state and comments every 10 min; new non-empty comments → Planning with them; merged → Done; closed → Done | Seen comment ids |
 
@@ -220,15 +226,46 @@ and `required_fields` are checked before the PR is opened. Local VC: PR records 
 ## Review track
 | State | What happens |
 |---|---|
-| `Context` | PR still open (else Done); pin the head as a new generation, check it out detached on the placed machine, read CI status and the linked ticket |
+| `Context` | PR still open (else Done); pin the head as a new generation, check it out detached on the placed machine, read CI status and the linked ticket. The review track never runs gates; CI is its test signal |
+| `Uat` (repos with `uat.tracks` containing `review`) | Runs beside `Loop`'s round 0, never holding it. [Browser check](#browser-check) against `uat.testing_url`, read once CI is green on the head (the pipeline that deploys staging), so never an older build. PR body without `pr_comment.requires_section` → skip at once; no URL within `uat.wait` (30 min) → give up; both shown in `MyReview` as "browser check not run" with the reason, never `needs_info` (the PR is not the member's). Findings join the next round as `verifier` candidates |
 | `Loop` | Round 0: `code_reviewer` per lens; later rounds: `gap_hunter` with known, rejected and unread files; `verifier` per candidate (kept = real, relevant, not a duplicate; nits over `review.max_nits` rejected with a reason). Stop when round ≥ `review.min_rounds` (2), no new kept blocking finding and every changed file was opened; or at `review.max_rounds` (4), flagged "PR probably needs rework" Comments posted in the previous review are never re-drafted: reviewers report their status (addressed · open · outdated), the verifier and a pre-post check drop duplicates ([ADR 0031](../adr/0031-review-comments-posted-once.md)). |
-| `MyReview` | `my_review` check: drafted inline comments (prefixed `review.comment_prefix`) to edit, delete or add; submit as approve · request changes · comment, or skip. Posting checks the PR head is still the reviewed one; else nothing is posted, the member's comments carry to the next draft and the run returns to `Context` |
+| `MyReview` | `my_review` check, its header showing CI state (red, missing or running is a flag with the failing job's link) and the browser check result: drafted inline comments (prefixed `review.comment_prefix`) to edit, delete or add; submit as approve · request changes · comment, or skip. Posting checks the PR head is still the reviewed one; else nothing is posted, the member's comments carry to the next draft and the run returns to `Context` |
 | `Watch` | New head → `Context` with an incremental pass (diff since the last reviewed head when it's an ancestor); merged or declined → Done |
 
 Each inline comment is its own effect (no double posts); comments on lines outside the diff become
 file-level, files outside the diff are skipped. `review.auto` (default `false`) starts a review
 run for every new review request; otherwise a member click or a chat intent starts it. Review
 checkouts are removed by a `cleanup` effect at Done.
+
+## Browser check
+[ADR 0030](../adr/0030-browser-check-both-tracks.md). For repos where only a browser shows whether
+a change works (e.g. scripts that run on publisher pages). The `uat` role follows the repo's own
+skill (`uat.skill`, read by code from the repo's `.claude/skills` on the base branch and put in
+the job input) against a list of pages, driving a Playwright MCP from the gateway. It returns
+structured findings (URL, check, expected and observed value, screenshot and console refs; no free
+text from a page); the `verifier` checks them like any finding (one pass on `standard`).
+
+| Mode | Where | Pages | Runtime |
+|---|---|---|---|
+| staging | issue `Uat` after `CiWait`; review `Uat` beside `Loop` | `uat.testing_url`: the CI bot's comment (`pr_comment.author`), host on `uat.hosts` | `web-crawl`, allowlist per job |
+| `local` | issue `UatLocal`, gates green, before `CodeReview` | the run's spec (the list that fills a required `## Sample URLs`), host on `uat.local.page_hosts` | `own-site-crawl`, mount `built` |
+
+Code, not the model, sets up the browser context before the role gets it:
+- appends `uat.debug_param` to every page URL before the first request;
+- aborts `uat.block_hosts` (e.g. tracking endpoints) and allows only the page hosts plus
+  `uat.allow_hosts`;
+- after load evaluates `uat.debug_check` (a JS expression); `false` → "not run", never a pass;
+- in `local`, serves `uat.local.serve_at` (a fixed non-resolving URL) from the build output only
+  (path canonicalised; `..` and encoded slashes refused). The build is `uat.local.build`, default
+  the repo's `commands.build`.
+- in `local`, answers requests matching a `uat.local.rewrite` rule with the named build output
+  file instead of the network response (e.g. `video-player`'s config with the preload inlined).
+
+`UatLocal` edges: build fails → gate fix round; no pages, "not run" or every page refused → on to
+`CodeReview`, the result shown in `local_review`; after a `CodeReview → Planning` round it runs
+again only when the build output's hash changed. A `uat:` block with neither `testing_url` nor
+`local` is refused when the profile is parsed. `uat.tracks` (`[issue]` by default) turns on the
+review-track state. Everything comes from the profile's repo entry, never from the worktree.
 
 ## Findings and nits
 Every verifier verdict is stored in `findings` (kept or rejected, with reason). Kept nits never
