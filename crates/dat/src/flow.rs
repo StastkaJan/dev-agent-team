@@ -216,6 +216,10 @@ pub struct Ctx {
     /// transaction: a step retried before the save never logs them twice.
     #[serde(skip)]
     pub(crate) save_events: Vec<(&'static str, Value)>,
+    /// Review submissions this step took, closed by the step's `save` in its transaction: a
+    /// crash before the save leaves them to be taken again (E4c).
+    #[serde(skip)]
+    pub(crate) close_on_save: Vec<String>,
 }
 
 /// Everything a run keeps per repo it can push to: the primary's flattened into `Ctx` (so old
@@ -804,6 +808,9 @@ impl App {
             for (kind, data) in &ctx.save_events {
                 db::event(&tx, Some(key), None, kind, data)?;
             }
+            for id in &ctx.close_on_save {
+                tx.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -827,6 +834,9 @@ impl App {
             write_state(&tx, key, from, IssueState::Escalated, prev, ctx, None)?;
             for (kind, data) in &ctx.save_events {
                 db::event(&tx, Some(key), None, kind, data)?;
+            }
+            for id in &ctx.close_on_save {
+                tx.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
             }
             tx.commit()?;
             Ok(())
@@ -1458,19 +1468,6 @@ impl App {
 
     // ---------- step ----------
 
-    /// Reviews submitted in the app (inbox rows of kind `review`, already answered), closed as
-    /// they're taken: the issue track keeps them in ctx.
-    pub(crate) fn take_reviews(&self, key: &str) -> Result<Vec<Value>> {
-        let rows = self.pending_reviews(key)?;
-        self.db(|c| {
-            for (id, _) in &rows {
-                c.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
-            }
-            Ok(())
-        })?;
-        Ok(rows.into_iter().map(|(_, a)| a).collect())
-    }
-
     /// Submitted reviews still to act on, oldest first, with their inbox IDs. Left open: the
     /// review track closes each one with `finish_review` once its outcome is saved.
     pub(crate) fn pending_reviews(&self, key: &str) -> Result<Vec<(String, Value)>> {
@@ -1602,9 +1599,11 @@ impl App {
         let mut changes_requested = false;
         let mut approved = false;
         // Review track consumes my reviews itself (MY_REVIEW posts them).
-        let reviews = if ctx.review.is_some() { vec![] } else { self.take_reviews(key)? };
-        for review in reviews {
-            self.event(key, "review", review.clone())?;
+        // The issue track keeps them in ctx; they close with the step's save.
+        let reviews = if ctx.review.is_some() { vec![] } else { self.pending_reviews(key)? };
+        for (id, review) in reviews {
+            ctx.close_on_save.push(id);
+            ctx.save_events.push(("review", review.clone()));
             if review["verdict"] == "request_changes" {
                 ctx.feedback.push(review_feedback(&review));
                 changes_requested = true;
