@@ -2761,7 +2761,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let bin = tmp.path();
         crate::worker::testing::write_script(&bin.join("docker"), "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\n\
-            d=$(dirname \"$0\"); echo \"$*\" >> \"$d/inner.log\"\n\
+            d=$(dirname \"$0\"); printf '%s\\n' \"$*\" >> \"$d/inner.log\"\n\
             case \"$*\" in 'ps -aq --filter name=^dat-gate-') echo g1; echo g2 ;; 'ps -q') echo s1; echo s2 ;; \
             exec*) [ \"$4\" = \"$(cat \"$d/fail_in\" 2>/dev/null)\" ] && exit 1 ;; esac; exit 0\n");
         let args = leftover_gates_args("K");

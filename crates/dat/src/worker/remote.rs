@@ -3271,7 +3271,7 @@ mod tests {
     const BOX_DOCKER: &str = r#"#!/bin/sh
 [ "$1" = noop ] && exit 0
 d=$(dirname "$0")
-echo "$*" >> "$d/docker.log"
+printf '%s\n' "$*" >> "$d/docker.log"
 case "$1 $2" in
   "image inspect") echo sha256:5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a ;;
   "info "*) echo overlay2 ;;

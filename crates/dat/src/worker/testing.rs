@@ -660,7 +660,7 @@ pub(crate) fn repo_with_commits(dir: &Path, n: usize) -> String {
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 [ "$1" = noop ] && exit 0
 d=$(dirname "$0")
-echo "$*" >> "$d/docker.log"
+printf '%s\n' "$*" >> "$d/docker.log"
 if [ "$1" = ps ] && [ -e "$d/ps_out" ]; then cat "$d/ps_out"; fi
 exit 0
 "#;

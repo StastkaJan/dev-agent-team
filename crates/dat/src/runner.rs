@@ -1728,12 +1728,12 @@ d=$(dirname "$0"); log="$d/docker.log"
 [ "$1" = noop ] && exit 0
 case "$1 $4" in
   'inspect dat-box-'*)
-    echo "$*" >> "$log"
+    printf '%s\n' "$*" >> "$log"
     [ "$(cat "$d/box_state")" = HANG ] && exec sleep 60
     cat "$d/box_state"; exit 0;;
   inspect*) grep -q '^run ' "$log" 2>/dev/null || exit 1; cat "$d/agent_state"; exit 0;;
 esac
-echo "$*" >> "$log"
+printf '%s\n' "$*" >> "$log"
 case "$1" in
   image) [ -e "$d/image_present" ] || exit 1;;
   pull) touch "$d/image_present";;

@@ -3494,7 +3494,7 @@ mod tests {
         crate::worker::testing::write_script(&docker, r#"#!/bin/sh
 d=$(dirname "$0")
 [ "$1" = noop ] && exit 0
-echo "$*" >> "$d/docker.log"
+printf '%s\n' "$*" >> "$d/docker.log"
 case "$*" in
   *status=paused*) [ -e "$d/paused_out" ] && cat "$d/paused_out" ;;
   *status=running*) [ -e "$d/running_out" ] && cat "$d/running_out" ;;
@@ -3867,7 +3867,7 @@ exit 0
     fn a_failing_docker_ps_is_logged_and_removes_nothing() {
         let tmp = tempfile::tempdir().unwrap();
         let fail = tmp.path().join("docker");
-        crate::worker::testing::write_script(&fail, "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\necho \"$*\" >> \"$(dirname \"$0\")/docker.log\"\nexit 1\n");
+        crate::worker::testing::write_script(&fail, "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/docker.log\"\nexit 1\n");
         remove_stale_with(&fail.display().to_string(), tmp.path(), &[]);
         let log = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
         assert!(log.lines().count() == 2 && log.lines().all(|l| l.starts_with("ps ")), "only the two ps: {log}");

@@ -1587,8 +1587,12 @@ mod tests {
             self.until(&format!("{step:?}"), |s| s.attempt.as_ref().is_some_and(|a| a.step == step)).await.attempt.unwrap()
         }
 
+        /// Ended, and the clean-up that follows the ending under state.lock done too: the lock is
+        /// taken once before the state is read again.
         async fn until_ended(&self) -> State {
-            self.until("ended", |s| s.attempt.is_none()).await
+            self.until("ended", |s| s.attempt.is_none()).await;
+            drop(state::lock(&self.layout, Duration::from_secs(10)).unwrap());
+            self.state()
         }
 
         async fn until_asked(&self, url: &str) {
