@@ -788,10 +788,8 @@ impl App {
         let reason = format!("illegal transition {from:?} -> {to:?}; this is a dat bug: report it, then `retry` resumes {from:?}");
         let mut ctx = ctx.clone();
         ctx.note = Some(reason.clone());
-        ctx.inbox = Some(self.inbox_add(key, "escalation", &format!("{key}: needs you ({from:?})"),
-            json!({"state": from, "reason": reason, "how": "answer `retry`, `stop`, or give direction (goes to the manager)"}))?);
         let prev = crate::workflow::resume_state(from, prev, ctx.track());
-        self.save_unchecked(key, from, IssueState::Escalated, Some(prev), &ctx)
+        self.save_escalation(key, from, Some(prev), &mut ctx, &reason)
     }
 
     /// `save` without the table: test set-up writes states no handler produces.
@@ -803,6 +801,30 @@ impl App {
             // Spec §5.6: the end state and the cleanup intent are one write; the state change
             // never waits for the worker.
             write_state(&tx, key, from, to, prev, ctx, intent.as_ref())?;
+            for (kind, data) in &ctx.save_events {
+                db::event(&tx, Some(key), None, kind, data)?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// An escalation: its card and the state in one transaction, so a crash leaves neither a
+    /// card for a run that isn't escalated nor an escalated run without its card (E4c).
+    fn save_escalation(&self, key: &str, from: IssueState, prev: Option<IssueState>, ctx: &mut Ctx, reason: &str) -> Result<()> {
+        let now = db::now();
+        let title = format!("{key}: needs you ({from:?})");
+        let body = json!({"state": from, "reason": reason, "how": "answer `retry`, `stop`, or give direction (goes to the manager)"});
+        self.db(|c| {
+            let tx = write_tx(c)?;
+            let id = dat_core::schema::insert_inbox_id(&format!("{key}-escalation-{now}"), |id| tx.execute(
+                "INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at)
+                 VALUES (?1, ?2, 'escalation', ?3, ?4, 'open', ?5)",
+                params![id, key, title, body.to_string(), now],
+            ))?.with_context(|| format!("no free inbox id for {key} escalation"))?;
+            db::event(&tx, Some(key), None, "inbox", &json!({"id": id, "kind": "escalation", "title": title}))?;
+            ctx.inbox = Some(id);
+            write_state(&tx, key, from, IssueState::Escalated, prev, ctx, None)?;
             for (kind, data) in &ctx.save_events {
                 db::event(&tx, Some(key), None, kind, data)?;
             }
@@ -1641,12 +1663,10 @@ impl App {
                 ctx.host_wait = Some(crate::host::HostWait { resume_state: state, wait_started_at: now, next_probe: now + PROBE_EVERY, why });
             }
         }
-        if let Some(reason) = d.card {
-            ctx.inbox = Some(self.inbox_add(key, "escalation", &format!("{key}: needs you ({state:?})"),
-                json!({"state": state, "reason": reason,
-                       "how": "answer `retry`, `stop`, or give direction (goes to the manager)"}))?);
+        match d.card {
+            Some(reason) => self.save_escalation(key, state, d.prev, ctx, &reason),
+            None => self.save(key, state, d.next, d.prev, ctx),
         }
-        self.save(key, state, d.next, d.prev, ctx)
     }
 
     async fn handle(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
