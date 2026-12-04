@@ -59,6 +59,23 @@ Read 2026-11-30 from the live `state.db`, runs created 2026-11-15 to 2026-11-30 
   window), `pr_ready` 9.3 h and `local_review` 2.2 h in the baseline window.
 - Nothing of E0 to E4 is on `main` (`5e7acca`).
 
+## Progress on `refactor`
+Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-refactor-branch.md)).
+- **E0** done: `e8fd9fb` (refiner may return no repo), `a08a573` (a stored prev is never a waiting
+  state), `19a24ae` (quota fallback per track), each with a test. Watched e2e: the review loopback
+  printed `PASS:`; the issue loopback can't run on the dev laptop (no Sysbox, `/tmp` not
+  `nosuid,nodev`), still open.
+- **E1**: tests green (`30e5eb9`), `eval_summary.py` and its reference output in
+  [docs/eval/](eval/) (`f1812fa`), edge fixture (`a5be37f`, 60 edges), `scripts/check`
+  (`78d5eac`, `a112f6b`), scripted e2e for both tracks in `crates/dat/src/flow_e2e.rs` (`598e478`).
+  Open: `.github/workflows/check.yml` waits for a push with the `workflow` token scope; 20 green
+  runs in a row (flaky tests under load are being fixed or ignored with their reason).
+- **E2** done: `d057abb` (`net.rs`: 5xx/429/send/body errors, `bkt`/`acli` network stderr and
+  `docker pull` retry; 401/403 escalate with "log in again"; 45 s Bitbucket timeout; waiting
+  states never escalate on a lost connection). Entry check: after `7a65a17` there were 0 auth and
+  13 transport connection escalations, so auth unification stays in Later.
+- **E3**: `fea19c1` (`verifier` 20 → 40), `9a98de0` (run preflight). Cause rows below.
+
 ## Done
 The refactor is done when these hold over 20 consecutive real runs after the last step
 (accepted 2026-11-23). There is no time budget: progress is judged by these targets, not by dates.
@@ -160,6 +177,20 @@ Agent gave up 15, package or config 7, red check 5, setup or push 3 (baseline). 
   checkpoint). Failing test names on the base if 3+ red-check escalations show base failures.
 - **Exit:** each cause in `eval_summary.py` has a row in this section: fixed (commit) or accepted
   (reason).
+
+Cause rows (reference window 2026-10-19..2026-11-14, [docs/eval/](eval/)):
+
+| Cause | Issue / review | Status |
+|---|---|---|
+| connection (cli, transport) | 9 / 23 | fixed: E2 `d057abb` |
+| connection/auth | 0 / 0 | none in the window after the rule was tightened; 401/403 escalate at once (`d057abb`) |
+| wrong or missing repo | 5 / 0 | fixed: E0 `e8fd9fb`; preflight names a repo missing from the profile (`9a98de0`) |
+| package or config | 3 / 5 | fixed: preflight `9a98de0` and the existing package check before any job; the 5 `codex_model` cards were one package edit that hit 5 running runs at once, accepted (a package change is checked by `dat package-check`) |
+| ran out of turns | 1 / 0 | `verifier` 20 → 40 (`fea19c1`); the turn handoff waits for 3+ cards after it (ADR 0032) |
+| red check | 12 / 0 | accepted: test-first gate refusals ("new tests still pass", "guard tests fail on the current code") are the gate working; base failing test names wait for 3+ base failures (2 seen) |
+| setup or push | 3 / 2 | accepted: husky pre-push without `node_modules` (1), `cannot lock ref` on fetch (2), npm/yarn install (2); none in 3 runs |
+| agent gave up | 13 / 0 | read card by card: something the ticket needs wasn't there, 5 (an existing PR's code, another repo's branch, the AYM MCP 2x, refiner on a PR to continue), partly E0; no runtime or tools in the box, 4 (no `node_modules`/network, no tools, a broken `.venv`), the box setup's job (the `dat-stack-setup` skill); attempt caps, 3 cards in 2 runs (EX-26, INI-403), under the 3-run bar, so the failure-loop judge stays in Later; one empty reply. Accepted for now |
+| other | 2 / 0 | accepted: an empty JSON reply (1) and a duplicate inbox id (1), each once |
 
 ## E4. Transition table and the outer step
 [ADR 0003](adr/0003-deterministic-workflows-stateless-agents.md) as amended by ADR 0027,
