@@ -1546,6 +1546,8 @@ impl App {
 
     pub async fn step(&self, key: &str) -> Result<()> {
         let (state, prev, mut ctx) = self.load(key)?;
+        let review = ctx.review.is_some();
+        let resume = |s: IssueState| Some(resume_state(s, prev, review));
         let features = self.profile.features();
         if (ctx.review.is_some() && !features.reviews) || (ctx.review.is_none() && !features.coding) {
             return Ok(());
@@ -1585,7 +1587,7 @@ impl App {
             ctx.planning_rounds = if ctx.package.as_ref().is_some_and(|p| p.id != "team") {
                 0
             } else { ctx.planning_rounds.saturating_sub(1) };
-            return self.save(key, state, Planning, Some(state), &ctx);
+            return self.save(key, state, Planning, resume(state), &ctx);
         }
         let result = self.handle(key, state, &mut ctx).await;
         let now = db::now();
@@ -1599,17 +1601,17 @@ impl App {
                 ctx.note = Some(format!("connection lost, retrying: {e:#}"));
                 self.save(key, state, state, prev, &ctx)
             }
-            Ok(next) => self.save(key, state, next, if next == state { prev } else { Some(state) }, &ctx),
+            Ok(next) => self.save(key, state, next, if next == state { prev } else { resume(state) }, &ctx),
             Err(e) if e.downcast_ref::<NoQuota>().is_some() => {
                 ctx.note = Some("waiting for quota".into());
-                self.save(key, state, IssueState::WaitingQuota, Some(state), &ctx)
+                self.save(key, state, IssueState::WaitingQuota, resume(state), &ctx)
             }
             Err(e) if crate::host::wait_cause(&e).is_some() => {
                 let (host, why) = crate::host::wait_cause(&e).unwrap();
                 let now = db::now();
                 ctx.host_wait = Some(crate::host::HostWait { resume_state: state, wait_started_at: now, next_probe: now + PROBE_EVERY, why: why.clone() });
                 ctx.note = Some(format!("waiting for {host}: {why}"));
-                self.save(key, state, IssueState::WaitingHost, Some(state), &ctx)
+                self.save(key, state, IssueState::WaitingHost, resume(state), &ctx)
             }
             // Already escalated with its card out: a failing check (tracker offline) waits on that
             // card; re-escalating would make `retry` resume ESCALATED with no card left.
@@ -1625,12 +1627,12 @@ impl App {
                 // (`save` closes the wait's card); an escalated run keeps the state it escalated from.
                 let from = match ctx.host_wait.take() {
                     Some(w) if state == IssueState::WaitingHost => w.resume_state,
-                    w => { ctx.host_wait = w; if state == IssueState::Escalated { prev.unwrap_or(state) } else { state } }
+                    w => { ctx.host_wait = w; state }
                 };
                 ctx.inbox = Some(self.inbox_add(key, "escalation", &format!("{key}: needs you ({state:?})"),
                     json!({"state": state, "reason": reason,
                            "how": "answer `retry`, `stop`, or give direction (goes to the manager)"}))?);
-                self.save(key, state, IssueState::Escalated, Some(from), &ctx)
+                self.save(key, state, IssueState::Escalated, resume(from), &ctx)
             }
         }
     }
@@ -4682,6 +4684,17 @@ fn host_wait_title(key: &str, host: &str, why: &str) -> String {
     }
 }
 
+/// The `prev` stored when a run leaves `s`. Never a waiting state: leaving one stores the state
+/// it resumes (its own `prev`, or the track's first working state), so a `retry` or the quota
+/// coming back never lands in ESCALATED without a card.
+fn resume_state(s: IssueState, prev: Option<IssueState>, review: bool) -> IssueState {
+    use IssueState::*;
+    match s {
+        WaitingQuota | WaitingHost | Escalated => prev.unwrap_or(if review { ReviewContext } else { Triage }),
+        s => s,
+    }
+}
+
 /// Triage's question when the refiner picked no listed repo: the code may be in one the profile lacks.
 fn repo_question(profile: &profile::Profile) -> String {
     format!("Which repo? One of: {}. If it is none of these, add it to `profiles/{}/repos.yaml` and answer with its name.",
@@ -5236,6 +5249,19 @@ mod tests {
         assert!(hosts_json(tmp.path(), &p, Some("calc"))["hosts"][2].get("unavailable").is_none());
         crate::worker::stale::save(tmp.path(), "lab", &[]);
         assert!(hosts_json(tmp.path(), &p, None)["hosts"][2].get("unavailable").is_none(), "rebuilt");
+    }
+
+    #[test]
+    fn a_stored_prev_is_never_a_waiting_state() {
+        use IssueState::*;
+        // A path error in WAITING_QUOTA (prev CHUNKS) escalates with prev CHUNKS: `retry` resumes the work.
+        assert_eq!(resume_state(WaitingQuota, Some(Chunks), false), Chunks);
+        assert_eq!(resume_state(Escalated, Some(Chunks), false), Chunks);
+        assert_eq!(resume_state(WaitingHost, Some(ReviewLoop), true), ReviewLoop);
+        // No prev: the track's first working state.
+        assert_eq!(resume_state(WaitingQuota, None, false), Triage);
+        assert_eq!(resume_state(Escalated, None, true), ReviewContext);
+        assert_eq!(resume_state(Chunks, Some(Planning), false), Chunks);
     }
 
     #[test]
