@@ -201,7 +201,7 @@ with a second dat root on this machine instead of SSH. Needs everything the Stac
 needs, plus `flock`, `python3` and `setsid` (not the script's: `dat worker rpc` starts the
 daemon with it). Costs a few Haiku jobs.
    Also needs Sysbox (`docker info` lists `sysbox-runc`) and `/tmp` on a `nosuid,nodev` mount:
-   both roots are fixed `/tmp/...` paths (TMPDIR is ignored). The script stops at its precondition
+   both roots go under `${TMPDIR:-/tmp}`. The script stops at its precondition
    check without them. In `calcpeer` add a `test.js` that requires `echo.js` (`node --test`).
 1. `DAT_WORKER_E2E=1 scripts/worker-loopback-e2e.sh` (without the variable it only prints
    `skipped`). Both roots are temporary: a laptop root `/tmp/dat-laptop.*` (links to this

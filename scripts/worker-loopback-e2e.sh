@@ -120,8 +120,8 @@ cleanup() {
 trap cleanup EXIT
 
 cargo build -q -p dat
-L=$(mktemp -d /tmp/dat-laptop.XXXXXX)
-W=$(mktemp -d /tmp/dat-worker.XXXXXX)
+L=$(mktemp -d "${TMPDIR:-/tmp}/dat-laptop.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/dat-worker.XXXXXX")
 SRC=$L/data/sandbox/calcstack
 VOLS_BEFORE=$(docker volume ls -q --filter name=dat-boxcache-calcs) && VOLS_READ=1
 
