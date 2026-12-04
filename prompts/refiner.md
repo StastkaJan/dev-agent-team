@@ -21,7 +21,8 @@ dat's Chat.
 
 Output:
 - `ready`: true/false
-- `repo`: one name from `repos` (best guess even when not ready)
+- `repo`: one name from `repos`, or `""` when none of them fits (the ticket's code may be
+  in a repo the profile doesn't list); never guess a repo the ticket doesn't point to
 - `acceptance_criteria`: testable statements, derived from the issue; don't invent scope
 - `questions`: when not ready, the minimum the requester must answer
 - `fields`: values found for required fields (e.g. testing_url); when the

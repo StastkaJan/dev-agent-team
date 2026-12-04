@@ -2129,7 +2129,7 @@ impl App {
         questions.extend(peers_question);
         questions.extend(missing.iter().map(|f| format!("Please provide `{f}`.")));
         if ctx.repo.is_none() {
-            questions.push(format!("Which repo? One of: {}", self.profile.repos.keys().cloned().collect::<Vec<_>>().join(", ")));
+            questions.push(repo_question(&self.profile));
         }
         ctx.inbox = Some(self.inbox_add(key, "needs_info", &format!("{key}: questions before starting"),
             json!({"questions": questions, "summary": out["summary"]}))?);
@@ -4682,6 +4682,12 @@ fn host_wait_title(key: &str, host: &str, why: &str) -> String {
     }
 }
 
+/// Triage's question when the refiner picked no listed repo: the code may be in one the profile lacks.
+fn repo_question(profile: &profile::Profile) -> String {
+    format!("Which repo? One of: {}. If it is none of these, add it to `profiles/{}/repos.yaml` and answer with its name.",
+        profile.repos.keys().cloned().collect::<Vec<_>>().join(", "), profile.name)
+}
+
 #[cfg(test)]
 mod tests {
     #[test]
@@ -5230,6 +5236,15 @@ mod tests {
         assert!(hosts_json(tmp.path(), &p, Some("calc"))["hosts"][2].get("unavailable").is_none());
         crate::worker::stale::save(tmp.path(), "lab", &[]);
         assert!(hosts_json(tmp.path(), &p, None)["hosts"][2].get("unavailable").is_none(), "rebuilt");
+    }
+
+    #[test]
+    fn the_repo_question_lists_the_repos_and_says_how_to_add_a_missing_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "{}\n", "calc: {vcs: local}\nweb: {vcs: local}\n");
+        let q = repo_question(&profile::load(tmp.path(), "t").unwrap());
+        assert!(q.starts_with("Which repo? One of: calc, web."), "{q}");
+        assert!(q.contains("add it to `profiles/t/repos.yaml`"), "{q}");
     }
 
     fn test_app(root: &std::path::Path, profile: profile::Profile, conn: Connection) -> App {
