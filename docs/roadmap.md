@@ -68,13 +68,19 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
 - **E1**: tests green (`30e5eb9`), `eval_summary.py` and its reference output in
   [docs/eval/](eval/) (`f1812fa`), edge fixture (`a5be37f`, 60 edges), `scripts/check`
   (`78d5eac`, `a112f6b`), scripted e2e for both tracks in `crates/dat/src/flow_e2e.rs` (`598e478`).
-  Open: `.github/workflows/check.yml` waits for a push with the `workflow` token scope; 20 green
-  runs in a row (flaky tests under load are being fixed or ignored with their reason).
+  `cargo test -p dat` green 20 times in a row locally on 2026-12-05 after three flaky-test fixes
+  (`0947000`, rekey keepalive). Open: `.github/workflows/check.yml` waits for a push with the
+  `workflow` token scope, so `scripts/check` has not run in CI yet; one rare failure of
+  `update::engine::…an_owner_request_with_a_bad_source…` (1 in 30 runs) is unexplained and now
+  prints the URL it saw.
 - **E2** done: `d057abb` (`net.rs`: 5xx/429/send/body errors, `bkt`/`acli` network stderr and
   `docker pull` retry; 401/403 escalate with "log in again"; 45 s Bitbucket timeout; waiting
   states never escalate on a lost connection). Entry check: after `7a65a17` there were 0 auth and
-  13 transport connection escalations, so auth unification stays in Later.
-- **E3**: `fea19c1` (`verifier` 20 → 40), `9a98de0` (run preflight). Cause rows below.
+  13 transport connection escalations, so auth unification stays in Later. `30c40e1` adds the
+  test for a lost connection past the retry window (waiting state waits, working state escalates).
+- **E3**: `fea19c1` (`verifier` 20 → 40), `9a98de0` + `30c40e1` (run preflight: repo, package,
+  checkout, local `dat/*` images; a worker's images stay with its probe). The image check's
+  docker call is not under test, only its decision. Cause rows below.
 - **E4 spike** (2026-12-04, by reading `review_loop` in `flow.rs` at `95a78fa`, no code branch):
   - *New persisted field: yes.* The loop runs inside one `CHUNKS` step and keeps its state in
     locals across up to 2 × (`MAX_DEBATE_ROUNDS` + 1) + 3 agent calls: the round, the reviewer's
