@@ -1485,6 +1485,10 @@ impl App {
     /// transaction: a crash leaves either all (done) or none (posted again, deduped by
     /// `Review.posted`).
     pub(crate) fn finish_review(&self, key: &str, ctx: &Ctx, id: &str, from: IssueState, to: IssueState) -> Result<()> {
+        if !crate::workflow::allowed(ctx.track(), from, to) {
+            if cfg!(test) { panic!("illegal transition {from:?} -> {to:?} ({:?} track)", ctx.track()); }
+            return self.escalate_illegal(key, from, to, None, ctx);
+        }
         // A PR closed while posting ends the run here: its cleanup goes with the DONE, as in `save`.
         let intent = if to == IssueState::Done { self.cleanup_intent(key, ctx) } else { None };
         self.db(|c| {
