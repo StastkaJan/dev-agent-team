@@ -27,7 +27,7 @@ agents:
   chunk_reviewer: { model: opus }
   code_reviewer:  { model: opus, max_turns: 120 }
   gap_hunter:     { model: opus, output_schema: schemas/code_reviewer.json }
-  verifier:       { model: opus, max_turns: 20 }
+  verifier:       { model: opus, max_turns: 40 }
   qa:
     model: opus
     tools: [Read, Grep, Glob, Edit, Write, Bash]
