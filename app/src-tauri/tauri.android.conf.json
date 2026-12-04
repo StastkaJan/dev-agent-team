@@ -1,0 +1,6 @@
+{
+  "build": {
+    "beforeDevCommand": "pnpm dev:mobile",
+    "beforeBuildCommand": "pnpm build:mobile"
+  }
+}

@@ -1,0 +1,27 @@
+calc:
+  vcs: local
+  source: data/sandbox/calc
+  base: master
+  layout: { src: src, tests: tests }
+  commands: { test: "node --test" }
+  uat: none
+calcstack:
+  vcs: local
+  source: data/sandbox/calcstack
+  base: master
+  commands: { test: "node --test" }
+  stack: { compose: docker-compose.yml, service: app }
+# Peer repos (spec 2026-11-11-peer-repos): calcpeer's prepare makes the network calcstack2's
+# app joins, so calcstack2's tests pass only when calcpeer runs in the same box.
+calcpeer:
+  vcs: local
+  source: data/sandbox/calcpeer
+  base: master
+  commands: { test: "node --test" }
+  stack: { compose: docker-compose.yml, service: app, memory: 2g, cpus: 1, prepare: "docker network create e2epeer || true" }
+calcstack2:
+  vcs: local
+  source: data/sandbox/calcstack2
+  base: master
+  commands: { test: "node --test" }
+  stack: { compose: docker-compose.yml, service: app, memory: 4g }

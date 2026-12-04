@@ -1,0 +1,33 @@
+[package]
+name = "dat"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+dat-core = { path = "../core" }
+dat-api = { path = "../api" }
+dat-remote = { path = "../remote", features = ["server"] }
+anyhow = { workspace = true }
+semver = "1"
+base64 = { workspace = true }
+clap = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+serde_yaml = { workspace = true }
+tokio = { workspace = true, features = ["fs"] }
+tempfile = { workspace = true }
+reqwest = { workspace = true }
+qrcode = { version = "0.14.1", default-features = false, features = ["svg"] }
+dat-relay = { version = "0.1.0", path = "../relay" }
+dat-org = { path = "../org", default-features = false }
+rustix = { version = "1", features = ["fs", "process", "termios"] }
+sha2 = "0.11.1"
+minisign-verify = "0.2"
+tar = "0.4"
+flate2 = "1"
+
+[dev-dependencies]
+dat-org = { path = "../org", features = ["testing"] }
+minisign = "0.7"
+tokio = { workspace = true, features = ["test-util"] }

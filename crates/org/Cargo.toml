@@ -1,0 +1,45 @@
+[package]
+name = "dat-org"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[features]
+default = ["server"]
+# The service: axum + SQLite, and the binary.
+server = ["dep:axum", "dep:rusqlite", "dep:tokio", "dep:clap", "dep:hyper", "dep:hyper-util"]
+# TestOrg for other crates' tests.
+testing = ["server", "dep:tempfile", "dep:reqwest"]
+
+[[bin]]
+name = "dat-org"
+path = "src/main.rs"
+required-features = ["server"]
+
+[[test]]
+name = "api"
+required-features = ["testing"]
+
+[[test]]
+name = "cli"
+required-features = ["server"]
+
+[dependencies]
+anyhow = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+data-encoding = { workspace = true }
+getrandom = { workspace = true }
+axum = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+clap = { workspace = true, optional = true }
+tempfile = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "service"], optional = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+reqwest = { workspace = true }

@@ -1,0 +1,54 @@
+# prebid-server repo block for scripts/setup-stack.sh:
+# `scripts/setup-stack.sh prebid-server docs/stacks/prebid-server.yaml ~/Projects/r2b2/prebid-server`
+# $UID and $GID are filled in by the script. Build s2s-server first: `.r2b2/docker.sh build`
+# (its Dockerfile needs the generated, git-ignored injector.sh, so it can't be built from a
+# branch: no `context`).
+vcs: gitlab
+workspace: ''
+project: r2b2/prebid-server
+api_url: https://gitlab.r2b2.cz/api/v4
+# origin/HEAD (s2s-master) is stale; the r2b2 line lives on the upgrade branch
+base: feature/upgrade-v4.9
+# Go keeps tests beside the code: the test author writes only *_test.go, the implementer the rest
+layout: {src: '.', tests: '**/*_test.go'}
+stack:
+  compose: .r2b2/docker-compose.yml
+  service: server
+  workdir: /go/src/github.com/prebid-server
+  user: "$UID"
+  # Go honours HTTPS_PROXY: proxy.golang.org and Docker Hub are enough
+  network: proxy
+  preload_images:
+    - s2s-server
+  # agents run shell commands in the box (`dat-box`); every file below is readable to them,
+  # and the box uses the committed pbs*.yml templates, not the developer's copies
+  agent_shell: true
+  # .r2b2/.env.local is a required, git-ignored env_file; `compose config` runs before
+  # `prepare`, so it comes from a box-only file (mode 0600, empty is fine).
+  files:
+    - {path: .r2b2/.env.local, from: ~/.config/dat/prebid-server/box.env.local}
+  # module and build caches, kept between runs in the box cache volume
+  cache: {server: [/go/pkg/mod, /home/dockeruser/.cache/go-build]}
+  # The server reads pbs.yml and pbs.r2b2.yml from the repo root: the committed templates,
+  # never the developer's copies (the root pbs.yml holds real bidder credentials). Cache
+  # dirs are bind mounts dockerd creates as root; the server runs as $UID.
+  prepare: |
+    for f in pbs.yml pbs.r2b2.yml; do
+      [ -e "$f" ] || { cp ".r2b2/.docker/server/$f" "$f" && chown $UID:$GID "$f"; }
+    done
+    for i in 0 1; do d="${DAT_CACHE:-/var/lib/docker/dat-cache}/server/$i"; mkdir -p "$d" && chown $UID:$GID "$d"; done
+# proxy.golang.org redirects some module zips to storage.googleapis.com
+egress: [proxy.golang.org, sum.golang.org, storage.googleapis.com]
+commands:
+  # r2b2 code and the r2b2-touched upstream packages whose tests pass on the base branch
+  # (endpoints, endpoints/openrtb2, exchange and openrtb_ext have known failures).
+  # r2b2/global's init reads ./pbs.r2b2.yml from the package dir and aborts without it:
+  # every tested package gets an all-empty one (git-ignored by `pbs.*`).
+  test: |
+    set -e
+    export GOFLAGS=-mod=mod
+    pkgs="./r2b2/... ./config ./macros ./modules ./router"
+    for d in $(go list -f '{{.Dir}}' $pkgs); do
+      [ -e "$d/pbs.r2b2.yml" ] || printf 'request_storage: empty\nstats_storage: empty\nchannel_storage: empty\nanalytics_storage: empty\ngoogle_adunit_storage: empty\ncookie_matching_storage: {read: [memory], write: [memory]}\n' > "$d/pbs.r2b2.yml"
+    done
+    go test -timeout 600s $pkgs

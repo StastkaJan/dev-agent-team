@@ -1,0 +1,19 @@
+# Local Loki + Loki MCP for dat-mcp tests (spec §11). Up: scripts/loki-fixture.sh up
+name: dat-loki-fixture
+networks:
+  fixture: {}
+  dat-mcp-out: { external: true }
+services:
+  loki:
+    image: grafana/loki:3.5.0
+    command: -config.file=/etc/loki/local-config.yaml
+    networks: [fixture]
+  loki-mcp:
+    # grafana/loki-mcp v0.6.0: streamable HTTP on /stream (Caddy rewrites /mcp to it).
+    build: { context: "https://github.com/grafana/loki-mcp.git#v0.6.0" }
+    environment: { LOKI_URL: http://loki:3100 }
+    networks: [fixture]
+  loki-mcp-auth:
+    image: caddy:2.10-alpine
+    volumes: [./Caddyfile:/etc/caddy/Caddyfile:ro]
+    networks: [fixture, dat-mcp-out]

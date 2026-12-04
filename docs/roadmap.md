@@ -1,6 +1,7 @@
 # Roadmap
 
-`main` is refactored in place, one change at a time ([ADR 0025](adr/0025-refactor-main-in-place.md)).
+`main`'s code is refactored in place on the `refactor` branch, one change at a time
+([ADR 0025](adr/0025-refactor-main-in-place.md), [ADR 0033](adr/0033-build-on-refactor-branch.md)).
 Step order and the extraction's shape follow [ADR 0027](adr/0027-measured-fixes-first-extraction-on-fakes.md)
 (accepted 2026-11-23; it amends [ADR 0026](adr/0026-step-order-connections-first.md)'s order). The design in these docs is the direction; this file is the
 order. Every step is merged to `main` and ends in a pass/fail **exit check**.

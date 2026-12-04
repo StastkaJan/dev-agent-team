@@ -1,0 +1,29 @@
+[Unit]
+Description=dat-org (org tokens, relay admission and usage)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=dat-org
+ExecStart=@PREFIX@/bin/dat-org serve --listen 127.0.0.1:@ORG_PORT@ --db /var/lib/dat-org/org.db --relay-key-file ${CREDENTIALS_DIRECTORY}/relay.key --trusted-proxy 127.0.0.1
+LoadCredential=relay.key:@ETC@/relay.key
+StateDirectory=dat-org
+StateDirectoryMode=0700
+LogNamespace=dat
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

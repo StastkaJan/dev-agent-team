@@ -1,0 +1,49 @@
+{
+ "type": "object",
+ "properties": {
+  "status": {
+   "enum": [
+    "done",
+    "blocked"
+   ]
+  },
+  "summary": {
+   "type": "string"
+  },
+  "payload": {
+   "type": "object",
+   "properties": {
+    "title": {
+     "type": "string",
+     "maxLength": 100
+    },
+    "summary": {
+     "type": "string"
+    },
+    "changes": {
+     "type": "string"
+    },
+    "testing": {
+     "type": "string"
+    },
+    "sections": {
+     "type": "object",
+     "additionalProperties": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "title",
+    "summary",
+    "changes",
+    "testing"
+   ]
+  }
+ },
+ "required": [
+  "status",
+  "summary",
+  "payload"
+ ]
+}

@@ -1,0 +1,44 @@
+[package]
+name = "dat-app"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "dat_app_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+# Shared test helpers (src/test_support.rs) for the integration tests.
+test-support = []
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tauri-plugin-notification = "2"
+tauri-plugin-opener = "2"
+tokio = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+dat-remote = { path = "../../crates/remote" }
+base64 = { workspace = true }
+anyhow = { workspace = true }
+
+# The desktop serves its own dat root; the phone has none of this.
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-autostart = "2"
+dat-api = { path = "../../crates/api" }
+dat-remote = { path = "../../crates/remote", features = ["server"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Pairing by QR code.
+tauri-plugin-barcode-scanner = "2"
+
+[dev-dependencies]
+dat-app = { path = ".", features = ["test-support"] }
+dat-api = { path = "../../crates/api", features = ["testing"] }
+dat-remote = { path = "../../crates/remote", features = ["server"] }
+tempfile = { workspace = true }
+dat-relay = { path = "../../crates/relay" }

@@ -1,0 +1,35 @@
+{
+  "name": "dat-app",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "packageManager": "pnpm@11.1.2",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc && vite build",
+    "dev:mobile": "VITE_MOBILE=1 vite",
+    "build:mobile": "VITE_MOBILE=1 tsc && VITE_MOBILE=1 vite build",
+    "tauri": "tauri",
+    "check": "esbuild src/QuotaChart.tsx --bundle --format=esm --platform=node --outfile=.check/q.mjs --log-level=error && node scripts/quota-check.mjs && esbuild src/markdown.ts --bundle --format=esm --platform=node --outfile=.check/md.mjs --log-level=error && node scripts/markdown-check.mjs && esbuild src/workers.ts --bundle --format=esm --platform=node --outfile=.check/workers.mjs --log-level=error && node scripts/workers-check.mjs && esbuild src/hosts.ts --bundle --format=esm --platform=node --outfile=.check/hosts.mjs --log-level=error && node scripts/hosts-check.mjs && esbuild src/reasons.ts --bundle --format=esm --platform=node --outfile=.check/reasons.mjs --log-level=error && node scripts/reasons-check.mjs && node scripts/inbox-check.mjs && esbuild src/highlight.ts --bundle --format=esm --platform=node --outfile=.check/highlight.mjs --log-level=error && node scripts/highlight-check.mjs && node scripts/reviews-check.mjs && node scripts/review-highlight-check.mjs"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "@tauri-apps/plugin-barcode-scanner": "^2.5.3",
+    "@tauri-apps/plugin-opener": "^2.7.2",
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/addon-web-links": "^0.12.0",
+    "@xterm/xterm": "^6.0.0",
+    "highlight.js": "^11.12.0",
+    "react": "^19",
+    "react-dom": "^19"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^5",
+    "esbuild": "0.28.2",
+    "typescript": "^5",
+    "vite": "^7"
+  }
+}

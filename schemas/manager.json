@@ -1,0 +1,101 @@
+{
+ "type": "object",
+ "properties": {
+  "status": {
+   "enum": [
+    "done",
+    "blocked"
+   ]
+  },
+  "summary": {
+   "type": "string"
+  },
+  "payload": {
+   "type": "object",
+   "properties": {
+    "approach": {
+     "type": "string"
+    },
+    "size": {
+     "enum": [
+      "small",
+      "big"
+     ]
+    },
+    "chunks": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "title": {
+        "type": "string"
+       },
+       "spec": {
+        "type": "string"
+       },
+       "acceptance": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "files": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       },
+       "tests": {
+        "type": "boolean"
+       },
+       "repo": {
+        "type": "string"
+       },
+       "refactor": {
+        "type": "boolean",
+        "description": "true when the chunk must not change behaviour, including coverage-only chunks (tests must pass before and after, so acceptance may name only code that exists now; a chunk whose tests call a new function is false)"
+       }
+      },
+      "required": [
+       "id",
+       "title",
+       "spec",
+       "acceptance",
+       "files",
+       "tests"
+      ]
+     },
+     "minItems": 1
+    },
+    "merge_order": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    },
+    "merge_reason": {
+     "type": "string"
+    },
+    "risks": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   },
+   "required": [
+    "approach",
+    "size",
+    "chunks"
+   ]
+  }
+ },
+ "required": [
+  "status",
+  "summary",
+  "payload"
+ ]
+}

@@ -1,0 +1,19 @@
+tracker:
+  base_url: https://r2b2-as.atlassian.net
+  kind: jira
+  backlog_jql: assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC
+  jql: assignee = currentUser() AND status = "In Development"
+  trigger_keyword: '@claude'
+vcs_defaults:
+  branch: shelly-{{issue_key}}
+  workspace: carodaio
+  source_dir: ~/PhpstormProjects/caroda
+pr:
+  required_fields:
+  - testing_url
+app_packages:
+- reviews
+- coding
+- chat
+review:
+  auto: false

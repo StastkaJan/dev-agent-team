@@ -1,0 +1,6 @@
+target/
+data/
+secrets/
+.git/
+app/
+!app/src-tauri/

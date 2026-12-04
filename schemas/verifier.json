@@ -1,0 +1,62 @@
+{
+ "type": "object",
+ "required": [
+  "status",
+  "summary",
+  "payload"
+ ],
+ "properties": {
+  "status": {
+   "enum": [
+    "done",
+    "blocked"
+   ]
+  },
+  "summary": {
+   "type": "string"
+  },
+  "payload": {
+   "type": "object",
+   "required": [
+    "real",
+    "relevant",
+    "severity",
+    "file",
+    "reason"
+   ],
+   "properties": {
+    "real": {
+     "type": "boolean"
+    },
+    "relevant": {
+     "type": "boolean"
+    },
+    "duplicate_of": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "severity": {
+     "enum": [
+      "blocker",
+      "major",
+      "nit"
+     ]
+    },
+    "file": {
+     "type": "string"
+    },
+    "line": {
+     "type": "integer"
+    },
+    "comment": {
+     "type": "string"
+    },
+    "reason": {
+     "type": "string"
+    }
+   }
+  }
+ }
+}

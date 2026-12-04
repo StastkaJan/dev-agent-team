@@ -1,0 +1,30 @@
+[Unit]
+Description=dat-relay (hosted, token admission)
+After=network-online.target dat-org.service
+Wants=network-online.target dat-org.service
+
+[Service]
+User=dat-relay
+ExecStart=@PREFIX@/bin/dat-relay serve --listen 127.0.0.1:@RELAY_PORT@ --trust-forwarded --admission-url http://127.0.0.1:@ORG_PORT@/v1/relay/admission --admission-key-file ${CREDENTIALS_DIRECTORY}/relay.key --state-dir /var/lib/dat-relay
+LoadCredential=relay.key:@ETC@/relay.key
+StateDirectory=dat-relay
+StateDirectoryMode=0700
+InaccessiblePaths=/var/lib/dat-org
+LogNamespace=dat
+Restart=always
+RestartSec=2
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallFilter=@system-service
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

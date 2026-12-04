@@ -1,0 +1,58 @@
+// Mirrors the serde structs in src-tauri/src/main.rs.
+// ponytail: hand-written; generate with specta once the API grows.
+export interface InboxItem {
+  id: string;
+  issue: string;
+  kind: "plan_review" | "local_review" | "needs_info" | "escalation" | "pr_ready" | "pr_review" | string;
+  title: string;
+  body: any;
+  created_at: number;
+}
+export interface Issue {
+  key: string;
+  state: string;
+  repo: string | null;
+  updated_at: number;
+  summary: string | null;
+  cost_usd: number;
+  tokens: number;
+  kind: "issue" | "review";
+  package: string;
+}
+export interface Cred {
+  id: string;
+  state: string;
+  five_hour: number | null;
+  seven_day: number | null;
+  five_hour_reset: number | null;
+  seven_day_reset: number | null;
+  observed_at: number | null;
+  until: number | null;
+}
+export interface Event {
+  ts: number;
+  kind: string;
+  job_id: string | null;
+  data: any;
+}
+export interface IssueDetail {
+  key: string;
+  state: string;
+  prev_state: string | null;
+  created_at: number;
+  updated_at: number;
+  ctx: any;
+  events: Event[];
+  cost_usd: number;
+  tokens: { input: number; output: number; cache_read: number; cache_write: number; total: number };
+  quota: [number, number];
+  models: Record<string, { input: number; output: number; cache_read: number; cache_write: number; cost_usd: number; jobs: number }>;
+  /** The run's machine when it is a worker: its own, else the one its op (running or stopped) names. */
+  worker?: string | null;
+  /** The run's worker's last connection (`link.json`): the path and when, unix seconds. */
+  worker_link?: { via?: string; at?: number } | null;
+  /** The worker whose cancel for this stopped run hasn't gone out yet. */
+  cancel_pending?: string | null;
+  /** Why that cancel stays pending when the worker refused it (bounded plain text, with the owner's recovery). */
+  cancel_pending_why?: string | null;
+}

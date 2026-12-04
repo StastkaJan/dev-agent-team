@@ -3,8 +3,8 @@
 Instructions for coding agents working in this repo. Humans: start at [docs/README.md](docs/README.md).
 
 ## State of the repo
-`refactor` branch = target design in `docs/`, no code, never merged into `main`. The app is on
-`main` and is refactored there in place (ADR 0025). Current step and exit checks:
+`refactor` branch = `main`'s code + target design in `docs/` (ADR 0033). The code is refactored
+in place (ADR 0025); `refactor` merges into `main` when a step's exit check passes. Current step and exit checks:
 [docs/roadmap.md](docs/roadmap.md). The rules below describe the target; on `main` they bind new
 crates (`workflow` first) and code a step moves, not code a step doesn't touch. A proposed ADR is
 a direction, not a rule: don't build on one before it is accepted.
