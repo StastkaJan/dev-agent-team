@@ -2133,7 +2133,8 @@ mod tests {
         assert!(e.contains("update.source \"http://mirror.lan/dat\"") && e.contains("profile.yaml"), "{e}");
         assert_eq!(fx.state().attempt.unwrap().id, a.id, "nothing changed");
         assert!(matches!(fx.up.request(req("0.1.0", By::Owner)).await, Ok(Outcome::Cancelled(c)) if c.id == a.id));
-        assert!(fx.fetch.asked.lock().unwrap().iter().all(|u| u.starts_with(SRC)), "never the default source");
+        let asked = fx.fetch.asked.lock().unwrap().clone();
+        assert!(asked.iter().all(|u| u.starts_with(SRC)), "never the default source: {asked:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

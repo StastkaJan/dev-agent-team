@@ -1278,7 +1278,13 @@ mod tests {
         let lock_path = std::fs::read_dir(root.join("data/reviews/manual")).unwrap()
             .map(|entry| entry.unwrap().path()).find(|path| path.extension().is_some_and(|ext| ext == "lock")).unwrap();
         let lock = std::fs::File::open(lock_path).unwrap();
-        lock.try_lock().unwrap();
+        // Another test's fork can hold a copy of the submit's lock fd until it execs: retry briefly.
+        let mut tries = 0;
+        while let Err(e) = lock.try_lock() {
+            tries += 1;
+            assert!(tries < 200, "{e:?}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(submit_manual(root, &profile, "demo", 7, submission("approve", json!([]))).await.unwrap_err().to_string().contains("already being submitted"));
         drop(lock);
         run(&["checkout", "-q", "feature"]);
