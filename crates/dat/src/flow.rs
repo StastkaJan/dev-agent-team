@@ -4703,6 +4703,10 @@ fn repo_question(profile: &profile::Profile) -> String {
 }
 
 #[cfg(test)]
+#[path = "flow_e2e.rs"]
+mod scripted_e2e;
+
+#[cfg(test)]
 mod tests {
     #[test]
     fn missing_tests_go_to_the_test_author() {
@@ -5292,7 +5296,7 @@ mod tests {
         assert!(q.contains("add it to `profiles/t/repos.yaml`"), "{q}");
     }
 
-    fn test_app(root: &std::path::Path, profile: profile::Profile, conn: Connection) -> App {
+    pub(super) fn test_app(root: &std::path::Path, profile: profile::Profile, conn: Connection) -> App {
         App {
             profile, tracker: Tracker::Local { dir: root.into() }, creds: vec![], agents: Default::default(),
             model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
