@@ -1676,7 +1676,8 @@ impl App {
             PrMonitor => self.pr_monitor(ctx).await?,
             WaitingQuota => {
                 let (_, prev, _) = self.load(key)?;
-                if self.quota_available()? { prev.unwrap_or(Triage) } else { WaitingQuota }
+                let fallback = if ctx.review.is_some() { ReviewContext } else { Triage };
+                if self.quota_available()? { prev.unwrap_or(fallback) } else { WaitingQuota }
             }
             WaitingHost => WaitingHost, // `waiting_host`, above
             Done => Done,
@@ -5262,6 +5263,24 @@ mod tests {
         assert_eq!(resume_state(WaitingQuota, None, false), Triage);
         assert_eq!(resume_state(Escalated, None, true), ReviewContext);
         assert_eq!(resume_state(Chunks, Some(Planning), false), Chunks);
+    }
+
+    #[tokio::test]
+    async fn quota_back_resumes_a_review_without_prev_at_its_context() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open(&tmp.path().join("state.db")).unwrap();
+        let mut app = test_app(tmp.path(), profile::load(&root, "e2e").unwrap(), conn);
+        app.creds = vec![Credential { id: "c1".into(), kind: "subscription".into(), max_concurrent: 2, reserve_for_human: false, enabled: true, codex: false }];
+        let dir = tmp.path().join("data/local/prs/calc");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("1.json"), json!({"pr": {"id": 1, "url": "local://calc/pr/1"}, "state": "OPEN"}).to_string()).unwrap();
+        let info = crate::vcs::PrInfo { id: 1, state: "OPEN".into(), ..Default::default() };
+        let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
+        let (_, _, ctx) = app.load(&key).unwrap();
+        app.save(&key, IssueState::Detected, IssueState::WaitingQuota, None, &ctx).unwrap();
+        app.step(&key).await.unwrap();
+        assert_eq!(app.load(&key).unwrap().0, IssueState::ReviewContext, "not TRIAGE: a review has no triage");
     }
 
     #[test]
