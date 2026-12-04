@@ -1602,15 +1602,14 @@ impl App {
                 Ok(())
             })?;
             ctx.inbox = None;
-            if !changes_requested {
-                return self.save(key, state, PrDraft, Some(state), &ctx);
-            }
         }
-        if changes_requested && matches!(state, LocalReview | CiWait | Uat | PrReady | PrMonitor | Escalated | Done) {
-            ctx.planning_rounds = if ctx.package.as_ref().is_some_and(|p| p.id != "team") {
-                0
-            } else { ctx.planning_rounds.saturating_sub(1) };
-            return self.save(key, state, Planning, resume(state), &ctx);
+        if let Some(next) = workflow::reviews_taken(state, changes_requested, approved) {
+            if next == Planning {
+                ctx.planning_rounds = if ctx.package.as_ref().is_some_and(|p| p.id != "team") {
+                    0
+                } else { ctx.planning_rounds.saturating_sub(1) };
+            }
+            return self.save(key, state, next, resume(state), &ctx);
         }
         let result = self.handle(key, state, &mut ctx).await;
         let outcome = match result {

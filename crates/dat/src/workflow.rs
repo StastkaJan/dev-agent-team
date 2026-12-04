@@ -192,6 +192,15 @@ pub fn answer(state: IssueState, a: &str, f: AnswerFacts) -> Answered {
     }
 }
 
+/// The member's PR reviews taken before the handler (E4c): an approval answers LOCAL_REVIEW;
+/// requested changes send a run that built something back to planning. `None`: the handler runs.
+pub fn reviews_taken(state: IssueState, changes_requested: bool, approved: bool) -> Option<IssueState> {
+    if state == LocalReview && approved && !changes_requested {
+        return Some(PrDraft);
+    }
+    (changes_requested && matches!(state, LocalReview | CiWait | Uat | PrReady | PrMonitor | Escalated | Done)).then_some(Planning)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,6 +307,16 @@ mod tests {
         let r = AnswerFacts { track: Track::Review, repo_known: true, untouched: true, prev: None };
         assert_eq!(answer(Escalated, "retry", r).next, ReviewContext);
         assert_eq!(answer(Escalated, "whatever", r).next, ReviewContext);
+    }
+
+
+    #[test]
+    fn reviews_taken_before_the_handler() {
+        assert_eq!(reviews_taken(LocalReview, false, true), Some(PrDraft));
+        assert_eq!(reviews_taken(LocalReview, true, true), Some(Planning), "changes win");
+        assert_eq!(reviews_taken(Done, true, false), Some(Planning));
+        assert_eq!(reviews_taken(Chunks, true, false), None, "a run still building takes them later");
+        assert_eq!(reviews_taken(PrMonitor, false, true), None);
     }
 
 }
