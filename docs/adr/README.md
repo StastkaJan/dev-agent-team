@@ -38,3 +38,4 @@ say who accepted them; the rest stay **proposed** until the team accepts or reje
 | [0029](0029-self-dev-loop-and-job-knowledge-from-files.md) | Self-development from chat as a target; job knowledge from files before a server | accepted |
 | [0030](0030-browser-check-both-tracks.md) | A browser check for both tracks, run by the repo's own skill | accepted |
 | [0031](0031-review-comments-posted-once.md) | A review comment is posted once; open ones stay on their thread | accepted |
+| [0032](0032-factory-research-preflight-handoff-escapes.md) | From the software-factory research: run preflight, one turn handoff for every role, escape metrics | proposed |

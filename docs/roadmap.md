@@ -119,6 +119,9 @@ Each is its own commit with a unit test; none needs the harness.
 - ADR 0029: `eval_summary.py` also counts "ran out of turns" per role and model, from
   the card's reason (the `out_of_turns` event is written for `lead` only), and turns used against
   `max_turns`.
+- ADR 0032: `eval_summary.py` also prints escapes (revert or same-lines fix PR within 14 days of
+  a merge; rework lines between the first pushed head and the merged head, from new `pushed`
+  and `merged` events), task type and size per run, and the cause rule each card matched.
 - **Exit:** `scripts/check` green in CI; `cargo test -p dat` green 20 times in a row locally; both
   scripted e2e cases green; the fixture and the reference output committed.
 
@@ -150,6 +153,10 @@ Agent gave up 15, package or config 7, red check 5, setup or push 3 (baseline). 
   the limit predates the move to opus). "Ran out of turns" is then read first (3 of the 6 cards since the baseline).
   For each card, note what the turns went on (finding the test command, the layout, a
   convention). That note decides the three job-knowledge rows in "Later".
+- ADR 0032 (proposed): the package check widens to a run preflight after triage (repo,
+  package, images; one card, no job). If 3+ "ran out of turns" remain after `verifier` 20 → 40,
+  every role gets one rerun fed the last messages of its first job (writing roles from their
+  checkpoint). Failing test names on the base if 3+ red-check escalations show base failures.
 - **Exit:** each cause in `eval_summary.py` has a row in this section: fixed (commit) or accepted
   (reason).
 
@@ -232,6 +239,7 @@ compared against the baseline. Specs stay in these docs as proposals.
 | Hash routes, navigation by intent, inbox rendered from data | ui.md | with the next UI change that touches them |
 | Per-repo variables (`env`, dev-only `secret_env`, reserved names) | ADR 0028, connectors.md, runtimes.md, ui.md | a repo needs a variable its gates or box can't get from `files:`; exit checks are threat model #1 and #26 |
 | `VERIFY` arm dropped | parity.md | after E4c, own behaviour commit with a rule for a stored row in `VERIFY` |
+| Research items with their own conditions: flaky rerun, review address rate, second-opinion model, property-based tests, scanners as gate commands, scheduled runs, multi-repo changes, 0018 review UI | ADR 0032, [research](research/ai-software-factories-vs-dat.md) | per row in ADR 0032 |
 
 Proposed, no condition, not planned (from [parity.md](parity.md)): `opus-light` → `light`,
 always-draft PRs, exact model IDs and `effort`, CI fix → `Chunks`, Codex reviewer by default,
