@@ -1806,39 +1806,13 @@ impl App {
                 return self.answer_readonly(key, ctx, &repo?);
             }
         }
-        Ok(match state {
-            NeedsInfo => {
-                ctx.answers.push(a.to_string());
-                Triage
-            }
-            PlanReview if a.eq_ignore_ascii_case("approve") => Chunks,
-            PlanReview => {
-                ctx.feedback.push(format!("Requester's plan review: {a}"));
-                Planning
-            }
-            LocalReview if a.eq_ignore_ascii_case("approve") => PrDraft,
-            LocalReview => {
-                ctx.feedback.push(format!("Requester's code review — changes requested: {a}"));
-                Planning
-            }
-            // Triage never finished, or nothing was built yet: re-triage (the refiner may
-            // now pick the repo or an existing PR to continue); a direction is an answer.
-            _ if ctx.review.is_none() && (ctx.repo.is_none() || state == Escalated && Self::untouched(ctx))
-                && !a.eq_ignore_ascii_case("stop") => {
-                if !a.eq_ignore_ascii_case("retry") {
-                    ctx.answers.push(a.to_string());
-                }
-                Triage
-            }
-            _ if a.eq_ignore_ascii_case("retry") => self.load(key)?.1.unwrap_or(Triage),
-            _ if a.eq_ignore_ascii_case("stop") => Done,
-            // Reviews have no manager to direct: any other answer retries.
-            _ if ctx.review.is_some() => self.load(key)?.1.unwrap_or(ReviewContext),
-            _ => {
-                ctx.feedback.push(format!("Requester's direction: {a}"));
-                Planning
-            }
-        })
+        // The stored prev only matters to a retry or a review's answer.
+        let prev = if a.eq_ignore_ascii_case("retry") || ctx.review.is_some() { self.load(key)?.1 } else { None };
+        let facts = workflow::AnswerFacts { track: ctx.track(), repo_known: ctx.repo.is_some(), untouched: Self::untouched(ctx), prev };
+        let d = workflow::answer(state, a, facts);
+        ctx.answers.extend(d.answer);
+        ctx.feedback.extend(d.feedback);
+        Ok(d.next)
     }
 
     /// A `peers:` answer (D8): the run's peers become `args`, fixed from now on. A box with the

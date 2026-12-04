@@ -153,6 +153,45 @@ pub fn after(track: Track, state: IssueState, prev: Option<IssueState>, outcome:
     }
 }
 
+/// What a check's answer decides (E4c): the next state, and what the answer adds to the run.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answered {
+    pub next: IssueState,
+    /// Added to the run's `answers` (for the refiner).
+    pub answer: Option<String>,
+    /// Added to the run's `feedback` (for the planner).
+    pub feedback: Option<String>,
+}
+
+/// The facts an answer's decision reads: the track, whether triage picked a repo, whether
+/// nothing was built yet, and the stored `prev`.
+#[derive(Debug, Clone, Copy)]
+pub struct AnswerFacts { pub track: Track, pub repo_known: bool, pub untouched: bool, pub prev: Option<IssueState> }
+
+/// The answer `a` (trimmed) to the card of waiting state `state`. `peers:` and read-only answers
+/// are `flow`'s (they change the run's boxes) and come before this.
+pub fn answer(state: IssueState, a: &str, f: AnswerFacts) -> Answered {
+    let is = |w: &str| a.eq_ignore_ascii_case(w);
+    let to = |next| Answered { next, answer: None, feedback: None };
+    let review = f.track == Track::Review;
+    match state {
+        NeedsInfo => Answered { next: Triage, answer: Some(a.into()), feedback: None },
+        PlanReview if is("approve") => to(Chunks),
+        PlanReview => Answered { next: Planning, answer: None, feedback: Some(format!("Requester's plan review: {a}")) },
+        LocalReview if is("approve") => to(PrDraft),
+        LocalReview => Answered { next: Planning, answer: None, feedback: Some(format!("Requester's code review — changes requested: {a}")) },
+        // Triage never finished, or nothing was built yet: re-triage (the refiner may now pick the
+        // repo or an existing PR to continue); a direction is an answer.
+        _ if !review && (!f.repo_known || state == Escalated && f.untouched) && !is("stop") =>
+            Answered { next: Triage, answer: (!is("retry")).then(|| a.into()), feedback: None },
+        _ if is("retry") => to(f.prev.unwrap_or(start(f.track))),
+        _ if is("stop") => to(Done),
+        // Reviews have no manager to direct: any other answer retries.
+        _ if review => to(f.prev.unwrap_or(ReviewContext)),
+        _ => Answered { next: Planning, answer: None, feedback: Some(format!("Requester's direction: {a}")) },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,6 +277,27 @@ mod tests {
         let d = after(t, Escalated, Some(Chunks), Outcome::Failed("x".into()), &facts(1));
         assert_eq!((d.next, d.prev, d.card.as_deref()), (Escalated, Some(Chunks), Some("x")));
         assert_eq!(after(Track::Review, WaitingQuota, None, Outcome::Failed("x".into()), &facts(1)).prev, Some(ReviewContext));
+    }
+
+
+    #[test]
+    fn answers_decide_the_next_state() {
+        let f = AnswerFacts { track: Track::Issue, repo_known: true, untouched: false, prev: Some(Chunks) };
+        assert_eq!(answer(PlanReview, "Approve", f).next, Chunks);
+        assert_eq!(answer(PlanReview, "smaller chunks", f).feedback.as_deref(), Some("Requester's plan review: smaller chunks"));
+        assert_eq!(answer(LocalReview, "approve", f).next, PrDraft);
+        assert_eq!(answer(NeedsInfo, "repo calc", f), Answered { next: Triage, answer: Some("repo calc".into()), feedback: None });
+        assert_eq!(answer(Escalated, "retry", f).next, Chunks);
+        assert_eq!(answer(Escalated, "stop", f).next, Done);
+        assert_eq!(answer(Escalated, "use the cache", f).next, Planning);
+        // Nothing built yet: a retry re-triages, a direction becomes an answer for the refiner.
+        let fresh = AnswerFacts { untouched: true, ..f };
+        assert_eq!(answer(Escalated, "retry", fresh), Answered { next: Triage, answer: None, feedback: None });
+        assert_eq!(answer(Escalated, "it's in api", fresh).answer.as_deref(), Some("it's in api"));
+        // A review run: a retry without prev starts its own track, never TRIAGE.
+        let r = AnswerFacts { track: Track::Review, repo_known: true, untouched: true, prev: None };
+        assert_eq!(answer(Escalated, "retry", r).next, ReviewContext);
+        assert_eq!(answer(Escalated, "whatever", r).next, ReviewContext);
     }
 
 }
