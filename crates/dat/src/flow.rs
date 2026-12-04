@@ -2170,6 +2170,16 @@ impl App {
             if offline(&e) { return Err(e); }
             bail!("preflight: checkout: {name}: {e:#}; check its `source` or clone URL in profiles/{}/repos.yaml", self.profile.name);
         }
+        // Local jobs: the images this machine builds (`dat/*`, from `scripts/update.sh`) must be
+        // here; others are pulled at job start. A worker's images are its probe's (`images_ready`).
+        if matches!(self.run_host(ctx), Host::Local) && self.local.is_none() {
+            let mut seen = vec![];
+            for image in self.run_images(ctx).into_iter().filter(|i| i.starts_with("dat/")) {
+                let here = runner::image_present(&image).await?;
+                seen.push((image, here));
+            }
+            if let Some(why) = missing_image(&seen) { bail!("{why}"); }
+        }
         if repo.commands.test.is_none() {
             self.event(key, "preflight", json!({"repo": name, "note": "no `test` command: gates can't run tests"}))?;
         }
@@ -4731,6 +4741,13 @@ fn resume_state(s: IssueState, prev: Option<IssueState>, review: bool) -> IssueS
         WaitingQuota | WaitingHost | Escalated => prev.unwrap_or(if review { ReviewContext } else { Triage }),
         s => s,
     }
+}
+
+/// Preflight's image check over (local `dat/*` image, present): the first missing one, named with its fix.
+fn missing_image(seen: &[(String, bool)]) -> Option<String> {
+    let (image, _) = seen.iter().find(|(_, here)| !here)?;
+    Some(format!("preflight: image: {image} is missing on this machine; run `scripts/update.sh` (or `docker build -t {image} images/{}`), then `retry`",
+        image.trim_start_matches("dat/")))
 }
 
 /// Triage's question when the refiner picked no listed repo: the code may be in one the profile lacks.

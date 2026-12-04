@@ -620,6 +620,11 @@ async fn box_state(docker: &str, name: &str, root: &str, limit: std::time::Durat
     Ok(Some(BoxState { running, paused, ours }))
 }
 
+/// Whether `image` is on this machine (run preflight, ADR 0032).
+pub(crate) async fn image_present(image: &str) -> Result<bool> {
+    Ok(docker_call("docker", &["image", "inspect", image], FREEZE.call).await?.status.success())
+}
+
 /// Pulls `image` unless it is here, so a slow pull never happens while a box is frozen.
 async fn ensure_image(docker: &str, image: &str, limits: FreezeLimits) -> Result<()> {
     anyhow::ensure!(!image.starts_with('-') && !image.chars().any(char::is_whitespace), "agent image {image:?} is not an image name");

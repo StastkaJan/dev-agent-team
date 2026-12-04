@@ -47,7 +47,12 @@ impl Executor for Scripted {
             Ok(r)
         })
     }
-    fn git<'a>(&'a self, w: &'a Path, op: GitOp) -> BoxFut<'a, GitOut> { self.files().git(w, op) }
+    fn git<'a>(&'a self, w: &'a Path, op: GitOp) -> BoxFut<'a, GitOut> {
+        if let Some(kind) = *self.fail.lock().unwrap() {
+            return Box::pin(async move { Err(connection_failure(kind).await) });
+        }
+        self.files().git(w, op)
+    }
     fn sweep<'a>(&'a self, k: &'a str, s: crate::stack::Sink) -> BoxFut<'a, ()> { FakeExecutor.sweep(k, s) }
     fn teardown<'a>(&'a self, k: &'a str) -> BoxFut<'a, ()> { FakeExecutor.teardown(k) }
     fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> { FakeExecutor.reap(keep) }
@@ -253,4 +258,48 @@ async fn a_retry_into_a_broken_package_escalates_with_preflight_not_a_job() {
     assert!(ctx.note.as_deref().unwrap_or_default().starts_with("preflight: package:"), "{:?}", ctx.note);
     assert!(ctx.inbox.is_some(), "a new card");
     assert!(exec.roles.lock().unwrap().is_empty());
+}
+
+#[test]
+fn preflight_names_a_missing_local_image_and_its_build() {
+    assert_eq!(missing_image(&[("dat/proxy".into(), true)]), None);
+    let why = missing_image(&[("dat/proxy".into(), true), ("dat/agent-base".into(), false)]).unwrap();
+    assert_eq!(why, "preflight: image: dat/agent-base is missing on this machine; run `scripts/update.sh` \
+        (or `docker build -t dat/agent-base images/agent-base`), then `retry`");
+}
+
+#[tokio::test]
+async fn past_the_retry_window_a_waiting_run_keeps_waiting_and_a_working_run_escalates() {
+    let (tmp, mut app, exec, _src) = root();
+    app.local = Some(exec.clone());
+    let selection = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
+    for key in ["OUT-1", "OUT-2"] {
+        let issue: Issue = serde_json::from_value(json!({"key": key, "summary": "Add add(a, b)"})).unwrap();
+        start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+            |c| { enqueue_with_package(c, &issue, "manual", Some(selection.clone()), None, &HostChoice::Default, None)?; Ok(key.to_string()) }).unwrap();
+    }
+    let outage = |key: &str| {
+        let mut ctx = app.load(key).unwrap().2;
+        ctx.offline_since = Some(db::now() - 2 * OFFLINE_RETRY_SECS);
+        app.save_ctx(key, &ctx).unwrap();
+    };
+    // OUT-1 waits for CI; its check of the branch head fails on a lost connection for an hour.
+    run_until(&app, "OUT-1", IssueState::CiWait, 60, |s| matches!(s, IssueState::PlanReview | IssueState::LocalReview).then_some("approve")).await;
+    let mut ctx = app.load("OUT-1").unwrap().2;
+    ctx.main.pushed_sha = None;
+    ctx.next_check = 0;
+    app.save_ctx("OUT-1", &ctx).unwrap();
+    outage("OUT-1");
+    *exec.fail.lock().unwrap() = Some("503");
+    app.step("OUT-1").await.unwrap();
+    let (state, _, ctx) = app.load("OUT-1").unwrap();
+    assert_eq!(state, IssueState::CiWait, "{:?}", ctx.note);
+    assert!(ctx.note.as_deref().unwrap_or_default().starts_with("connection lost, retrying"), "{:?}", ctx.note);
+    // OUT-2 is in TRIAGE, which runs a job: past the window it escalates.
+    *exec.fail.lock().unwrap() = None;
+    app.step("OUT-2").await.unwrap();
+    outage("OUT-2");
+    *exec.fail.lock().unwrap() = Some("503");
+    app.step("OUT-2").await.unwrap();
+    assert_eq!(app.load("OUT-2").unwrap().0, IssueState::Escalated);
 }
