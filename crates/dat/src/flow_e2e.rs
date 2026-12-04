@@ -197,3 +197,60 @@ fn a_run_that_only_waits_keeps_waiting_on_a_lost_connection() {
     assert!(waits_only(IssueState::PlanReview) && waits_only(IssueState::CiWait) && waits_only(IssueState::Escalated));
     assert!(!waits_only(IssueState::MyReview) && !waits_only(IssueState::Chunks), "posting and worker states escalate after the retry window");
 }
+
+#[tokio::test]
+async fn preflight_names_the_fix_and_runs_no_job() {
+    let (tmp, mut app, exec, _src) = root();
+    app.local = Some(exec.clone());
+    let mut ctx = Ctx { repo: Some("nope".into()), ..Default::default() };
+    let e = app.preflight("PF-1", &ctx).await.unwrap_err().to_string();
+    assert!(e.starts_with("preflight: repo: nope is not in profiles/t/repos.yaml"), "{e}");
+    ctx.repo = Some("calc".into());
+    ctx.package = Some(crate::packages::Selection { id: "gone".into(), version: 1, subagents: false, claude: true, codex: false });
+    let e = app.preflight("PF-1", &ctx).await.unwrap_err().to_string();
+    assert!(e.starts_with("preflight: package:") && e.contains("packages/gone/package.yaml"), "{e}");
+    ctx.package = None;
+    // calc has no `test` command: allowed, with a line in the run log.
+    app.preflight("PF-1", &ctx).await.unwrap();
+    let logged: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='preflight'", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(logged, 1);
+    // A source that doesn't resolve.
+    app.profile.repos.get_mut("calc").unwrap().source = Some(tmp.path().join("missing").display().to_string());
+    let e = app.preflight("PF-1", &ctx).await.unwrap_err().to_string();
+    assert!(e.starts_with("preflight: checkout: calc:"), "{e}");
+    assert!(exec.roles.lock().unwrap().is_empty(), "no job ran");
+
+    // Through the run: a package that stopped loading escalates before any job (handle's own
+    // check; preflight's covers an answer resuming an escalated run, where handle doesn't check).
+    let (tmp, mut app, exec, _src) = root();
+    app.local = Some(exec.clone());
+    let issue: Issue = serde_json::from_value(json!({"key": "PF-2", "summary": "s"})).unwrap();
+    let selection = crate::packages::Selection { id: "team".into(), version: 99, subagents: false, claude: true, codex: false };
+    start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+        |c| { enqueue_with_package(c, &issue, "manual", Some(selection), None, &HostChoice::Default, None)?; Ok("PF-2".to_string()) }).unwrap();
+    app.step("PF-2").await.unwrap();
+    let (state, _, ctx) = app.load("PF-2").unwrap();
+    assert_eq!(state, IssueState::Escalated);
+    assert!(ctx.note.as_deref().unwrap_or_default().contains("version changed"), "{:?}", ctx.note);
+    assert!(exec.roles.lock().unwrap().is_empty(), "no job ran");
+}
+
+#[tokio::test]
+async fn a_retry_into_a_broken_package_escalates_with_preflight_not_a_job() {
+    let (_tmp, mut app, exec, _src) = root();
+    app.local = Some(exec.clone());
+    let mut ctx = Ctx { repo: Some("calc".into()), ..Default::default() };
+    ctx.package = Some(crate::packages::Selection { id: "team".into(), version: 99, subagents: false, claude: true, codex: false });
+    app.db(|c| { c.execute("INSERT INTO issues (key, state, created_at, updated_at) VALUES ('PF-3', 'DETECTED', 0, 0)", [])?; Ok(()) }).unwrap();
+    ctx.main.worktree = Some("/fake/worktrees/PF-3".into());
+    ctx.inbox = Some(app.inbox_add("PF-3", "escalation", "PF-3: needs you", json!({})).unwrap());
+    app.save("PF-3", IssueState::Chunks, IssueState::Escalated, Some(IssueState::Chunks), &ctx).unwrap();
+    app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='retry' WHERE id=?1", [ctx.inbox.as_ref().unwrap()])?; Ok(()) }).unwrap();
+    app.step("PF-3").await.unwrap();
+    let (state, prev, ctx) = app.load("PF-3").unwrap();
+    assert_eq!(state, IssueState::Escalated);
+    assert_eq!(prev, Some(IssueState::Chunks), "a later retry still resumes the work");
+    assert!(ctx.note.as_deref().unwrap_or_default().starts_with("preflight: package:"), "{:?}", ctx.note);
+    assert!(ctx.inbox.is_some(), "a new card");
+    assert!(exec.roles.lock().unwrap().is_empty());
+}

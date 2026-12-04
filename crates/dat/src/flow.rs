@@ -1669,7 +1669,14 @@ impl App {
             Detected if ctx.review.is_some() => ReviewContext,
             Detected => Triage,
             Triage => self.triage(key, ctx).await?,
-            NeedsInfo | PlanReview | LocalReview | Escalated => self.waiting_for_me(key, state, ctx).await?,
+            NeedsInfo | PlanReview | LocalReview | Escalated => {
+                let next = self.waiting_for_me(key, state, ctx).await?;
+                // An answer that resumes an escalated issue run past triage: preflight first.
+                if state == Escalated && ctx.review.is_none() && ctx.repo.is_some() && !matches!(next, Escalated | Triage | Done) {
+                    self.preflight(key, ctx).await?;
+                }
+                next
+            }
             Planning if self.is_light(ctx)? => self.light_work(key, ctx).await?,
             Planning => self.planning(key, ctx).await?,
             Chunks => self.chunks(key, ctx).await?,
@@ -2132,6 +2139,7 @@ impl App {
             .filter(|f| !ctx.fields.contains_key(*f) && uat.and_then(|u| u.get(f.as_str())).is_none())
             .collect();
         if p["ready"] == true && ctx.repo.is_some() && missing.is_empty() && peers_question.is_none() {
+            self.preflight(key, ctx).await?;
             return Ok(IssueState::Planning);
         }
         let mut questions: Vec<String> = serde_json::from_value(p["questions"].clone()).unwrap_or_default();
@@ -2143,6 +2151,29 @@ impl App {
         ctx.inbox = Some(self.inbox_add(key, "needs_info", &format!("{key}: questions before starting"),
             json!({"questions": questions, "summary": out["summary"]}))?);
         Ok(IssueState::NeedsInfo)
+    }
+
+    /// Run preflight (ADR 0032): code checks, no model, before the run's first checkout or when an
+    /// answer resumes it. A failure escalates with `preflight: <check>: <what to do>`; no job runs.
+    async fn preflight(&self, key: &str, ctx: &Ctx) -> Result<()> {
+        let name = ctx.repo.clone().context("preflight: no repo chosen")?;
+        let Some(repo) = self.profile.repos.get(&name) else {
+            bail!("preflight: repo: {name} is not in profiles/{}/repos.yaml; add it there or answer with another repo", self.profile.name);
+        };
+        if let Some(sel) = &ctx.package {
+            if let Err(e) = sel.package(&self.root) {
+                bail!("preflight: package: {e:#}; fix packages/{}/package.yaml (`dat package-check`) or restart the run with another package", sel.id);
+            }
+        }
+        if let Err(e) = repo.ensure_source(&self.root, &name).await {
+            // A lost connection while cloning is retried like any other.
+            if offline(&e) { return Err(e); }
+            bail!("preflight: checkout: {name}: {e:#}; check its `source` or clone URL in profiles/{}/repos.yaml", self.profile.name);
+        }
+        if repo.commands.test.is_none() {
+            self.event(key, "preflight", json!({"repo": name, "note": "no `test` command: gates can't run tests"}))?;
+        }
+        Ok(())
     }
 
     /// Continue an open PR instead of opening a new one; closed or missing PRs are ignored.
