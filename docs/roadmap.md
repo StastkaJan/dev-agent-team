@@ -90,8 +90,8 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   - *Outcome ↔ next state 1:1: yes, trivially.* Every outcome of the loop maps to "stay in
     `CHUNKS`" (approve, open findings, tiebreak for either side) or to an escalation (still
     blocking after the tiebreak). The decisions it makes are below the state level.
-  - So by the rule above the shape is wrong for this code: **E4 stops here until ADR 0027 is
-    revisited.** Options for that ADR: (a) `workflow` decides only state-level edges and leaves
+  - So by the rule above the shape is wrong for this code. **Decided 2026-12-05: option (c),
+    [ADR 0034](adr/0034-e4-outer-step-and-table-only.md)** (E4b and E4c only; E4a dropped). Options for that ADR: (a) `workflow` decides only state-level edges and leaves
     in-state loops like this one in effectful handlers; (b) sub-steps become persisted ctx fields
     (as `chunk_step` already is) and the table covers them; (c) keep E4 to the outer step
     (E4c's `App::step` / `waiting_for_me` / guards) and the table at the writer (E4b), and skip

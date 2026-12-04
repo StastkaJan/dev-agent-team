@@ -33,10 +33,11 @@ say who accepted them; the rest stay **proposed** until the team accepts or reje
 | [0024](0024-corrections-become-checks.md) | Agent corrections become deterministic checks before prose | proposed |
 | [0025](0025-refactor-main-in-place.md) | Refactor `main` in place; no rebuild | accepted; branch amended by 0033 |
 | [0026](0026-step-order-connections-first.md) | Step order: connections first, outbox only if needed | accepted; order amended by 0027 |
-| [0027](0027-measured-fixes-first-extraction-on-fakes.md) | Measured fixes first; extraction gated on fakes, decisions carry their writes | accepted |
+| [0027](0027-measured-fixes-first-extraction-on-fakes.md) | Measured fixes first; extraction gated on fakes, decisions carry their writes | accepted; E4 scope amended by 0034 |
 | [0028](0028-per-repo-env-variables.md) | Per-repo environment variables: plain `env` and dev-only `secret_env` | accepted |
 | [0029](0029-self-dev-loop-and-job-knowledge-from-files.md) | Self-development from chat as a target; job knowledge from files before a server | accepted |
 | [0030](0030-browser-check-both-tracks.md) | A browser check for both tracks, run by the repo's own skill | accepted |
 | [0031](0031-review-comments-posted-once.md) | A review comment is posted once; open ones stay on their thread | accepted |
 | [0032](0032-factory-research-preflight-handoff-escapes.md) | From the software-factory research: run preflight, one turn handoff for every role, escape metrics | accepted |
 | [0033](0033-build-on-refactor-branch.md) | Build on the `refactor` branch, carrying `main`'s code | accepted |
+| [0034](0034-e4-outer-step-and-table-only.md) | E4 is the outer step and the transition table; handler loops stay | accepted |
