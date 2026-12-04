@@ -75,6 +75,21 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   states never escalate on a lost connection). Entry check: after `7a65a17` there were 0 auth and
   13 transport connection escalations, so auth unification stays in Later.
 - **E3**: `fea19c1` (`verifier` 20 → 40), `9a98de0` (run preflight). Cause rows below.
+- **E4 spike** (2026-12-04, by reading `review_loop` in `flow.rs` at `95a78fa`, no code branch):
+  - *New persisted field: yes.* The loop runs inside one `CHUNKS` step and keeps its state in
+    locals across up to 2 × (`MAX_DEBATE_ROUNDS` + 1) + 3 agent calls: the round, the reviewer's
+    open findings, the authors' `responses`, and after the tiebreak its decision and
+    `instruction`. As a `step(…, outcome) -> Decision` per agent result, each of those becomes a
+    ctx field (next to `chunk_step`), or a crash mid-loop replays it differently than today.
+  - *Outcome ↔ next state 1:1: yes, trivially.* Every outcome of the loop maps to "stay in
+    `CHUNKS`" (approve, open findings, tiebreak for either side) or to an escalation (still
+    blocking after the tiebreak). The decisions it makes are below the state level.
+  - So by the rule above the shape is wrong for this code: **E4 stops here until ADR 0027 is
+    revisited.** Options for that ADR: (a) `workflow` decides only state-level edges and leaves
+    in-state loops like this one in effectful handlers; (b) sub-steps become persisted ctx fields
+    (as `chunk_step` already is) and the table covers them; (c) keep E4 to the outer step
+    (E4c's `App::step` / `waiting_for_me` / guards) and the table at the writer (E4b), and skip
+    moving handler loops.
 
 ## Done
 The refactor is done when these hold over 20 consecutive real runs after the last step
