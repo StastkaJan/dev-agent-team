@@ -1,6 +1,6 @@
 # 0032. From the software-factory research: preflight, one turn handoff, escape metrics
 
-- Status: proposed
+- Status: accepted (2026-12-04)
 - Date: 2026-12-04
 - Deciders: Jan Šťástka (agent-drafted from [the research report](../research/ai-software-factories-vs-dat.md))
 - Amends: the E1 and E3 contents of [0027](0027-measured-fixes-first-extraction-on-fakes.md)
