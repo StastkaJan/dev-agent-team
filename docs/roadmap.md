@@ -96,6 +96,18 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
     (as `chunk_step` already is) and the table covers them; (c) keep E4 to the outer step
     (E4c's `App::step` / `waiting_for_me` / guards) and the table at the writer (E4b), and skip
     moving handler loops.
+- **E4b** (`21d1f88`, `e98b1da`): `workflow.rs` holds the table (`allowed(track, from, to)`),
+  checked for every state write (`save`, `finish_review`; enqueue upserts are inserts, not state
+  writes). Tests panic on an illegal edge and the whole suite passes with the check on; a
+  release run records `illegal_transition` and escalates with a card. Every fixture edge is
+  allowed (one, PR_MONITOR → CI_WAIT, came from a member's manual MR consolidation from chat).
+  Not done: the walk test that every table edge is produced by some step input.
+- **E4c** (`3d75544`, `5e27062`, `37f4382`, `44c5c09` and the `reviews_taken` commit): pure
+  `workflow::after` (outcome → next, prev, retry, waits, escalation card), `workflow::answer` (a
+  card's answer → next state, answers/feedback), `workflow::reviews_taken`; an escalation's card
+  and its state in one transaction; taken review submissions close in the save's transaction.
+  Not done: nothing in the compiler stops a new direct `save` call; today all 6 production call
+  sites are in `flow.rs`'s step, stop and poll paths.
 
 ## Done
 The refactor is done when these hold over 20 consecutive real runs after the last step
