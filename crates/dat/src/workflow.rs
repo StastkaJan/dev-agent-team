@@ -81,6 +81,78 @@ pub fn allowed(track: Track, from: IssueState, to: IssueState) -> bool {
     next.contains(&to)
 }
 
+/// How long a lost connection is retried before a working state escalates.
+pub const OFFLINE_RETRY_SECS: i64 = 1800;
+
+/// What the state's handler observed (E4c), built from its result's error downcasts in `flow`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Next(IssueState),
+    /// A lost connection (`net::is_offline`), with the error text.
+    Offline(String),
+    NoQuota,
+    /// The run's machine is unavailable.
+    HostWait { host: String, why: String },
+    Failed(String),
+}
+
+/// What the outer step reads besides the outcome; no reload inside a decision.
+#[derive(Debug, Clone, Default)]
+pub struct Facts {
+    pub now: i64,
+    pub offline_since: Option<i64>,
+    /// The resume state of the run's host wait, if it has one.
+    pub host_wait_resume: Option<IssueState>,
+    /// The run already has an open card.
+    pub card_open: bool,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum HostWaitChange { Keep, Start { why: String }, Clear }
+
+/// The outer step's decision; `flow` applies it (the card, the ctx fields, the write).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Decision {
+    pub next: IssueState,
+    pub prev: Option<IssueState>,
+    /// `Some`: the run's note becomes this; `None`: the handler's note stays.
+    pub note: Option<String>,
+    pub offline_since: Option<i64>,
+    pub host_wait: HostWaitChange,
+    /// An escalation card for the state it escalated from, with this reason.
+    pub card: Option<String>,
+}
+
+/// After a handler (E4c): the next state, the stored `prev`, the retry of a lost connection,
+/// the quota and host waits, escalation.
+pub fn after(track: Track, state: IssueState, prev: Option<IssueState>, outcome: Outcome, f: &Facts) -> Decision {
+    let resume = |s| Some(resume_state(s, prev, track));
+    let stay = |note: String, offline_since| Decision { next: state, prev, note: Some(note), offline_since,
+        host_wait: HostWaitChange::Keep, card: None };
+    let offline_since = match &outcome { Outcome::Offline(_) => Some(f.offline_since.unwrap_or(f.now)), _ => None };
+    match outcome {
+        Outcome::Offline(e) if f.now - offline_since.unwrap_or(f.now) < OFFLINE_RETRY_SECS || waits_only(state) =>
+            stay(format!("connection lost, retrying: {e}"), offline_since),
+        Outcome::Next(next) => Decision { next, prev: if next == state { prev } else { resume(state) }, note: None,
+            offline_since: None, host_wait: HostWaitChange::Keep, card: None },
+        Outcome::NoQuota => Decision { next: WaitingQuota, prev: resume(state), note: Some("waiting for quota".into()),
+            offline_since: None, host_wait: HostWaitChange::Keep, card: None },
+        Outcome::HostWait { host, why } => Decision { next: WaitingHost, prev: resume(state), note: Some(format!("waiting for {host}: {why}")),
+            offline_since: None, host_wait: HostWaitChange::Start { why }, card: None },
+        // Already escalated with its card out: a failing check (tracker offline) waits on that
+        // card; re-escalating would make `retry` resume ESCALATED with no card left.
+        Outcome::Failed(e) if state == Escalated && f.card_open => stay(e, None),
+        Outcome::Offline(e) | Outcome::Failed(e) => {
+            // A wait that fails for good ends: a retry resumes the state the run waited in.
+            let (from, host_wait) = match f.host_wait_resume {
+                Some(r) if state == WaitingHost => (r, HostWaitChange::Clear),
+                _ => (state, HostWaitChange::Keep),
+            };
+            Decision { next: Escalated, prev: resume(from), note: Some(e.clone()), offline_since: None, host_wait, card: Some(e) }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -132,4 +204,40 @@ mod tests {
             assert!(!code.contains(banned), "workflow uses {banned}");
         }
     }
+
+    fn facts(now: i64) -> Facts { Facts { now, ..Default::default() } }
+
+    #[test]
+    fn the_outer_step_decides_waits_retries_and_escalations() {
+        let t = Track::Issue;
+        let d = after(t, Chunks, Some(Planning), Outcome::Next(CodeReview), &facts(10));
+        assert_eq!((d.next, d.prev, d.card), (CodeReview, Some(Chunks), None));
+        assert_eq!(after(t, Chunks, Some(Planning), Outcome::Next(Chunks), &facts(10)).prev, Some(Planning), "staying keeps prev");
+        // A lost connection: retried for the window, then a working state escalates.
+        let d = after(t, Chunks, None, Outcome::Offline("503".into()), &facts(10));
+        assert_eq!((d.next, d.offline_since, d.note.as_deref()), (Chunks, Some(10), Some("connection lost, retrying: 503")));
+        let late = Facts { now: 10 + OFFLINE_RETRY_SECS, offline_since: Some(10), ..Default::default() };
+        let d = after(t, Chunks, Some(Planning), Outcome::Offline("503".into()), &late);
+        assert_eq!((d.next, d.prev, d.card.as_deref(), d.offline_since), (Escalated, Some(Chunks), Some("503"), None));
+        assert_eq!(after(t, CiWait, None, Outcome::Offline("503".into()), &late).next, CiWait, "a waiting state keeps waiting");
+        let d = after(t, Chunks, None, Outcome::NoQuota, &facts(1));
+        assert_eq!((d.next, d.prev), (WaitingQuota, Some(Chunks)));
+        let d = after(t, WaitingQuota, Some(Chunks), Outcome::NoQuota, &facts(1));
+        assert_eq!(d.prev, Some(Chunks), "never a waiting state as prev");
+        let d = after(t, Planning, None, Outcome::HostWait { host: "desk".into(), why: "down".into() }, &facts(1));
+        assert_eq!((d.next, d.host_wait, d.note.as_deref()), (WaitingHost, HostWaitChange::Start { why: "down".into() }, Some("waiting for desk: down")));
+        // A host wait that fails for good escalates from the state it waited in.
+        let f = Facts { host_wait_resume: Some(Chunks), ..facts(1) };
+        let d = after(t, WaitingHost, Some(Chunks), Outcome::Failed("gone".into()), &f);
+        assert_eq!((d.next, d.prev, d.host_wait), (Escalated, Some(Chunks), HostWaitChange::Clear));
+        // Escalated with its card out: an error waits on that card.
+        let f = Facts { card_open: true, ..facts(1) };
+        let d = after(t, Escalated, Some(Chunks), Outcome::Failed("tracker down".into()), &f);
+        assert_eq!((d.next, d.prev, d.card), (Escalated, Some(Chunks), None));
+        // Escalated without a card: a new one; retry still resumes the work.
+        let d = after(t, Escalated, Some(Chunks), Outcome::Failed("x".into()), &facts(1));
+        assert_eq!((d.next, d.prev, d.card.as_deref()), (Escalated, Some(Chunks), Some("x")));
+        assert_eq!(after(Track::Review, WaitingQuota, None, Outcome::Failed("x".into()), &facts(1)).prev, Some(ReviewContext));
+    }
+
 }

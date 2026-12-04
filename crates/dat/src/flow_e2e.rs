@@ -199,6 +199,7 @@ async fn lost_connections_retry_and_a_refused_login_escalates_at_once() {
 
 #[test]
 fn a_run_that_only_waits_keeps_waiting_on_a_lost_connection() {
+    use crate::workflow::waits_only;
     assert!(waits_only(IssueState::PlanReview) && waits_only(IssueState::CiWait) && waits_only(IssueState::Escalated));
     assert!(!waits_only(IssueState::MyReview) && !waits_only(IssueState::Chunks), "posting and worker states escalate after the retry window");
 }
@@ -280,7 +281,7 @@ async fn past_the_retry_window_a_waiting_run_keeps_waiting_and_a_working_run_esc
     }
     let outage = |key: &str| {
         let mut ctx = app.load(key).unwrap().2;
-        ctx.offline_since = Some(db::now() - 2 * OFFLINE_RETRY_SECS);
+        ctx.offline_since = Some(db::now() - 2 * crate::workflow::OFFLINE_RETRY_SECS);
         app.save_ctx(key, &ctx).unwrap();
     };
     // OUT-1 waits for CI; its check of the branch head fails on a lost connection for an hour.

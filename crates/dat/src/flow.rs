@@ -8,7 +8,8 @@ use crate::vcs::{Ci, Pr, Vcs};
 use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, ShippedFile, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH, REFS_DEPTH};
 use crate::gates::GateResult;
 use crate::{db, git, peers, pool, profile, runner};
-pub(crate) use crate::workflow::{worker_free, waits_only, Track};
+use crate::workflow;
+pub(crate) use crate::workflow::{worker_free, Track};
 use crate::boxshell::ShellSpec;
 use crate::host::{Host, HostChoice};
 use anyhow::{bail, Context, Result};
@@ -36,7 +37,6 @@ const NO_CI_AFTER_SECS: i64 = 1800;
 const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 const PROBE_EVERY: i64 = 60;
 /// A lost connection retries the step (as `retry` would) this long before it escalates.
-const OFFLINE_RETRY_SECS: i64 = 1800;
 
 /// A red MR: repo, published commit, CI url, the failed job's log.
 type CiRed = (String, String, String, Result<String>);
@@ -1613,51 +1613,41 @@ impl App {
             return self.save(key, state, Planning, resume(state), &ctx);
         }
         let result = self.handle(key, state, &mut ctx).await;
-        let now = db::now();
-        let offline_for = match &result {
+        let outcome = match result {
+            Ok(next) => workflow::Outcome::Next(next),
             // A worker's own outage is `WAITING_HOST`'s, below.
-            Err(e) if offline(e) && crate::host::wait_cause(e).is_none() => now - *ctx.offline_since.get_or_insert(now),
-            _ => { ctx.offline_since = None; 0 }
+            Err(e) if offline(&e) && crate::host::wait_cause(&e).is_none() => workflow::Outcome::Offline(format!("{e:#}")),
+            Err(e) if e.downcast_ref::<NoQuota>().is_some() => workflow::Outcome::NoQuota,
+            Err(e) => match crate::host::wait_cause(&e) {
+                Some((host, why)) => workflow::Outcome::HostWait { host: host.to_string(), why },
+                None => workflow::Outcome::Failed(format!("{e:#}")),
+            },
         };
-        match result {
-            Err(e) if ctx.offline_since.is_some() && (offline_for < OFFLINE_RETRY_SECS || waits_only(state)) => {
-                ctx.note = Some(format!("connection lost, retrying: {e:#}"));
-                self.save(key, state, state, prev, &ctx)
-            }
-            Ok(next) => self.save(key, state, next, if next == state { prev } else { resume(state) }, &ctx),
-            Err(e) if e.downcast_ref::<NoQuota>().is_some() => {
-                ctx.note = Some("waiting for quota".into());
-                self.save(key, state, IssueState::WaitingQuota, resume(state), &ctx)
-            }
-            Err(e) if crate::host::wait_cause(&e).is_some() => {
-                let (host, why) = crate::host::wait_cause(&e).unwrap();
+        let now = db::now();
+        let facts = workflow::Facts { now, offline_since: ctx.offline_since,
+            host_wait_resume: ctx.host_wait.as_ref().map(|w| w.resume_state), card_open: ctx.inbox.is_some() };
+        let d = workflow::after(ctx.track(), state, prev, outcome, &facts);
+        self.apply(key, state, d, &mut ctx)
+    }
+
+    /// Carries out the outer step's decision: the run's fields, an escalation card, the write.
+    fn apply(&self, key: &str, state: IssueState, d: workflow::Decision, ctx: &mut Ctx) -> Result<()> {
+        if let Some(note) = d.note { ctx.note = Some(note); }
+        ctx.offline_since = d.offline_since;
+        match d.host_wait {
+            workflow::HostWaitChange::Keep => {}
+            workflow::HostWaitChange::Clear => ctx.host_wait = None,
+            workflow::HostWaitChange::Start { why } => {
                 let now = db::now();
-                ctx.host_wait = Some(crate::host::HostWait { resume_state: state, wait_started_at: now, next_probe: now + PROBE_EVERY, why: why.clone() });
-                ctx.note = Some(format!("waiting for {host}: {why}"));
-                self.save(key, state, IssueState::WaitingHost, resume(state), &ctx)
-            }
-            // Already escalated with its card out: a failing check (tracker offline) waits on that
-            // card; re-escalating would make `retry` resume ESCALATED with no card left.
-            Err(e) if state == IssueState::Escalated && ctx.inbox.is_some() => {
-                ctx.note = Some(format!("{e:#}"));
-                self.save(key, state, state, prev, &ctx)
-            }
-            Err(e) => {
-                let reason = format!("{e:#}");
-                ctx.note = Some(reason.clone());
-                ctx.offline_since = None; // A `retry` waits out the next outage afresh.
-                // A wait that fails for good ends: a retry resumes the state the run waited in
-                // (`save` closes the wait's card); an escalated run keeps the state it escalated from.
-                let from = match ctx.host_wait.take() {
-                    Some(w) if state == IssueState::WaitingHost => w.resume_state,
-                    w => { ctx.host_wait = w; state }
-                };
-                ctx.inbox = Some(self.inbox_add(key, "escalation", &format!("{key}: needs you ({state:?})"),
-                    json!({"state": state, "reason": reason,
-                           "how": "answer `retry`, `stop`, or give direction (goes to the manager)"}))?);
-                self.save(key, state, IssueState::Escalated, resume(from), &ctx)
+                ctx.host_wait = Some(crate::host::HostWait { resume_state: state, wait_started_at: now, next_probe: now + PROBE_EVERY, why });
             }
         }
+        if let Some(reason) = d.card {
+            ctx.inbox = Some(self.inbox_add(key, "escalation", &format!("{key}: needs you ({state:?})"),
+                json!({"state": state, "reason": reason,
+                       "how": "answer `retry`, `stop`, or give direction (goes to the manager)"}))?);
+        }
+        self.save(key, state, d.next, d.prev, ctx)
     }
 
     async fn handle(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
