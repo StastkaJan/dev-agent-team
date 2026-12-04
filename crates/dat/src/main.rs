@@ -22,6 +22,7 @@ mod review_snapshot;
 mod tracker;
 mod update;
 mod vcs;
+mod net;
 mod redact;
 mod boxshell;
 mod runner;

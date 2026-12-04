@@ -45,7 +45,9 @@ impl Vcs {
                     (None, None) => None,
                     _ => bail!(".env needs both BITBUCKET_EMAIL and BITBUCKET_TOKEN (or neither: bkt is used)"),
                 };
-                Ok(Vcs::Bitbucket { http: reqwest::Client::new(), auth })
+                // The same timeout as hosted_vcs.rs: a stalled request is a lost connection, not a hang.
+                let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(45)).build()?;
+                Ok(Vcs::Bitbucket { http, auth })
             }
             other => bail!("unknown vcs {other}"),
         }
@@ -71,7 +73,7 @@ impl Vcs {
         let status = res.status();
         let text = res.text().await?;
         if !status.is_success() {
-            bail!("bitbucket {status}: {}", text.chars().take(300).collect::<String>());
+            return Err(crate::net::status_error(status, format!("bitbucket {status}: {}", text.chars().take(300).collect::<String>())));
         }
         Ok(text)
     }
@@ -455,7 +457,8 @@ async fn bkt(method: reqwest::Method, url: &str, body: Option<Value>) -> Result<
     }
     let out = cmd.output().await.context("running bkt (install it, or set BITBUCKET_EMAIL/BITBUCKET_TOKEN in .env)")?;
     if !out.status.success() {
-        bail!("bkt api {}: {}", u.path(), String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>());
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(crate::net::cli_error(format!("bkt api {}: {}", u.path(), err.trim().chars().take(300).collect::<String>()), &err));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

@@ -626,7 +626,10 @@ async fn ensure_image(docker: &str, image: &str, limits: FreezeLimits) -> Result
     if docker_call(docker, &["image", "inspect", image], limits.call).await?.status.success() {
         return Ok(());
     }
-    anyhow::ensure!(docker_call(docker, &["pull", image], limits.pull).await?.status.success(), "docker pull {image} failed");
+    // A failed pull is the registry's or the network's fault (ADR 0029): retried, not escalated.
+    if !docker_call(docker, &["pull", image], limits.pull).await?.status.success() {
+        return Err(crate::net::Offline(format!("docker pull {image} failed")).into());
+    }
     Ok(())
 }
 

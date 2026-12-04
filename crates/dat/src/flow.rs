@@ -74,9 +74,15 @@ fn linked_body(body: &str, me: &str, repos: &[(String, Pr)], merge: Option<(&[St
     out + "\n"
 }
 
-/// DNS, refused, reset or timed-out request: the network, not the run, is at fault.
+/// The network or the service, not the run, is at fault (`net::is_offline`).
 fn offline(e: &anyhow::Error) -> bool {
-    e.chain().any(|c| c.downcast_ref::<reqwest::Error>().is_some_and(|r| r.is_connect() || r.is_timeout()))
+    crate::net::is_offline(e)
+}
+
+/// Worker-free states that only wait (for me, CI or the tracker) and post nothing: a lost
+/// connection there keeps the run waiting, never escalates it.
+fn waits_only(state: IssueState) -> bool {
+    worker_free(state) && !matches!(state, IssueState::MyReview | IssueState::PrReady | IssueState::Uat | IssueState::Detected)
 }
 /// A worker's status answer about its images (`RemoteExecutor::images_ready`), at most: its
 /// gather is cut at 8 s.
@@ -1597,7 +1603,7 @@ impl App {
             _ => { ctx.offline_since = None; 0 }
         };
         match result {
-            Err(e) if ctx.offline_since.is_some() && offline_for < OFFLINE_RETRY_SECS => {
+            Err(e) if ctx.offline_since.is_some() && (offline_for < OFFLINE_RETRY_SECS || waits_only(state)) => {
                 ctx.note = Some(format!("connection lost, retrying: {e:#}"));
                 self.save(key, state, state, prev, &ctx)
             }

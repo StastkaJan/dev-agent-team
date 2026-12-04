@@ -102,10 +102,10 @@ impl Hosted {
         })?;
         let status = response.status();
         // Provider bodies may echo submitted content; don't put them into logs.
-        ensure!(
-            status.is_success(),
-            "PR provider returned {status}; check permissions, token, and repository configuration"
-        );
+        if !status.is_success() {
+            return Err(crate::net::status_error(status,
+                format!("PR provider returned {status}; check permissions, token, and repository configuration")));
+        }
         let bytes = response.bytes().await?;
         if bytes.is_empty() {
             return Ok(Value::Null);

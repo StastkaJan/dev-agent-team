@@ -227,7 +227,7 @@ async fn acli(args: &[&str]) -> Result<Value> {
         .context("running acli (https://developer.atlassian.com/cloud/acli/)")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
-        bail!("acli {}: {}", args[..3.min(args.len())].join(" "), err.trim().chars().take(300).collect::<String>());
+        return Err(crate::net::cli_error(format!("acli {}: {}", args[..3.min(args.len())].join(" "), err.trim().chars().take(300).collect::<String>()), &err));
     }
     let text = String::from_utf8(out.stdout)?;
     Ok(if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text)? })

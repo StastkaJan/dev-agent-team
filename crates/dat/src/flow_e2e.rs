@@ -8,12 +8,12 @@ use crate::executor::{BoxFut, GitOp, GitOut, LineSink, Reaped};
 
 /// `FakeExecutor` whose agent jobs answer from the track's fixture; it logs the roles it ran.
 /// With `real`, checkouts and git go to that executor (a review pass checks the real head).
-struct Scripted { outputs: Value, roles: Mutex<Vec<String>>, real: Option<Arc<dyn Executor>> }
+struct Scripted { outputs: Value, roles: Mutex<Vec<String>>, real: Option<Arc<dyn Executor>>, fail: Mutex<Option<&'static str>> }
 
 impl Scripted {
     fn new(track: &str, real: Option<Arc<dyn Executor>>) -> Arc<Self> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/scripted/{track}.json"));
-        Arc::new(Scripted { outputs: serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap(), roles: Default::default(), real })
+        Arc::new(Scripted { outputs: serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap(), roles: Default::default(), real, fail: Default::default() })
     }
     fn files(&self) -> &dyn Executor { self.real.as_deref().unwrap_or(&FakeExecutor) }
 }
@@ -28,6 +28,9 @@ impl Executor for Scripted {
     fn agent_job<'a>(&'a self, mut s: JobSpec, o: &'a str, l: LineSink<'a>, k: crate::stack::Sink) -> BoxFut<'a, crate::runner::Outcome> {
         let role = s.agent.role.clone();
         self.roles.lock().unwrap().push(role.clone());
+        if let Some(kind) = *self.fail.lock().unwrap() {
+            return Box::pin(async move { Err(connection_failure(kind).await) });
+        }
         s.input["output"] = self.outputs.get(&role).cloned()
             .unwrap_or_else(|| json!({"status": "done", "summary": "s", "payload": {"verdict": "approve", "findings": []}}));
         FakeExecutor.agent_job(s, o, l, k)
@@ -48,6 +51,25 @@ impl Executor for Scripted {
     fn sweep<'a>(&'a self, k: &'a str, s: crate::stack::Sink) -> BoxFut<'a, ()> { FakeExecutor.sweep(k, s) }
     fn teardown<'a>(&'a self, k: &'a str) -> BoxFut<'a, ()> { FakeExecutor.teardown(k) }
     fn reap<'a>(&'a self, keep: Vec<String>) -> BoxFut<'a, Reaped> { FakeExecutor.reap(keep) }
+}
+
+/// The connection failures of roadmap E2, as the connectors report them.
+async fn connection_failure(kind: &str) -> anyhow::Error {
+    use reqwest::StatusCode;
+    match kind {
+        "timeout" => {
+            // A listener that accepts and never answers.
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let http = reqwest::Client::builder().timeout(std::time::Duration::from_millis(100)).build().unwrap();
+            let e = http.get(format!("http://{}/", l.local_addr().unwrap())).send().await.unwrap_err();
+            anyhow::Error::new(e).context("bitbucket request")
+        }
+        "503" => crate::net::status_error(StatusCode::SERVICE_UNAVAILABLE, "bitbucket 503 Service Unavailable".into()),
+        "429" => crate::net::status_error(StatusCode::TOO_MANY_REQUESTS, "bitbucket 429 Too Many Requests".into()),
+        "bkt" => crate::net::cli_error("bkt api /2.0/x: Error".into(), "Error: Get \"https://api.bitbucket.org/2.0/x\": dial tcp: lookup api.bitbucket.org: no such host"),
+        "401" => crate::net::status_error(StatusCode::UNAUTHORIZED, "bitbucket 401 Unauthorized".into()),
+        k => panic!("{k}"),
+    }
 }
 
 /// A laptop root with repo `calc` (local VCS, a real source repo) and the repo's own agents.
@@ -141,4 +163,37 @@ async fn scripted_review_run_reaches_review_watch() {
     let path = run_until(&app, &key, IssueState::ReviewWatch, 30, |s| (s == IssueState::MyReview).then_some("post")).await;
     assert_eq!(escalations(&app), 0, "path {path:?}");
     assert!(!exec.roles.lock().unwrap().is_empty(), "no reviewer ran");
+}
+
+#[tokio::test]
+async fn lost_connections_retry_and_a_refused_login_escalates_at_once() {
+    for kind in ["timeout", "503", "429", "bkt", "401"] {
+        let (tmp, mut app, exec, _src) = root();
+        app.local = Some(exec.clone());
+        let issue: Issue = serde_json::from_value(json!({"key": "NET-1", "summary": "s"})).unwrap();
+        let selection = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
+        start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+            |c| { enqueue_with_package(c, &issue, "manual", Some(selection), None, &HostChoice::Default, None)?; Ok("NET-1".to_string()) }).unwrap();
+        app.step("NET-1").await.unwrap(); // DETECTED -> TRIAGE
+        *exec.fail.lock().unwrap() = Some(kind);
+        app.step("NET-1").await.unwrap(); // the refiner's job fails
+        let (state, _, ctx) = app.load("NET-1").unwrap();
+        if kind == "401" {
+            assert_eq!(state, IssueState::Escalated, "{kind}");
+            assert!(ctx.note.as_deref().unwrap_or_default().contains("log in again"), "{kind}: {:?}", ctx.note);
+        } else {
+            assert_eq!(state, IssueState::Triage, "{kind}: {:?}", ctx.note);
+            assert!(ctx.note.as_deref().unwrap_or_default().starts_with("connection lost, retrying"), "{kind}: {:?}", ctx.note);
+            // Back online: the run carries on.
+            *exec.fail.lock().unwrap() = None;
+            app.step("NET-1").await.unwrap();
+            assert_eq!(app.load("NET-1").unwrap().0, IssueState::Planning, "{kind}");
+        }
+    }
+}
+
+#[test]
+fn a_run_that_only_waits_keeps_waiting_on_a_lost_connection() {
+    assert!(waits_only(IssueState::PlanReview) && waits_only(IssueState::CiWait) && waits_only(IssueState::Escalated));
+    assert!(!waits_only(IssueState::MyReview) && !waits_only(IssueState::Chunks), "posting and worker states escalate after the retry window");
 }
