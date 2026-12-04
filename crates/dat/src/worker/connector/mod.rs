@@ -2118,7 +2118,16 @@ mod tests {
             link::send_ctl(&mut raw, &Ctl::Ping(1)).await.unwrap();
             assert_eq!(tokio::time::timeout(Duration::from_secs(5), link::tests::pong(&mut raw)).await.unwrap(), 1);
             tokio::time::timeout(Duration::from_secs(20), cli::rekey(w.root.path(), keep_ops, true)).await.unwrap().unwrap();
-            let e = tokio::time::timeout(Duration::from_secs(5), raw.recv()).await.expect("the old link closes").unwrap_err();
+            // A keepalive the worker sent before the close may come first.
+            let e = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match raw.recv().await {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => panic!("closed without a refusal"),
+                        Err(e) => break e,
+                    }
+                }
+            }).await.expect("the old link closes");
             assert!(e.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "unknown controller"), "{e:#}");
             assert!(c.recv_eventually_none().await, "the old RPC connection closed");
             if keep_ops {
