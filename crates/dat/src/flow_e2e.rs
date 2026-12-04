@@ -249,7 +249,7 @@ async fn a_retry_into_a_broken_package_escalates_with_preflight_not_a_job() {
     app.db(|c| { c.execute("INSERT INTO issues (key, state, created_at, updated_at) VALUES ('PF-3', 'DETECTED', 0, 0)", [])?; Ok(()) }).unwrap();
     ctx.main.worktree = Some("/fake/worktrees/PF-3".into());
     ctx.inbox = Some(app.inbox_add("PF-3", "escalation", "PF-3: needs you", json!({})).unwrap());
-    app.save("PF-3", IssueState::Chunks, IssueState::Escalated, Some(IssueState::Chunks), &ctx).unwrap();
+    app.save_unchecked("PF-3", IssueState::Chunks, IssueState::Escalated, Some(IssueState::Chunks), &ctx).unwrap();
     app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='retry' WHERE id=?1", [ctx.inbox.as_ref().unwrap()])?; Ok(()) }).unwrap();
     app.step("PF-3").await.unwrap();
     let (state, prev, ctx) = app.load("PF-3").unwrap();
@@ -302,4 +302,18 @@ async fn past_the_retry_window_a_waiting_run_keeps_waiting_and_a_working_run_esc
     *exec.fail.lock().unwrap() = Some("503");
     app.step("OUT-2").await.unwrap();
     assert_eq!(app.load("OUT-2").unwrap().0, IssueState::Escalated);
+}
+
+#[test]
+fn an_illegal_transition_in_a_release_run_escalates_with_a_card_and_retry_resumes_its_state() {
+    let (_tmp, app, _exec, _src) = root();
+    app.db(|c| { c.execute("INSERT INTO issues (key, state, created_at, updated_at) VALUES ('IL-1', 'TRIAGE', 0, 0)", [])?; Ok(()) }).unwrap();
+    let ctx = Ctx { repo: Some("calc".into()), ..Default::default() };
+    app.escalate_illegal("IL-1", IssueState::Triage, IssueState::PrDraft, Some(IssueState::Detected), &ctx).unwrap();
+    let (state, prev, ctx) = app.load("IL-1").unwrap();
+    assert_eq!((state, prev), (IssueState::Escalated, Some(IssueState::Triage)));
+    assert!(ctx.note.unwrap().starts_with("illegal transition Triage -> PrDraft"));
+    assert!(ctx.inbox.is_some());
+    let n: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='illegal_transition'", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(n, 1);
 }

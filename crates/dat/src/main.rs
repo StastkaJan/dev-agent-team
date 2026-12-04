@@ -23,6 +23,7 @@ mod tracker;
 mod update;
 mod vcs;
 mod net;
+mod workflow;
 mod redact;
 mod boxshell;
 mod runner;

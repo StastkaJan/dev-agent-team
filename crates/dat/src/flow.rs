@@ -8,6 +8,7 @@ use crate::vcs::{Ci, Pr, Vcs};
 use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExecutor, ShippedFile, SyncSpec, WorktreeSpec, DEFAULT_HISTORY_DEPTH, REFS_DEPTH};
 use crate::gates::GateResult;
 use crate::{db, git, peers, pool, profile, runner};
+pub(crate) use crate::workflow::{worker_free, waits_only, Track};
 use crate::boxshell::ShellSpec;
 use crate::host::{Host, HostChoice};
 use anyhow::{bail, Context, Result};
@@ -79,22 +80,10 @@ fn offline(e: &anyhow::Error) -> bool {
     crate::net::is_offline(e)
 }
 
-/// Worker-free states that only wait (for me, CI or the tracker) and post nothing: a lost
-/// connection there keeps the run waiting, never escalates it.
-fn waits_only(state: IssueState) -> bool {
-    worker_free(state) && !matches!(state, IssueState::MyReview | IssueState::PrReady | IssueState::Uat | IssueState::Detected)
-}
 /// A worker's status answer about its images (`RemoteExecutor::images_ready`), at most: its
 /// gather is cut at 8 s.
 const IMAGES_LIMIT: std::time::Duration = std::time::Duration::from_secs(15);
 
-/// States that never contact the run's worker (spec §3.5, §5.6's `settle_remote` table): they
-/// wait for me, for CI or the tracker, or post from this machine.
-pub(crate) fn worker_free(state: IssueState) -> bool {
-    use IssueState::*;
-    matches!(state, Detected | NeedsInfo | PlanReview | LocalReview | Escalated | WaitingQuota | WaitingHost | Done
-        | CiWait | Uat | PrReady | PrMonitor | MyReview | ReviewWatch)
-}
 
 /// The worker of the run's agent op, if it names one.
 fn op_worker(ctx: &Ctx) -> Option<&str> {
@@ -282,6 +271,10 @@ pub struct RepoState {
 }
 
 impl Ctx {
+    pub(crate) fn track(&self) -> Track {
+        if self.review.is_some() { Track::Review } else { Track::Issue }
+    }
+
     /// Primary first (its name is `ctx.repo`), then each writable peer in `peers` order.
     pub fn repos(&self) -> Vec<(&str, &RepoState)> {
         let mut v = vec![(self.repo.as_deref().unwrap_or(""), &self.main)];
@@ -779,6 +772,30 @@ impl App {
     }
 
     fn save(&self, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
+        // E4b: every state change is in the table. Tests fail on an illegal one; a release run
+        // records it and escalates (with a card, through the step's error path).
+        if !crate::workflow::allowed(ctx.track(), from, to) {
+            if cfg!(test) { panic!("illegal transition {from:?} -> {to:?} ({:?} track)", ctx.track()); }
+            return self.escalate_illegal(key, from, to, prev, ctx);
+        }
+        self.save_unchecked(key, from, to, prev, ctx)
+    }
+
+    /// A release run's illegal state change: an `illegal_transition` event and an escalation whose
+    /// `retry` resumes `from`.
+    fn escalate_illegal(&self, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
+        self.event(key, "illegal_transition", json!({"from": from, "to": to}))?;
+        let reason = format!("illegal transition {from:?} -> {to:?}; this is a dat bug: report it, then `retry` resumes {from:?}");
+        let mut ctx = ctx.clone();
+        ctx.note = Some(reason.clone());
+        ctx.inbox = Some(self.inbox_add(key, "escalation", &format!("{key}: needs you ({from:?})"),
+            json!({"state": from, "reason": reason, "how": "answer `retry`, `stop`, or give direction (goes to the manager)"}))?);
+        let prev = crate::workflow::resume_state(from, prev, ctx.track());
+        self.save_unchecked(key, from, IssueState::Escalated, Some(prev), &ctx)
+    }
+
+    /// `save` without the table: test set-up writes states no handler produces.
+    fn save_unchecked(&self, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
         // Computed outside `App::db`: what the end state leaves behind, written with it.
         let intent = if to == IssueState::Done && from != IssueState::Done { self.cleanup_intent(key, ctx) } else { None };
         self.db(|c| {
@@ -1552,8 +1569,8 @@ impl App {
 
     pub async fn step(&self, key: &str) -> Result<()> {
         let (state, prev, mut ctx) = self.load(key)?;
-        let review = ctx.review.is_some();
-        let resume = |s: IssueState| Some(resume_state(s, prev, review));
+        let track = ctx.track();
+        let resume = |s: IssueState| Some(crate::workflow::resume_state(s, prev, track));
         let features = self.profile.features();
         if (ctx.review.is_some() && !features.reviews) || (ctx.review.is_none() && !features.coding) {
             return Ok(());
@@ -4732,16 +4749,6 @@ fn host_wait_title(key: &str, host: &str, why: &str) -> String {
     }
 }
 
-/// The `prev` stored when a run leaves `s`. Never a waiting state: leaving one stores the state
-/// it resumes (its own `prev`, or the track's first working state), so a `retry` or the quota
-/// coming back never lands in ESCALATED without a card.
-fn resume_state(s: IssueState, prev: Option<IssueState>, review: bool) -> IssueState {
-    use IssueState::*;
-    match s {
-        WaitingQuota | WaitingHost | Escalated => prev.unwrap_or(if review { ReviewContext } else { Triage }),
-        s => s,
-    }
-}
 
 /// Preflight's image check over (local `dat/*` image, present): the first missing one, named with its fix.
 fn missing_image(seen: &[(String, bool)]) -> Option<String> {
@@ -5310,19 +5317,6 @@ mod tests {
         assert!(hosts_json(tmp.path(), &p, None)["hosts"][2].get("unavailable").is_none(), "rebuilt");
     }
 
-    #[test]
-    fn a_stored_prev_is_never_a_waiting_state() {
-        use IssueState::*;
-        // A path error in WAITING_QUOTA (prev CHUNKS) escalates with prev CHUNKS: `retry` resumes the work.
-        assert_eq!(resume_state(WaitingQuota, Some(Chunks), false), Chunks);
-        assert_eq!(resume_state(Escalated, Some(Chunks), false), Chunks);
-        assert_eq!(resume_state(WaitingHost, Some(ReviewLoop), true), ReviewLoop);
-        // No prev: the track's first working state.
-        assert_eq!(resume_state(WaitingQuota, None, false), Triage);
-        assert_eq!(resume_state(Escalated, None, true), ReviewContext);
-        assert_eq!(resume_state(Chunks, Some(Planning), false), Chunks);
-    }
-
     #[tokio::test]
     async fn quota_back_resumes_a_review_without_prev_at_its_context() {
         let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
@@ -5336,7 +5330,7 @@ mod tests {
         let info = crate::vcs::PrInfo { id: 1, state: "OPEN".into(), ..Default::default() };
         let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
         let (_, _, ctx) = app.load(&key).unwrap();
-        app.save(&key, IssueState::Detected, IssueState::WaitingQuota, None, &ctx).unwrap();
+        app.save_unchecked(&key, IssueState::Detected, IssueState::WaitingQuota, None, &ctx).unwrap();
         app.step(&key).await.unwrap();
         assert_eq!(app.load(&key).unwrap().0, IssueState::ReviewContext, "not TRIAGE: a review has no triage");
     }
@@ -5472,7 +5466,7 @@ mod tests {
         assert_eq!(git::head(&ctx.main.worktree.clone().unwrap()).unwrap(), moved);
         assert_eq!(g(&["rev-parse", &format!("refs/dat/{key}/2/head")]), moved);
         assert!(g(&["for-each-ref", "--format=%(refname)", &format!("refs/dat/{key}/1/")]).is_empty(), "old generation's refs dropped");
-        app.save(&key, IssueState::ReviewContext, IssueState::ReviewLoop, Some(IssueState::ReviewContext), &ctx).unwrap();
+        app.save_unchecked(&key, IssueState::ReviewContext, IssueState::ReviewLoop, Some(IssueState::ReviewContext), &ctx).unwrap();
         let pass: Value = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='review_pass'", [], |r| r.get::<_, String>(0))?))
             .map(|s| serde_json::from_str(&s).unwrap()).unwrap();
         assert_eq!((pass["gen"].as_u64(), pass["head"].as_str()), (Some(2), Some(moved.as_str())));
@@ -6752,7 +6746,7 @@ mod tests {
         assert_eq!(app.pr_monitor(&mut ctx).await.unwrap(), IssueState::Done);
         assert!(ctx.peers[0].state.as_ref().unwrap().closed);
         for _ in 0..2 {
-            app.save("P-1", IssueState::PrMonitor, IssueState::Done, Some(IssueState::PrMonitor), &ctx).unwrap();
+            app.save_unchecked("P-1", IssueState::PrMonitor, IssueState::Done, Some(IssueState::PrMonitor), &ctx).unwrap();
         }
         let events: Vec<(String, Value)> = app.db(|c| {
             let mut q = c.prepare("SELECT kind, json FROM events WHERE kind IN ('pr_merged', 'pr_closed', 'done') ORDER BY rowid")?;
@@ -6768,7 +6762,7 @@ mod tests {
     async fn a_single_repo_done_writes_no_done_event() {
         let (_tmp, app, _rec, mut ctx) = ci_app().await;
         ctx.peers.clear();
-        app.save("P-1", IssueState::PrMonitor, IssueState::Done, Some(IssueState::PrMonitor), &ctx).unwrap();
+        app.save_unchecked("P-1", IssueState::PrMonitor, IssueState::Done, Some(IssueState::PrMonitor), &ctx).unwrap();
         let count = |kind: &str| app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind=?1", [kind], |r| r.get::<_, i64>(0))?)).unwrap();
         assert!(count("state") > 0);
         assert_eq!(count("done"), 0);
@@ -7535,7 +7529,7 @@ mod tests {
         let wait = |key: &str| {
             let (_, _, mut ctx) = app.load(key).unwrap();
             assert_eq!(app.before_pr(key, &mut ctx).unwrap(), IssueState::LocalReview);
-            app.save(key, IssueState::Detected, IssueState::LocalReview, None, &ctx).unwrap();
+            app.save_unchecked(key, IssueState::Detected, IssueState::LocalReview, None, &ctx).unwrap();
             assert_eq!(open(key), 1);
         };
         let review = |key: &str, verdict: &str| app.db(|c| {
@@ -7604,7 +7598,7 @@ mod tests {
         r.merge_base = base;
         r.findings = vec![json!({"file": "a.txt", "line": 1, "comment": "team says", "anchor": "line", "severity": "nit"})];
         ctx.main.worktree = Some(src.clone());
-        app.save(&key, IssueState::Detected, IssueState::MyReview, None, &ctx).unwrap();
+        app.save_unchecked(&key, IssueState::Detected, IssueState::MyReview, None, &ctx).unwrap();
         ReviewFixture { _tmp: tmp, app, key, src, prs }
     }
 
@@ -7669,7 +7663,7 @@ mod tests {
             other.execute_batch("COMMIT").unwrap();
         });
         ctx.note = Some("saved".into());
-        f.app.save(&f.key, state, IssueState::ReviewWatch, prev, &ctx).unwrap();
+        f.app.save_unchecked(&f.key, state, IssueState::ReviewWatch, prev, &ctx).unwrap();
         writer.join().unwrap();
         let (state, _, ctx) = f.app.load(&f.key).unwrap();
         assert_eq!((state, ctx.note.as_deref()), (IssueState::ReviewWatch, Some("saved")));
@@ -8351,7 +8345,7 @@ mod tests {
     }
 
     fn set_state(app: &App, key: &str, state: IssueState, ctx: &Ctx) {
-        app.save(key, IssueState::Detected, state, None, ctx).unwrap();
+        app.save_unchecked(key, IssueState::Detected, state, None, ctx).unwrap();
     }
 
     #[tokio::test]
@@ -8457,7 +8451,7 @@ mod tests {
         let next = app.ci_wait("CI-1", &mut ctx).await.unwrap();
         assert_eq!(next, IssueState::Uat);
         assert!(ctx.inbox.is_none() && ctx.main.ci_fix.is_none());
-        app.save("CI-1", IssueState::CiWait, next, Some(IssueState::CiWait), &ctx).unwrap();
+        app.save_unchecked("CI-1", IssueState::CiWait, next, Some(IssueState::CiWait), &ctx).unwrap();
         assert_eq!(app.db(|c| Ok(c.query_row("SELECT state FROM inbox WHERE id=?1", [&id], |r| r.get::<_, String>(0))?)).unwrap(), "closed");
     }
 
@@ -8533,7 +8527,7 @@ mod tests {
         let mut ctx = app.load("M-1").unwrap().2;
         ctx.inbox = Some(app.inbox_add("M-1", "needs_info", "q", json!({})).unwrap());
         ctx.remote_op = Some(RemoteOp { op: "op1".into(), job: "M-1-refiner-x".into(), role: "refiner".into(), ..Default::default() });
-        app.save("M-1", IssueState::Detected, IssueState::NeedsInfo, None, &ctx).unwrap();
+        app.save_unchecked("M-1", IssueState::Detected, IssueState::NeedsInfo, None, &ctx).unwrap();
         app.db(|c| move_run(tmp.path(), "t", c, "M-1", "local")).unwrap();
         app.step("M-1").await.unwrap();
         let (state, _, ctx) = app.load("M-1").unwrap();
@@ -8564,7 +8558,7 @@ mod tests {
         crate::host::set_host(&mut ctx, Host::Worker("desk".into()));
         ctx.worktree_intent = Some(Host::Worker("desk".into())); // prepare_worktree sent, result unknown
         ctx.inbox = Some(app.inbox_add("M-2", "needs_info", "q", json!({})).unwrap());
-        app.save("M-2", IssueState::Detected, IssueState::NeedsInfo, None, &ctx).unwrap();
+        app.save_unchecked("M-2", IssueState::Detected, IssueState::NeedsInfo, None, &ctx).unwrap();
         let e = app.db(|c| move_run(tmp.path(), "t", c, "M-2", "local")).unwrap_err().to_string();
         assert!(e.contains("M-2 already has work on desk"), "{e}");
         // A request that got in before the intent was stored is refused when applied.
@@ -8842,7 +8836,7 @@ mod tests {
             let mut ctx = Ctx { repo: Some("calc".into()), host_choice: HostChoice::Explicit(w.clone()), ..Default::default() };
             crate::host::set_host(&mut ctx, w);
             app.ensure_worktree("W-1", &mut ctx).await.unwrap();
-            app.save("W-1", IssueState::Detected, IssueState::Planning, None, &ctx).unwrap();
+            app.save_unchecked("W-1", IssueState::Detected, IssueState::Planning, None, &ctx).unwrap();
             ctx
         }
 
@@ -9391,7 +9385,7 @@ mod tests {
         let mut ctx = w.started(&app).await;
         // The lead commits on the worker (agent.txt); the laptop has only the fetched-back ref.
         app.agent("W-1", &mut ctx, "lead", json!({})).await.unwrap();
-        app.save("W-1", IssueState::Planning, IssueState::CodeReview, None, &ctx).unwrap();
+        app.save_unchecked("W-1", IssueState::Planning, IssueState::CodeReview, None, &ctx).unwrap();
         let next = app.self_review("W-1", &mut ctx).await.unwrap();
         assert_eq!(next, IssueState::Planning, "a major finding goes back once");
         let sr = ctx.self_review.clone().unwrap();
@@ -9490,7 +9484,7 @@ mod tests {
         let issue: Issue = serde_json::from_str(r#"{"key":"W-1","summary":"test"}"#).unwrap();
         app.db(|c| enqueue(c, &issue, "test")).unwrap();
         let mut ctx = app.load("W-1").unwrap().2;
-        app.save("W-1", IssueState::Detected, IssueState::Triage, None, &ctx).unwrap();
+        app.save_unchecked("W-1", IssueState::Detected, IssueState::Triage, None, &ctx).unwrap();
         let input = json!({"script_lines": 6, "gap_ms": 150});
         let job = w.crash_mid_job(&app, &mut ctx, input.clone()).await;
         assert_eq!(app.load("W-1").unwrap().2.remote_op.and_then(|r| r.worker).as_deref(), Some("w"));
@@ -9581,7 +9575,7 @@ mod tests {
         let (out, ()) = tokio::join!(app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 400, "gap_ms": 150})), cut);
         assert!(out.unwrap_err().downcast_ref::<crate::worker::WorkerLost>().is_some());
         let op = ctx.remote_op.clone().expect("kept").op;
-        app.save("W-1", IssueState::Planning, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
+        app.save_unchecked("W-1", IssueState::Planning, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
         app.db(|c| db::request_stop(c, "W-1")).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), app.step_cancellable("W-1")).await
             .expect("the stop doesn't wait for the worker").unwrap();
@@ -9631,7 +9625,7 @@ mod tests {
         let (out, ()) = tokio::join!(app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 400, "gap_ms": 150})), cut);
         assert!(out.unwrap_err().downcast_ref::<crate::worker::WorkerLost>().is_some());
         let op = ctx.remote_op.clone().expect("kept").op;
-        app.save("W-1", IssueState::Planning, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
+        app.save_unchecked("W-1", IssueState::Planning, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
         // `w` as a paired entry in the settings the app saves (its executor is the test's own).
         let laptop = w.laptop.path().to_path_buf();
         std::fs::write(laptop.join("config/active_profile"), "t").unwrap();
@@ -9762,7 +9756,7 @@ mod tests {
         let w = WorkerRun::new().await;
         let app = w.app_giving_up_after(300);
         let ctx = w.started(&app).await; // W-1 on w, with a worktree
-        app.save("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
+        app.save_unchecked("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
         let hidden = w.worker.path().join("hidden.sock");
         std::fs::rename(w.socket(), &hidden).unwrap();
         app.remote("w").unwrap().drop_connection();
@@ -9823,7 +9817,7 @@ mod tests {
         // A step with the drain held parks the run in WAITING_HOST with the worker's text (its
         // first chunk's first op is refused).
         ctx.plan = Some(json!({"chunks": [{"title": "c1"}]}));
-        app.save("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
+        app.save_unchecked("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
         app.step("W-1").await.unwrap();
         let (state, _, saved) = app.load("W-1").unwrap();
         assert_eq!(state, IssueState::WaitingHost, "{:?}", saved.note);
@@ -9919,7 +9913,7 @@ mod tests {
         w.reporting_images(bin.path()).await;
         let app = w.app();
         let ctx = w.started(&app).await; // W-1 on w, with a worktree
-        app.save("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
+        app.save_unchecked("W-1", IssueState::Detected, IssueState::Chunks, Some(IssueState::Planning), &ctx).unwrap();
         // This laptop now has image contexts; the worker's dat/agent-base is another build,
         // and it has no dat/egress, which calc (no `stack:`) doesn't need.
         crate::worker::testing::laptop_with_images(w.laptop.path());
@@ -10128,7 +10122,7 @@ mod tests {
         let (_, _, mut ctx) = app.load("S-3").unwrap();
         ctx.worker = Some("w".into());
         ctx.remote_op = Some(RemoteOp { op: "op-f".into(), job: "S-3-lead-x".into(), role: "lead".into(), worker: Some("w".into()), ..Default::default() });
-        app.save("S-3", IssueState::Detected, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
+        app.save_unchecked("S-3", IssueState::Detected, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
         // `w` paired in the saved settings, for the rename (the app keeps its loaded entry).
         std::fs::write(tmp.path().join("config/active_profile"), "t").unwrap();
         std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "workers:\n  w:\n    root: /unused\n    paired: \
@@ -10225,14 +10219,14 @@ mod tests {
         let mut ctx = Ctx { repo: Some("calc".into()), review: Some(crate::review::Review { gen: 3, ..Default::default() }), main: RepoState { source: Some(src.clone()), worktree: Some(tmp.path().join("data/worktrees/calc-pr1")), ..Default::default() }, ..Default::default() };
         crate::host::set_host(&mut ctx, Host::Worker("w".into()));
         app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('calc-pr1','REVIEW_WATCH','{}',0,0)", [])?; Ok(()) }).unwrap();
-        app.save("calc-pr1", IssueState::ReviewWatch, IssueState::Done, None, &ctx).unwrap();
+        app.save_unchecked("calc-pr1", IssueState::ReviewWatch, IssueState::Done, None, &ctx).unwrap();
         let rows = app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
         assert_eq!(rows.len(), 1);
         assert_eq!((rows[0].gen, rows[0].host.as_str(), rows[0].root.as_str(), rows[0].source.as_deref()), (3, "w", "/unused", Some(src.as_path())));
         // An issue run keeps its worktree: no row.
         let issue = Ctx { main: RepoState { worktree: Some("/w".into()), ..Default::default() }, ..Default::default() };
         app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('T-1','PR_MONITOR','{}',0,0)", [])?; Ok(()) }).unwrap();
-        app.save("T-1", IssueState::PrMonitor, IssueState::Done, None, &issue).unwrap();
+        app.save_unchecked("T-1", IssueState::PrMonitor, IssueState::Done, None, &issue).unwrap();
         assert_eq!(app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().len(), 1);
     }
 
@@ -10243,7 +10237,7 @@ mod tests {
         let mut ctx = Ctx { repo: Some("calc".into()), review: Some(crate::review::Review { gen: 1, ..Default::default() }), remote_op: Some(RemoteOp { op: "op-1".into(), worker: Some("w".into()), ..Default::default() }), main: RepoState { source: Some(src), ..Default::default() }, ..Default::default() };
         crate::host::set_host(&mut ctx, Host::Local);
         app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('calc-pr1','REVIEW_LOOP','{}',0,0)", [])?; Ok(()) }).unwrap();
-        app.save("calc-pr1", IssueState::ReviewLoop, IssueState::Done, None, &ctx).unwrap();
+        app.save_unchecked("calc-pr1", IssueState::ReviewLoop, IssueState::Done, None, &ctx).unwrap();
         let rows = app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap();
         assert_eq!((rows[0].host.as_str(), rows[0].op.as_deref(), rows[0].op_worker.as_deref()), ("local", Some("op-1"), Some("w")));
         assert_eq!(app.db(|c| db::cleanups_on(c, "calc-pr1", Some("local"))).unwrap().len(), 1);
@@ -10316,7 +10310,7 @@ mod tests {
         let (_, _, mut ctx) = app.load(&key).unwrap();
         ctx.review.as_mut().unwrap().gen = 2;
         app.db(|c| db::add_cleanup(c, &db::Cleanup { key: key.clone(), gen: 4, host: "local".into(), root: String::new(), source: None, op: None, op_worker: None })).unwrap();
-        app.save(&key, IssueState::ReviewWatch, IssueState::Done, None, &ctx).unwrap();
+        app.save_unchecked(&key, IssueState::ReviewWatch, IssueState::Done, None, &ctx).unwrap();
         let again = enqueue_pr(&app, &HostChoice::Default).await;
         assert_eq!(again, key);
         assert_eq!(app.load(&key).unwrap().2.review.unwrap().gen, 4, "the next pass is generation 5");
