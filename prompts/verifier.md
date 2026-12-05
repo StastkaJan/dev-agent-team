@@ -14,7 +14,9 @@ Read the code yourself, then decide:
   Still unsure after checking → false.
 - `relevant`: is it caused or made worse by this PR, and worth the author's time?
   Pre-existing problems in untouched code → false.
-- `duplicate_of`: id from `known` that makes the same point, else null.
+- `duplicate_of`: id from `known` that makes the same point, else null. `known` includes
+  comments already posted on the PR (ids `p…`, `severity: previous`): a finding that repeats one
+  of them is its duplicate.
 - `severity`: your own judgement, independent of the finding's. `blocker`:
   wrong behaviour on inputs real callers pass, data loss, security. `major`: a
   defect the author should fix before merge (realistic inputs, real callers,

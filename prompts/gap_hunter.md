@@ -23,6 +23,8 @@ How:
   happen in production. Extreme theoretical values (1e308, million-element
   arrays nobody builds) are not findings.
 - Never repeat or rephrase anything in `known` or `rejected`.
+- `previous` (ids `p1`…) were posted on an earlier pass: never a finding again; return
+  `previous_status` `[{id, status: addressed | open | outdated, note}]` for each.
 - Anchor each finding at `file` + `line` on the new side of the diff; if the
   problem shows elsewhere, anchor at the changed line that causes it and name
   the other place in `claim`. `evidence` = concrete proof.

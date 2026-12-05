@@ -344,7 +344,7 @@ impl Hosted {
         file: &str,
         line: Option<u64>,
         text: &str,
-    ) -> Result<()> {
+    ) -> Result<crate::vcs::Posted> {
         let base = format!("{}/{id}", self.prs(repo, name));
         let (path, data) = match self.provider {
             Provider::Github => {
@@ -401,8 +401,32 @@ impl Hosted {
                 }
             }
         };
+        let v = self.request(Method::POST, &path, Some(data)).await?;
+        Ok(crate::vcs::Posted::from_response(&v))
+    }
+
+    /// A reply on an existing thread (ADR 0031); never a new top-level comment.
+    pub async fn reply(&self, repo: &Repo, name: &str, id: u64, thread: &str, text: &str) -> Result<()> {
+        let base = format!("{}/{id}", self.prs(repo, name));
+        let (path, data) = match self.provider {
+            Provider::Github => (format!("{base}/comments/{thread}/replies"), json!({"body": text})),
+            Provider::Gitlab => (format!("{base}/discussions/{thread}/notes"), json!({"body": text})),
+        };
         self.request(Method::POST, &path, Some(data)).await?;
         Ok(())
+    }
+
+    /// Marks a thread resolved. GitHub resolves review threads only through GraphQL by a thread
+    /// node id dat doesn't have: there it is refused with a hint.
+    pub async fn resolve(&self, repo: &Repo, name: &str, id: u64, thread: &str) -> Result<()> {
+        match self.provider {
+            Provider::Github => bail!("resolving a thread isn't available on GitHub from dat; resolve it on the PR page"),
+            Provider::Gitlab => {
+                let base = format!("{}/{id}", self.prs(repo, name));
+                self.request(Method::PUT, &format!("{base}/discussions/{thread}?resolved=true"), None).await?;
+                Ok(())
+            }
+        }
     }
 
     pub async fn set_review(

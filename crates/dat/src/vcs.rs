@@ -341,15 +341,15 @@ impl Vcs {
     /// `set_review` the verdict) to it. Bitbucket has no revision binding, so
     /// there it is ignored and the caller's head pre-check is the only guard.
     #[allow(clippy::too_many_arguments)]
-    pub async fn post_comment(&self, repo: &Repo, name: &str, id: u64, head: &str, file: &str, line: Option<u64>, text: &str) -> Result<()> {
+    pub async fn post_comment(&self, repo: &Repo, name: &str, id: u64, head: &str, file: &str, line: Option<u64>, text: &str) -> Result<Posted> {
         match self {
             Vcs::Hosted(v) => v.post_comment(repo, name, id, head, file, line, text).await,
             Vcs::Local { dir } => {
-                use std::io::Write;
-                let mut f = std::fs::OpenOptions::new().create(true).append(true)
-                    .open(dir.join(name).join(format!("{id}.review.jsonl")))?;
-                writeln!(f, "{}", json!({"file": file, "line": line, "text": text, "head": head}))?;
-                Ok(())
+                // The comment's id is its line number in the log.
+                let path = dir.join(name).join(format!("{id}.review.jsonl"));
+                let n = std::fs::read_to_string(&path).map(|s| s.lines().count()).unwrap_or(0) + 1;
+                Self::local_append(&path, json!({"file": file, "line": line, "text": text, "head": head, "id": format!("c{n}")}))?;
+                Ok(Posted { id: format!("c{n}"), thread: format!("c{n}") })
             }
             Vcs::Bitbucket { .. } => {
                 let mut inline = json!({"path": file});
@@ -357,10 +357,44 @@ impl Vcs {
                     inline["to"] = l.into();
                 }
                 let url = format!("{API}/{}/pullrequests/{id}/comments", repo.remote(name));
-                self.bb(reqwest::Method::POST, url, Some(json!({"content": {"raw": text}, "inline": inline}))).await?;
+                let v = self.bb(reqwest::Method::POST, url, Some(json!({"content": {"raw": text}, "inline": inline}))).await?;
+                Ok(Posted::from_response(&v))
+            }
+        }
+    }
+
+    /// A reply on the thread of an earlier comment (ADR 0031): never a new top-level comment.
+    pub async fn reply(&self, repo: &Repo, name: &str, id: u64, thread: &str, text: &str) -> Result<()> {
+        match self {
+            Vcs::Hosted(v) => v.reply(repo, name, id, thread, text).await,
+            Vcs::Local { dir } => Self::local_append(&dir.join(name).join(format!("{id}.review.jsonl")), json!({"reply_to": thread, "text": text})),
+            Vcs::Bitbucket { .. } => {
+                let url = format!("{API}/{}/pullrequests/{id}/comments", repo.remote(name));
+                let parent: Value = thread.parse::<u64>().map(Value::from).unwrap_or_else(|_| thread.into());
+                self.bb(reqwest::Method::POST, url, Some(json!({"content": {"raw": text}, "parent": {"id": parent}}))).await?;
                 Ok(())
             }
         }
+    }
+
+    /// Marks an earlier comment's thread resolved (ADR 0031).
+    pub async fn resolve(&self, repo: &Repo, name: &str, id: u64, thread: &str) -> Result<()> {
+        match self {
+            Vcs::Hosted(v) => v.resolve(repo, name, id, thread).await,
+            Vcs::Local { dir } => Self::local_append(&dir.join(name).join(format!("{id}.review.jsonl")), json!({"resolve": thread})),
+            Vcs::Bitbucket { .. } => {
+                let url = format!("{API}/{}/pullrequests/{id}/comments/{thread}/resolve", repo.remote(name));
+                self.bb(reqwest::Method::POST, url, None).await?;
+                Ok(())
+            }
+        }
+    }
+
+    fn local_append(path: &Path, rec: Value) -> Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(f, "{rec}")?;
+        Ok(())
     }
 
     /// `approve` | `request_changes`.
@@ -386,6 +420,22 @@ impl Vcs {
                 Ok(())
             }
         }
+    }
+}
+
+/// A posted comment's identity on the forge: its id and the thread a reply goes to.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Posted {
+    pub id: String,
+    pub thread: String,
+}
+
+impl Posted {
+    /// From a forge's create response: Bitbucket and GitHub return the comment `id` (replies go
+    /// to it); a GitLab discussion returns its own `id` (string), a note its numeric `id`.
+    pub fn from_response(v: &Value) -> Posted {
+        let id = match &v["id"] { Value::String(s) => s.clone(), Value::Number(n) => n.to_string(), _ => String::new() };
+        Posted { thread: id.clone(), id }
     }
 }
 

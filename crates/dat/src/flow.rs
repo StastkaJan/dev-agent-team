@@ -7618,6 +7618,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_review_replies_on_an_open_earlier_comment_and_skips_a_repeated_draft() {
+        let f = review_fixture();
+        let (_, _, mut ctx) = f.app.load(&f.key).unwrap();
+        let r = ctx.review.as_mut().unwrap();
+        r.previous = vec![json!({"id": "p1", "file": "a.txt", "line": 1, "text": "team says", "vcs_id": "c1", "thread_id": "c1"})];
+        r.previous_status.insert("p1".into(), json!({"status": "open", "note": "not fixed"}));
+        // The kept finding repeats p1; its comment is the draft's text.
+        r.findings[0]["comment"] = json!("team says");
+        f.app.save_ctx(&f.key, &ctx).unwrap();
+        f.submit("sub-1", json!({"verdict": "comment", "summary": "",
+            "comments": [{"file": "a.txt", "line": 1, "text": "team says", "source": "team"}],
+            "previous_actions": [{"id": "p1", "action": "reply", "text": "Still not addressed: overflow."}]}));
+        f.app.step(&f.key).await.unwrap();
+        assert_eq!(f.app.load(&f.key).unwrap().0, IssueState::ReviewWatch);
+        let posted = f.posted();
+        assert_eq!(posted, [json!({"reply_to": "c1", "text": "Still not addressed: overflow."})], "a reply, no new comment");
+        let deduped: i64 = f.app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='comment_deduped'", [], |r| r.get(0))?)).unwrap();
+        assert_eq!(deduped, 1);
+    }
+
+    #[tokio::test]
     async fn a_failed_post_keeps_my_review() {
         let f = review_fixture();
         f.submit("sub-1", json!({"verdict": "comment", "summary": "", "comments": [{"file": "a.txt", "line": 1, "text": "mine"}]}));

@@ -61,6 +61,31 @@
        }
       }
      }
+    },
+    "previous_status": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "required": [
+       "id",
+       "status"
+      ],
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "status": {
+        "enum": [
+         "addressed",
+         "open",
+         "outdated"
+        ]
+       },
+       "note": {
+        "type": "string"
+       }
+      }
+     }
     }
    }
   }

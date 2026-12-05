@@ -18,7 +18,10 @@ How:
 - Open (Read) every changed file you judge, not just the hunks: bugs hide in the
   surrounding code. The orchestrator tracks which files were actually opened.
 - Grep callers and usages before claiming a breakage or dead code.
-- `previous`: a comment that is still not addressed gets reported again.
+- `previous`: comments posted on an earlier pass (ids `p1`…). Never put their point in
+  `findings`, reworded or not: return `previous_status` `[{id, status, note}]` for each, with
+  `addressed` (the change fixes it), `open` (still applies; `note` says what is still missing) or
+  `outdated` (the code it was about is gone).
 - Never repeat or rephrase anything in `known` or `rejected`.
 - Anchor each finding at `file` + `line` on the new side of the diff. If the
   problem shows elsewhere (a caller, a config), anchor at the changed line that

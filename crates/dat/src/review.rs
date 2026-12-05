@@ -52,8 +52,17 @@ pub struct Review {
     /// Verified, kept for my review (this pass).
     pub findings: Vec<Value>,
     pub rejected: Vec<Value>,
-    /// Comments posted in the previous pass; re-checked for fixes.
+    /// Comments posted in earlier passes and not known to be addressed (ADR 0031):
+    /// `{id: "p1"…, vcs_id, thread_id, file, line, text}`. Reviewers report their status; they're
+    /// never findings again.
     pub previous: Vec<Value>,
+    /// This pass's status of each `previous` comment: id → `{status, note}` (`addressed` | `open` |
+    /// `outdated`), the latest reviewer's word, or `open` when the verifier matched a candidate to it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub previous_status: BTreeMap<String, Value>,
+    /// `<id>:<action>` of the member's replies and resolves already done this pass.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub previous_done: Vec<String>,
     /// Changed files some reviewer actually opened (from transcripts).
     pub read: BTreeSet<String>,
     pub new_per_round: Vec<usize>,
@@ -229,6 +238,43 @@ pub fn stop_after(round: u32, min: u32, max: u32, new: usize, unread: usize) -> 
 fn same_claim(a: &Value, b: &Value) -> bool {
     let norm = |v: &Value| v["claim"].as_str().unwrap_or("").trim().to_lowercase();
     a["file"] == b["file"] && a["repo"] == b["repo"] && norm(a) == norm(b)
+}
+
+/// An earlier posted comment seen as a finding, for `same_claim` and the verifier's `known`.
+fn previous_as_finding(p: &Value) -> Value {
+    json!({"id": p["id"], "file": p["file"], "repo": p["repo"], "line": p["line"], "claim": p["text"], "severity": "previous"})
+}
+
+/// `previous` for the next pass: the earlier comments not reported `addressed` or `outdated`, then
+/// this pass's posted ones; ids renumbered p1…pN.
+fn carry_previous(previous: &[Value], status: &BTreeMap<String, Value>, posted: Vec<Value>) -> Vec<Value> {
+    let gone = |p: &Value| p["id"].as_str().and_then(|id| status.get(id)).is_some_and(|s| s["status"] == "addressed" || s["status"] == "outdated");
+    previous.iter().filter(|p| !gone(p)).cloned().chain(posted).enumerate()
+        .map(|(i, mut c)| { c["id"] = json!(format!("p{}", i + 1)); c }).collect()
+}
+
+/// Earlier comments still open this pass (a reviewer said `open`, or none said otherwise), with
+/// the reviewer's note: MyReview's "Still open from last review" group.
+fn open_previous(r: &Review) -> Vec<Value> {
+    r.previous.iter().filter_map(|p| {
+        let st = p["id"].as_str().and_then(|id| r.previous_status.get(id));
+        let status = st.and_then(|s| s["status"].as_str()).unwrap_or("open");
+        (status == "open").then(|| { let mut p = p.clone(); p["note"] = st.map(|s| s["note"].clone()).unwrap_or(Value::Null); p })
+    }).collect()
+}
+
+/// The open earlier comment a submitted comment repeats: same file, line within ±3, and a team
+/// draft the member didn't edit (its text is the kept finding's comment). Member text always posts.
+fn duplicate_of_open(r: &Review, c: &Value, line: Option<u64>) -> Option<String> {
+    if c["source"] != "team" { return None; }
+    let file = c["file"].as_str()?;
+    let unedited = r.findings.iter().any(|f| f["file"] == file && f["comment"].as_str().map(str::trim) == c["text"].as_str().map(str::trim));
+    if !unedited { return None; }
+    open_previous(r).into_iter().find(|p| p["file"] == file && match (p["line"].as_u64(), line) {
+        (Some(a), Some(b)) => a.abs_diff(b) <= 3,
+        (None, None) => true,
+        _ => false,
+    }).and_then(|p| p["id"].as_str().map(String::from))
 }
 
 /// A candidate's `file` is `<repo>/<path>` in a multi-repo run (the diff's paths): the repo
@@ -533,9 +579,9 @@ impl App {
         r.info = info;
         r.ticket = ticket;
         r.ci = ci;
-        if !r.posted.is_empty() {
-            r.previous = std::mem::take(&mut r.posted);
-        }
+        r.previous = carry_previous(&r.previous, &r.previous_status, std::mem::take(&mut r.posted));
+        r.previous_status.clear();
+        r.previous_done.clear();
         // `carried` and `verdict_set` (#24) are left alone: they belong to my submissions.
         r.head = pass.head.clone();
         r.merge_base = pass.merge_base.clone();
@@ -630,6 +676,11 @@ impl App {
                     rv.candidates.push(f);
                 }
                 rv.read.extend(read);
+                for st in out["payload"]["previous_status"].as_array().cloned().unwrap_or_default() {
+                    if let Some(id) = st["id"].as_str().filter(|id| rv.previous.iter().any(|p| p["id"] == *id)) {
+                        rv.previous_status.insert(id.to_string(), json!({"status": st["status"], "note": st["note"]}));
+                    }
+                }
                 rv.job_idx = i + 1;
                 self.save_ctx(key, ctx)?;
             }
@@ -715,7 +766,7 @@ impl App {
         loop {
             let r = Self::rv(ctx)?.clone();
             let Some(c) = r.candidates.first().cloned() else { return Ok(false) };
-            if r.findings.iter().chain(&r.rejected).any(|k| same_claim(k, &c)) {
+            if r.findings.iter().chain(&r.rejected).chain(&r.previous.iter().map(previous_as_finding).collect::<Vec<_>>()).any(|k| same_claim(k, &c)) {
                 Self::rv(ctx)?.candidates.remove(0);
                 self.save_ctx(key, ctx)?;
                 continue;
@@ -726,7 +777,8 @@ impl App {
                             "suggestion": c["suggestion"], "severity": c["severity"]},
                 "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "diff": diff,
                 "revisions": Self::revisions(&r),
-                "known": r.findings.iter().map(brief).collect::<Vec<_>>(),
+                // Earlier posted comments, as `p…` ids: a candidate making one of their points is a duplicate.
+                "known": r.findings.iter().map(brief).chain(r.previous.iter().map(|p| brief(&previous_as_finding(p)))).collect::<Vec<_>>(),
             });
             if self.review_closed(ctx).await? { return Ok(true); }
             let out = self.agent(key, ctx, "verifier", input).await?;
@@ -744,6 +796,11 @@ impl App {
             let nits = r.findings.iter().filter(|x| !blocks(x)).count();
             let dup = v["duplicate_of"].as_str().is_some_and(|d| !d.is_empty());
             let mut keep = v["real"] == true && v["relevant"] == true && !dup;
+            if let Some(p) = v["duplicate_of"].as_str().filter(|d| r.previous.iter().any(|p| p["id"] == *d)) {
+                f["reason"] = json!(format!("already posted as {p}, still open"));
+                let note = r.previous_status.get(p).and_then(|s| s["note"].as_str()).unwrap_or_default().to_string();
+                r.previous_status.insert(p.to_string(), json!({"status": "open", "note": note}));
+            }
             if keep && !blocks(&f) && nits >= max_nits {
                 keep = false;
                 f["reason"] = json!(format!("nit over the cap of {max_nits}"));
@@ -820,8 +877,12 @@ impl App {
         if kept > 0 {
             summary.push_str(&format!(" {kept} of my comment(s) carried over from the earlier review, which wasn't posted because the PR changed."));
         }
+        let still_open = open_previous(&r).len();
+        if still_open > 0 {
+            summary.push_str(&format!(" {still_open} earlier comment(s) still open."));
+        }
         ctx.inbox = Some(self.inbox_add(key, "pr_review", &format!("{key}: review drafted — {}", r.info.title),
-            json!({"url": r.info.url, "summary": summary, "findings": r.findings, "models": self.models_used(key)?, "quota": self.quota_used(key)?,
+            json!({"url": r.info.url, "summary": summary, "findings": r.findings, "still_open": open_previous(&r), "models": self.models_used(key)?, "quota": self.quota_used(key)?,
                    "how": "open the issue's Code review tab to edit and submit; `skip` = don't post"}))?);
         Ok(IssueState::MyReview)
     }
@@ -884,7 +945,8 @@ impl App {
                 "skip" => self.pass_done(key, ctx, "skipped")?,
                 v => {
                     let comments = review["comments"].as_array().cloned().unwrap_or_default();
-                    self.post_review(key, ctx, &id, v, review["head"].as_str(), &comments).await?
+                    let actions = review["previous_actions"].as_array().cloned().unwrap_or_default();
+                    self.post_review(key, ctx, &id, v, review["head"].as_str(), &comments, &actions).await?
                 }
             };
             self.finish_review(key, ctx, &id, from, state)?;
@@ -898,7 +960,8 @@ impl App {
     /// Inline comments only (no summary comment); team-drafted ones carry the prefix.
     /// `head` is the PR head the submission was made on; none (saved by an older version) may
     /// be any earlier pass's, so it's refused like a stale one.
-    async fn post_review(&self, key: &str, ctx: &mut Ctx, id: &str, verdict: &str, head: Option<&str>, comments: &[Value]) -> Result<IssueState> {
+    #[allow(clippy::too_many_arguments)]
+    async fn post_review(&self, key: &str, ctx: &mut Ctx, id: &str, verdict: &str, head: Option<&str>, comments: &[Value], actions: &[Value]) -> Result<IssueState> {
         if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
         let r = Self::rv(ctx)?;
         let live = r.info.head.clone();
@@ -922,12 +985,39 @@ impl App {
             };
             let line = c["line"].as_u64().filter(|l| lines.contains(l));
             let text = if c["source"] == "team" { format!("{prefix}{body}") } else { body.to_string() };
-            let rec = json!({"file": file, "line": line, "text": text});
-            if Self::rv(ctx)?.posted.contains(&rec) {
+            let mut rec = json!({"file": file, "line": line, "text": text});
+            let same = |p: &Value| p["file"] == rec["file"] && p["line"] == rec["line"] && p["text"] == rec["text"];
+            if Self::rv(ctx)?.posted.iter().any(same) {
                 continue; // resumed after a crash mid-posting
             }
-            vcs.post_comment(&repo, &name, r.info.id, &r.head, file, line, &text).await?;
+            // A team draft the member didn't edit that repeats an open earlier comment: not posted.
+            if let Some(p) = duplicate_of_open(&r, c, line) {
+                self.event(key, "comment_deduped", json!({"file": file, "line": line, "previous": p}))?;
+                continue;
+            }
+            let posted = vcs.post_comment(&repo, &name, r.info.id, &r.head, file, line, &text).await?;
+            rec["vcs_id"] = json!(posted.id);
+            rec["thread_id"] = json!(posted.thread);
             Self::rv(ctx)?.posted.push(rec);
+            self.save_ctx(key, ctx)?;
+        }
+        // The member's choice per open earlier comment (ADR 0031): `reply` on its thread, or
+        // `resolve` it; `leave` (or nothing) posts nothing. Done ones are remembered across a crash.
+        for a in actions {
+            let (Some(pid), Some(action)) = (a["id"].as_str(), a["action"].as_str()) else { continue };
+            let Some(p) = r.previous.iter().find(|p| p["id"] == pid) else { continue };
+            let thread = p["thread_id"].as_str().unwrap_or_default();
+            let done = format!("{pid}:{action}");
+            if thread.is_empty() || action == "leave" || Self::rv(ctx)?.previous_done.contains(&done) { continue; }
+            match action {
+                "reply" => {
+                    let text = a["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Still not addressed.");
+                    vcs.reply(&repo, &name, r.info.id, thread, text).await?;
+                }
+                "resolve" => vcs.resolve(&repo, &name, r.info.id, thread).await?,
+                _ => continue,
+            }
+            Self::rv(ctx)?.previous_done.push(done);
             self.save_ctx(key, ctx)?;
         }
         if matches!(verdict, "approve" | "request_changes") && r.verdict_set.as_deref() != Some(id) {
@@ -1191,6 +1281,36 @@ pub async fn list_requests(root: &Path, profile: &crate::profile::Profile, conn:
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn earlier_comments_carry_until_addressed_and_never_post_twice() {
+        use super::*;
+        // Pass 1 posted one comment; pass 2 starts with it as p1.
+        let posted = vec![json!({"file": "a.rs", "line": 10, "text": "x can overflow", "vcs_id": "41", "thread_id": "41"})];
+        let prev = carry_previous(&[], &BTreeMap::new(), posted);
+        assert_eq!(prev[0]["id"], "p1");
+        // A reviewer says it's still open; nothing else posted: it stays p1 and shows as open.
+        let mut r = Review { previous: prev.clone(), ..Default::default() };
+        r.previous_status.insert("p1".into(), json!({"status": "open", "note": "still unchecked"}));
+        let open = open_previous(&r);
+        assert_eq!((open.len(), open[0]["note"].as_str()), (1, Some("still unchecked")));
+        // An unedited team draft at a nearby line repeats it: dropped. Member text, or an edit, posts.
+        r.findings = vec![json!({"file": "a.rs", "line": 12, "comment": "x can overflow here"})];
+        let draft = json!({"file": "a.rs", "line": 12, "text": "x can overflow here", "source": "team"});
+        assert_eq!(duplicate_of_open(&r, &draft, Some(12)).as_deref(), Some("p1"));
+        let edited = json!({"file": "a.rs", "line": 12, "text": "x can overflow here, see #12", "source": "team"});
+        assert_eq!(duplicate_of_open(&r, &edited, Some(12)), None);
+        let mine = json!({"file": "a.rs", "line": 12, "text": "x can overflow here"});
+        assert_eq!(duplicate_of_open(&r, &mine, Some(12)), None);
+        assert_eq!(duplicate_of_open(&r, &draft, Some(20)), None, "more than 3 lines away");
+        // Addressed: gone next pass; a new posted comment is renumbered after the open ones.
+        r.previous_status.insert("p1".into(), json!({"status": "addressed"}));
+        let next = carry_previous(&r.previous, &r.previous_status, vec![json!({"file": "b.rs", "line": 1, "text": "new"})]);
+        assert_eq!(next.len(), 1);
+        assert_eq!((next[0]["id"].as_str(), next[0]["file"].as_str()), (Some("p1"), Some("b.rs")));
+    }
+
     use super::*;
 
     #[test]

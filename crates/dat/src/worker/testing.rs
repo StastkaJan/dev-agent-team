@@ -587,13 +587,13 @@ pub(crate) fn files_under(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// target/debug/dat. Unit tests run from target/debug/deps/dat-<hash>; cargo builds the binary
-/// beside it because the package has integration tests (crates/dat/tests/).
+/// target/debug/dat. Unit tests run from target/debug/deps/dat-<hash> (or deeper, in newer
+/// cargo's build-dir layout); cargo builds the binary in target/debug because the package has
+/// integration tests (crates/dat/tests/). The nearest ancestor holding a `dat` file.
 pub(crate) fn test_dat_exe() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let dat = exe.parent().and_then(Path::parent).unwrap().join("dat");
-    assert!(dat.is_file(), "{} is missing: run `cargo test -p dat`, which builds it for crates/dat/tests", dat.display());
-    dat
+    exe.ancestors().skip(1).map(|a| a.join("dat")).find(|d| d.is_file())
+        .unwrap_or_else(|| panic!("no dat binary above {}: run `cargo test -p dat`, which builds it for crates/dat/tests", exe.display()))
 }
 
 /// Kills the `dat worker daemon` of a root when dropped.
