@@ -32,6 +32,10 @@ pub struct Review {
     pub pr_review: bool,
     pub provider: Option<String>,
     pub drafts: Vec<Value>,
+    /// Review track: comments posted on an earlier pass and still open, with the reviewer's
+    /// note (ADR 0031): `{id, file, line, text, note}`.
+    #[serde(default)]
+    pub still_open: Vec<Value>,
     /// Review track: the PR head this diff is of; sent back with the submission.
     pub head: Option<String>,
     /// What the diff is: `worktree` (a local issue run's worktree), `pr` (the full PR diff at
@@ -98,6 +102,7 @@ impl Host {
             pr_review: r.is_object(),
             head: r["head"].as_str().map(String::from),
             drafts: r["findings"].as_array().or(ctx["self_review"]["findings"].as_array()).cloned().unwrap_or_default(),
+            still_open: still_open(r),
             scope: scope.into(),
             since: r["since"].as_str().map(String::from),
             checkpoint: (scope == "checkpoint").then(|| ctx["synced_sha"].as_str().map(String::from)).flatten(),
@@ -192,8 +197,31 @@ fn bounded(mut cmd: std::process::Command) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&diff).into_owned())
 }
 
+
+/// The review's earlier comments not reported addressed or outdated this pass (as dat's
+/// `review::open_previous`), with the reviewer's note.
+fn still_open(r: &Value) -> Vec<Value> {
+    r["previous"].as_array().into_iter().flatten().filter_map(|p| {
+        let st = &r["previous_status"][p["id"].as_str().unwrap_or_default()];
+        let status = st["status"].as_str().unwrap_or("open");
+        (status == "open" && p["thread_id"].is_string()).then(|| serde_json::json!({
+            "id": p["id"], "file": p["file"], "line": p["line"], "text": p["text"], "note": st["note"]}))
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn still_open_lists_earlier_comments_not_addressed() {
+        let r = serde_json::json!({
+            "previous": [
+                {"id": "p1", "file": "a", "line": 1, "text": "x", "thread_id": "41"},
+                {"id": "p2", "file": "b", "line": 2, "text": "y", "thread_id": "42"},
+                {"id": "p3", "file": "c", "line": 3, "text": "old, no thread"}],
+            "previous_status": {"p1": {"status": "open", "note": "still"}, "p2": {"status": "addressed"}}});
+        assert_eq!(super::still_open(&r), [serde_json::json!({"id": "p1", "file": "a", "line": 1, "text": "x", "note": "still"})]);
+    }
+
     use crate::testing::TestHost;
     use serde_json::Value;
 

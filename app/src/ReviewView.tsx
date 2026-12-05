@@ -15,6 +15,8 @@ interface Review {
   pr_review: boolean;
   provider?: string;
   drafts: any[];
+  /// Review track: comments posted on an earlier pass and still open (ADR 0031).
+  still_open?: StillOpen[];
   /// Review track: the PR head this diff is of.
   head?: string | null;
   /// "worktree": a local issue run; "pr": the full PR diff at the current pass;
@@ -26,6 +28,9 @@ interface Review {
   peers?: RepoReview[];
   repo?: string | null;
 }
+interface StillOpen { id: string; file: string; line: number | null; text: string; note?: string | null }
+type PreviousAction = { action: "leave" | "reply" | "resolve"; text: string };
+
 interface Comment {
   file: string;
   /// null = file-level comment (anchor line not in the diff).
@@ -51,6 +56,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
   /// The comment being edited, as it was: put back when the edit is dropped.
   const [editing, setEditing] = useState<Comment | null>(null);
   const [summary, setSummary] = useState("");
+  /// What to do with each earlier comment still open: leave (default), reply on its thread, resolve.
+  const [previous, setPrevious] = useState<Record<string, PreviousAction>>({});
   const [sent, setSent] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   /// Comment the prev/next buttons last jumped to.
@@ -130,7 +137,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
     try {
       setError(null);
       if (preview) await invoke("submit_pr_review", { ...preview, verdict, comments, head: review.head ?? "" });
-      else await invoke("submit_review", { key: issueKey, verdict, summary, comments, head: review.head ?? null });
+      else await invoke("submit_review", { key: issueKey, verdict, summary, comments, head: review.head ?? null,
+        previous_actions: Object.entries(previous).filter(([, a]) => a.action !== "leave").map(([id, a]) => ({ id, ...a })) });
       setSent(review.pr_review
         ? verdict === "skip" ? "Skipped: nothing posted." : preview
           ? `Posted ${comments.length} comment(s), verdict ${verdict}.`
@@ -140,6 +148,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
         : "Changes requested. The selected workflow addresses your comments and updates the PR.");
       setComments([]);
       setSummary("");
+      setPrevious({});
     } catch (e) {
       setError(String(e));
     } finally {
@@ -147,8 +156,38 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
     }
   };
 
+  const stillOpen = !preview ? review.still_open ?? [] : [];
+  const earlier = stillOpen.length > 0 && (
+    <details className="still-open" open>
+      <summary>Still open from last review ({stillOpen.length})</summary>
+      {stillOpen.map((p) => {
+        const a = previous[p.id] ?? { action: "leave", text: "" };
+        const set = (next: Partial<PreviousAction>) => setPrevious({ ...previous, [p.id]: { ...a, ...next } });
+        return (
+          <div key={p.id} className="still-open-item">
+            <div className="small"><code>{p.file}{p.line != null ? `:${p.line}` : ""}</code> {p.text}</div>
+            {p.note && <div className="muted small">Reviewer: {p.note}</div>}
+            <label className="small">
+              <select aria-label={`What to do with ${p.id}`} value={a.action}
+                onChange={(e) => set({ action: e.target.value as PreviousAction["action"] })}>
+                <option value="leave">Leave (post nothing)</option>
+                <option value="reply">Reply on its thread</option>
+                <option value="resolve">Resolve</option>
+              </select>
+            </label>
+            {a.action === "reply" && (
+              <textarea rows={2} aria-label={`Reply to ${p.id}`} placeholder="Still not addressed: …"
+                value={a.text} onChange={(e) => set({ text: e.target.value })} />
+            )}
+          </div>
+        );
+      })}
+    </details>
+  );
+
   const verdict = review.pr_review ? <>
     {sent && <div className="ok">{sent}</div>}
+    {earlier}
     <p className="muted small">
       Inline comments only, no summary comment. Comments drafted by the team are prefixed when posted. Nothing is posted before you submit.
     </p>

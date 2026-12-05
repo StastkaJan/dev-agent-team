@@ -61,7 +61,7 @@ remote_commands! {
     issue_detail(key: String);
     job(id: String, from: usize);
     review(key: String);
-    submit_review(key: String, verdict: String, summary: String, comments: Value, head: Option<String>);
+    submit_review(key: String, verdict: String, summary: String, comments: Value, head: Option<String>, previous_actions: Option<Value>);
     findings(key: Option<String>);
     review_requests();
     review_preview(repo: String, id: u64);

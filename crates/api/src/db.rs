@@ -352,7 +352,10 @@ impl Host {
     /// Picked up by `dat serve` before the issue's next step (§ in-app review).
     /// `head`: the PR head the app showed. A PR review needs it: a PR that moved since refuses
     /// the post instead of misplacing it. Issue-track reviews have no head.
-    pub fn submit_review(&self, key: String, verdict: String, summary: String, comments: Value, head: Option<String>) -> Result<(), String> {
+    /// `previous_actions`: the member's `{id, action: leave | reply | resolve, text?}` per earlier
+    /// comment still open (ADR 0031).
+    pub fn submit_review(&self, key: String, verdict: String, summary: String, comments: Value, head: Option<String>,
+        previous_actions: Option<Value>) -> Result<(), String> {
         if !["approve", "request_changes", "comment", "skip"].contains(&verdict.as_str()) {
             return Err(format!("unknown verdict {verdict}"));
         }
@@ -370,7 +373,10 @@ impl Host {
                     .into());
             }
         }
-        let answer = serde_json::json!({"verdict": verdict, "summary": summary, "head": head, "comments": comments});
+        let mut answer = serde_json::json!({"verdict": verdict, "summary": summary, "head": head, "comments": comments});
+        if let Some(a) = previous_actions.filter(|a| a.as_array().is_some_and(|a| !a.is_empty())) {
+            answer["previous_actions"] = a;
+        }
         let now = now();
         // Ids are per second: a second review within it gets a suffix.
         dat_core::schema::insert_inbox_id(&format!("{key}-review-{now}"), |id| c.execute(
@@ -595,8 +601,8 @@ mod tests {
     #[test]
     fn a_review_needs_a_known_verdict() {
         let t = TestHost::new();
-        assert_eq!(t.host.submit_review("T-1".into(), "lgtm".into(), "".into(), json!([]), None).unwrap_err(), "unknown verdict lgtm");
-        t.host.submit_review("T-1".into(), "approve".into(), "ok".into(), json!([{"line": 3}]), None).unwrap();
+        assert_eq!(t.host.submit_review("T-1".into(), "lgtm".into(), "".into(), json!([]), None, None).unwrap_err(), "unknown verdict lgtm");
+        t.host.submit_review("T-1".into(), "approve".into(), "ok".into(), json!([{"line": 3}]), None, None).unwrap();
         let (kind, state, answer): (String, String, String) = t.host.open().unwrap()
             .query_row("SELECT kind, state, answer_json FROM inbox", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
@@ -605,32 +611,35 @@ mod tests {
 
         t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('calc-pr7', 'MY_REVIEW', 1, 1, '{"review":{"head":"h1"}}')"#);
         // An old app sends no head: it may show an earlier pass than the stored one.
-        let err = t.host.submit_review("calc-pr7".into(), "comment".into(), "".into(), json!([]), None).unwrap_err();
+        let err = t.host.submit_review("calc-pr7".into(), "comment".into(), "".into(), json!([]), None, None).unwrap_err();
         assert!(err.contains("reload"), "{err}");
         let n: i64 = t.host.open().unwrap()
             .query_row("SELECT count(*) FROM inbox WHERE team_id='calc-pr7'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0, "nothing is stamped with a head the app never showed");
         // The issue track has no head to bind to.
         t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-2', 'LOCAL_REVIEW', 1, 1, '{"review":null}')"#);
-        t.host.submit_review("T-2".into(), "approve".into(), "".into(), json!([]), None).unwrap();
+        t.host.submit_review("T-2".into(), "approve".into(), "".into(), json!([]), None, None).unwrap();
 
         // The head the app showed wins over the one a newer pass saved since.
-        t.host.submit_review("calc-pr7".into(), "approve".into(), "".into(), json!([]), Some("h0".into())).unwrap();
+        t.host.submit_review("calc-pr7".into(), "approve".into(), "".into(), json!([]), Some("h0".into()),
+            Some(json!([{"id": "p1", "action": "reply", "text": "still open"}]))).unwrap();
         let answer: String = t.host.open().unwrap()
             .query_row("SELECT answer_json FROM inbox WHERE team_id='calc-pr7'", [], |r| r.get(0)).unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).unwrap()["head"], "h0");
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["head"], "h0");
+        assert_eq!(answer["previous_actions"], json!([{"id": "p1", "action": "reply", "text": "still open"}]));
     }
 
     #[test]
     fn two_reviews_within_one_second_both_land() {
         let t = TestHost::new();
-        t.host.submit_review("T-1".into(), "comment".into(), "a".into(), json!([]), None).unwrap();
-        t.host.submit_review("T-1".into(), "approve".into(), "b".into(), json!([]), None).unwrap();
+        t.host.submit_review("T-1".into(), "comment".into(), "a".into(), json!([]), None, None).unwrap();
+        t.host.submit_review("T-1".into(), "approve".into(), "b".into(), json!([]), None, None).unwrap();
         // And under an id of this second (or the next) already taken.
         let now = crate::now();
         t.sql(&format!("INSERT OR IGNORE INTO inbox (id, team_id, kind, state, created_at) VALUES ('T-1-review-{now}', 'T-1', 'review', 'closed', {now}),
                         ('T-1-review-{}', 'T-1', 'review', 'closed', {now})", now + 1));
-        t.host.submit_review("T-1".into(), "skip".into(), "c".into(), json!([]), None).unwrap();
+        t.host.submit_review("T-1".into(), "skip".into(), "c".into(), json!([]), None, None).unwrap();
         let n: i64 = t.host.open().unwrap().query_row("SELECT COUNT(*) FROM inbox WHERE state='answered'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 3);
     }
