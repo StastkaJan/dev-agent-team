@@ -52,6 +52,8 @@ const codeProblem = (code: string) => code.trim() === "" ? "Paste the code the w
 /** This machine's facts in the `doctor` rows: shown here under Machines, not in Workspace › Setup check. */
 const isImage = (c: { name: string }) => c.name.startsWith("Image ") || c.name.startsWith("Box image ");
 export const isMachineCheck = (c: { name: string }) => isImage(c) || c.name === "Docker version" || c.name === "Agent network";
+/// MCP rows of the setup check: shown in Chat › MCP servers instead.
+export const isMcpCheck = (c: { name: string }) => c.name.startsWith("MCP ");
 
 const gib = (b: number) => `${(b / 2 ** 30).toFixed(1)} GiB`;
 const blank = (): WorkerRow => ({ name: "", ssh: null, root: "~/dat-worker", jobs: 3, drain: false, command: null });

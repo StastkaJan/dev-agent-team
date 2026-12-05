@@ -16,7 +16,13 @@ export default function McpServers({ on, onToggle, onError, onNotice }: {
   const [picking, setPicking] = useState<{ server: string; tools: McpTool[]; chosen: Record<string, boolean> } | null>(null);
   const [busy, setBusy] = useState(false);
   const [loginUrl, setLoginUrl] = useState<string | null>(null);
-  const load = () => invoke<McpStatus>("mcp_status").then(setMcp).catch((e) => onError(String(e)));
+  // Config problems the setup check finds (a role naming an unknown server/tool): shown here.
+  const [problems, setProblems] = useState<{ name: string; detail: string }[]>([]);
+  const load = () => {
+    invoke<McpStatus>("mcp_status").then(setMcp).catch((e) => onError(String(e)));
+    invoke<{ name: string; ok: boolean; detail: string }[]>("settings_action", { action: "doctor", input: {} })
+      .then((rows) => setProblems(rows.filter((r) => r.name.startsWith("MCP ") && !r.ok))).catch(() => setProblems([]));
+  };
   // Loaded at mount too: the header button shows the count.
   useEffect(() => { load(); }, [open]);
   const act = async (f: () => Promise<void>) => {
@@ -94,6 +100,7 @@ export default function McpServers({ on, onToggle, onError, onNotice }: {
               <LoginUrl url={loginUrl} />
               {mcp?.restart_pending && <div className="chat-popover-hint">Restart pending (new image).</div>}
               <div className="chat-popover-hint">Used by this chat and by agents in runs.</div>
+              {problems.map((p) => <div key={p.name} className="error small">{p.name}: {p.detail}</div>)}
             </div>
             {form ? <div className="chat-system">
               <input autoFocus placeholder="name (letters, digits, -)" value={form.name} onChange={(e) => set("name", e.target.value)} />

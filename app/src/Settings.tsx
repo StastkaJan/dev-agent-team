@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { packageRoutes, type Package } from "./Packages";
-import Workers, { isMachineCheck } from "./Workers";
+import Workers, { isMachineCheck, isMcpCheck } from "./Workers";
 import { Modal, SecretInput, ago, masked } from "./util";
 import type { Connection, Issue } from "./types";
 import RemoteSettings, { type RemoteInfo } from "./RemoteSettings";
@@ -84,7 +84,7 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
   const checkSetup = useCallback(() => {
     invoke<{ name: string; ok: boolean; warn?: boolean; detail: string }[]>("settings_action", { action: "doctor", input: {} })
       // Images, Docker version and the agent network are shown under Machines › local.
-      .then((all) => setDoctor(all.filter((c) => !isMachineCheck(c)))).catch((e) => setError(String(e)));
+      .then((all) => setDoctor(all.filter((c) => !isMachineCheck(c) && !isMcpCheck(c)))).catch((e) => setError(String(e)));
   }, []);
   useEffect(() => { checkSetup(); }, [checkSetup]);
   // dat answers from a test of the last 10 minutes unless `fresh` ("Test again").
