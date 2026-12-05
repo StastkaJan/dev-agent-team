@@ -429,11 +429,80 @@ pub fn redact(line: &str, secret: &str) -> String {
     if secret.is_empty() { line.to_string() } else { line.replace(secret, "<redacted>") }
 }
 
-/// `text` without the job's MCP key: on a worker it is a laptop grant's (run host spec §6.2).
-fn redact_mcp_key(text: &str, job: &Job<'_>) -> String {
-    match job.mcp {
-        Some(m) => redact(text, &m.key),
-        None => text.to_string(),
+/// What `read` needs of a job: a fresh one's, or (`adopt`) one a previous daemon started.
+struct Reading<'a> {
+    id: &'a str,
+    job_dir: &'a Path,
+    timeout: std::time::Duration,
+    /// The login's value.
+    token: &'a str,
+    /// On a worker, a laptop grant's (run host spec §6.2).
+    mcp_key: Option<&'a str>,
+}
+
+impl Reading<'_> {
+    fn of<'a>(job: &'a Job<'_>) -> Reading<'a> {
+        Reading { id: job.id, job_dir: job.job_dir, timeout: std::time::Duration::from_secs(job.agent.timeout_secs),
+            token: &job.token.1, mcp_key: job.mcp.map(|m| m.key.as_str()) }
+    }
+
+    /// `text` without the job's MCP key.
+    fn redact_mcp_key(&self, text: &str) -> String {
+        match self.mcp_key {
+            Some(k) => redact(text, k),
+            None => text.to_string(),
+        }
+    }
+}
+
+/// The agent's `docker run`: this process's child, or (a worker with tmux, ADR 0007) a tmux
+/// session with the lines `read` should skip (an adopted job's, already sent).
+enum Proc {
+    Child(tokio::process::Child, StderrTail),
+    Session(crate::worker::tmux::Job, usize),
+}
+
+impl Proc {
+    fn exited(&mut self) -> bool {
+        match self {
+            Proc::Child(c, _) => c.try_wait().is_ok_and(|s| s.is_some()),
+            Proc::Session(j, _) => j.ended(),
+        }
+    }
+
+    /// Kills it without waiting (a session: ends it).
+    fn kill_now(self) {
+        match self {
+            Proc::Child(mut c, _) => drop(c.start_kill()),
+            Proc::Session(j, _) => drop(j),
+        }
+    }
+
+    /// Waits up to `limit` for it to end, then kills it.
+    async fn stop(mut self, limit: std::time::Duration) {
+        let until = std::time::Instant::now() + limit;
+        while !self.exited() && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        match self {
+            Proc::Child(mut c, _) => drop(c.kill().await),
+            Proc::Session(j, _) => drop(j),
+        }
+    }
+}
+
+/// The agent's stdout lines: from its pipe, or from a session's `out` file.
+enum Lines {
+    Pipe(tokio::io::Lines<BufReader<tokio::process::ChildStdout>>),
+    Tail(crate::worker::tmux::Tail),
+}
+
+impl Lines {
+    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        match self {
+            Lines::Pipe(l) => l.next_line().await,
+            Lines::Tail(t) => t.next_line().await,
+        }
     }
 }
 
@@ -757,26 +826,26 @@ impl Drop for BoxFreeze {
 struct Starting<'a> {
     docker: &'a str,
     name: &'a str,
-    child: Option<tokio::process::Child>,
+    proc: Option<Proc>,
     limit: std::time::Duration,
 }
 
 impl Drop for Starting<'_> {
     fn drop(&mut self) {
-        let Some(mut child) = self.child.take() else { return };
+        let Some(mut proc) = self.proc.take() else { return };
         docker_call_sync(self.docker, &["rm", "-f", self.name], self.limit);
         let until = std::time::Instant::now() + self.limit;
-        while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+        while !proc.exited() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let _ = child.start_kill();
+        proc.kill_now();
         docker_call_sync(self.docker, &["rm", "-f", self.name], self.limit);
     }
 }
 
 /// Waits until `container` runs or ended (its mounts are resolved then) or the `docker run`
 /// process is gone (true), or `limit` passed (false). The deadline bounds every poll too.
-async fn wait_started(docker: &str, container: &str, child: &mut tokio::process::Child, limit: std::time::Duration) -> bool {
+async fn wait_started(docker: &str, container: &str, child: &mut Proc, limit: std::time::Duration) -> bool {
     let until = std::time::Instant::now() + limit;
     loop {
         let left = until.saturating_duration_since(std::time::Instant::now());
@@ -785,7 +854,7 @@ async fn wait_started(docker: &str, container: &str, child: &mut tokio::process:
         }
         let out = docker_call(docker, &["inspect", "-f", "{{.State.Status}}", container], left).await;
         if out.is_ok_and(|o| matches!(String::from_utf8_lossy(&o.stdout).trim(), "running" | "paused" | "exited" | "dead"))
-            || child.try_wait().is_ok_and(|s| s.is_some())
+            || child.exited()
         {
             return true;
         }
@@ -796,11 +865,71 @@ async fn wait_started(docker: &str, container: &str, child: &mut tokio::process:
 /// `run` with the prompt and schema already loaded. `on_line` sees each raw stream line with
 /// its signal: a worker forwards the raw lines into the laptop's transcript.
 pub async fn run_with(job: &Job<'_>, schema: &str, prompt: &str, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
-    run_with_docker("docker", FREEZE, job, schema, prompt, on_line).await
+    run_with_docker("docker", FREEZE, job, schema, prompt, None, on_line).await
+}
+
+/// `run_with`, the container in a tmux session of `host` (a worker's job, ADR 0007).
+pub async fn run_in(job: &Job<'_>, schema: &str, prompt: &str, host: &crate::worker::tmux::Host, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
+    run_with_docker("docker", FREEZE, job, schema, prompt, Some(host), on_line).await
+}
+
+/// Follows agent job `id`, which a previous daemon started in its tmux session, to its outcome:
+/// its stdout past the `seen` lines already sent goes to `on_line`, redacted as `run_with`
+/// would with the login read back from the running container. Cancelled (dropped), it ends
+/// the session and removes the container and `allow`, as a fresh job's cancel does.
+pub async fn adopt(docker: &str, tmux: std::sync::Arc<dat_remote::server::term::Tmux>, job_dir: &Path, id: &str, seen: usize,
+    allow: PathBuf, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
+    use crate::worker::tmux::{Adopt, Job as SessionJob, Spool};
+    let spool = Spool::of(job_dir);
+    let a: Adopt = serde_json::from_str(&std::fs::read_to_string(spool.adopt()).context("the job can't be followed on")?)?;
+    let session = dat_remote::server::term::job_session(id).context("invalid job id")?;
+    let name = format!("dat-{id}");
+    let job = SessionJob::adopt(tmux, &session, spool);
+    let _cleanup = Adopted { docker: docker.to_string(), name: name.clone(), allow };
+    let env = docker_call(docker, &["inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", &name], FREEZE.call).await?;
+    let prefix = format!("{}=", a.token_var);
+    let token = String::from_utf8_lossy(&env.stdout).lines().find_map(|l| l.strip_prefix(&prefix).map(str::to_string))
+        .filter(|_| env.status.success()).context("its container is gone, so its output can't be redacted")?;
+    let left = (a.deadline - crate::db::now()).max(1) as u64;
+    let r = Reading { id, job_dir, timeout: std::time::Duration::from_secs(left), token: &token, mcp_key: None };
+    read(docker, &r, Proc::Session(job, seen), on_line).await
+}
+
+/// `ContainerCleanup` of an adopted job, with the daemon's docker.
+struct Adopted {
+    docker: String,
+    name: String,
+    allow: PathBuf,
+}
+
+impl Drop for Adopted {
+    fn drop(&mut self) {
+        docker_call_sync(&self.docker, &["rm", "-f", &self.name], FREEZE.call);
+        let _ = std::fs::remove_file(&self.allow);
+        let _ = std::fs::remove_file(self.allow.with_extension("registries"));
+    }
+}
+
+/// Starts the container's session: a fresh spool, `adopt.json` when a restarted daemon may follow
+/// the job on (`host.adoptable` and nothing else the daemon holds in memory: MCP, a Codex
+/// schema, the browser's checks).
+fn start_session(docker: &str, job: &Job<'_>, host: &crate::worker::tmux::Host, args: &[String], codex: bool) -> Result<Proc> {
+    use crate::worker::tmux::{script, Adopt, Job as SessionJob, Spool};
+    let name = dat_remote::server::term::job_session(job.id).context("invalid job id")?;
+    let spool = Spool::of(job.job_dir);
+    let text = script(&spool, &job.job_dir.join("stream.jsonl"), docker, args);
+    let mut env = vec![(job.token.0.as_str(), job.token.1.as_str())];
+    env.extend(job.mcp.map(|m| ("DAT_MCP_KEY", m.key.as_str())));
+    let session = SessionJob::start(host.tmux.clone(), &name, job.job_dir, spool, &text, &env)?;
+    if host.adoptable && job.mcp.is_none() && !codex && job.agent.role != BROWSER_ROLE {
+        let a = Adopt { token_var: job.token.0.clone(), deadline: crate::db::now() + job.agent.timeout_secs as i64 };
+        std::fs::write(Spool::of(job.job_dir).adopt(), serde_json::to_string(&a)?)?;
+    }
+    Ok(Proc::Session(session, 0))
 }
 
 async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, schema: &str, prompt: &str,
-    on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
+    host: Option<&crate::worker::tmux::Host>, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
     let a = job.agent;
     check_token_var(&job.token.0)?;
     let run_box = job.worktree.and_then(|wt| wt.file_name()?.to_str().filter(|k| crate::stack::valid_key(k)).map(crate::stack::box_name));
@@ -834,33 +963,38 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
     // A container a killed start left `created` would block the name.
     let _ = docker_call(docker, &["rm", "-f", &name], limits.call).await;
     let uid_gid = format!("{}:{}", id("-u")?, id("-g")?);
-    let mut child = tokio::process::Command::new(docker)
-        .args(docker_args(job, &uid_gid, schema, prompt))
-        .env(&job.token.0, &job.token.1)
-        .envs(job.mcp.map(|m| ("DAT_MCP_KEY", m.key.as_str())))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    // Drained from the start (a full pipe would stall the agent): the reason an agent that
-    // ends without a result gives.
-    let stderr = StderrTail::spawn(child.stderr.take());
-    let mut starting = Starting { docker, name: &name, child: Some(child), limit: limits.call };
-    let started = wait_started(docker, &name, starting.child.as_mut().expect("just set"), limits.start).await;
-    let mut child = starting.child.take().expect("just set");
+    let args = docker_args(job, &uid_gid, schema, prompt);
+    let proc = match host {
+        Some(h) => start_session(docker, job, h, &args, codex)?,
+        None => {
+            let mut child = tokio::process::Command::new(docker)
+                .args(&args)
+                .env(&job.token.0, &job.token.1)
+                .envs(job.mcp.map(|m| ("DAT_MCP_KEY", m.key.as_str())))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            // Drained from the start (a full pipe would stall the agent): the reason an agent
+            // that ends without a result gives.
+            let stderr = StderrTail::spawn(child.stderr.take());
+            Proc::Child(child, stderr)
+        }
+    };
+    let mut starting = Starting { docker, name: &name, proc: Some(proc), limit: limits.call };
+    let started = wait_started(docker, &name, starting.proc.as_mut().expect("just set"), limits.start).await;
+    let proc = starting.proc.take().expect("just set");
     if !started {
         // Never thaw the box while this container could still resolve its mounts: it goes
         // first, and so does the `docker run` that could still create it.
         let _ = docker_call(docker, &["rm", "-f", &name], limits.call).await;
-        if tokio::time::timeout(limits.call, child.wait()).await.is_err() {
-            let _ = child.kill().await;
-        }
+        proc.stop(limits.call).await;
         let _ = docker_call(docker, &["rm", "-f", &name], limits.call).await;
         freeze.unpause();
         anyhow::bail!("agent container did not start within {} s; box was kept frozen until it was removed", limits.start.as_secs());
     }
     freeze.unpause();
-    let mut out = read(docker, job, child, stderr, on_line).await?;
+    let mut out = read(docker, &Reading::of(job), proc, on_line).await?;
     if a.role == BROWSER_ROLE {
         attach_checks(&mut out, job.job_dir);
     }
@@ -940,10 +1074,11 @@ pub fn from_strict(v: serde_json::Value, s: &serde_json::Value) -> serde_json::V
     }
 }
 
-async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, stderr: StderrTail,
-    mut on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
-    let a = job.agent;
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+async fn read(docker: &str, job: &Reading<'_>, mut proc: Proc, mut on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
+    let mut lines = match &mut proc {
+        Proc::Child(c, _) => Lines::Pipe(BufReader::new(c.stdout.take().expect("invariant: stdout is piped")).lines()),
+        Proc::Session(j, skip) => Lines::Tail(j.tail(*skip).await?),
+    };
 
     let mut out = Outcome::default();
     // A result or an API error: the agent said how it ended.
@@ -956,7 +1091,7 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, std
     let read = async {
         while let Some(line) = lines.next_line().await? {
             use std::io::Write;
-            let line = redact_mcp_key(&redact(&line, &job.token.1), job);
+            let line = job.redact_mcp_key(&redact(&line, job.token));
             writeln!(transcript, "{line}")?;
             let signal = parse_line(&line);
             on_line(&line, &signal);
@@ -985,8 +1120,7 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, std
         }
         anyhow::Ok(())
     };
-    let timeout = std::time::Duration::from_secs(a.timeout_secs);
-    if tokio::time::timeout(timeout, read).await.is_err() {
+    if tokio::time::timeout(job.timeout, read).await.is_err() {
         out.timed_out = true;
         out.is_error = true;
         let _ = tokio::process::Command::new(docker)
@@ -994,16 +1128,25 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, std
             .status()
             .await;
     }
-    let status = child.wait().await?;
+    let code = match &mut proc {
+        Proc::Child(child, _) => {
+            let status = child.wait().await?;
+            match (status.code(), std::os::unix::process::ExitStatusExt::signal(&status)) {
+                (Some(c), _) => format!("exit code {c}"),
+                (None, Some(s)) => format!("signal {s}"),
+                _ => status.to_string(),
+            }
+        }
+        Proc::Session(j, _) => j.wait().await,
+    };
     if !ended && !out.timed_out {
         // Gone without a word on stdout (a missing CLI, a refused argument, a crash): its exit
         // and the end of its stderr, which is where it said why.
-        let said = redact_login(&redact_mcp_key(&stderr.finish().await, job), &job.token.1);
-        let code = match (status.code(), std::os::unix::process::ExitStatusExt::signal(&status)) {
-            (Some(c), _) => format!("exit code {c}"),
-            (None, Some(s)) => format!("signal {s}"),
-            _ => status.to_string(),
+        let said = match proc {
+            Proc::Child(_, stderr) => stderr.finish().await,
+            Proc::Session(j, _) => j.stderr(4 * STDERR_TAIL),
         };
+        let said = redact_login(&job.redact_mcp_key(&said), job.token);
         out.is_error = true;
         out.text = Some(match said.as_str() {
             "" => format!("the agent ended without a result ({code}, no stderr)"),
@@ -1915,7 +2058,7 @@ exit 0
         let a = agent("rw", &["ro"], &[]);
         let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(wt), job_dir,
             token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None, peers: None };
-        run_with_docker(docker, limits, &job, "{}", "p", |_, _| {}).await
+        run_with_docker(docker, limits, &job, "{}", "p", None, |_, _| {}).await
     }
 
     #[tokio::test]
@@ -1939,6 +2082,29 @@ exit 0
         std::fs::write(tmp.path().join("on_run"), "exit 0").unwrap();
         let out = run_fake(&docker, FAST, &wt, &job_dir).await.unwrap();
         assert!(out.is_error && out.text.as_deref().is_some_and(|t| t.contains("exit code 0")), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_worker_job_runs_in_its_tmux_session_with_the_login_off_argv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let (docker, log) = fake_docker(tmp.path(), "", "running");
+        std::fs::write(tmp.path().join("on_run"), "printf '%s\\n' \"{\\\"type\\\":\\\"result\\\",\\\"subtype\\\":\\\"success\\\",\\\"is_error\\\":false,\\\"result\\\":\\\"saw $CLAUDE_CODE_OAUTH_TOKEN\\\"}\"").unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tmux_bin = crate::worker::tmux::fake_tmux(&bin);
+        let host = crate::worker::tmux::Host { tmux: crate::worker::tmux::probe(tmp.path(), &tmux_bin).unwrap(), adoptable: true };
+        let a = agent("rw", &["ro"], &[]);
+        let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "tok-0123456789".to_string());
+        let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(&wt), job_dir: &job_dir,
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None, peers: None };
+        let out = run_with_docker(&docker, FAST, &job, "{}", "p", Some(&host), |_, _| {}).await.unwrap();
+        assert!(!out.is_error && out.text.as_deref() == Some("saw <redacted>"), "the container got the login, the outcome not: {out:?}");
+        let tmux_log = std::fs::read_to_string(bin.join("tmux.log")).unwrap();
+        assert!(tmux_log.contains("new-session -d -s dat-job-t5-freeze-j1") && !tmux_log.contains("tok-0123456789"), "{tmux_log}");
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("tok-0123456789"));
+        assert!(std::fs::read_to_string(job_dir.join("stream.jsonl")).unwrap().contains("saw <redacted>"));
+        assert!(!job_dir.join("session").exists(), "the spool (raw output, the env file) goes with the job");
     }
 
     #[tokio::test]
@@ -1966,7 +2132,7 @@ exit 0
         let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(&wt), job_dir: &job_dir,
             token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp), peers: None };
         let mut seen = String::new();
-        let out = run_with_docker(&docker, FAST, &job, "{}", "p", |l, _| seen.push_str(l)).await.unwrap();
+        let out = run_with_docker(&docker, FAST, &job, "{}", "p", None, |l, _| seen.push_str(l)).await.unwrap();
         let transcript = std::fs::read_to_string(job_dir.join("stream.jsonl")).unwrap();
         assert!(transcript.contains("DAT_MCP_KEY=<redacted>") && !transcript.contains(key), "{transcript}");
         assert!(!seen.contains(key), "{seen}");

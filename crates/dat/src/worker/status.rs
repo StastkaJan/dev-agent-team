@@ -132,6 +132,10 @@ pub struct Jobs {
     pub mine: usize,
     /// The worker owner's `jobs_max`; Plan 3 enforces it.
     pub max: Option<usize>,
+    /// The tmux sessions of the asker's running jobs (ADR 0007): attachable from the
+    /// Terminals screen of this machine's `dat remote serve`.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -164,7 +168,6 @@ impl Check {
     pub fn ok(name: &str, detail: impl Into<String>) -> Check {
         Check { name: name.into(), ok: true, warn: false, detail: detail.into() }
     }
-    #[allow(dead_code)] // the laptop's checks (`dat worker check`) warn
     pub fn warn(name: &str, detail: impl Into<String>) -> Check {
         Check { name: name.into(), ok: true, warn: true, detail: detail.into() }
     }
@@ -189,7 +192,9 @@ pub struct Facts {
     pub mount_ok: Option<bool>,
     pub git: bool,
     pub setsid: bool,
-    /// Probes that didn't answer within their limit or `GATHER_LIMIT`: `git`, `setsid`,
+    /// `tmux -V`'s answer; `None`: no tmux, so agent jobs run without sessions (ADR 0007).
+    pub tmux: Option<String>,
+    /// Probes that didn't answer within their limit or `GATHER_LIMIT`: `git`, `setsid`, `tmux`,
     /// `findmnt`, `docker version`, `docker info`, `docker images`, `docker ps`,
     /// `docker image inspect`.
     pub timed_out: BTreeSet<&'static str>,
@@ -279,9 +284,10 @@ pub async fn gather(docker: Option<&str>, root: &Path) -> Facts {
     let wt = root.join("data/worktrees");
     let made = std::fs::create_dir_all(&wt).is_ok();
     let wt_arg = wt.to_string_lossy().into_owned();
-    let (git, setsid, mount, version) = tokio::join!(
+    let (git, setsid, tmux, mount, version) = tokio::join!(
         output("git", &["--version"], deadline),
         output("setsid", &["--version"], deadline),
+        output("tmux", &["-V"], deadline),
         async { if made { output("findmnt", &["-n", "-o", "OPTIONS", "-T", &wt_arg], deadline).await } else { Probe::Failed } },
         async {
             match docker {
@@ -295,6 +301,7 @@ pub async fn gather(docker: Option<&str>, root: &Path) -> Facts {
     let ok = |o: Option<Output>| o.filter(|o| o.status.success());
     f.git = ok(seen(t, "git", git)).is_some();
     f.setsid = ok(seen(t, "setsid", setsid)).is_some();
+    f.tmux = ok(seen(t, "tmux", tmux)).map(|o| stdout(&o)).filter(|v| !v.is_empty() && v.len() <= 64);
     f.mount_ok = ok(seen(t, "findmnt", mount)).map(|o| crate::stack::mount_flags_ok(&stdout(&o)));
     let Some(d) = docker else { return f };
     match seen(t, "docker version", version) {
@@ -409,6 +416,10 @@ pub fn checks(f: &Facts, worktrees: &Path) -> Vec<Check> {
     out.push(if f.setsid { Check::ok("setsid", "installed") }
         else if late("setsid") { Check::fail("setsid", "`setsid --version` timed out") }
         else { Check::fail("setsid", "install util-linux, whose setsid starts the daemon") });
+    out.push(match &f.tmux {
+        Some(v) => Check::ok("tmux", v.clone()),
+        None => Check::warn("tmux", "missing → jobs not attachable, and a daemon restart fails them: install tmux 2.9 or newer"),
+    });
     let dir = worktrees.display().to_string();
     out.push(match f.mount_ok {
         Some(true) => Check::ok("Worktrees mount", "nosuid,nodev"),
@@ -907,7 +918,7 @@ mod tests {
 
     fn facts() -> Facts {
         Facts {
-            docker: Some("29.1.2".into()), sysbox: true, mount_ok: Some(true), git: true, setsid: true,
+            docker: Some("29.1.2".into()), sysbox: true, mount_ok: Some(true), git: true, setsid: true, tmux: Some("tmux 3.4".into()),
             tags: ["dat/agent-base:latest", "dat/agent-playwright:latest", "dat/proxy:latest", "dat/mcp:latest", "dat/box:latest", "dat/egress:latest", "ssp-app:latest", "node:20"]
                 .map(String::from).into(),
             ..Default::default()
@@ -975,6 +986,8 @@ mod tests {
         assert!(m.detail.contains("sudo mount --bind -o nosuid,nodev /home/u/w/data/worktrees") && m.detail.contains("/etc/fstab"), "{}", m.detail);
         assert!(find(Facts { sysbox: false, ..facts() }, "Sysbox").detail.contains("sysbox-runc"));
         assert!(!find(Facts { git: false, ..facts() }, "Git").ok);
+        let t = find(Facts { tmux: None, ..facts() }, "tmux");
+        assert!(t.ok && t.warn && t.detail.starts_with("missing → jobs not attachable"), "{t:?}");
         assert!(find(Facts { mount_ok: None, ..facts() }, "Worktrees mount").detail.contains("findmnt failed or timed out"));
         let late = Facts { sysbox: false, tags: Default::default(), timed_out: ["docker info", "docker images", "docker ps"].into(), ..facts() };
         assert!(find(late.clone(), "Sysbox").detail.contains("timed out"));

@@ -1072,7 +1072,7 @@ fn tmux_version() -> Option<String> {
 fn tmux_row(version: Option<&str>) -> Value {
     let Some(text) = version else {
         return json!({"name": "tmux", "ok": true, "warn": true,
-            "detail": "install tmux for host terminals (desktop and phone)"});
+            "detail": "install tmux for host terminals (desktop and phone) and attachable worker jobs"});
     };
     let shown = text.trim().trim_start_matches("tmux").trim();
     match dat_remote::server::term::tmux_version(text) {
