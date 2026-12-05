@@ -47,7 +47,7 @@ impl Hosted {
     pub fn new(root: &Path, repo: &Repo) -> Result<Self> {
         let (provider, url, host) = api_host(repo)?;
         let api = url.as_str().trim_end_matches('/').to_string();
-        let auth = crate::connections::resolve(root, &repo.vcs, &host)?;
+        let auth = crate::connections::resolve_for_repo(root, repo, &host)?;
         let token = auth.token().context("hosted providers authenticate with a token")?.to_string();
         ensure!(
             url.scheme() == "https"

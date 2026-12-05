@@ -15,6 +15,15 @@ const SECRET_KEYS: &[&str] = &[
     "JIRA_TOKEN",
 ];
 
+/// `.env` key prefix of a repo's own token and email (Settings › Repos): `REPO_<NAME>_TOKEN`.
+const REPO_PREFIX: &str = "REPO_";
+
+/// What Settings shows of a secret: its last 4 characters, only when the rest stays hidden.
+fn hint(value: &str) -> Option<String> {
+    let n = value.chars().count();
+    (n >= 12).then(|| value.chars().skip(n - 4).collect())
+}
+
 fn chat_keys() -> impl Iterator<Item = &'static &'static str> {
     crate::chat::PROVIDERS.iter().map(|p| &p.3).filter(|k| !k.is_empty())
 }
@@ -410,14 +419,15 @@ pub fn read(root: &Path) -> Result<Value> {
     let mut keys: BTreeSet<String> = SECRET_KEYS.iter().chain(chat_keys()).map(|k| k.to_string()).collect();
     keys.extend(
         env.keys()
-            .filter(|k| config::token_id(k).is_some())
+            .filter(|k| config::token_id(k).is_some() || k.starts_with(REPO_PREFIX))
             .cloned(),
     );
+    // Never a value: whether it is set and at most its last 4 characters.
     let secrets: Vec<Value> = keys
         .into_iter()
         .map(|key| {
-            let configured = env.get(&key).is_some_and(|v| !v.is_empty());
-            json!({"key": key, "configured": configured})
+            let value = env.get(&key).filter(|v| !v.is_empty());
+            json!({"key": key, "configured": value.is_some(), "hint": value.and_then(|v| hint(v))})
         })
         .collect();
     let repos: Vec<Value> = p
@@ -437,8 +447,9 @@ pub fn read(root: &Path) -> Result<Value> {
     let repo_info: serde_json::Map<String, Value> = p.repos.iter().map(|(name, repo)| {
         let overrides: Vec<String> = my_repos.get(name).and_then(|m| m.as_mapping()).map(|m| m.iter()
             .filter(|(k, v)| team_repos.get(name).and_then(|t| t.get(*k)) != Some(*v))
-            .filter_map(|(k, _)| k.as_str().map(String::from)).collect()).unwrap_or_default();
-        (name.clone(), json!({"run_on": repo.run_on, "overrides": overrides}))
+            .filter_map(|(k, _)| k.as_str().filter(|k| !k.ends_with("_secret")).map(String::from)).collect()).unwrap_or_default();
+        (name.clone(), json!({"run_on": repo.run_on, "overrides": overrides,
+            "token_secret": repo.token_secret, "user_secret": repo.user_secret}))
     }).collect();
     // Settings › Subscriptions: kind, job limit and reserve per credential (no token).
     let credentials: Vec<Value> = config::load_credentials(root).unwrap_or_default().iter().map(|c| json!({
@@ -714,12 +725,7 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
             // Both documents are fully validated before either file is replaced.
             std::fs::create_dir_all(&local)?;
             for (file, team, mine) in [("repos.yaml", &team_repos, &repos), ("profile.yaml", &team_doc, &doc)] {
-                let path = local.join(file);
-                match profile::diff(team, mine) {
-                    Some(overlay) => atomic_write(&path, serde_yaml::to_string(&overlay)?.as_bytes(), false)?,
-                    None if path.exists() => std::fs::remove_file(&path)?,
-                    None => {}
-                }
+                write_overlay(&local.join(file), team, mine)?;
             }
             read(root)
         }
@@ -803,8 +809,80 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
         "secret" => {
             let key = input["key"].as_str().context("secret key")?;
             let value = input["value"].as_str().context("secret value")?;
+            ensure!(!key.starts_with(REPO_PREFIX), "set a repository's own token with repo-token");
             save_secret(root, key, value)?;
             Ok(json!({"saved": true}))
+        }
+        // Settings › Repos › Set token: the repo's own token (and Bitbucket email) in .env under
+        // its REPO_<NAME>_ keys, which the personal repos.yaml names; an empty token goes back
+        // to the connection's. An empty email keeps the saved one.
+        "repo-token" => {
+            let repo = input["repo"].as_str().context("repository")?;
+            let token = input["token"].as_str().unwrap_or_default();
+            let name = profile::active_name(root);
+            ensure!(identifier(&name), "invalid profile name");
+            let _lock = settings_lock(root)?;
+            let vcs = profile::load(root, &name)?.repos.get(repo).context("no such repository")?.vcs.clone();
+            ensure!(vcs != "local", "local repositories use no token");
+            let stem = format!("{REPO_PREFIX}{}", repo.to_uppercase().replace('-', "_"));
+            let (key, user_key) = (format!("{stem}_TOKEN"), format!("{stem}_EMAIL"));
+            let email = vcs == "bitbucket" && !token.is_empty();
+            let user = match input["user"].as_str().unwrap_or_default() {
+                "" => config::secrets(root)?.get(&user_key).cloned().unwrap_or_default(),
+                u => u.to_string(),
+            };
+            ensure!(!email || !user.is_empty(), "Bitbucket needs the account email with the token");
+            let (team, mut mine) = profile::layered(root, &name, "repos.yaml")?;
+            let entry = mine.get_mut(repo).and_then(|v| v.as_mapping_mut()).context("no such repository")?;
+            entry.remove("token_secret");
+            entry.remove("user_secret");
+            if !token.is_empty() { entry.insert("token_secret".into(), key.clone().into()); }
+            if email { entry.insert("user_secret".into(), user_key.clone().into()); }
+            save_secret(root, &user_key, if email { &user } else { "" })?;
+            save_secret(root, &key, token)?;
+            write_overlay(&profile::overlay_dir(root, &name).join("repos.yaml"), &team, &mine)?;
+            read(root)
+        }
+        // The connection dialog's Test: whoami with the token typed (not saved), or the saved
+        // login without one. Target: a repo, a connection by name, or a kind (Add connection).
+        "connection-test" => {
+            use crate::connections::{self, Auth};
+            let p = profile::load(root, &profile::active_name(root))?;
+            let env = config::secrets(root)?;
+            let token = input["token"].as_str().unwrap_or_default().trim();
+            let user = input["user"].as_str().unwrap_or_default().trim();
+            let (c, saved, user_keys) = if let Some(repo) = input["repo"].as_str() {
+                let r = p.repos.get(repo).context("no such repository")?;
+                let c = connections::endpoint(r).context("repository API URL")?;
+                let saved = connections::resolve_for_repo(root, r, c.host());
+                (c, saved, [r.user_secret.clone().unwrap_or_default(), format!("{}_EMAIL", r.vcs.to_uppercase())])
+            } else {
+                let kind = input["kind"].as_str().context("connection kind")?;
+                let url = input["base_url"].as_str().unwrap_or_default().trim().trim_end_matches('/');
+                if !url.is_empty() { validate_api(url)?; }
+                let named = input["conn"].as_str().and_then(|n| connections::list(&p).into_iter().find(|c| c.name == n));
+                let c = named.or_else(|| connections::for_kind(&p, kind, url)).context("enter the Jira URL to test the connection")?;
+                let saved = connections::resolve(root, &c.kind, c.host());
+                let email = format!("{}_EMAIL", c.kind.to_uppercase());
+                (c, saved, [String::new(), email])
+            };
+            let user = if user.is_empty() { user_keys.iter().find_map(|k| env.get(k).filter(|v| !v.is_empty())).cloned().unwrap_or_default() } else { user.into() };
+            let auth = if token.is_empty() { saved } else { Ok(Auth::Secret { key: String::new(), user, token: token.into() }) };
+            Ok(serde_json::to_value(connections::test_one(&c, auth).await)?)
+        }
+        // Settings › Subscriptions › Delete: out of the pool, its token out of .env. A job that
+        // holds it keeps its token; the next pick no longer sees it. The last one stays: runs
+        // would have nothing to use.
+        "credential-remove" => {
+            let id = input["id"].as_str().context("credential id")?;
+            let pool = config::load_credentials(root)?;
+            ensure!(!(pool.len() == 1 && pool[0].id == id),
+                "{id} is the last enabled credential: add another one before deleting it, or new jobs have nothing to run on");
+            let env = config::secrets(root)?;
+            let key = config::token_key(id, env.contains_key(&config::token_key(id, true)));
+            ensure!(env.contains_key(&key) || pool.iter().any(|c| c.id == id), "no credential {id}");
+            save_secret(root, &key, "")?;
+            read(root)
         }
         "install" => install(root, input).await,
         "remove" => {
@@ -854,11 +932,21 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
     }
 }
 
+/// The personal overlay file holding only what `mine` changes from `team`; none when nothing does.
+fn write_overlay(path: &Path, team: &serde_yaml::Value, mine: &serde_yaml::Value) -> Result<()> {
+    match profile::diff(team, mine) {
+        Some(overlay) => atomic_write(path, serde_yaml::to_string(&overlay)?.as_bytes(), false)?,
+        None if path.exists() => std::fs::remove_file(path)?,
+        None => {}
+    }
+    Ok(())
+}
+
 pub(crate) fn save_secret(root: &Path, key: &str, value: &str) -> Result<()> {
     ensure!(
         SECRET_KEYS.contains(&key)
             || chat_keys().any(|k| *k == key)
-            || [config::CLAUDE_PREFIX, config::CODEX_PREFIX, "MCP_"].iter().any(|p| key
+            || [config::CLAUDE_PREFIX, config::CODEX_PREFIX, "MCP_", REPO_PREFIX].iter().any(|p| key
                 .strip_prefix(p)
                 .is_some_and(|s| !s.is_empty()
                     && s.bytes()
@@ -2001,6 +2089,69 @@ mod tests {
         for (name, content) in [("../x", md), ("x", "no frontmatter"), ("x", "---\nname: x\n---\n")] {
             assert!(apply(tmp.path(), &conn, "skill", json!({"name": name, "content": content})).await.is_err(), "{name} {content}");
         }
+    }
+
+    /// Settings › Repos › Set token: the value lands in .env, only its key in the personal
+    /// repos.yaml, git and the API use it, and `dat settings` shows at most its last 4 characters.
+    #[tokio::test]
+    async fn a_repo_gets_its_own_token_which_is_never_shown() {
+        let tmp = fixture();
+        std::fs::write(tmp.path().join("profiles/default/repos.yaml"), "web-app: {vcs: github, project: o/web}
+bb: {vcs: bitbucket, project: w/bb}
+").unwrap();
+        save_secret(tmp.path(), "GITHUB_TOKEN", "ghp_connection_token_c3d4").unwrap();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let input = json!({"repo": "web-app", "token": "ghp_repo_own_token_a1b2"});
+        let v = apply(tmp.path(), &conn, "repo-token", input).await.unwrap();
+        let shown = v.to_string();
+        assert!(!shown.contains("ghp_repo_own_token") && !shown.contains("ghp_connection_token"), "no secret value: {shown}");
+        assert_eq!(v["repo_info"]["web-app"]["token_secret"], "REPO_WEB_APP_TOKEN");
+        let hint = |k: &str| v["secrets"].as_array().unwrap().iter().find(|s| s["key"] == k).unwrap()["hint"].clone();
+        assert_eq!((hint("REPO_WEB_APP_TOKEN"), hint("GITHUB_TOKEN")), (json!("a1b2"), json!("c3d4")));
+        assert_eq!(v["repo_info"]["web-app"]["overrides"], json!([]), "the token column shows it, not overrides");
+        let local = std::fs::read_to_string(tmp.path().join("config/local/default/repos.yaml")).unwrap();
+        assert!(local.contains("token_secret: REPO_WEB_APP_TOKEN") && !local.contains("ghp_"), "{local}");
+        assert!(!std::fs::read_to_string(tmp.path().join("profiles/default/repos.yaml")).unwrap().contains("token"), "never the team profile");
+        let p = profile::load(tmp.path(), "default").unwrap();
+        let repo = &p.repos["web-app"];
+        assert_eq!(config::git_auth(tmp.path(), "github", "github.com", Some(repo)).unwrap(),
+            Some(("x-access-token".into(), "ghp_repo_own_token_a1b2".into())), "git push/fetch for this repo");
+        assert_eq!(config::git_auth(tmp.path(), "github", "github.com", None).unwrap().unwrap().1, "ghp_connection_token_c3d4", "other repos keep the connection");
+        assert_eq!(config::provider_token(tmp.path(), repo, "github.com").unwrap().as_deref(), Some("ghp_repo_own_token_a1b2"));
+        // Bitbucket needs the email; a short value shows no hint at all.
+        assert!(apply(tmp.path(), &conn, "repo-token", json!({"repo": "bb", "token": "t"})).await.is_err());
+        let v = apply(tmp.path(), &conn, "repo-token", json!({"repo": "bb", "token": "short", "user": "me@x.io"})).await.unwrap();
+        assert_eq!(v["repo_info"]["bb"]["user_secret"], "REPO_BB_EMAIL");
+        assert!(!v.to_string().contains("me@x.io") && !v.to_string().contains("\"short\""));
+        let bb = profile::load(tmp.path(), "default").unwrap().repos["bb"].clone();
+        assert_eq!(config::git_auth(tmp.path(), "bitbucket", "bitbucket.org", Some(&bb)).unwrap(), Some(("me@x.io".into(), "short".into())));
+        // An empty token goes back to the connection's and removes the repo's keys.
+        let v = apply(tmp.path(), &conn, "repo-token", json!({"repo": "web-app", "token": ""})).await.unwrap();
+        assert!(v["repo_info"]["web-app"]["token_secret"].is_null());
+        assert!(!config::secrets(tmp.path()).unwrap().contains_key("REPO_WEB_APP_TOKEN"));
+        assert!(apply(tmp.path(), &conn, "repo-token", json!({"repo": "nope", "token": "x"})).await.is_err());
+        assert!(apply(tmp.path(), &conn, "secret", json!({"key": "REPO_BB_TOKEN", "value": "x"})).await.is_err(), "repo keys only via repo-token");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_credential_removes_it_and_its_token_but_never_the_last() {
+        let tmp = fixture();
+        save_secret(tmp.path(), "CLAUDE_TOKEN_WORK", "sk-ant-work").unwrap();
+        save_secret(tmp.path(), "CODEX_TOKEN_HOME", "sk-proj-home").unwrap();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let v = apply(tmp.path(), &conn, "credential-remove", json!({"id": "home"})).await.unwrap();
+        assert_eq!(v["credentials"].as_array().unwrap().len(), 1);
+        assert!(!config::secrets(tmp.path()).unwrap().contains_key("CODEX_TOKEN_HOME"), "the token is deleted");
+        let e = apply(tmp.path(), &conn, "credential-remove", json!({"id": "work"})).await.unwrap_err().to_string();
+        assert!(e.contains("last enabled credential"), "{e}");
+        assert!(config::secrets(tmp.path()).unwrap().contains_key("CLAUDE_TOKEN_WORK"));
+        assert!(apply(tmp.path(), &conn, "credential-remove", json!({"id": "gone"})).await.is_err());
+        // With an explicit pool the entry goes too (save_secret's pool path).
+        save_secret(tmp.path(), "CLAUDE_TOKEN_SPARE", "sk-ant-spare").unwrap();
+        atomic_write(&tmp.path().join("config/credentials.yaml"), b"credentials: [{id: work}, {id: spare}]\n", false).unwrap();
+        apply(tmp.path(), &conn, "credential-remove", json!({"id": "spare"})).await.unwrap();
+        assert_eq!(config::load_credentials(tmp.path()).unwrap().iter().map(|c| c.id.clone()).collect::<Vec<_>>(), ["work"]);
+        assert!(!std::fs::read_to_string(tmp.path().join("config/credentials.yaml")).unwrap().contains("spare"));
     }
 
     #[test]

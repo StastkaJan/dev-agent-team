@@ -202,7 +202,7 @@ enum Cmd {
     },
     /// Internal Git credential-helper protocol (tokens go directly to Git).
     #[command(hide = true)]
-    GitCredential { #[arg(long)] provider: String, #[arg(long)] host: String, action: String },
+    GitCredential { #[arg(long)] provider: String, #[arg(long)] host: String, #[arg(long)] repo: Option<String>, action: String },
     /// Installed workflow packages (JSON).
     Packages,
     /// Scaffold a single-agent workflow bundle without credentials or a database.
@@ -954,8 +954,8 @@ async fn main() -> Result<()> {
         bail!("{} is no dat bundle (no profiles/default/profile.yaml): pass --root <bundle>, \
                or run this on the laptop (a worker only runs `dat worker daemon|rpc`)", root.display());
     }
-    if let Cmd::GitCredential { provider, host, action } = &cli.cmd {
-        return config::git_credential(&root, provider, host, action);
+    if let Cmd::GitCredential { provider, host, repo, action } = &cli.cmd {
+        return config::git_credential(&root, provider, host, repo.as_deref(), action);
     }
     if let Cmd::Remote { action } = &cli.cmd {
         let name = profile::active_name(&root);
