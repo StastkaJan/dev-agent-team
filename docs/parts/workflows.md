@@ -276,14 +276,16 @@ tracker issue listing them as an effect and clears the backlog.
 
 **Guardrails (ADR 0024).** Every kept finding carries a `rule_key` = `category/sub-key`. The
 category comes from a fixed list in the reviewer schema (e.g. `boundary`, `react-effect`,
-`error-handling`, `naming`, `test-gap`), so keys don't fragment; the sub-key is free text
+`error-handling`, `naming`, `test-gap`, `structure` (ADR 0035)), so keys don't fragment; the sub-key is free text
 (e.g. `boundary/main-import-in-renderer`). Counting starts at M2; proposals start at M8, and only
 if the counts show real repeats. When **3 kept findings
 with the same `rule_key` from distinct runs** hit one repo, the inbox gets a `guardrail_proposal`
 (start run · dismiss). "Start run" opens a normal issue-track run whose spec is: prevent this in
 code if possible, else add a lint or dependency rule whose message names the fix, clean up the
-existing occurrences in the same PR, and add a prose line only if no tool can check it. The
-change touches lint config, so it lands in `must-read`. Dismissed proposals are evented and
+existing occurrences in the same PR, and add a prose line only if no tool can check it. If the
+occurrences exceed the route's diff limit (or `guardrails.max_inline_fixes`, default 30) the rule
+lands with a baseline that may only shrink, plus a `cleanup_proposal` for one-rule cleanup runs
+(ADR 0036). The change touches lint config, so it lands in `must-read`. Dismissed proposals are evented and
 stop that `rule_key` from proposing again in that repo.
 
 ## Packages

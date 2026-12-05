@@ -52,7 +52,8 @@ When a human or reviewer corrects an agent here, fix it in this order and stop a
 1. Make it impossible in code: types, a narrower API, a crate or directory boundary.
 2. A check in `scripts/check`: clippy `disallowed_methods`/`disallowed_types` (`clippy.toml`),
    the dependency-rule test, an ESLint rule for `app/`. The error message names the fix, not
-   just "don't". Remove existing occurrences in the same change.
+   just "don't". Remove existing occurrences in the same change; if there are too many for one
+   reviewable change, land the rule with a baseline that may only shrink (ADR 0036).
 3. A test.
 4. A line in this file, only for judgment calls. Mark lines here that a check enforces with
    `(enforced: <check>)`.
