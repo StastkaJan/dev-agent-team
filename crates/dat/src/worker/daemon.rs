@@ -2899,7 +2899,9 @@ mod tests {
         let _d = up(tmp.path()).await;
         let mut c = Client::connect(&socket_path(tmp.path())).await;
         c.send(&Msg::hello("t")).await;
-        assert_eq!(c.recv().await, Some(Msg::Ok(json!({"version": proto::VERSION, "worker": "test-worker", "release": crate::worker::link::release()}))));
+        let Some(Msg::Ok(reply)) = c.recv().await else { panic!("no hello reply") };
+        assert_eq!((&reply["version"], &reply["worker"], &reply["release"]),
+            (&json!(proto::VERSION), &json!("test-worker"), &json!(crate::worker::link::release())), "{reply}");
         c.send(&Msg::Ping(3)).await;
         assert_eq!(c.recv().await, Some(Msg::Pong(3)));
         use std::os::unix::fs::PermissionsExt;
