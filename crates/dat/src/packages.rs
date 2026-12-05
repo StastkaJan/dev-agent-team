@@ -37,6 +37,10 @@ pub struct Package {
     /// Routes a run of this package may take (ADR 0022); empty: what its engine can run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<Route>,
+    /// The team engine's chunk lead (ADR 0021), called only where the chunk loop would escalate.
+    /// `None`: on for the team engine. Additive within manifest 1 (ADR 0015).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chunk_lead: Option<bool>,
     /// Author fields under `x-*` (ADR 0015); any other unknown field is refused at load.
     #[serde(flatten, default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
@@ -56,6 +60,13 @@ pub struct Selection {
 
 fn yes() -> bool {
     true
+}
+
+impl Package {
+    /// Whether runs of this package call the chunk lead (ADR 0021); only the team engine has chunks.
+    pub fn chunk_lead(&self) -> bool {
+        self.engine == Engine::Team && self.chunk_lead != Some(false)
+    }
 }
 
 pub fn validate_id(id: &str) -> Result<()> {
@@ -105,7 +116,7 @@ pub fn create(root: &Path, id: &str, model: &str) -> Result<Package> {
         description: "Single lead for ticket implementation and PR review.".into(),
         engine: Engine::SingleAgent,
         capabilities: vec![Capability::Ticket, Capability::Review],
-        model: Some(model.into()), subagents: false, codex_model: None, routes: vec![], manifest: MANIFEST, extra: Default::default(),
+        model: Some(model.into()), subagents: false, codex_model: None, routes: vec![], chunk_lead: None, manifest: MANIFEST, extra: Default::default(),
     };
     std::fs::write(dir.join("package.json"), serde_json::to_vec_pretty(&package)?)?;
     for (name, prompt) in [
@@ -266,6 +277,12 @@ mod tests {
         let packages = list(&root).unwrap();
         assert!(packages.iter().any(|p| p.id == "team"));
         assert!(packages.iter().any(|p| p.id == "opus-light"));
+        // ADR 0021: the chunk lead is on for the team engine unless its package turns it off.
+        assert!(packages.iter().all(|p| p.chunk_lead() == (p.id == "team")));
+        let mut team = load(&root, "team").unwrap();
+        team.chunk_lead = Some(false);
+        let team: Package = serde_json::from_value(serde_json::to_value(&team).unwrap()).unwrap();
+        assert!(!team.chunk_lead());
         assert!(select(&root, "team", Capability::Ticket, true).is_err());
         assert!(load(&root, "../config").is_err());
         assert!(load(&root, "unknown").is_err());
