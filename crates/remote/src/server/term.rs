@@ -1,7 +1,9 @@
 //! tmux-backed terminal sessions and the cwd allowlist.
 //!
 //! Every tmux invocation uses `-L <socket> -f <conf>` and runs without `TMUX`/`TMUX_PANE`.
-//! Ids are validated against `^dat-[0-9]+$` before they reach an argv.
+//! Ids are validated against `^dat-[0-9]+$` before they reach an argv. Sessions named
+//! `dat-job-<job>` are a worker's agent jobs (ADR 0007): listed and attachable read-only, never
+//! killed from here (the job's cancel does that).
 
 use anyhow::{Context, Result};
 use serde::Serialize;
@@ -20,16 +22,35 @@ pub struct TermInfo {
     pub cwd: String,
     pub created: i64,
     pub attached: u32,
+    /// A worker's agent job (`dat-job-…`): attach shows it read-only; it can't be closed here.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub job: bool,
 }
 
 pub struct Tmux {
     socket: String,
     conf: PathBuf,
+    bin: PathBuf,
 }
+
+/// Prefix of a worker agent job's session name (`job_session`).
+pub const JOB_PREFIX: &str = "dat-job-";
 
 fn valid_id(id: &str) -> bool {
     id.strip_prefix("dat-")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A job session's name: `dat-job-` and 1-128 of `[A-Za-z0-9_-]` (the worker's job ids).
+fn valid_job(id: &str) -> bool {
+    id.strip_prefix(JOB_PREFIX).is_some_and(|j| {
+        (1..=128).contains(&j.len()) && j.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    })
+}
+
+/// The session of worker agent job `job`; None when the id can't name one.
+pub fn job_session(job: &str) -> Option<String> {
+    Some(format!("{JOB_PREFIX}{job}")).filter(|n| valid_job(n))
 }
 
 fn clean(s: &str) -> String {
@@ -110,12 +131,24 @@ impl Tmux {
         Ok(Tmux {
             socket: socket.to_string(),
             conf,
+            bin: PathBuf::from("tmux"),
         })
+    }
+
+    /// This tmux binary instead of `tmux` on PATH (tests use a fake one).
+    pub fn with_bin(mut self, bin: &Path) -> Tmux {
+        self.bin = bin.to_path_buf();
+        self
     }
 
     /// tmux on PATH and at least 2.9.
     pub fn available() -> bool {
-        let Ok(out) = Command::new("tmux")
+        Self::available_at(Path::new("tmux"))
+    }
+
+    /// `available` for the tmux binary `bin`.
+    pub fn available_at(bin: &Path) -> bool {
+        let Ok(out) = Command::new(bin)
             .arg("-V")
             .env_remove("TMUX")
             .env_remove("TMUX_PANE")
@@ -131,7 +164,7 @@ impl Tmux {
     }
 
     fn cmd(&self) -> Command {
-        let mut c = Command::new("tmux");
+        let mut c = Command::new(&self.bin);
         c.arg("-L").arg(&self.socket).arg("-f").arg(&self.conf);
         c.env_remove("TMUX")
             .env_remove("TMUX_PANE")
@@ -174,20 +207,46 @@ impl Tmux {
             .lines()
             .filter_map(|l| {
                 let f: Vec<&str> = l.split('\t').collect();
-                if f.len() != 5 || !valid_id(f[0]) {
+                let job = f.first().is_some_and(|id| valid_job(id));
+                if f.len() != 5 || !(job || valid_id(f[0])) {
                     return None;
                 }
                 Some(TermInfo {
                     id: f[0].to_string(),
-                    title: f[1].to_string(),
+                    title: if job { format!("job {}", &f[0][JOB_PREFIX.len()..]) } else { f[1].to_string() },
                     cwd: f[2].to_string(),
                     created: f[3].parse().unwrap_or(0),
                     attached: f[4].parse().unwrap_or(0),
+                    job,
                 })
             })
             .collect();
-        v.sort_by_key(|t| t.id["dat-".len()..].parse::<u64>().unwrap_or(0));
+        v.sort_by_key(|t| (t.job, t.id["dat-".len()..].parse::<u64>().unwrap_or(0), t.id.clone()));
         Ok(v)
+    }
+
+    /// Starts job session `name` (`job_session`) running `shell_cmd` (tmux's `sh -c`) in `cwd`;
+    /// it ends when the command does.
+    pub fn start_job(&self, name: &str, cwd: &Path, shell_cmd: &str) -> Result<(), String> {
+        if !valid_job(name) {
+            return Err(UNKNOWN.into());
+        }
+        let cwd = tmux_fmt(cwd.to_str().ok_or("cwd is not valid UTF-8")?);
+        let created = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs()).to_string();
+        self.run(&["new-session", "-d", "-s", name, "-c", &cwd, "-x", "80", "-y", "24", &tmux_arg(shell_cmd)])?;
+        self.run(&["set-option", "-t", &format!("={name}:"), "--", "@created", &created]).map(|_| ())
+    }
+
+    /// Whether session `name` exists. A tmux that doesn't answer counts as gone.
+    pub fn has_session(&self, name: &str) -> bool {
+        self.run(&["has-session", "-t", &format!("={name}")]).is_ok()
+    }
+
+    /// Ends job session `name` and what runs in it; a session already gone is no error.
+    pub fn kill_job(&self, name: &str) {
+        if valid_job(name) {
+            let _ = self.run(&["kill-session", "-t", &format!("={name}")]);
+        }
     }
 
     pub fn create(
@@ -277,6 +336,9 @@ impl Tmux {
     }
 
     pub fn kill(&self, id: &str) -> Result<(), String> {
+        if valid_job(id) {
+            return Err("this is an agent job's session: cancel the job to stop it".into());
+        }
         if !valid_id(id) {
             return Err(UNKNOWN.into());
         }
@@ -289,13 +351,15 @@ impl Tmux {
         }
     }
 
-    /// argv for `tmux -L s -f conf attach-session -t =id` (for pty.rs).
+    /// argv for `tmux -L s -f conf attach-session -t =id` (for pty.rs); `-r` (read-only) for
+    /// a job's session, whose keys would reach the job's `docker run`.
     pub fn attach_argv(&self, id: &str) -> Result<Vec<String>, String> {
-        if !valid_id(id) {
+        let job = valid_job(id);
+        if !job && !valid_id(id) {
             return Err(UNKNOWN.into());
         }
-        Ok([
-            "tmux",
+        let mut argv: Vec<String> = [
+            &*self.bin.to_string_lossy(),
             "-L",
             &self.socket,
             "-f",
@@ -306,7 +370,11 @@ impl Tmux {
         ]
         .iter()
         .map(|s| s.to_string())
-        .collect())
+        .collect();
+        if job {
+            argv.push("-r".into());
+        }
+        Ok(argv)
     }
 
     /// Stops this socket's tmux server (tests).
@@ -508,7 +576,7 @@ impl Terms {
                     return Err("bad argument credential".into());
                 }
                 let _one = self.creating.lock().unwrap_or_else(|e| e.into_inner());
-                if tmux.list()?.len() >= self.max {
+                if tmux.list()?.iter().filter(|t| !t.job).count() >= self.max {
                     return Err(format!("too many terminals (max {})", self.max));
                 }
                 let id = match command.as_deref().filter(|c| is_agent_command(c)) {
@@ -684,6 +752,32 @@ mod tests {
         assert_eq!(t.list().unwrap().len(), 1);
         assert_eq!(t.kill("dat-1").unwrap_err(), "unknown terminal");
         assert_eq!(t.kill("x; rm").unwrap_err(), "unknown terminal");
+    }
+
+    #[test]
+    fn job_sessions_are_listed_attachable_read_only_and_never_killed_here() {
+        // A fake tmux: what `list-sessions` prints, every call logged.
+        let tmp = tempfile::tempdir().unwrap();
+        let bin = tmp.path().join("tmux");
+        std::fs::write(&bin, "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\ncase \"$*\" in *list-sessions*) printf 'dat-job-j-1\\t\\t/w\\t5\\t0\\ndat-1\\tmine\\t/w\\t6\\t1\\nother\\tx\\t/\\t1\\t0\\n';; esac\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let t = Tmux::new("s", tmp.path()).unwrap().with_bin(&bin);
+        assert_eq!(job_session("a.b"), None, "a job id that can't name a session");
+        let name = job_session("j-1").unwrap();
+        let l = t.list().unwrap();
+        assert_eq!(l.iter().map(|x| (x.id.as_str(), x.title.as_str(), x.job)).collect::<Vec<_>>(),
+            [("dat-1", "mine", false), ("dat-job-j-1", "job j-1", true)], "terminals first, then jobs; others never");
+        let argv = t.attach_argv(&name).unwrap();
+        assert!(argv[0].ends_with("/tmux") && argv.ends_with(&["-r".to_string()]), "{argv:?}");
+        assert!(!t.attach_argv("dat-1").unwrap().contains(&"-r".to_string()));
+        assert!(t.kill(&name).unwrap_err().contains("cancel the job"));
+        t.start_job(&name, tmp.path(), "sleep 30;").unwrap();
+        t.kill_job(&name);
+        t.kill_job("dat-1");
+        let log = std::fs::read_to_string(tmp.path().join("tmux.log")).unwrap();
+        assert!(log.contains(&format!("new-session -d -s dat-job-j-1 -c {} -x 80 -y 24 sleep 30\\;", tmp.path().display())), "{log}");
+        assert!(log.contains("kill-session -t =dat-job-j-1") && !log.contains("=dat-1"), "{log}");
     }
 
     #[test]
