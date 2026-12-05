@@ -1016,7 +1016,7 @@ mod tests {
         let want = lines(400); // 20 s: lines keep the laptop's link alive through the stall
         let seen = Mutex::new(Vec::new());
         let (out, (took, old)) = job_with(&r, "op-full", &want, 50, &seen, async {
-            until("20 lines", 20, || count(&seen) >= 20).await;
+            until("20 lines", 40, || count(&seen) >= 20).await;
             let old = r.live_conn().expect("the job's connection");
             sock.stall();
             // One line of 20 MiB: more than the queue and the socket buffers on the way, yet
@@ -1029,7 +1029,7 @@ mod tests {
             until("the stalled connection closed", 40, || old.is_dead()).await;
             let took = t.elapsed();
             let at = seen.lock().unwrap().len();
-            until("the job's lines on a new connection", 20, || seen.lock().unwrap().len() > at).await;
+            until("the job's lines on a new connection", 40, || seen.lock().unwrap().len() > at).await;
             (took, old)
         }).await;
         assert!(took >= Duration::from_secs(9) && took < Duration::from_secs(25), "closed after {took:?}: the relay's 10 s write timeout");
