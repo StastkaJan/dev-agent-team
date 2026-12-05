@@ -1,0 +1,30 @@
+# Progress: plan approval UI, app design, remaining refactor features
+
+Asked 2026-12-05 (Jan): (1) plan approval UI with questions and suggestions, like the code review
+UI; (2) finish the app design per docs/VISION.md, docs/parts/ui.md, docs/ui-mockups; (3) build the
+remaining refactor features (accepted ADRs not built yet). Continuation job re-checks this file.
+
+## 1. Plan approval
+- [x] `plan_reviewer` role (workflows.md › Plan review): schema with fixed categories, blocking/nit,
+      2 rounds back to the manager (revise or reject with reason), leftovers + nits on the card.
+- [x] Manager returns `questions` for the member (open decisions), shown on the card.
+- [x] Structured plan answer: verdict, per-chunk comments, answers, accepted suggestions; approve
+      keeps answers for later jobs; anything else goes back to the manager as feedback.
+- [x] PlanReview screen (run page tab + inbox "Open plan"): chunks as cards, suggestions inline,
+      questions with answer fields, comments per chunk, Approve / Request changes. Screenshots.
+
+Built: `aa89249` (backend), UI commit after it.
+
+## 2. App design (ui.md, mockups)
+- [x] Sidebar, hash routes, Runs grouped (`99c9ab3`).
+- [ ] Runs: connection/machine status strip; machine column.
+- [ ] Run detail header: state or suspension, route, machine, package@version, cost; actions.
+- [ ] Needs you: cards rendered from a kind → actions table.
+- [ ] Settings sections: Workspace · Connections · Subscriptions · Packages & workflows · Machines · Remote.
+- [ ] Start: Tickets / Reviews per mockup.
+- [ ] Usage per mockup; mobile shares routes.
+
+## 3. Remaining refactor features (accepted ADRs)
+Order to be fixed after 1 and 2; candidates: 0018 rest (trace, mutation evidence), 0036 code side,
+0022 routes, 0021 chunk lead, 0004 suspension, 0006 connections, 0017 version range, 0015 manifest,
+0013 outbox, 0007 tmux jobs, 0008/0014/0016 knowledge server, 0023 mirror, 0009.

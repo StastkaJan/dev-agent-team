@@ -7,6 +7,7 @@ import { Code } from "./Code";
 import JobView from "./JobView";
 import ReviewView from "./ReviewView";
 import Findings from "./Findings";
+import PlanReview from "./PlanReview";
 import { HostSelect } from "./Packages";
 import { viaText } from "./reasons";
 
@@ -30,14 +31,15 @@ function MoveRun({ issueKey, review, onMoved }: { issueKey: string; review: bool
   </>;
 }
 
-export default function IssueDetail({ issueKey, onBack }: { issueKey: string; onBack: () => void }) {
+export default function IssueDetail({ issueKey, onBack, initialView }: { issueKey: string; onBack: () => void; initialView?: string }) {
   const [d, setD] = useState<Detail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false);
   const [stopError, setStopError] = useState<string | null>(null);
   const [job, setJob] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
-  const [view, setView] = useState<"overview" | "review" | "findings">("overview");
+  type View = "overview" | "plan" | "review" | "findings";
+  const [view, setView] = useState<View>((["plan", "review", "findings"].includes(initialView ?? "") ? initialView : "overview") as View);
 
   useEffect(() => {
     const load = () =>
@@ -83,9 +85,12 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
       {job && <JobView id={job} onClose={() => setJob(null)} />}
       <nav className="subnav inline">
         <button className={view === "overview" ? "on" : ""} onClick={() => setView("overview")}>Overview</button>
+        {(ctx.plan || d.state === "PLAN_REVIEW") && <button className={view === "plan" ? "on" : ""} onClick={() => setView("plan")}>
+          Plan{d.state === "PLAN_REVIEW" && <span className="badge">!</span>}</button>}
         <button className={view === "review" ? "on" : ""} onClick={() => setView("review")}>Code review</button>
         <button className={view === "findings" ? "on" : ""} onClick={() => setView("findings")}>Findings</button>
       </nav>
+      {view === "plan" && <PlanReview issueKey={d.key} plan={ctx.plan} />}
       {view === "review" && <ReviewView issueKey={d.key} />}
       {view === "findings" && <Findings issueKey={d.key} />}
       {view === "overview" && <>

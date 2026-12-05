@@ -134,7 +134,7 @@ function Workspace({ features }: { features: AppFeatures }) {
   const { automation, inbox, inboxCount, pending, issues, creds, error, resolveInbox } = useWorkspace(features, true);
   const [route, go] = useRoute(automation ? "inbox" : "start/tickets");
   const [page, sub] = route;
-  const openRun = (key: string) => go(`runs/${encodeURIComponent(key)}`);
+  const openRun = (key: string, view?: string) => go(`runs/${encodeURIComponent(key)}${view ? `/${view}` : ""}`);
   const link = (to: string, label: React.ReactNode, on = page === to.split("/")[0]) => (
     <a href={`#/${to}`} className={on ? "on" : ""} aria-current={on ? "page" : undefined}>{label}</a>
   );
@@ -165,7 +165,7 @@ function Workspace({ features }: { features: AppFeatures }) {
             {inbox.map((item) => <InboxCard key={item.id} item={item} resolving={pending.has(item.id)} onResolve={resolveInbox} onOpen={openRun} />)}
           </>}
           {page === "runs" && !sub && <Runs issues={issues} onOpen={openRun} />}
-          {page === "runs" && sub && <IssueDetail issueKey={sub} onBack={() => go("runs")} />}
+          {page === "runs" && sub && <IssueDetail key={`${sub}/${route[2] ?? ""}`} issueKey={sub} initialView={route[2]} onBack={() => go("runs")} />}
           {page === "start" && <>
             <h1>Start</h1>
             <div className="subtabs" role="tablist">
@@ -195,7 +195,7 @@ function Workspace({ features }: { features: AppFeatures }) {
   );
 }
 
-export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxItem; resolving: boolean; onResolve: (id: string, action: () => Promise<unknown>) => Promise<void>; onOpen: (key: string) => void }) {
+export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxItem; resolving: boolean; onResolve: (id: string, action: () => Promise<unknown>) => Promise<void>; onOpen: (key: string, view?: string) => void }) {
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -236,7 +236,7 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
 
       {b.summary && <p>{b.summary}</p>}
       {Array.isArray(b.questions) && (
-        <ol>{b.questions.map((q: string, i: number) => <li key={i}>{q}</li>)}</ol>
+        <ol>{b.questions.map((q: string | { question: string }, i: number) => <li key={i}>{typeof q === "string" ? q : q.question}</li>)}</ol>
       )}
       {b.repos && <p className="small">{b.repos}</p>}
       {b.plan && <Plan plan={b.plan} />}
@@ -271,10 +271,15 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
         />
       )}
       <div className="actions">
-        {item.kind === "plan_review" && <button disabled={busy} onClick={() => send("approve")}>Approve</button>}
+        {item.kind === "plan_review" && <>
+          <button className="primary" onClick={() => onOpen(item.issue, "plan")}>
+            Open plan{(b.questions?.length || b.suggestions?.length) ? ` (${b.questions?.length ?? 0} question(s), ${b.suggestions?.length ?? 0} suggestion(s))` : ""}
+          </button>
+          <button disabled={busy} onClick={() => send("approve")}>Approve</button>
+        </>}
         {item.kind === "local_review" && (
           <>
-            <button onClick={() => onOpen(item.issue)}>Open code review</button>
+            <button onClick={() => onOpen(item.issue, "review")}>Open code review</button>
             <button disabled={busy} onClick={() => send("approve")}>
               {b.pr ? `Approve, push to PR #${b.pr.id}` : "Approve, open a new PR"}
             </button>
@@ -303,7 +308,7 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
           <>
             <button disabled={busy} onClick={() => send("skip")}>Skip (post nothing)</button>
             <button disabled={busy} onClick={() => send("post")}>Post as drafted, comment only</button>
-            <button className="primary" onClick={() => onOpen(item.issue)}>Open review</button>
+            <button className="primary" onClick={() => onOpen(item.issue, "review")}>Open review</button>
           </>
         )}
         {item.kind !== "pr_ready" && item.kind !== "pr_review" && item.kind !== "host_wait" && (
