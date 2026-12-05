@@ -41,7 +41,9 @@ impl Executor for Scripted {
         if let Some(kind) = *self.fail.lock().unwrap() {
             return Box::pin(async move { Err(connection_failure(kind).await) });
         }
-        s.input["output"] = self.outputs.get(&role).cloned()
+        // A list answers the role's nth job with its nth item (the last one after that).
+        let nth = self.roles.lock().unwrap().iter().filter(|r| **r == role).count() - 1;
+        s.input["output"] = self.outputs.get(&role).map(|o| o.as_array().map_or(o, |a| &a[nth.min(a.len() - 1)])).cloned()
             .unwrap_or_else(|| json!({"status": "done", "summary": "s", "payload": {"verdict": "approve", "findings": []}}));
         // `_write: {path: text}` in a role's output: the job edits those files in its worktree.
         if let (Some(files), Some(wt)) = (s.input["output"].as_object_mut().and_then(|o| o.remove("_write")), s.worktree.as_ref()) {
@@ -566,6 +568,41 @@ async fn a_local_approval_without_the_must_read_hunks_is_refused() {
     assert_eq!(app.load("LR-1").unwrap().0, IssueState::PrDraft);
     let n: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='local_review_answered'", [], |r| r.get(0))?)).unwrap();
     assert_eq!(n, 1, "review time recorded once");
+}
+
+/// ADR 0018 trace: in a two-chunk run each chunk's criteria lead to the tests its test author
+/// wrote and the code its implementer committed; the second chunk has no tests, so its criterion is
+/// a gap and its hunk is must-read as "not explained by any test".
+#[tokio::test]
+async fn the_trace_links_criteria_to_tests_and_hunks_and_flags_untested_code() {
+    let (tmp, mut app, _, _src) = root();
+    let real: Arc<dyn Executor> = Arc::new(LocalExecutor::new(tmp.path(), app.profile.boxes.clone()));
+    let exec = Scripted::with("issue", Some(real), json!({
+        "manager": {"status": "done", "summary": "plan", "payload": {"approach": "two chunks", "size": "small", "chunks": [
+            {"id": "1", "title": "add", "spec": "implement add", "acceptance": ["add works"], "files": ["calc.js"], "tests": true},
+            {"id": "2", "title": "sub", "spec": "implement sub", "acceptance": ["sub works"], "files": ["sub.js"], "tests": false}]}},
+        "test_author": {"status": "done", "summary": "s", "payload": {"responses": []}, "_write": {"test/add.test.js": "expect(add(1, 2)).toBe(3)\n"}},
+        "implementer": [
+            {"status": "done", "summary": "s", "payload": {}, "_write": {"calc.js": "export const add = (a, b) => a + b;\n"}},
+            {"status": "done", "summary": "s", "payload": {}, "_write": {"sub.js": "export const sub = (a, b) => a - b;\n"}}]}));
+    app.local = Some(exec.clone());
+    let issue: Issue = serde_json::from_value(json!({"key": "TR-1", "summary": "Add add and sub"})).unwrap();
+    let selection = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
+    start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+        |c| { enqueue_with_package(c, &issue, "manual", Some(selection), None, &HostChoice::Default, None)?; Ok("TR-1".to_string()) }).unwrap();
+    run_until(&app, "TR-1", IssueState::LocalReview, 80, |s| matches!(s, IssueState::PlanReview).then_some("approve")).await;
+    let ctx = app.load("TR-1").unwrap().2;
+    let t = ctx.trace.clone().unwrap_or_else(|| panic!("no trace: {:?}", ctx.tiers_missing));
+    let line = |c: &crate::trace::TraceChunk| (c.chunk.clone(), c.criteria.clone(), c.tests.clone(), c.hunks.clone());
+    let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    assert_eq!(t.chunks.iter().map(line).collect::<Vec<_>>(), [
+        ("1".to_string(), s(&["add works"]), s(&["test/add.test.js:1"]), s(&["calc.js:1"])),
+        ("2".to_string(), s(&["sub works"]), vec![], s(&["sub.js:1"]))]);
+    assert_eq!(t.untraced, ["sub.js:1"]);
+    let tier = |id: &str| ctx.tiers.iter().find(|h| h.id == id).unwrap_or_else(|| panic!("{id}: {:?}", ctx.tiers)).clone();
+    assert_eq!(tier("sub.js:1").tier, crate::tiers::Tier::MustRead);
+    assert_eq!(tier("sub.js:1").reasons, ["not explained by any test"]);
+    assert_eq!(tier("calc.js:1").tier, crate::tiers::Tier::Skim, "{:?}", tier("calc.js:1"));
 }
 
 /// ADR 0035: CODE_REVIEW runs the structure_reviewer once per head; its findings are verified,

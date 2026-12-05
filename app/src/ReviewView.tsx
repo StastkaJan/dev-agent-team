@@ -6,6 +6,9 @@ import { Link, useNarrow } from "./util";
 /// A writable peer's diff in a multi-repo run.
 interface RepoReview { repo: string; diff: string; base: string; branch: string | null; pr_url: string | null; since?: string | null; error?: string }
 interface Tier { id: string; file: string; new_start: number; tier: "must-read" | "skim" | "skip"; reasons: string[] }
+/// ADR 0018: a chunk's acceptance criteria, the test hunks and code hunks its commits wrote.
+interface TraceChunk { chunk: string; criteria: string[]; tests: string[]; hunks: string[] }
+interface Gate { repo: string; name: string; ok: boolean; ts: number }
 interface Review {
   diff: string;
   base: string;
@@ -28,6 +31,11 @@ interface Review {
   tiers?: Tier[];
   /// What the tiers or structure signals couldn't cover.
   tiers_missing?: string[];
+  /// Issue runs: criterion → tests → hunks; `untraced` hunks no tested chunk wrote.
+  trace?: { chunks: TraceChunk[]; untraced: string[] } | null;
+  /// Issue runs: each repo's latest result per gate, and the evidence the pack lacks.
+  evidence?: Gate[];
+  evidence_missing?: string[];
   /// "worktree": a local issue run; "pr": the full PR diff at the current pass;
   /// "checkpoint": a worker issue run's last commit fetched back to this machine.
   scope: "worktree" | "pr" | "checkpoint";
@@ -220,6 +228,43 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
     </details>
   );
 
+  const hunkLink = (id: string) => {
+    const t = tiers.find((x) => x.id === id);
+    return t ? <button key={id} className="link" onClick={() => openHunk(t)}>{id}</button> : <code key={id}>{id}</code>;
+  };
+  const ids = (list: string[]) => list.map((id, i) => <span key={id}>{i > 0 && ", "}{hunkLink(id)}</span>);
+  const trace = !preview && !review.pr_review ? review.trace : null;
+  const tracePanel = trace && (
+    <details className="must-read" open={trace.untraced.length > 0}>
+      <summary>
+        Trace: {trace.chunks.length} chunk(s)
+        {trace.untraced.length > 0 && <span className="gap"> · {trace.untraced.length} hunk(s) not explained by any test</span>}
+      </summary>
+      {trace.chunks.map((c) => (
+        <div key={c.chunk} className="must-read-item">
+          <strong>Chunk {c.chunk}</strong>
+          <ul>{c.criteria.length ? c.criteria.map((a) => <li key={a}>{a}</li>) : <li className="gap">Gap: no acceptance criterion</li>}</ul>
+          <div>→ Tests: {c.tests.length ? ids(c.tests) : <span className="gap">Gap: no test</span>}</div>
+          <div>→ Code: {c.hunks.length ? ids(c.hunks) : <span className="muted">none</span>}</div>
+        </div>
+      ))}
+      {trace.untraced.length > 0 && <div className="must-read-item"><span className="gap">Not explained by any test:</span> {ids(trace.untraced)}</div>}
+    </details>
+  );
+  const evidence = !preview && !review.pr_review ? review.evidence ?? [] : [];
+  const evidencePanel = (evidence.length > 0 || (review.evidence_missing?.length ?? 0) > 0) && !preview && !review.pr_review && (
+    <details className="must-read">
+      <summary>Evidence: {evidence.filter((g) => g.ok).length}/{evidence.length} gates passed</summary>
+      {evidence.map((g) => (
+        <div key={`${g.repo}/${g.name}`} className="must-read-item">
+          <span className={g.ok ? "ok" : "gap"}>{g.ok ? "passed" : "failed"}</span> {review.peers?.length ? `${g.repo}: ` : ""}<code>{g.name}</code>
+          <span className="muted small"> · {new Date(g.ts * 1000).toLocaleString()}</span>
+        </div>
+      ))}
+      {review.evidence_missing?.map((m) => <div key={m} className="muted small">Missing: {m}</div>)}
+    </details>
+  );
+
   const ciFailed = review.ci?.startsWith("failed: ") ? review.ci.slice("failed: ".length) : null;
   const flags = review.pr_review && (<>
     {review.ci && review.ci !== "green" && (
@@ -283,6 +328,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
       {error && <div className="error" role="alert">{error}</div>}
       {flags}
       {tierPanel}
+      {tracePanel}
+      {evidencePanel}
       {review.pr_review && review.provider === "gitlab" && <p className="muted">GitLab: “Request changes” removes your approval and posts a note; it does not set a blocking review verdict.</p>}
       <section>
         <div className="toolbar">

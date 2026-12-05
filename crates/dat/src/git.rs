@@ -564,6 +564,19 @@ pub fn show_file(repo: &Path, rev: &str, path: &str) -> Option<String> {
     git(repo, &["show", &format!("{rev}:{path}")]).ok()
 }
 
+/// The commit that last changed each line of `path` at HEAD; `None` for lines from `base` or before.
+pub fn blame(wt: &Path, base: &str, path: &str) -> Result<Vec<Option<String>>> {
+    Ok(git(wt, &["blame", "-l", "-s", &format!("{base}..HEAD"), "--", path])?.lines()
+        .map(|l| (!l.starts_with('^')).then(|| l.split(' ').next().unwrap_or_default().to_string())).collect())
+}
+
+/// Commits in `range` (`a..b`), only those touching `path` when given.
+pub fn rev_list(dir: &Path, range: &str, path: Option<&str>) -> Result<Vec<String>> {
+    let mut args = vec!["rev-list", range];
+    if let Some(p) = path { args.extend(["--", p]); }
+    Ok(git(dir, &args)?.lines().map(String::from).collect())
+}
+
 pub fn changed_files(wt: &Path, base: &str) -> Result<Vec<String>> {
     Ok(git(wt, &["diff", "--no-ext-diff", "--no-textconv", "--name-only", &format!("{base}...HEAD")])?.lines().map(String::from).collect())
 }

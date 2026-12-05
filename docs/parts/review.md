@@ -43,6 +43,11 @@ Built by a `tracer` role plus code checks:
 - **Gaps:** a criterion without a test, a test without a criterion, a hunk without a test. Hunks
   without a test go to `must-read` with reason "not explained by any test".
 
+Built so far: code checks only, no `tracer` role and no coverage. Each chunk's commits are
+recorded; a hunk belongs to the chunks whose commits wrote its added lines (`git blame`; a hunk
+that only deletes, to the commits touching its file). A chunk's criteria map to all its test
+hunks. Runs without chunks show "trace: not available".
+
 ## Findings
 Reviewer roles with fresh context (as the review track already does), stricter rules for the
 member's own runs:

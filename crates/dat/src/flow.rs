@@ -219,6 +219,12 @@ pub struct Ctx {
     /// Why tiers or structure signals are missing for part of the change, shown in the pack.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiers_missing: Vec<String>,
+    /// Each primary-repo chunk's commits, recorded as it starts and ends: what the trace reads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub chunk_spans: Vec<crate::trace::ChunkSpan>,
+    /// ADR 0018's trace, built with the tiers; `None` when it couldn't be (said in `tiers_missing`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace: Option<crate::trace::Trace>,
     /// When `LOCAL_REVIEW` started waiting for me: ADR 0018's review-time measure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub local_review_since: Option<i64>,
@@ -1853,6 +1859,7 @@ impl App {
     pub(crate) fn compute_tiers(&self, ctx: &mut Ctx) {
         ctx.tiers.clear();
         ctx.tiers_missing.clear();
+        ctx.trace = None;
         let (Some(wt), Some(base)) = (ctx.main.worktree.clone().filter(|w| w.is_dir()), ctx.main.base_sha.clone()) else {
             ctx.tiers_missing.push("risk tiers: the branch isn't checked out on this machine".into());
             return;
@@ -1868,6 +1875,18 @@ impl App {
             facts.insert(file.clone(), crate::tiers::FileFacts { old_lines: old, new_text: std::fs::read_to_string(wt.join(&file)).ok() });
         }
         ctx.tiers = crate::tiers::classify(&diff, &rules, &facts);
+        match trace_of(ctx, &wt, &base, &diff) {
+            Ok(Some(t)) => {
+                // A tool-verified `skip` (whitespace only) needs no test.
+                for h in ctx.tiers.iter_mut().filter(|h| h.tier != crate::tiers::Tier::Skip && t.untraced.contains(&h.id)) {
+                    h.tier = crate::tiers::Tier::MustRead;
+                    h.reasons.push("not explained by any test".into());
+                }
+                ctx.trace = Some(t);
+            }
+            Ok(None) => ctx.tiers_missing.push("trace: not available (the run built no chunks)".into()),
+            Err(e) => ctx.tiers_missing.push(format!("trace: not available ({e:#})")),
+        }
         let none = crate::tiers::signals_unavailable(&diff);
         if !none.is_empty() { ctx.tiers_missing.push(format!("structure signals: not available for {}", none.join(", "))); }
         if !ctx.peers.is_empty() { ctx.tiers_missing.push("risk tiers: only the primary repo's hunks are tiered".into()); }
@@ -3608,6 +3627,13 @@ impl App {
                     // A chunk's rounds all see the peers as they are now (spec §6.5).
                     self.refresh_peers(key, ctx).await?;
                     let head = self.executor(ctx)?.head(&wt).await?;
+                    if name == ctx.repo.as_deref().unwrap_or_default() {
+                        let id = chunk_id(chunk);
+                        if !ctx.chunk_spans.last().is_some_and(|s| s.id == id && s.start == head) {
+                            let acceptance = chunk["acceptance"].as_array().into_iter().flatten().filter_map(|a| a.as_str().map(String::from)).collect();
+                            ctx.chunk_spans.push(crate::trace::ChunkSpan { id, acceptance, start: head.clone(), end: None });
+                        }
+                    }
                     ctx.repo_state_mut(&name).context("work repo state")?.chunk_base = Some(head);
                     ctx.chunk_step = if chunk["tests"] == false { "tests_approved" } else { "write_tests" }.into();
                 }
@@ -3677,6 +3703,11 @@ impl App {
                         }
                     }
                     ctx.tests_approved = None;
+                    if name == ctx.repo.as_deref().unwrap_or_default() {
+                        let head = self.executor(ctx)?.head(&wt).await?;
+                        let id = chunk_id(chunk);
+                        if let Some(s) = ctx.chunk_spans.last_mut().filter(|s| s.id == id) { s.end = Some(head); }
+                    }
                     return Ok(());
                 }
                 other => bail!("unknown chunk step {other}"),
@@ -4819,6 +4850,36 @@ fn writable_worktrees(ctx: &Ctx) -> Vec<PathBuf> {
 }
 
 /// The repo jobs and chunk gates work in now: `ctx.chunk_repo`, else the primary.
+fn chunk_id(chunk: &Value) -> String {
+    chunk["id"].as_str().map(String::from).unwrap_or_else(|| chunk["id"].to_string())
+}
+
+/// The trace of the primary's branch from its chunks' commits (ADR 0018); `None`: no chunks ran.
+fn trace_of(ctx: &Ctx, wt: &Path, base: &str, diff: &str) -> Result<Option<crate::trace::Trace>> {
+    if ctx.chunk_spans.is_empty() { return Ok(None); }
+    let head = git::head(wt)?;
+    let mut spans = vec![];
+    for (i, s) in ctx.chunk_spans.iter().enumerate() {
+        let end = s.end.clone().or_else(|| ctx.chunk_spans.get(i + 1).map(|n| n.start.clone())).unwrap_or_else(|| head.clone());
+        anyhow::ensure!(git::is_ancestor(wt, &s.start, &head) && git::is_ancestor(wt, &end, &head), "the branch was rewritten after chunk {}", s.id);
+        spans.push((s.clone(), git::rev_list(wt, &format!("{}..{end}", s.start), None)?.into_iter().collect()));
+    }
+    let mut blames: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
+    let mut hunks = vec![];
+    for (id, file, added) in crate::tiers::added_lines(diff) {
+        // ponytail: a hunk that only deletes belongs to every run commit touching its file; a
+        // reverse blame would pin the one that deleted it.
+        let shas = if added.is_empty() {
+            git::rev_list(wt, &format!("{base}..HEAD"), Some(&file))?
+        } else {
+            if !blames.contains_key(&file) { blames.insert(file.clone(), git::blame(wt, base, &file)?); }
+            added.iter().filter_map(|n| blames[&file].get((*n as usize).saturating_sub(1)).cloned().flatten()).collect()
+        };
+        hunks.push((id, file, shas));
+    }
+    Ok(Some(crate::trace::build(&hunks, &spans)))
+}
+
 pub(crate) fn work_repo(ctx: &Ctx) -> String {
     ctx.chunk_repo.clone().unwrap_or_else(|| ctx.repo.clone().unwrap_or_default())
 }
