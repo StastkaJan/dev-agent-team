@@ -1,7 +1,7 @@
 //! The run's decisions that need no I/O (ADR 0003 as amended by 0027 and 0034): which state
 //! changes are allowed, which `prev` a run stores, which states wait. No tokio, rusqlite,
 //! reqwest, std::fs, std::process or clock here (`tests::no_io`).
-use dat_core::model::IssueState;
+use dat_core::model::{IssueState, Suspension, SuspensionKind};
 use serde::{Deserialize, Serialize};
 use IssueState::*;
 
@@ -197,14 +197,9 @@ pub enum Outcome {
 pub struct Facts {
     pub now: i64,
     pub offline_since: Option<i64>,
-    /// The resume state of the run's host wait, if it has one.
-    pub host_wait_resume: Option<IssueState>,
     /// The run already has an open card.
     pub card_open: bool,
 }
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum HostWaitChange { Keep, Start { why: String }, Clear }
 
 /// The outer step's decision; `flow` applies it (the card, the ctx fields, the write).
 #[derive(Debug, Clone, PartialEq)]
@@ -214,39 +209,53 @@ pub struct Decision {
     /// `Some`: the run's note becomes this; `None`: the handler's note stays.
     pub note: Option<String>,
     pub offline_since: Option<i64>,
-    pub host_wait: HostWaitChange,
-    /// An escalation card for the state it escalated from, with this reason.
-    pub card: Option<String>,
+    /// A wait or escalation the run enters; an escalation gets its card for the state it left.
+    pub suspend: Option<Suspension>,
 }
 
 /// After a handler (E4c): the next state, the stored `prev`, the retry of a lost connection,
 /// the quota and host waits, escalation.
 pub fn after(track: Track, state: IssueState, prev: Option<IssueState>, outcome: Outcome, f: &Facts) -> Decision {
     let resume = |s| Some(resume_state(s, prev, track));
-    let stay = |note: String, offline_since| Decision { next: state, prev, note: Some(note), offline_since,
-        host_wait: HostWaitChange::Keep, card: None };
+    let stay = |note: String, offline_since| Decision { next: state, prev, note: Some(note), offline_since, suspend: None };
+    // Entering a wait or an escalation: it resumes the state the run left (a waiting state's own
+    // resume, so `retry` never lands in a wait).
+    let suspend = |next, kind, reason: String, note: String| {
+        let p = resume_state(state, prev, track);
+        Decision { next, prev: Some(p), note: Some(note), offline_since: None,
+            suspend: Some(Suspension { kind, reason, resume: p, since: f.now, card: None }) }
+    };
     let offline_since = match &outcome { Outcome::Offline(_) => Some(f.offline_since.unwrap_or(f.now)), _ => None };
     match outcome {
         Outcome::Offline(e) if f.now - offline_since.unwrap_or(f.now) < OFFLINE_RETRY_SECS || waits_only(state) =>
             stay(format!("connection lost, retrying: {e}"), offline_since),
         Outcome::Next(next) => Decision { next, prev: if next == state { prev } else { resume(state) }, note: None,
-            offline_since: None, host_wait: HostWaitChange::Keep, card: None },
-        Outcome::NoQuota => Decision { next: WaitingQuota, prev: resume(state), note: Some("waiting for quota".into()),
-            offline_since: None, host_wait: HostWaitChange::Keep, card: None },
-        Outcome::HostWait { host, why } => Decision { next: WaitingHost, prev: resume(state), note: Some(format!("waiting for {host}: {why}")),
-            offline_since: None, host_wait: HostWaitChange::Start { why }, card: None },
+            offline_since: None, suspend: None },
+        Outcome::NoQuota => suspend(WaitingQuota, SuspensionKind::Quota, "waiting for quota".into(), "waiting for quota".into()),
+        Outcome::HostWait { host, why } => {
+            let note = format!("waiting for {host}: {why}");
+            suspend(WaitingHost, SuspensionKind::Host, why, note)
+        }
         // Already escalated with its card out: a failing check (tracker offline) waits on that
         // card; re-escalating would make `retry` resume ESCALATED with no card left.
         Outcome::Failed(e) if state == Escalated && f.card_open => stay(e, None),
-        Outcome::Offline(e) | Outcome::Failed(e) => {
-            // A wait that fails for good ends: a retry resumes the state the run waited in.
-            let (from, host_wait) = match f.host_wait_resume {
-                Some(r) if state == WaitingHost => (r, HostWaitChange::Clear),
-                _ => (state, HostWaitChange::Keep),
-            };
-            Decision { next: Escalated, prev: resume(from), note: Some(e.clone()), offline_since: None, host_wait, card: Some(e) }
-        }
+        // A wait that fails for good ends: a retry resumes the state the run waited in.
+        Outcome::Offline(e) | Outcome::Failed(e) => suspend(Escalated, SuspensionKind::Escalation, e.clone(), e),
     }
+}
+
+/// The one place a written run's suspension is computed (ADR 0004): `None` outside a waiting
+/// state; entering one starts it with `note` (or the state's default) as its reason; staying in
+/// the same wait keeps its reason and start. Its resume follows `prev` and its card the run's.
+pub fn settle(to: IssueState, prev: Option<IssueState>, track: Track, cur: Option<Suspension>, note: Option<&str>,
+              card: Option<&str>, now: i64) -> Option<Suspension> {
+    let kind = to.suspension_kind()?;
+    let resume = Suspension::resume_of(to, prev, track == Track::Review);
+    let (reason, since) = match cur {
+        Some(s) if s.kind == kind && s.resume == resume => (s.reason, s.since),
+        _ => (note.filter(|n| !n.is_empty() && kind != SuspensionKind::Check).unwrap_or(Suspension::default_reason(to)).into(), now),
+    };
+    Some(Suspension { kind, reason, resume, since, card: card.map(String::from) })
 }
 
 /// What a check's answer decides (E4c): the next state, and what the answer adds to the run.
@@ -356,34 +365,59 @@ mod tests {
     #[test]
     fn the_outer_step_decides_waits_retries_and_escalations() {
         let t = Track::Issue;
+        let card = |d: &Decision| d.suspend.as_ref().filter(|s| s.kind == SuspensionKind::Escalation).map(|s| s.reason.clone());
         let d = after(t, Chunks, Some(Planning), Outcome::Next(CodeReview), &facts(10));
-        assert_eq!((d.next, d.prev, d.card), (CodeReview, Some(Chunks), None));
+        assert_eq!((d.next, d.prev, card(&d)), (CodeReview, Some(Chunks), None));
         assert_eq!(after(t, Chunks, Some(Planning), Outcome::Next(Chunks), &facts(10)).prev, Some(Planning), "staying keeps prev");
         // A lost connection: retried for the window, then a working state escalates.
         let d = after(t, Chunks, None, Outcome::Offline("503".into()), &facts(10));
         assert_eq!((d.next, d.offline_since, d.note.as_deref()), (Chunks, Some(10), Some("connection lost, retrying: 503")));
         let late = Facts { now: 10 + OFFLINE_RETRY_SECS, offline_since: Some(10), ..Default::default() };
         let d = after(t, Chunks, Some(Planning), Outcome::Offline("503".into()), &late);
-        assert_eq!((d.next, d.prev, d.card.as_deref(), d.offline_since), (Escalated, Some(Chunks), Some("503"), None));
+        assert_eq!((d.next, d.prev, card(&d).as_deref(), d.offline_since), (Escalated, Some(Chunks), Some("503"), None));
         assert_eq!(after(t, CiWait, None, Outcome::Offline("503".into()), &late).next, CiWait, "a waiting state keeps waiting");
         let d = after(t, Chunks, None, Outcome::NoQuota, &facts(1));
         assert_eq!((d.next, d.prev), (WaitingQuota, Some(Chunks)));
         let d = after(t, WaitingQuota, Some(Chunks), Outcome::NoQuota, &facts(1));
         assert_eq!(d.prev, Some(Chunks), "never a waiting state as prev");
         let d = after(t, Planning, None, Outcome::HostWait { host: "desk".into(), why: "down".into() }, &facts(1));
-        assert_eq!((d.next, d.host_wait, d.note.as_deref()), (WaitingHost, HostWaitChange::Start { why: "down".into() }, Some("waiting for desk: down")));
+        let s = d.suspend.clone().unwrap();
+        assert_eq!((d.next, s.kind, s.reason.as_str(), s.resume, d.note.as_deref()),
+            (WaitingHost, SuspensionKind::Host, "down", Planning, Some("waiting for desk: down")));
         // A host wait that fails for good escalates from the state it waited in.
-        let f = Facts { host_wait_resume: Some(Chunks), ..facts(1) };
-        let d = after(t, WaitingHost, Some(Chunks), Outcome::Failed("gone".into()), &f);
-        assert_eq!((d.next, d.prev, d.host_wait), (Escalated, Some(Chunks), HostWaitChange::Clear));
+        let d = after(t, WaitingHost, Some(Chunks), Outcome::Failed("gone".into()), &facts(1));
+        assert_eq!((d.next, d.prev, d.suspend.map(|s| s.resume)), (Escalated, Some(Chunks), Some(Chunks)));
         // Escalated with its card out: an error waits on that card.
         let f = Facts { card_open: true, ..facts(1) };
         let d = after(t, Escalated, Some(Chunks), Outcome::Failed("tracker down".into()), &f);
-        assert_eq!((d.next, d.prev, d.card), (Escalated, Some(Chunks), None));
+        assert_eq!((d.next, d.prev, card(&d)), (Escalated, Some(Chunks), None));
         // Escalated without a card: a new one; retry still resumes the work.
         let d = after(t, Escalated, Some(Chunks), Outcome::Failed("x".into()), &facts(1));
-        assert_eq!((d.next, d.prev, d.card.as_deref()), (Escalated, Some(Chunks), Some("x")));
+        assert_eq!((d.next, d.prev, card(&d).as_deref()), (Escalated, Some(Chunks), Some("x")));
         assert_eq!(after(Track::Review, WaitingQuota, None, Outcome::Failed("x".into()), &facts(1)).prev, Some(ReviewContext));
+    }
+
+    /// ADR 0004's confirmation: each kind of suspension resumes into its stored state; staying
+    /// keeps its reason and start; leaving drops it.
+    #[test]
+    fn each_suspension_resumes_its_stored_state() {
+        let t = Track::Issue;
+        let q = settle(WaitingQuota, Some(Chunks), t, None, Some("waiting for quota"), None, 5).unwrap();
+        assert_eq!((q.kind, q.resume, q.since), (SuspensionKind::Quota, Chunks, 5));
+        let h = settle(WaitingHost, Some(CodeReview), t, after(t, CodeReview, None,
+            Outcome::HostWait { host: "desk".into(), why: "draining".into() }, &facts(3)).suspend, Some("waiting for desk: draining"), None, 9).unwrap();
+        assert_eq!((h.kind, h.resume, h.reason.as_str(), h.since), (SuspensionKind::Host, CodeReview, "draining", 3));
+        let e = settle(Escalated, None, Track::Review, None, Some("tests red"), Some("card-1"), 7).unwrap();
+        assert_eq!((e.kind, e.resume, e.reason.as_str(), e.card.as_deref()), (SuspensionKind::Escalation, ReviewContext, "tests red", Some("card-1")));
+        let c = settle(LocalReview, Some(CodeReview), t, None, Some("anything"), Some("card-2"), 7).unwrap();
+        assert_eq!((c.kind, c.resume, c.reason.as_str()), (SuspensionKind::Check, PrDraft, "code review before the PR"));
+        // Staying keeps reason and start; the card follows the run's.
+        let again = settle(Escalated, None, Track::Review, Some(e), Some("tracker down"), None, 50).unwrap();
+        assert_eq!((again.reason.as_str(), again.since, again.card), ("tests red", 7, None));
+        assert_eq!(settle(Chunks, Some(Planning), t, Some(q), None, None, 6), None, "leaving drops it");
+        // A wait's resume is what `retry` and the quota coming back resume.
+        let f = AnswerFacts { track: t, repo_known: true, untouched: false, prev: Some(h.resume) };
+        assert_eq!(answer(Escalated, "retry", f).next, CodeReview);
     }
 
 
