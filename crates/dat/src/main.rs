@@ -267,6 +267,11 @@ enum Cmd {
         #[command(subcommand)]
         cmd: McpCmd,
     },
+    /// Knowledge catalogue (profile `knowledge:`): sync it, check it, serve it to the gateway.
+    Knowledge {
+        #[command(subcommand)]
+        cmd: KnowledgeCmd,
+    },
     /// Open items waiting for you.
     Inbox,
     /// Answer an inbox item: `approve`, `retry`, `stop`, or free text.
@@ -731,6 +736,16 @@ enum RelayCmd {
         #[arg(long)]
         show_secret: bool,
     },
+}
+
+#[derive(Subcommand)]
+enum KnowledgeCmd {
+    /// Clone or fast-forward the catalogue (with its tags).
+    Sync,
+    /// Catalogue, assets by kind, and whether each executable asset in `apply` is signed.
+    Status,
+    /// Serve search_assets, get_asset and search_code over MCP for the gateway (token: MCP_KNOWLEDGE_TOKEN).
+    Serve,
 }
 
 #[derive(Subcommand)]
@@ -1397,6 +1412,14 @@ async fn main() -> Result<()> {
             mcp::allow_tools(&root, &profile, &server, &tools)?;
             mcp::ensure_gateway(&root, &mcp::load(&root, &profile)?).await?;
             println!("{server}: {} tools listed", tools.len());
+        }
+        Cmd::Knowledge { cmd } => {
+            let p = profile::load(&root, &profile::active_name(&root))?;
+            match cmd {
+                KnowledgeCmd::Sync => println!("catalogue at {}", knowledge::sync(&root, &p)?),
+                KnowledgeCmd::Status => println!("{}", serde_json::to_string_pretty(&knowledge::status(&root, &p)?)?),
+                KnowledgeCmd::Serve => knowledge::serve(&root, &p).await?,
+            }
         }
         Cmd::Mcp { cmd: McpCmd::Status { json } } => {
             // Read-only: never starts the gateway or creates files (Settings polls this).

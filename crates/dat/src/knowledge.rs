@@ -34,10 +34,18 @@ fn allowed_signers() -> String { "allowed_signers".into() }
 fn revoked() -> String { "revoked".into() }
 fn listen() -> String { "127.0.0.1:8790".into() }
 
+/// The `.env` key of this member's knowledge token: the name `dat mcp add knowledge … --auth bearer`
+/// stores it under, so the gateway and the server share it and no runtime ever sees it.
+pub const TOKEN_KEY: &str = "MCP_KNOWLEDGE_TOKEN";
+
 fn remote(url: &str) -> bool { url.contains("://") || url.starts_with("git@") }
 
 pub fn catalogue_dir(root: &Path, cfg: &Cfg) -> PathBuf {
     if remote(&cfg.catalogue) { root.join("data/knowledge/catalogue") } else { root.join(&cfg.catalogue) }
+}
+
+fn cfg(p: &crate::profile::Profile) -> Result<&Cfg> {
+    p.knowledge.as_ref().with_context(|| format!("profile {}: no `knowledge:` section", p.name))
 }
 
 /// Revoked keys and tags from the team profile. Only the team layer counts: the trust list is
@@ -128,6 +136,67 @@ impl App {
         if assets.is_empty() { return Ok(()) }
         self.event(key, "knowledge_assets_used", json!({"job": job, "assets": assets}))
     }
+}
+
+/// `dat knowledge sync`: clone or fast-forward a remote catalogue (tags included); a local one is
+/// used in place. Returns the catalogue's HEAD.
+pub fn sync(root: &Path, p: &crate::profile::Profile) -> Result<String> {
+    let c = cfg(p)?;
+    let dir = catalogue_dir(root, c);
+    if remote(&c.catalogue) {
+        if dir.join(".git").exists() {
+            run_git(&dir, &["fetch", "--quiet", "--prune", "--tags", "--force", "origin"])?;
+            run_git(&dir, &["merge", "--quiet", "--ff-only", "@{upstream}"])?;
+        } else {
+            std::fs::create_dir_all(dir.parent().context("catalogue dir")?)?;
+            let out = dat_core::git::hardened().args(["clone", "--quiet", "--", &c.catalogue]).arg(&dir).output()?;
+            if !out.status.success() { bail!("git clone {}: {}", c.catalogue, String::from_utf8_lossy(&out.stderr).trim()) }
+        }
+    }
+    Ok(run_git(&dir, &["rev-parse", "HEAD"])?.trim().to_string())
+}
+
+fn run_git(dir: &Path, args: &[&str]) -> Result<String> {
+    let out = dat_core::git::cmd_in(dir, None)?.args(args).output()?;
+    if !out.status.success() { bail!("git {}: {}", args.join(" "), String::from_utf8_lossy(&out.stderr).trim()) }
+    Ok(String::from_utf8(out.stdout)?)
+}
+
+/// `dat knowledge status`: the catalogue, its assets by kind, and each `apply` asset's verdict.
+pub fn status(root: &Path, p: &crate::profile::Profile) -> Result<Value> {
+    let c = cfg(p)?;
+    let dir = catalogue_dir(root, c);
+    if !dir.is_dir() { bail!("catalogue not present at {}: run `dat knowledge sync`", dir.display()) }
+    let head = run_git(&dir, &["rev-parse", "HEAD"])?.trim().to_string();
+    let mut kinds = std::collections::BTreeMap::<&str, usize>::new();
+    for m in Catalogue::new(&dir).list()? { *kinds.entry(m.kind.label()).or_default() += 1 }
+    let (signers, _) = trust_files(&p.dir, c)?;
+    let apply: Vec<Value> = job_start(root, &p.dir, c)?.into_iter().map(|o| match o {
+        Outcome::Applied(a) => json!({"asset": a["asset"], "status": "signed"}),
+        Outcome::Refused { asset, reason } => json!({"asset": asset, "status": "refused", "reason": reason}),
+    }).collect();
+    Ok(json!({"catalogue": dir, "head": head, "assets": kinds, "allowed_signers": signers, "allowed_signers_present": signers.is_file(), "apply": apply}))
+}
+
+/// `dat knowledge serve`: this member's server, over the catalogue and the profile's repos at
+/// their default branches. The member may read every profile repo (ADR 0014 for this slice:
+/// a team-hosted server checks access on the VC host instead).
+pub async fn serve(root: &Path, p: &crate::profile::Profile) -> Result<()> {
+    let c = cfg(p)?;
+    let token = crate::config::secrets(root)?.remove(TOKEN_KEY)
+        .with_context(|| format!("{TOKEN_KEY} missing in .env: add the server with `dat mcp add knowledge <url> --auth bearer`"))?;
+    let mut repos = std::collections::BTreeMap::new();
+    for (name, git_dir) in crate::runner::refs(root, p).await {
+        let branch = p.repos[&name].base_branch().with_context(|| format!("repository {name}"))?;
+        let origin = format!("origin/{branch}");
+        let rev = if run_git(&git_dir, &["rev-parse", "--verify", "--quiet", &origin]).is_ok() { origin } else { branch };
+        repos.insert(name, dat_knowledge::code::CodeRepo { git_dir, rev });
+    }
+    let member = dat_knowledge::server::Member { name: p.name.clone(), token, repos: repos.keys().cloned().collect() };
+    let listener = tokio::net::TcpListener::bind(&c.listen).await.with_context(|| format!("listen {}", c.listen))?;
+    eprintln!("dat knowledge: serving {} repos and {} on http://{}/mcp", repos.len(), catalogue_dir(root, c).display(), c.listen);
+    dat_knowledge::server::serve(dat_knowledge::server::Config { catalogue: catalogue_dir(root, c), repos, members: vec![member] }, listener).await?;
+    Ok(())
 }
 
 #[cfg(test)]
