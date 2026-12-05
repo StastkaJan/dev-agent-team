@@ -145,6 +145,13 @@ async fn scripted_issue_run_reaches_done() {
     assert_eq!(escalations(&app), 0, "path {path:?} {tail:?}");
     let roles = exec.roles.lock().unwrap().clone();
     for r in ["refiner", "manager", "pr_writer"] { assert!(roles.iter().any(|x| x == r), "{r} never ran: {roles:?}"); }
+    // ADR 0032's escape events: a push, then the merge with its head.
+    let kinds: Vec<String> = app.db(|c| {
+        let mut q = c.prepare("SELECT kind FROM events WHERE kind IN ('pushed', 'merged') ORDER BY seq")?;
+        let v = q.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+        Ok(v)
+    }).unwrap();
+    assert_eq!(kinds, ["pushed", "merged"]);
 }
 
 #[tokio::test]

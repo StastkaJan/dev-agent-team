@@ -12,7 +12,7 @@ Definitions (the roadmap's, written down here):
 - cause: the first rule in CAUSES whose regex matches the card's `reason`; no card = "no card".
 - cost: `cost_usd` of `job_finished` events, by the run's state at the job's start and by role.
 """
-import argparse, datetime as dt, json, re, sqlite3, statistics, sys
+import argparse, datetime as dt, json, os, re, sqlite3, statistics, subprocess, sys
 from collections import Counter, defaultdict
 
 CARD_SLACK = 5
@@ -107,7 +107,64 @@ def summarize(c, start, end):
     out["checks_with_changes"] = c.execute(
         f"SELECT COUNT(*) FROM inbox WHERE team_id IN ({q}) AND kind IN ('plan_review','local_review','pr_ready') "
         "AND answer_json IS NOT NULL AND answer_json NOT LIKE '%approve%'", keys).fetchone()[0]
-    out["escapes"] = c.execute("SELECT COUNT(*) FROM events WHERE kind IN ('pushed','merged')").fetchone()[0]
+    out["escapes"] = escapes(c, keys)
+    return out
+
+
+ESCAPE_DAYS = 14
+
+
+def git(repo, *args):
+    r = subprocess.run(["git", "-C", repo, *args], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def shortstat(text):
+    """`git diff --shortstat` -> (files, added + deleted lines)."""
+    nums = {k: int(n) for n, k in re.findall(r"(\d+) (file|insertion|deletion)", text or "")}
+    return nums.get("file", 0), nums.get("insertion", 0) + nums.get("deletion", 0)
+
+
+def escape_rules(repo, first, head, base_tip, since, title, branch):
+    """ADR 0032's escape signals for one merged PR, from its checkout. File-level and
+    message-based: a signal to read, not a gate."""
+    pr_files = set((git(repo, "diff", "--name-only", f"{first}^", head) or "").splitlines())
+    base = git(repo, "merge-base", base_tip, head) or f"{first}^"
+    files, lines = shortstat(git(repo, "diff", "--shortstat", base, head))
+    _, rework = shortstat(git(repo, "diff", "--shortstat", first, head))
+    # Commits after the merge on the base side: not the PR's own (`^head`).
+    log = git(repo, "log", "--branches", "--remotes", "--ancestry-path", f"{base_tip}..", f"^{head}",
+              f"--since=@{since}", f"--until=@{since + ESCAPE_DAYS * 86400}", "--format=%H%x00%s%x00%B%x01") or ""
+    revert = fix = 0
+    for entry in filter(None, (e.strip() for e in log.split("\x01"))):
+        sha, subject, body = (entry.split("\x00") + ["", ""])[:3]
+        text = f"{subject}\n{body}".lower()
+        if "revert" in text and any(t and t.lower() in text for t in (title, branch)):
+            revert += 1
+        elif re.search(r"\b(fix|bug|hotfix)", subject, re.I):
+            touched = set((git(repo, "show", "--name-only", "--format=", sha) or "").splitlines())
+            fix += bool(touched & pr_files)
+    return {"files": files, "lines": lines, "rework": rework, "revert": revert, "follow_up_fix": fix}
+
+
+def escapes(c, keys):
+    """Per merged run with ADR 0032's events: the escape signals, or why it was skipped."""
+    q = ",".join("?" * len(keys))
+    rows = c.execute(f"SELECT team_id, ts, kind, json FROM events WHERE kind IN ('pushed','merged') AND team_id IN ({q}) ORDER BY seq", keys).fetchall()
+    first, out = {}, []
+    for key, ts, kind, j in rows:
+        e = json.loads(j)
+        if kind == "pushed":
+            first.setdefault((key, e.get("repo")), e.get("sha"))
+            continue
+        ctx = json.loads(c.execute("SELECT ctx FROM issues WHERE key=?", (key,)).fetchone()[0] or "{}")
+        repo = ctx.get("source") or os.path.join("data/repos", f"{e.get('repo')}.git")
+        start, head, tip = first.get((key, e.get("repo"))), e.get("head_sha"), e.get("base_tip")
+        row = {"run": key, "repo": e.get("repo"), "type": (ctx.get("issue") or {}).get("issue_type") or "-"}
+        if not (start and head and tip and os.path.isdir(repo)):
+            out.append({**row, "skipped": "no checkout or no pushed/merged shas"})
+            continue
+        out.append({**row, **escape_rules(repo, start, head, tip, ts, ctx.get("pr_title") or "", ctx.get("branch") or "")})
     return out
 
 
@@ -136,7 +193,15 @@ def report(o, start, end):
     p("\n## Cost by role\n" + "\n".join(f"- {s}: ${v:.2f}" for s, v in sorted(o["cost_role"].items(), key=lambda x: -x[1])))
     p("\n## Size per track\n" + "\n".join(f"- {t} {s}: {n}" for (t, s), n in sorted(o["sizes"].items())))
     p("\n## Cause rule matched\n" + "\n".join(f"- {n}: {cnt} ({rx or '-'})" for (n, rx), cnt in sorted(o["cause_rules"].items(), key=lambda x: -x[1])))
-    p(f"\n## Escapes (ADR 0032)\n{'no `pushed`/`merged` events recorded yet' if not o['escapes'] else str(o['escapes']) + ' pushed/merged events (escape rules: TODO when events exist)'}")
+    p(f"\n## Escapes (ADR 0032; {ESCAPE_DAYS} days after the merge; file-level, read don't gate)")
+    if not o["escapes"]:
+        p("no merged run with `pushed`/`merged` events yet")
+    for e in o["escapes"]:
+        if "skipped" in e:
+            p(f"- {e['run']} ({e['repo']}): skipped, {e['skipped']}")
+        else:
+            p(f"- {e['run']} ({e['repo']}, {e['type']}): {e['files']} files / {e['lines']} lines; rework {e['rework']} lines; "
+              f"reverts {e['revert']}; follow-up fixes {e['follow_up_fix']}")
 
 
 def selftest():
@@ -168,6 +233,22 @@ def selftest():
     assert cause("error sending request for url (x): client error (Connect): dns error")[0] == "connection/transport"
     assert cause("HTTP 401 Unauthorized")[0] == "connection/auth"
     assert cause("lead blocked: I had no tools")[0] == "agent gave up"
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        g = lambda *a: subprocess.run(["git", "-C", d, "-c", "user.name=t", "-c", "user.email=t@t", *a], check=True, capture_output=True, text=True).stdout.strip()
+        def commit(name, text, msg):
+            with open(os.path.join(d, name), "w") as f: f.write(text)
+            g("add", name); g("commit", "-qm", msg); return g("rev-parse", "HEAD")
+        g("init", "-q", "-b", "main"); base = commit("a.txt", "1\n", "base")
+        g("checkout", "-qb", "feat-x"); first = commit("a.txt", "1\n2\n", "add 2")
+        head = commit("a.txt", "1\n2\n3\n", "review fixes")
+        g("checkout", "-q", "main"); g("merge", "-q", "--no-ff", "feat-x", "-m", "Merge feat-x")
+        now = int(dt.datetime.now(dt.timezone.utc).timestamp()) - 60
+        commit("a.txt", "1\n2\n3\nfixed\n", "fix: off by one in a")
+        commit("b.txt", "x\n", "fix: unrelated file")
+        commit("a.txt", "1\n", "Revert \"Add two\" (feat-x)")
+        r = escape_rules(d, first, head, base, now, "Add two", "feat-x")
+        assert r == {"files": 1, "lines": 2, "rework": 1, "revert": 1, "follow_up_fix": 1}, r
     print("selftest ok")
 
 
