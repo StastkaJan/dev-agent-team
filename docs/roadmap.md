@@ -112,20 +112,35 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   sites are in `flow.rs`'s step, stop and poll paths.
 
 ### Accepted ADRs built on `refactor` (2026-12-05)
-- **0031** (posted once): `b28cac5`, `ada5a4b`, `3840a89`. Not tested: the verifier's
-  `duplicate_of: p…` path. GitHub thread resolve is refused with a hint (GraphQL only).
+- **0031** (posted once): `b28cac5`, `ada5a4b`, `3840a89`; the verifier's `duplicate_of: p…`
+  path has its test. GitHub thread resolve is refused with a hint (GraphQL only).
 - **0032** item 3 (escape metrics): `6da260d` (`pushed`, `merged` events; `eval_summary.py`
-  reverts, follow-up fixes, rework, size). The tracker issue type isn't stored (printed `-`).
+  reverts, follow-up fixes, rework, size); the Jira issue type is stored on the run's issue.
   Items 2 (turn handoff) and 4 (base failing tests) wait for their evidence conditions.
 - **0029**: turns used vs `max_turns` per role (`3bf73b0`). C, D, E wait for their conditions.
-- **0030** (browser check): `e3f776d`, `d2bc354`, `3840a89`: typed `uat:` config, trusted testing
-  URL (CI bot author, `uat.hosts`), `debug_param` and egress set by code, `uat` role, review-track
-  check (once per pass when CI is green), issue-track `UAT`, CI flag and not-run reason in
-  MyReview. Deviations waiting for a decision: Playwright from Bash in `dat/agent-playwright`
-  instead of a gateway Playwright MCP; `debug_check` evaluated by the agent and judged by code;
-  the review-track check holds its round while it runs. Not built: `UatLocal` (local mode,
-  `own-site-crawl`, `built` mount, `serve_at`). Values to confirm in the team profile: the CI bot
-  account, `uat.hosts`, `debug_param`, video-player's `rewrite` match.
+- **0030** (browser check): `e3f776d`, `d2bc354`, `3840a89`, then `a561966`, `efd56a1`, `4f2daa9`:
+  typed `uat:` config, trusted testing URL (CI bot author, `uat.hosts`), review-track check (once
+  per pass when CI is green), issue-track `UAT`, CI flag and not-run reason in MyReview. The `uat`
+  role has no Bash: it drives a Playwright MCP (`images/agent-playwright/browser.mjs`) on a context
+  code sets up (listed pages only, allowed hosts, blocked hosts, `serve_at` and `rewrite` from the
+  build output, splice rules with `between`), and the browser itself records `debug_check` per load;
+  `judge` trusts only that. `UAT_LOCAL` after green gates serves the `build` gate's output
+  (`uat.local.output`, default `dist`) on the ticket's `## Sample URLs` (on `page_hosts`); an
+  unchanged build isn't checked twice. Deviations: the browser MCP runs in the job's container
+  (the gateway has no browser), not from the gateway; the review-track check still holds its
+  round while it runs; `UAT_LOCAL` serves only the build gate's output (a different
+  `uat.local.build` is "not run"). r2b2 profile: CI bot `Secondary Automation Officer`,
+  `caroda-debug` skill, debug check, both tracks; `uat.hosts` empty until decided (the links point
+  at each PR's publisher sites); local mode needs the debug code and showcase host.
+- **Every proposed ADR accepted** (2026-12-05). Built: **0018** slice 1 (`f7a3ba2`): rule-based
+  tiers at `LOCAL_REVIEW` (`tiers.rs`), the Must-read panel, approvals refused until every
+  must-read hunk is opened, `local_review_answered` (review time). Not built: trace, mutation
+  evidence, tool-verified `skip` beyond whitespace, the check floor. **0035** (`f7a3ba2`,
+  `3a11a90`): structure signals in the tiers (Rust, TS/JS) and the `structure_reviewer` in
+  `CODE_REVIEW` (shape required, 3 kept, outside the diff = nit, `rule_key structure/…`).
+  Descriptive, no code: 0002, 0005, 0010, 0012. Waiting for the evidence their rows in "Later"
+  name: 0004, 0006, 0007, 0008, 0009, 0013, 0014, 0015, 0016, 0017, 0021 (lead), 0022, 0023, 0024
+  (proposals; `rule_key` starts with structure findings), 0036.
 - **0028** waits for its condition (a repo needing a variable `files:` can't give).
 
 ## Done
