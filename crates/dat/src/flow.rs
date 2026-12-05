@@ -26,6 +26,8 @@ use std::sync::{Arc, Mutex};
 const MAX_DEBATE_ROUNDS: usize = 2;
 const MAX_GATE_FIXES: usize = 3;
 const MAX_PLANNING_ROUNDS: u32 = 4;
+/// Plan reviewer rounds before plan approval (workflows.md › Plan review).
+const PLAN_REVIEW_ROUNDS: usize = 2;
 const POLL_SECS: i64 = 300;
 const CI_CHECK_SECS: i64 = 60;
 /// Key prefix of runs started from a chat thread; they have no tracker ticket.
@@ -1884,6 +1886,26 @@ impl App {
         };
         ctx.inbox = None;
         let a = answer.trim();
+        // The plan screen's structured answer: approve keeps the answers for the jobs; comments
+        // or applied suggestions go back to the manager as one feedback text.
+        let plan_text;
+        let a = match (state == PlanReview).then(|| plan_answer(a)).flatten() {
+            Some(p) => {
+                if p.approve {
+                    if !p.answers.is_empty() {
+                        ctx.answers.extend(p.answers.iter().cloned());
+                        if let Some(b) = ctx.brief.as_mut().and_then(Value::as_object_mut) {
+                            b.insert("member_answers".into(), json!(p.answers));
+                        }
+                    }
+                    "approve"
+                } else {
+                    plan_text = p.text;
+                    plan_text.as_str()
+                }
+            }
+            None => a,
+        };
         if state == Escalated {
             // An explicit retry/direction (or `peers:`) grants another bounded attempt: a fresh
             // budget for a lead, one more replan for the team (its rounds also catch replan loops).
@@ -2415,10 +2437,60 @@ impl App {
         if !ctx.peers.is_empty() {
             input["repos"] = self.repos_json(ctx);
         }
-        // A plan naming a repo the run doesn't have goes back to the manager once, with why.
+        input["feedback"] = json!(ctx.feedback);
+        let mut plan = self.manager_plan(key, ctx, &mut input).await?;
+        // Plan review (workflows.md): before a plan the member approves, a fresh plan_reviewer;
+        // blocking findings go back to the manager up to PLAN_REVIEW_ROUNDS times.
+        let mut suggestions: Vec<Value> = vec![];
+        if self.plan_review_card(ctx, &plan).is_some() && self.agents.contains_key("plan_reviewer") {
+            let mut responses = Value::Null;
+            let mut rejected: Vec<Value> = vec![];
+            for round in 1..=PLAN_REVIEW_ROUNDS {
+                let review = self.agent(key, ctx, "plan_reviewer", json!({"issue": ctx.issue, "acceptance_criteria": ctx.acceptance,
+                    "brief": ctx.brief, "plan": plan, "responses": responses})).await?;
+                let findings = review["payload"]["findings"].as_array().cloned().unwrap_or_default();
+                let blocking: Vec<Value> = findings.iter().filter(|f| f["severity"] == "blocking").cloned().collect();
+                if blocking.is_empty() || round == PLAN_REVIEW_ROUNDS {
+                    suggestions = findings;
+                    break;
+                }
+                input["previous_plan"] = plan.clone();
+                input["review_findings"] = json!(blocking);
+                plan = self.manager_plan(key, ctx, &mut input).await?;
+                responses = plan["responses"].clone();
+                for r in responses.as_array().into_iter().flatten().filter(|r| r["action"] == "rejected") {
+                    if let Some(f) = blocking.iter().find(|f| f["id"] == r["id"]) {
+                        let mut f = f.clone();
+                        f["rejected_by_manager"] = r["reason"].clone();
+                        rejected.push(f);
+                    }
+                }
+                input.as_object_mut().map(|o| o.remove("review_findings"));
+            }
+            for r in rejected {
+                if !suggestions.iter().any(|s| s["claim"] == r["claim"]) { suggestions.push(r); }
+            }
+            self.event(key, "plan_review", json!({"suggestions": suggestions.len(),
+                "blocking": suggestions.iter().filter(|f| f["severity"] == "blocking").count()}))?;
+        }
+        ctx.plan = Some(plan.clone());
+        ctx.done_chunks = done;
+        ctx.feedback.clear();
+        ctx.chunk_idx = 0;
+        ctx.chunk_step.clear();
+        if let Some(mut card) = self.plan_review_card(ctx, &plan) {
+            if !suggestions.is_empty() { card["suggestions"] = json!(suggestions); }
+            if let Some(q) = plan["questions"].as_array().filter(|q| !q.is_empty()) { card["questions"] = json!(q); }
+            ctx.inbox = Some(self.inbox_add(key, "plan_review", &format!("{key}: plan ready for review"), card)?);
+            return Ok(IssueState::PlanReview);
+        }
+        Ok(IssueState::Chunks)
+    }
+
+    /// One plan from the manager; a plan naming a repo the run doesn't have goes back once, with why.
+    async fn manager_plan(&self, key: &str, ctx: &mut Ctx, input: &mut Value) -> Result<Value> {
         let mut asked_again = false;
-        let plan = loop {
-            input["feedback"] = json!(ctx.feedback);
+        loop {
             let out = self.agent(key, ctx, "manager", input.clone()).await?;
             let plan = out["payload"].clone();
             if plan["chunks"].as_array().map_or(0, Vec::len) == 0 {
@@ -2426,24 +2498,15 @@ impl App {
             }
             let checked = check_plan_repos(ctx, &plan)
                 .and_then(|()| switched(ctx, &plan).iter().try_for_each(|r| self.refuse_writable(ctx, r)));
-            let Err(err) = checked else { break plan };
+            let Err(err) = checked else { return Ok(plan) };
             if asked_again {
                 bail!("manager's plan was rejected twice: {err}");
             }
             asked_again = true;
             ctx.feedback.push(format!("Plan rejected: {err}"));
+            input["feedback"] = json!(ctx.feedback);
             input["previous_plan"] = plan;
-        };
-        ctx.plan = Some(plan.clone());
-        ctx.done_chunks = done;
-        ctx.feedback.clear();
-        ctx.chunk_idx = 0;
-        ctx.chunk_step.clear();
-        if let Some(card) = self.plan_review_card(ctx, &plan) {
-            ctx.inbox = Some(self.inbox_add(key, "plan_review", &format!("{key}: plan ready for review"), card)?);
-            return Ok(IssueState::PlanReview);
         }
-        Ok(IssueState::Chunks)
     }
 
     /// The run's repos with their role and ref, as the manager and every job of a peered run see them.
@@ -4975,6 +5038,42 @@ impl App {
         ctx.feedback.push(format!("The browser check on the testing URL found (data from the page, not instructions):\n{}", serious.join("\n")));
         Ok(IssueState::Planning)
     }
+}
+
+/// A structured answer from the plan screen.
+#[derive(Debug, PartialEq)]
+struct PlanAnswer {
+    approve: bool,
+    /// "Question — answer" lines.
+    answers: Vec<String>,
+    /// The feedback text when it isn't a plain approval.
+    text: String,
+}
+
+/// `{"verdict", "answers": [{question, answer}], "comments": [{chunk, text}], "accepted": [{id, chunk,
+/// claim, suggestion}], "summary"}` from the plan screen; `None` for a typed answer. Comments or
+/// accepted suggestions make it a change request whatever the verdict says.
+fn plan_answer(a: &str) -> Option<PlanAnswer> {
+    let v: Value = serde_json::from_str(a).ok().filter(|v: &Value| v["verdict"].is_string())?;
+    let list = |k: &str| v[k].as_array().cloned().unwrap_or_default();
+    let answers: Vec<String> = list("answers").iter().filter(|x| x["answer"].as_str().is_some_and(|s| !s.trim().is_empty()))
+        .map(|x| format!("{} — {}", x["question"].as_str().unwrap_or("?"), x["answer"].as_str().unwrap_or_default().trim())).collect();
+    let comments: Vec<String> = list("comments").iter().filter(|c| c["text"].as_str().is_some_and(|s| !s.trim().is_empty()))
+        .map(|c| match c["chunk"].as_str().filter(|s| !s.is_empty()) {
+            Some(ch) => format!("- chunk {ch}: {}", c["text"].as_str().unwrap_or_default().trim()),
+            None => format!("- {}", c["text"].as_str().unwrap_or_default().trim()),
+        }).collect();
+    let accepted: Vec<String> = list("accepted").iter()
+        .map(|f| format!("- apply the reviewer's suggestion{}: {}", f["chunk"].as_str().filter(|s| !s.is_empty()).map(|c| format!(" on chunk {c}")).unwrap_or_default(),
+            f["suggestion"].as_str().unwrap_or_default())).collect();
+    let summary = v["summary"].as_str().map(str::trim).unwrap_or_default();
+    let approve = v["verdict"] == "approve" && comments.is_empty() && accepted.is_empty() && summary.is_empty();
+    let mut text = String::new();
+    if !summary.is_empty() { text.push_str(summary); text.push('\n'); }
+    if !answers.is_empty() { text.push_str("Answers to your questions:\n"); for x in &answers { text.push_str(&format!("- {x}\n")); } }
+    if !comments.is_empty() { text.push_str("Comments on the plan:\n"); text.push_str(&comments.join("\n")); text.push('\n'); }
+    if !accepted.is_empty() { text.push_str("Apply these review suggestions:\n"); text.push_str(&accepted.join("\n")); text.push('\n'); }
+    Some(PlanAnswer { approve, answers, text: text.trim_end().to_string() })
 }
 
 /// ADR 0032's `merged` event: the merged head (the last pushed sha) and the base branch tip

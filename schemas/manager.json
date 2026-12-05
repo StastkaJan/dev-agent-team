@@ -84,6 +84,60 @@
      "items": {
       "type": "string"
      }
+    },
+    "questions": {
+     "type": "array",
+     "maxItems": 3,
+     "items": {
+      "type": "object",
+      "required": [
+       "id",
+       "question",
+       "why"
+      ],
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "question": {
+        "type": "string"
+       },
+       "why": {
+        "type": "string"
+       },
+       "options": {
+        "type": "array",
+        "items": {
+         "type": "string"
+        }
+       }
+      }
+     }
+    },
+    "responses": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "required": [
+       "id",
+       "action",
+       "reason"
+      ],
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "action": {
+        "enum": [
+         "revised",
+         "rejected"
+        ]
+       },
+       "reason": {
+        "type": "string"
+       }
+      }
+     }
     }
    },
    "required": [

@@ -1,0 +1,74 @@
+{
+ "type": "object",
+ "required": [
+  "status",
+  "summary",
+  "payload"
+ ],
+ "properties": {
+  "status": {
+   "enum": [
+    "done",
+    "blocked"
+   ]
+  },
+  "summary": {
+   "type": "string"
+  },
+  "payload": {
+   "type": "object",
+   "required": [
+    "findings"
+   ],
+   "properties": {
+    "findings": {
+     "type": "array",
+     "maxItems": 10,
+     "items": {
+      "type": "object",
+      "required": [
+       "id",
+       "chunk",
+       "category",
+       "severity",
+       "claim",
+       "suggestion"
+      ],
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "chunk": {
+        "type": "string"
+       },
+       "category": {
+        "enum": [
+         "criteria-gap",
+         "chunk-kind",
+         "chunk-order",
+         "chunk-size",
+         "scope",
+         "missing-context",
+         "risk"
+        ]
+       },
+       "severity": {
+        "enum": [
+         "blocking",
+         "nit"
+        ]
+       },
+       "claim": {
+        "type": "string"
+       },
+       "suggestion": {
+        "type": "string",
+        "minLength": 1
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}

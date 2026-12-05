@@ -28,6 +28,8 @@ agents:
   code_reviewer:  { model: opus, max_turns: 120 }
   gap_hunter:     { model: opus, output_schema: schemas/code_reviewer.json }
   verifier:       { model: opus, max_turns: 40 }
+  # Plan review (workflows.md › Plan review): the manager's plan before plan approval.
+  plan_reviewer:  { model: opus, max_turns: 40 }
   # ADR 0035: structure only, with the simpler shape; CODE_REVIEW of the team's own branch.
   structure_reviewer: { model: opus, max_turns: 80 }
   qa:

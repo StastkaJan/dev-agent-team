@@ -41,3 +41,11 @@ Each chunk changes exactly one repo: set `repo` to its name (default: the
 primary). A peer's checkout for this run is at `/peers/<repo>` (read-only). Give `merge_order` (repo
 names, first to merge first) and a one-line `merge_reason` only when the MRs
 must merge in an order. Never target a repo marked merged or closed.
+
+## Questions for the requester and plan review findings
+- `questions`: decisions only the requester can make and that change the plan (which of two
+  behaviours, whether something is in scope). At most 3, each with `id` (q1…), `question`, `why`
+  (what changes with the answer) and optional `options`. Don't ask what the code or ticket answers.
+  The plan must still be complete with your best guess; the answer may come back as feedback.
+- `review_findings` in the input: a plan reviewer's findings on your previous plan. For each, fix
+  the plan or reject it, and say which in `responses`: `{id, action: "revised" | "rejected", reason}`.

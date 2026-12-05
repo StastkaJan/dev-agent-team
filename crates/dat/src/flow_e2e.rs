@@ -669,3 +669,54 @@ async fn three_runs_with_one_rule_key_raise_one_guardrail_proposal() {
     let n: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM inbox WHERE kind='guardrail_proposal'", [], |r| r.get(0))?)).unwrap();
     assert_eq!(n, 1, "never twice");
 }
+
+/// Plan review (workflows.md): before plan approval a plan_reviewer reviews the plan; blocking
+/// findings go back to the manager (2 rounds); what is left, the manager's rejections and its
+/// questions land on the plan card; the screen's structured answer approves with answers or asks
+/// for changes.
+#[tokio::test]
+async fn the_plan_card_carries_review_suggestions_and_the_managers_questions() {
+    let (tmp, mut app, _, _) = root();
+    let exec = Scripted::with("issue", None, json!({
+        "manager": {"status": "done", "summary": "plan", "payload": {"approach": "two chunks", "size": "big",
+            "chunks": [{"id": "1", "title": "add", "spec": "implement add", "acceptance": ["add works"], "files": ["src/add.js"], "tests": true}],
+            "questions": [{"id": "q1", "question": "Throw or return NaN on bad input?", "why": "changes the tests"}],
+            "responses": [{"id": "f1", "action": "rejected", "reason": "the ticket asks for one file"}]}},
+        "plan_reviewer": {"status": "done", "summary": "s", "payload": {"findings": [
+            {"id": "f1", "chunk": "1", "category": "criteria-gap", "severity": "blocking", "claim": "no chunk covers the error case", "suggestion": "add a chunk for errors"},
+            {"id": "f2", "chunk": "", "category": "scope", "severity": "nit", "claim": "README not needed", "suggestion": "drop it"}]}}}));
+    app.local = Some(exec.clone());
+    let issue: Issue = serde_json::from_value(json!({"key": "PR-1", "summary": "Add add(a, b)"})).unwrap();
+    let selection = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
+    start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+        |c| { enqueue_with_package(c, &issue, "manual", Some(selection), None, &HostChoice::Default, None)?; Ok("PR-1".to_string()) }).unwrap();
+    run_until(&app, "PR-1", IssueState::PlanReview, 30, |_| None).await;
+    let roles = exec.roles.lock().unwrap().clone();
+    assert_eq!(roles.iter().filter(|r| *r == "plan_reviewer").count(), 2, "{roles:?}");
+    assert_eq!(roles.iter().filter(|r| *r == "manager").count(), 2, "one revision round: {roles:?}");
+    let ctx = app.load("PR-1").unwrap().2;
+    let body: Value = app.db(|c| Ok(c.query_row("SELECT body_json FROM inbox WHERE id=?1", [ctx.inbox.clone().unwrap()], |r| r.get::<_, String>(0))?))
+        .map(|s| serde_json::from_str(&s).unwrap()).unwrap();
+    let s = body["suggestions"].as_array().unwrap();
+    assert_eq!(s.len(), 2, "open blocking + nit, the rejection deduped: {s:?}");
+    assert_eq!(body["questions"][0]["id"], "q1");
+
+    // The screen approves with an answer: the answer reaches later jobs, the run goes to CHUNKS.
+    let answer = json!({"verdict": "approve", "answers": [{"id": "q1", "question": "Throw or return NaN on bad input?", "answer": "throw"}],
+        "comments": [], "accepted": []}).to_string();
+    app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json=?2 WHERE id=?1", params![ctx.inbox.clone().unwrap(), answer])?; Ok(()) }).unwrap();
+    app.step("PR-1").await.unwrap();
+    let (state, _, ctx) = app.load("PR-1").unwrap();
+    assert_eq!(state, IssueState::Chunks);
+    assert_eq!(ctx.answers.last().unwrap(), "Throw or return NaN on bad input? — throw");
+    assert_eq!(ctx.brief.unwrap()["member_answers"][0], "Throw or return NaN on bad input? — throw");
+}
+
+#[test]
+fn a_plan_answer_with_comments_or_accepted_suggestions_asks_for_changes() {
+    let p = super::plan_answer(&json!({"verdict": "approve", "comments": [{"chunk": "2", "text": "split it"}],
+        "accepted": [{"id": "f1", "chunk": "1", "suggestion": "add a chunk for errors"}], "answers": []}).to_string()).unwrap();
+    assert!(!p.approve);
+    assert!(p.text.contains("- chunk 2: split it") && p.text.contains("on chunk 1: add a chunk for errors"), "{}", p.text);
+    assert!(super::plan_answer("approve").is_none(), "a typed answer stays as it is");
+}
