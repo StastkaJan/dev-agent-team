@@ -1,6 +1,6 @@
 # 0024. Agent corrections become deterministic checks before prose
 
-- Status: proposed
+- Status: accepted (2026-12-05, Jan Šťástka in chat, with every other proposed ADR)
 - Date: 2026-11-15
 - Deciders: Jan Šťástka (agent-drafted)
 

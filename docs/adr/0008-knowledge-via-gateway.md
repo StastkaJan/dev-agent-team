@@ -1,6 +1,6 @@
 # 0008. Knowledge only through the MCP gateway; executable assets only at job start
 
-- Status: proposed
+- Status: accepted (2026-12-05, Jan Šťástka in chat, with every other proposed ADR)
 - Date: 2026-11-09
 - Deciders: Jan Šťástka (agent-drafted)
 

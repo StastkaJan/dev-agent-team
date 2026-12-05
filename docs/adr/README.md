@@ -3,34 +3,34 @@
 One file per hard-to-reverse decision. Statuses: proposed, accepted, rejected, deprecated,
 superseded. Never edit an accepted ADR; write a new one that supersedes it.
 All were agent-drafted from the design conversation and docs review of 2026-11-09. Accepted ones
-say who accepted them; the rest stay **proposed** until the team accepts or rejects each.
+say who accepted them. On 2026-12-05 Jan Šťástka accepted every ADR still proposed (in chat).
 
 | # | Decision | Status |
 |---|---|---|
 | [0001](0001-rebuild-and-port-per-part.md) | Rebuild on a branch, port code from `main` per part | superseded by 0025 |
-| [0002](0002-orchestrator-per-member.md) | One orchestrator per member, shared team layer | proposed |
+| [0002](0002-orchestrator-per-member.md) | One orchestrator per member, shared team layer | accepted |
 | [0003](0003-deterministic-workflows-stateless-agents.md) | Pure state machine, stateless agents, intents | accepted |
-| [0004](0004-checks-in-packages-one-suspension.md) | User checks declared by packages; one suspension mechanism | proposed |
-| [0005](0005-keep-tauri-react.md) | Keep Tauri + React for the UI | proposed |
-| [0006](0006-connections-cli-logins-no-oauth.md) | Connections via secret store or vendor CLI login; no own OAuth | proposed |
-| [0007](0007-compute-units-tmux-sessions.md) | One compute daemon per machine; tasks are tmux sessions | proposed |
-| [0008](0008-knowledge-via-gateway.md) | Knowledge only through the MCP gateway; executable assets only at job start | proposed |
-| [0009](0009-borrow-ideas-natively.md) | Build TokenEconomizer and EGM ideas natively, not as plugins | proposed |
-| [0010](0010-model-subscriptions-per-member.md) | Model subscriptions stay per member, unchanged | proposed |
+| [0004](0004-checks-in-packages-one-suspension.md) | User checks declared by packages; one suspension mechanism | accepted |
+| [0005](0005-keep-tauri-react.md) | Keep Tauri + React for the UI | accepted |
+| [0006](0006-connections-cli-logins-no-oauth.md) | Connections via secret store or vendor CLI login; no own OAuth | accepted |
+| [0007](0007-compute-units-tmux-sessions.md) | One compute daemon per machine; tasks are tmux sessions | accepted |
+| [0008](0008-knowledge-via-gateway.md) | Knowledge only through the MCP gateway; executable assets only at job start | accepted |
+| [0009](0009-borrow-ideas-natively.md) | Build TokenEconomizer and EGM ideas natively, not as plugins | accepted |
+| [0010](0010-model-subscriptions-per-member.md) | Model subscriptions stay per member, unchanged | accepted |
 | [0011](0011-sqlite-event-log-per-member.md) | SQLite with an event log per member as source of truth | accepted |
-| [0012](0012-accepted-risk-model-channel.md) | Accepted risk: the model API channel in repo runtimes | proposed |
-| [0013](0013-effects-outbox.md) | Effects outbox in the state transaction | proposed |
-| [0014](0014-code-index-access.md) | Code index: who reads the repos, who filters results | proposed (option a; confirm at M7) |
-| [0015](0015-asset-manifest-git-catalogue.md) | Asset manifest format and a git-repo catalogue | proposed |
-| [0016](0016-signing-and-revocation.md) | Signing keys and revocation for executable assets | proposed |
-| [0017](0017-compute-protocol-versioning.md) | Compute protocol and version negotiation | proposed |
-| [0018](0018-human-reviews-intent-tests-must-read.md) | The member reviews intent, tests and must-read hunks; machines review the rest | proposed; amended by 0035 |
+| [0012](0012-accepted-risk-model-channel.md) | Accepted risk: the model API channel in repo runtimes | accepted |
+| [0013](0013-effects-outbox.md) | Effects outbox in the state transaction | accepted |
+| [0014](0014-code-index-access.md) | Code index: who reads the repos, who filters results | accepted (option a; confirm at M7) |
+| [0015](0015-asset-manifest-git-catalogue.md) | Asset manifest format and a git-repo catalogue | accepted |
+| [0016](0016-signing-and-revocation.md) | Signing keys and revocation for executable assets | accepted |
+| [0017](0017-compute-protocol-versioning.md) | Compute protocol and version negotiation | accepted |
+| [0018](0018-human-reviews-intent-tests-must-read.md) | The member reviews intent, tests and must-read hunks; machines review the rest | accepted; amended by 0035 |
 | [0019](0019-pairing-only-no-ssh-workers.md) | Compute units pair; no ssh transport | accepted |
 | [0020](0020-box-open-network-mode.md) | Box `open` network mode, from the profile only | accepted |
-| [0021](0021-chunk-lead-at-escalation-points.md) | Fixed chunk loop with general rules; a chunk lead only where it would escalate | proposed |
-| [0022](0022-per-run-routes-promoted-on-evidence.md) | Per-run routes, picked at triage and promoted on evidence | proposed |
-| [0023](0023-private-registries-via-mirror.md) | Private registries through the credentialed mirror | proposed |
-| [0024](0024-corrections-become-checks.md) | Agent corrections become deterministic checks before prose | proposed; amended by 0036 |
+| [0021](0021-chunk-lead-at-escalation-points.md) | Fixed chunk loop with general rules; a chunk lead only where it would escalate | accepted |
+| [0022](0022-per-run-routes-promoted-on-evidence.md) | Per-run routes, picked at triage and promoted on evidence | accepted |
+| [0023](0023-private-registries-via-mirror.md) | Private registries through the credentialed mirror | accepted |
+| [0024](0024-corrections-become-checks.md) | Agent corrections become deterministic checks before prose | accepted; amended by 0036 |
 | [0025](0025-refactor-main-in-place.md) | Refactor `main` in place; no rebuild | accepted; branch amended by 0033 |
 | [0026](0026-step-order-connections-first.md) | Step order: connections first, outbox only if needed | accepted; order amended by 0027 |
 | [0027](0027-measured-fixes-first-extraction-on-fakes.md) | Measured fixes first; extraction gated on fakes, decisions carry their writes | accepted; E4 scope amended by 0034 |

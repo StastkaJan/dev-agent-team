@@ -1,6 +1,6 @@
 # 0010. Model subscriptions stay per member, unchanged
 
-- Status: proposed
+- Status: accepted (2026-12-05, Jan Šťástka in chat, with every other proposed ADR)
 - Date: 2026-11-09
 - Deciders: Jan Šťástka
 

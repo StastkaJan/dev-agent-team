@@ -1,6 +1,6 @@
 # 0013. Effects outbox in the state transaction
 
-- Status: proposed
+- Status: accepted (2026-12-05, Jan Šťástka in chat, with every other proposed ADR)
 - Date: 2026-11-09
 - Deciders: Jan Šťástka (agent-drafted, from the docs review with session dev-agent-team-e0)
 

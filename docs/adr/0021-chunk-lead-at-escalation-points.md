@@ -1,6 +1,6 @@
 # 0021. Fixed chunk loop with general rules; a chunk lead only where it would escalate
 
-- Status: proposed
+- Status: accepted (2026-12-05, Jan Šťástka in chat, with every other proposed ADR)
 - Date: 2026-11-13
 - Deciders: Jan Šťástka (agent-drafted, from INI-403's escalations on `main`; reviewed by two
   fresh reviewers, design and codebase fit, whose findings are folded in)

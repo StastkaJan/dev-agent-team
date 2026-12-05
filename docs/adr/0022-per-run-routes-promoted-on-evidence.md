@@ -1,6 +1,6 @@
 # 0022. Per-run routes, picked at triage and promoted on evidence
 
-- Status: proposed
+- Status: accepted (2026-12-05, Jan Šťástka in chat, with every other proposed ADR)
 - Date: 2026-11-15
 - Deciders: Jan Šťástka (agent-drafted)
 - Amends: [0004](0004-checks-in-packages-one-suspension.md) (the engine is no longer fixed by the package)

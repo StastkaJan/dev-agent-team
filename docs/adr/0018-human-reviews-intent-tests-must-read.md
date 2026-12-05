@@ -1,6 +1,6 @@
 # 0018. The member reviews intent, tests and must-read hunks; machines review the rest
 
-- Status: proposed
+- Status: accepted (2026-12-05, Jan Šťástka in chat, with every other proposed ADR)
 - Date: 2026-11-10
 - Deciders: Jan Šťástka (agent-drafted)
 

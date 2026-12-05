@@ -1,6 +1,6 @@
 # 0017. Compute protocol and version negotiation
 
-- Status: proposed
+- Status: accepted (2026-12-05, Jan Šťástka in chat, with every other proposed ADR)
 - Date: 2026-11-09
 - Deciders: Jan Šťástka (agent-drafted, from the docs review with session dev-agent-team-e0)
 

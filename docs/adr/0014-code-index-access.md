@@ -1,6 +1,6 @@
 # 0014. Code index: who reads the repos, who filters results
 
-- Status: proposed — option (a) chosen; confirm at M7 once repo count and size are known
+- Status: accepted (2026-12-05, Jan Šťástka in chat) — option (a); confirm at M7 once repo count and size are known
 - Date: 2026-11-09
 - Deciders: Jan Šťástka (agent-drafted, from the docs review with session dev-agent-team-e0)
 
