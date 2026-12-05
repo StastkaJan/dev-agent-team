@@ -99,6 +99,9 @@ stateDiagram-v2
   DONE --> [*]
 ```
 
+> As built (ADR 0032): `VERIFY` and `UAT` pass straight through today; no QA/pentest or UAT
+> findings come back from them. The browser check that fills `UAT` is ADR 0030.
+
 Any state can go to `ESCALATED` (watchdog, debate cap, unresolvable dispute),
 `WAITING_QUOTA` (see §8) or `WAITING_HOST` (the run's worker isn't answering, or takes no new
 runs; run host spec §3.5). All three resume to the state they left; `WAITING_HOST` resumes
@@ -137,7 +140,8 @@ agents.
 1. Executor pushes the team branch and opens a **draft** PR (draft_until_uat).
 2. `CI_WAIT` (pure code): poll the PR's pipeline via the VCS adapter.
 3. Pipeline failed:
-   - step matches a known-flaky pattern from `repos.yaml` → rerun once;
+   - step matches a known-flaky pattern from `repos.yaml` → rerun once (*not built*: every
+     failure goes to the manager; ADR 0032, parity.md);
    - otherwise the failing step log goes to the manager → `PLANNING`.
 4. Pipeline green → resolve the testing URL per `repos.yaml`
    (`uat.testing_url`), two modes:
@@ -189,7 +193,8 @@ Nits are never worth a fix round on their own. A real, relevant `nit` becomes
   deferred nits touching the same files ride along in that fix round.
 - **Batched:** otherwise they go to a per-repo nit backlog. When the backlog
   reaches `nit_batch_threshold` (default 8), the system proposes a cleanup issue
-  in the UI inbox; on approval it runs through the normal pipeline.
+  in the UI inbox; on approval it runs through the normal pipeline. (*Not built*: deferred
+  nits are recorded, but there is no backlog threshold or cleanup issue; ADR 0032.)
 - Unbundled nits never block a PR.
 
 ### 3.5 Review track (PRs by others where I'm a reviewer)
