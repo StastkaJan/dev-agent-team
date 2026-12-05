@@ -30,6 +30,7 @@ mod tiers;
 mod trace;
 mod guardrails;
 mod facts;
+mod knowledge;
 mod baseline;
 mod redact;
 mod boxshell;

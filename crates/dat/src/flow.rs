@@ -1249,6 +1249,7 @@ impl App {
         if let (None, Some(w)) = (&settled, exec.worker()) {
             self.images_ready(w, ctx, &Self::job_images(&agent)).await?;
         }
+        self.knowledge_job_start(key, &job_id, &mut input)?;
         let mcp_prepared = self.mcp_prepare(&agent, &job_id, &mut input).await?;
         let (mut prompt, schema) = runner::load_prompt(&agent)?;
         if !stack_note.is_empty() { prompt = format!("{prompt}\n\n{stack_note}"); }
@@ -1457,6 +1458,7 @@ impl App {
                         self.checkpoint(key, ctx, &*exec, w, &format!("wip({role}): {}", output["summary"].as_str().unwrap_or(""))).await?;
                     }
                     ctx.sticky = Some(cred_id);
+                    self.knowledge_assets_used(key, &job_id)?;
                     output["_job"] = job_id.into(); // transcript: data/jobs/<id>/stream.jsonl
                     return Ok(output);
                 }
@@ -9607,6 +9609,27 @@ mod tests {
         assert_eq!(on_worker["mcp_prefetch"]["a"].as_str().map(str::len), Some(5 << 20));
         let left: Vec<_> = std::fs::read_dir(&blobs).expect("the input went up as a blob").collect();
         assert!(left.is_empty(), "the job took its input blob: {left:?}");
+    }
+
+    #[tokio::test]
+    async fn a_job_gets_signed_executable_assets_and_stops_on_a_revoked_one() {
+        let w = WorkerRun::new().await;
+        let (_k, dir, cfg) = crate::knowledge::tests::setup(&["fmt-hook@1.0.0"]);
+        let mut app = w.app();
+        app.profile.dir = dir.clone();
+        app.profile.knowledge = Some(cfg);
+        let mut ctx = w.started(&app).await;
+        let out = app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await.unwrap();
+        let input: Value = serde_json::from_str(&std::fs::read_to_string(
+            w.worker.path().join("data/jobs").join(out["_job"].as_str().unwrap()).join("input.json")).unwrap()).unwrap();
+        assert_eq!(input["executable_assets"][0]["files"]["run.sh"], "echo hi\n");
+        // ADR 0016: a revoked tag stops the run at its next job start
+        std::fs::write(dir.join("revoked"), "fmt-hook@1.0.0\n").unwrap();
+        let e = app.agent("W-1", &mut ctx, "lead", json!({"script_lines": 1})).await.unwrap_err().to_string();
+        assert_eq!(e, "executable assets not applied (ADR 0016): fmt-hook@1.0.0: tag fmt-hook@1.0.0 is revoked");
+        let kinds: Vec<String> = app.db(|c| Ok(c.prepare("SELECT kind FROM events WHERE kind LIKE 'knowledge_%' ORDER BY rowid")?
+            .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)).unwrap();
+        assert_eq!(kinds, ["knowledge_asset_applied", "knowledge_asset_refused"]);
     }
 
     #[tokio::test]
