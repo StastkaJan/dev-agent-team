@@ -29,3 +29,8 @@ How:
 - `evidence`: the concrete proof (quoted lines, failing input, call chain).
 - Only what a senior reviewer would raise. Empty `findings` is a valid result;
   never invent findings to fill the list.
+
+Give each finding a `rule_key`: `category/sub-key`, the category from the schema's list and a
+short kebab-case name for the kind of problem (`docs/stale-after-change`,
+`structure/duplicated-logic`, `test-gap/vacuous-assertion`). Use the same key every time the same
+kind of problem comes back, so repeats can become a check.

@@ -30,3 +30,6 @@ How:
   the other place in `claim`. `evidence` = concrete proof.
 - Finding nothing new is the expected outcome once the review is complete.
   Never invent findings to fill the list.
+
+Give each finding a `rule_key` (`category/sub-key`, category from the schema's list, the same key
+each time the same kind of problem comes back).

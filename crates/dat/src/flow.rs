@@ -4588,6 +4588,9 @@ impl App {
                 if let Err(e) = if self.profile.features().reviews { self.poll_reviews().await } else { Ok(()) } {
                     eprintln!("review poll failed: {e:#}");
                 }
+                if let Err(e) = self.guardrail_answers() {
+                    eprintln!("guardrail proposals: {e:#}");
+                }
                 next_poll = db::now() + POLL_SECS;
             }
             if db::now() >= next_reap {

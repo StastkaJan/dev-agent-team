@@ -634,3 +634,38 @@ async fn tests_edited_after_their_approval_are_reviewed_again() {
     let last_impl = roles.iter().rposition(|r| r == "implementer").unwrap();
     assert!(roles[last_impl..].contains(&"test_reviewer".to_string()), "after the edit: {roles:?}");
 }
+
+/// ADR 0024: the third run with a kept finding of one rule_key in one repo raises one
+/// guardrail_proposal, labelled when the findings come from reviews of others' PRs; `start run`
+/// enqueues the guardrail run, and the key never proposes again.
+#[tokio::test]
+async fn three_runs_with_one_rule_key_raise_one_guardrail_proposal() {
+    let (_tmp, app, _, _) = root();
+    let f = json!({"claim": "x is never used", "rule_key": "structure/dead-code"});
+    for (i, run) in ["R-1", "R-2", "R-2", "R-3"].iter().enumerate() {
+        let ctx = if *run == "R-1" { r#"{"review":{}}"# } else { "{}" };
+        app.db(|c| {
+            c.execute("INSERT OR IGNORE INTO issues (key, state, created_at, updated_at, ctx) VALUES (?1, 'DONE', 0, 0, ?2)", params![run, ctx])?;
+            c.execute("INSERT INTO findings (id, team_id, repo, source_role, json, verdict_real, verdict_relevant, verdict_severity, status)
+                VALUES (?1, ?2, 'calc', 'lead', ?3, 1, 1, 'major', 'kept')", params![format!("f{i}"), run, f.to_string()])?;
+            Ok(())
+        }).unwrap();
+        app.guardrail_check(run, Some("calc"), &f).unwrap();
+    }
+    app.guardrail_check("R-3", Some("calc"), &f).unwrap();
+    let cards: Vec<(String, String)> = app.db(|c| {
+        let mut s = c.prepare("SELECT id, title FROM inbox WHERE kind='guardrail_proposal'")?;
+        let r = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(r)
+    }).unwrap();
+    assert_eq!(cards.len(), 1, "{cards:?}");
+    assert!(cards[0].1.contains("structure/dead-code in 3 runs") && cards[0].1.contains("reviews of others' PRs"), "{}", cards[0].1);
+    app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='start run' WHERE id=?1", [&cards[0].0])?; Ok(()) }).unwrap();
+    app.guardrail_answers().unwrap();
+    let (key, desc): (String, String) = app.db(|c| Ok(c.query_row(
+        "SELECT key, json_extract(ctx, '$.issue.description') FROM issues WHERE key LIKE 'GUARD-%'", [], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
+    assert!(desc.starts_with("Repo: calc") && desc.contains("baseline"), "{key}: {desc}");
+    app.guardrail_check("R-3", Some("calc"), &f).unwrap();
+    let n: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM inbox WHERE kind='guardrail_proposal'", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(n, 1, "never twice");
+}

@@ -480,8 +480,19 @@ impl App {
             let over_cap = structure && sr.findings.iter().filter(|x| x["kind"] == "structure").count() >= MAX_STRUCTURE;
             if over_cap { f["reason"] = json!(format!("over the cap of {MAX_STRUCTURE} structure findings")); }
             let nits = sr.findings.iter().filter(|x| !blocks(x)).count();
-            if v["real"] == true && v["relevant"] == true && !dup && !over_cap && (blocks(&f) || nits < max_nits) {
-                f["comment"] = v["comment"].clone();
+            let keep = v["real"] == true && v["relevant"] == true && !dup && !over_cap && (blocks(&f) || nits < max_nits);
+            if keep { f["comment"] = v["comment"].clone(); }
+            // Stored like the review track's, so ADR 0024 counts the team's own runs too.
+            let repo = f["repo"].as_str().map(String::from).or(ctx.repo.clone());
+            self.db(|c| {
+                c.execute("INSERT OR REPLACE INTO findings (id, team_id, repo, source_role, json, verdict_real, verdict_relevant,
+                    verdict_severity, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![format!("{key}-{fid}"), key, repo, f["source"].as_str(), f.to_string(), v["real"] == true,
+                        v["relevant"] == true, f["severity"].as_str(), if keep { "kept" } else { "rejected" }])?;
+                Ok(())
+            })?;
+            if keep {
+                self.guardrail_check(key, repo.as_deref(), &f)?;
                 sr.findings.push(f);
             } else {
                 sr.rejected.push(f);
@@ -925,6 +936,7 @@ impl App {
                 )?;
                 Ok(())
             })?;
+            if keep { self.guardrail_check(key, ctx.repo.as_deref(), &f)?; }
             self.save_ctx(key, ctx)?;
         }
     }
