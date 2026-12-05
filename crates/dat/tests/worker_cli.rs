@@ -361,7 +361,7 @@ fn building_docker(bin: &Path) -> String {
 /// This checkout's image contexts in laptop root `l`, and stand-in dat-proxy and dat-mcp binaries.
 fn laptop_images(l: &Path) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
-    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box", "agent-playwright/Dockerfile", "proxy/prebuilt.Dockerfile", "mcp/prebuilt.Dockerfile"] {
+    for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box", "agent-playwright/Dockerfile", "agent-playwright/browser.mjs", "agent-playwright/browser.test.mjs", "proxy/prebuilt.Dockerfile", "mcp/prebuilt.Dockerfile"] {
         let to = l.join("images").join(f);
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::copy(src.join(f), &to).unwrap();
