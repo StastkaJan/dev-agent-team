@@ -304,6 +304,26 @@ fn brief(f: &Value) -> Value {
            "claim": f["claim"], "reason": f["reason"]})
 }
 
+/// ADR 0035: structure findings kept per round, at most.
+const MAX_STRUCTURE: usize = 3;
+
+/// The structure_reviewer's findings as candidates, the ones that delete the most first. The
+/// shape is the suggestion; `rule_key` is `structure/<kind>` (ADR 0024 counts repeats by it).
+pub(crate) fn structure_candidates(out: &Value) -> Vec<Value> {
+    let mut found: Vec<Value> = out["payload"]["findings"].as_array().cloned().unwrap_or_default().into_iter()
+        .filter(|f| f["shape"].as_str().is_some_and(|s| !s.trim().is_empty()))
+        .map(|f| {
+            let outside = f["outside_diff"] == true;
+            json!({"id": f["id"], "file": f["file"], "line": f["line"], "claim": f["claim"],
+                "evidence": format!("simpler shape: {}; deletes: {}", f["shape"].as_str().unwrap_or_default(), f["deletes"].as_str().unwrap_or_default()),
+                "suggestion": f["shape"], "severity": if outside { "nit" } else { f["severity"].as_str().unwrap_or("nit") },
+                "source": "structure", "kind": "structure", "outside_diff": outside, "deleted_lines": f["deleted_lines"],
+                "rule_key": format!("structure/{}", f["sub_key"].as_str().filter(|s| !s.is_empty()).unwrap_or("shape"))})
+        }).collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f["deleted_lines"].as_u64().unwrap_or(0)));
+    found
+}
+
 fn blocks(f: &Value) -> bool {
     f["severity"] != "nit"
 }
@@ -321,6 +341,8 @@ pub struct SelfReview {
     pub rejected: Vec<Value>,
     /// Times blockers went back to planning without me asking.
     pub auto_fixes: u32,
+    /// ADR 0035's structure_reviewer ran for this head.
+    pub structure_done: bool,
     pub done: bool,
 }
 
@@ -398,6 +420,22 @@ impl App {
             ctx.self_review = Some(sr.clone());
             self.save_ctx(key, ctx)?;
         }
+        if !sr.structure_done && self.agents.contains_key("structure_reviewer") {
+            // The signals code measured (ADR 0035), from this machine's worktree when it has one.
+            self.compute_tiers(ctx);
+            let signals: Vec<Value> = ctx.tiers.iter().flat_map(|h| h.reasons.iter().filter(|r| r.starts_with("structure:"))
+                .map(move |r| json!({"at": h.id, "signal": r.trim_start_matches("structure: ")}))).collect();
+            let input = json!({"diff": diff, "changed_files": changed, "ticket": ticket, "signals": signals,
+                "signals_missing": ctx.tiers_missing});
+            ctx.self_review = Some(sr.clone());
+            let out = self.agent(key, ctx, "structure_reviewer", input).await?;
+            let mut found = structure_candidates(&out);
+            if multi { for f in &mut found { split_repo(&repos, &primary, f); } }
+            sr.candidates.extend(found);
+            sr.structure_done = true;
+            ctx.self_review = Some(sr.clone());
+            self.save_ctx(key, ctx)?;
+        }
 
         let anchors = new_side_lines(&diff);
         let max_nits = self.profile.review.max_nits;
@@ -413,7 +451,7 @@ impl App {
             };
             let input = json!({
                 "finding": {"claim": c["claim"], "file": prefixed(&c), "line": c["line"], "evidence": c["evidence"],
-                            "suggestion": c["suggestion"], "severity": c["severity"]},
+                            "suggestion": c["suggestion"], "severity": c["severity"], "kind": c["kind"]},
                 "pr": pr, "ticket": ticket, "diff": diff,
                 "known": sr.findings.iter().map(brief).collect::<Vec<_>>(),
             });
@@ -436,8 +474,13 @@ impl App {
                 Some(_) => "file",
             });
             let dup = v["duplicate_of"].as_str().is_some_and(|d| !d.is_empty());
+            let structure = c["kind"] == "structure";
+            // ADR 0035: a shape that reaches outside the diff never blocks; 3 kept per round at most.
+            if structure && c["outside_diff"] == true { f["severity"] = json!("nit"); }
+            let over_cap = structure && sr.findings.iter().filter(|x| x["kind"] == "structure").count() >= MAX_STRUCTURE;
+            if over_cap { f["reason"] = json!(format!("over the cap of {MAX_STRUCTURE} structure findings")); }
             let nits = sr.findings.iter().filter(|x| !blocks(x)).count();
-            if v["real"] == true && v["relevant"] == true && !dup && (blocks(&f) || nits < max_nits) {
+            if v["real"] == true && v["relevant"] == true && !dup && !over_cap && (blocks(&f) || nits < max_nits) {
                 f["comment"] = v["comment"].clone();
                 sr.findings.push(f);
             } else {

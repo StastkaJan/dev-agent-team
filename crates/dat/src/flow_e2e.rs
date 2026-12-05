@@ -559,3 +559,46 @@ async fn a_local_approval_without_the_must_read_hunks_is_refused() {
     let n: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='local_review_answered'", [], |r| r.get(0))?)).unwrap();
     assert_eq!(n, 1, "review time recorded once");
 }
+
+/// ADR 0035: CODE_REVIEW runs the structure_reviewer once per head; its findings are verified,
+/// a shape reaching outside the diff is a nit, a finding without a shape is dropped, and at most
+/// 3 are kept, the ones that delete the most first.
+#[tokio::test]
+async fn the_structure_reviewer_keeps_three_shapes_at_most_and_outside_ones_as_nits() {
+    let (tmp, mut app, _, _src) = root();
+    let f = |id: &str, lines: u64, outside: bool, shape: &str| json!({"id": id, "severity": "major", "file": "calc.js", "line": 1,
+        "claim": format!("claim {id}"), "shape": shape, "deletes": "a branch", "deleted_lines": lines, "outside_diff": outside, "sub_key": "special-case-branch"});
+    let exec = Scripted::with("issue", None, json!({
+        "structure_reviewer": {"status": "done", "summary": "s", "payload": {"findings": [
+            f("a", 50, false, "one loop"), f("b", 30, false, "inline it"), f("c", 20, false, "drop the flag"),
+            f("d", 10, false, "merge"), f("e", 40, true, "move to lib"), f("x", 99, false, "")]}},
+        "verifier": {"status": "done", "summary": "s", "payload": {"real": true, "relevant": true, "severity": "major",
+            "reason": "checked", "duplicate_of": null, "comment": "simpler", "file": "", "line": null}}}));
+    app.local = Some(exec.clone());
+    let issue: Issue = serde_json::from_value(json!({"key": "S-1", "summary": "Add add(a, b)"})).unwrap();
+    let selection = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
+    start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+        |c| { enqueue_with_package(c, &issue, "manual", Some(selection), None, &HostChoice::Default, None)?; Ok("S-1".to_string()) }).unwrap();
+    run_until(&app, "S-1", IssueState::LocalReview, 80, |s| matches!(s, IssueState::PlanReview).then_some("approve")).await;
+    let sr = app.load("S-1").unwrap().2.self_review.unwrap();
+    let kept: Vec<(&str, &str)> = sr.findings.iter().filter(|f| f["kind"] == "structure")
+        .map(|f| (f["claim"].as_str().unwrap(), f["severity"].as_str().unwrap())).collect();
+    assert_eq!(kept, [("claim a", "major"), ("claim e", "nit"), ("claim b", "major")], "{:?}", sr.findings);
+    assert!(sr.rejected.iter().any(|f| f["claim"] == "claim c" && f["reason"] == "over the cap of 3 structure findings"));
+    assert!(sr.findings.iter().chain(&sr.rejected).all(|f| f["claim"] != "claim x"), "no shape, no finding");
+    assert_eq!(sr.findings[0]["rule_key"], "structure/special-case-branch");
+    let input = exec.inputs.lock().unwrap().iter().find(|(r, _)| r == "structure_reviewer").unwrap().1.clone();
+    assert!(input["signals"].is_array() && input["diff"].is_string(), "{input}");
+}
+
+#[test]
+fn structure_candidates_drop_shapeless_findings_and_rank_by_what_they_delete() {
+    let out = json!({"payload": {"findings": [
+        {"id": "1", "severity": "major", "file": "a.ts", "line": 3, "claim": "c1", "shape": "s1", "deletes": "d", "deleted_lines": 5, "outside_diff": false},
+        {"id": "2", "severity": "major", "file": "a.ts", "line": 9, "claim": "c2", "shape": "s2", "deletes": "d", "deleted_lines": 40, "outside_diff": true},
+        {"id": "3", "severity": "major", "file": "a.ts", "line": 9, "claim": "c3", "shape": " ", "deletes": "d", "deleted_lines": 90, "outside_diff": false}]}});
+    let c = crate::review::structure_candidates(&out);
+    assert_eq!(c.iter().map(|f| f["claim"].as_str().unwrap()).collect::<Vec<_>>(), ["c2", "c1"]);
+    assert_eq!((c[0]["severity"].as_str(), c[0]["rule_key"].as_str()), (Some("nit"), Some("structure/shape")));
+    assert!(c[1]["evidence"].as_str().unwrap().starts_with("simpler shape: s1"));
+}

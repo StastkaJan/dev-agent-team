@@ -1842,7 +1842,7 @@ impl App {
 
     /// ADR 0018 tiers of the primary repo's branch against its base, from this machine's
     /// worktree. What can't be computed is said in `tiers_missing`, never silently left out.
-    fn compute_tiers(&self, ctx: &mut Ctx) {
+    pub(crate) fn compute_tiers(&self, ctx: &mut Ctx) {
         ctx.tiers.clear();
         ctx.tiers_missing.clear();
         let (Some(wt), Some(base)) = (ctx.main.worktree.clone().filter(|w| w.is_dir()), ctx.main.base_sha.clone()) else {

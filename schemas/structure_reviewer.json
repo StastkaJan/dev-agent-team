@@ -1,0 +1,87 @@
+{
+ "type": "object",
+ "required": [
+  "status",
+  "summary",
+  "payload"
+ ],
+ "properties": {
+  "status": {
+   "enum": [
+    "done",
+    "blocked"
+   ]
+  },
+  "summary": {
+   "type": "string"
+  },
+  "payload": {
+   "type": "object",
+   "required": [
+    "findings"
+   ],
+   "properties": {
+    "findings": {
+     "type": "array",
+     "maxItems": 5,
+     "items": {
+      "type": "object",
+      "required": [
+       "id",
+       "severity",
+       "file",
+       "line",
+       "claim",
+       "shape",
+       "deletes",
+       "deleted_lines",
+       "outside_diff"
+      ],
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "severity": {
+        "enum": [
+         "major",
+         "nit"
+        ]
+       },
+       "file": {
+        "type": "string"
+       },
+       "line": {
+        "type": "integer"
+       },
+       "claim": {
+        "type": "string",
+        "description": "The complexity, as it is in the code."
+       },
+       "shape": {
+        "type": "string",
+        "minLength": 1,
+        "description": "What the code should look like instead."
+       },
+       "deletes": {
+        "type": "string",
+        "minLength": 1,
+        "description": "What disappears: branches, helpers, modes, lines."
+       },
+       "deleted_lines": {
+        "type": "integer",
+        "minimum": 0
+       },
+       "outside_diff": {
+        "type": "boolean"
+       },
+       "sub_key": {
+        "type": "string",
+        "description": "Short kebab-case kind, e.g. special-case-branch, type-escape, deep-nesting, one-caller-helper."
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}

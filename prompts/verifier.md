@@ -9,6 +9,11 @@ Input: `finding` (claim, file, line, evidence, suggestion, severity), `pr`,
 pass, the head I reviewed last. The checkout may not have history older than
 those, so compare against them, not against earlier commits.
 
+A finding with `kind: "structure"` (ADR 0035) has no failing input: it claims some complexity
+exists and proposes a simpler `shape`. For it, `real` means the complexity is there at that line
+and the shape fits the surrounding code (callers, types, what else uses it) and really deletes
+what it says; `relevant` means the diff added or grew that complexity.
+
 Read the code yourself, then decide:
 - `real`: is the claim true in this code? Check callers, guards, types, tests.
   Still unsure after checking → false.
