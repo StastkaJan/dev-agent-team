@@ -669,7 +669,7 @@ exit 0
 pub fn laptop_with_images(root: &Path) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
     for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box",
-        "agent-playwright/Dockerfile", "proxy/prebuilt.Dockerfile", "mcp/prebuilt.Dockerfile"] {
+        "agent-playwright/Dockerfile", "agent-playwright/browser.mjs", "agent-playwright/browser.test.mjs", "proxy/prebuilt.Dockerfile", "mcp/prebuilt.Dockerfile"] {
         let to = root.join("images").join(f);
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::copy(src.join(f), &to).unwrap();

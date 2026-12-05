@@ -124,7 +124,8 @@ pub fn context_for(root: &Path, image: &str, bin: &Path) -> Result<Context> {
             ("Dockerfile", 0o644, &read("images/agent-base/Dockerfile")?),
             ("dat-box", 0o755, &read("images/agent-base/dat-box")?),
         ]),
-        "dat/agent-playwright" => ustar(&[("Dockerfile", 0o644, &read("images/agent-playwright/Dockerfile")?)]),
+        "dat/agent-playwright" => ustar(&[("Dockerfile", 0o644, &read("images/agent-playwright/Dockerfile")?),
+            ("browser.mjs", 0o644, &read("images/agent-playwright/browser.mjs")?), ("browser.test.mjs", 0o644, &read("images/agent-playwright/browser.test.mjs")?)]),
         "dat/proxy" => {
             let bin = std::fs::read(bin).with_context(|| bin.display().to_string())?;
             ustar(&[("Dockerfile", 0o644, &read("images/proxy/prebuilt.Dockerfile")?), ("dat-proxy", 0o755, &bin)])

@@ -52,6 +52,73 @@ pub struct Local {
     pub serve_at: String,
     pub page_hosts: Vec<String>,
     pub rewrite: Vec<Value>,
+    /// The build output directory, relative to the worktree (default `dist`).
+    pub output: Option<String>,
+}
+
+impl Local {
+    pub fn output_dir(&self) -> &str {
+        self.output.as_deref().filter(|o| !o.is_empty()).unwrap_or("dist")
+    }
+
+    /// The URLs listed under a `## Sample URLs` heading in any of `texts`, kept only on
+    /// `page_hosts` (hosts come from the profile, never from the spec).
+    pub fn pages<'a>(&self, texts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let url = regex::Regex::new(r#"https?://[^\s)<>\]`'"]+"#).expect("valid");
+        let mut out: Vec<String> = vec![];
+        for t in texts {
+            let mut on = false;
+            for line in t.lines() {
+                let l = line.trim();
+                if l.starts_with('#') { on = l.trim_start_matches('#').trim().eq_ignore_ascii_case("sample urls"); continue; }
+                if !on { continue; }
+                for m in url.find_iter(l) {
+                    let u = m.as_str().trim_end_matches(['.', ',', ';']).to_string();
+                    if host(&u).is_some_and(|h| self.page_hosts.iter().any(|p| p.eq_ignore_ascii_case(&h))) && !out.contains(&u) {
+                        out.push(u);
+                    }
+                }
+            }
+        }
+        out
+    }
+}
+
+/// Every string in `v`, one per line: a plan's text, for `Local::pages`.
+pub fn strings(v: &Value) -> String {
+    match v {
+        Value::String(s) => s.clone(),
+        Value::Array(a) => a.iter().map(strings).collect::<Vec<_>>().join("\n"),
+        Value::Object(o) => o.values().map(strings).collect::<Vec<_>>().join("\n"),
+        _ => String::new(),
+    }
+}
+
+/// A digest of every file's path and bytes under `dir`; `None` when it isn't a directory.
+pub fn dir_hash(dir: &std::path::Path) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    if !dir.is_dir() { return None; }
+    let mut files = vec![];
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for e in std::fs::read_dir(&d).ok()?.flatten() {
+            let p = e.path();
+            match e.file_type() {
+                Ok(t) if t.is_dir() => stack.push(p),
+                Ok(t) if t.is_file() => files.push(p),
+                _ => {}
+            }
+        }
+    }
+    files.sort();
+    let mut h = Sha256::new();
+    for f in files {
+        h.update(f.strip_prefix(dir).ok()?.to_string_lossy().as_bytes());
+        h.update([0]);
+        h.update(std::fs::read(&f).ok()?);
+        h.update([0]);
+    }
+    Some(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 pub const DEFAULT_WAIT_SECS: u64 = 1800;
@@ -268,6 +335,25 @@ mod tests {
             - https://evil.example/b?carodaCustomParams=1\n- https://showcase.caroda.io/c?carodaCustomParams=2";
         assert_eq!(u.testing_urls(&[comment("ci-bot", body)]).unwrap(),
             ["https://showcase.caroda.io/a?carodaCustomParams=1", "https://showcase.caroda.io/c?carodaCustomParams=2"]);
+    }
+
+    #[test]
+    fn local_pages_are_the_sample_urls_on_page_hosts_and_the_build_hash_follows_its_bytes() {
+        let l = cfg().local.unwrap();
+        let ticket = "Intro https://showcase.caroda.io/intro\n\n### Sample URLs\n- https://showcase.caroda.io/a.\n\
+            - <https://evil.example/b>\n- https://showcase.caroda.io/a\n## Other\nhttps://showcase.caroda.io/c";
+        let plan = "## Sample URLs\n* https://showcase.caroda.io/d";
+        assert_eq!(l.pages([ticket, plan]), ["https://showcase.caroda.io/a", "https://showcase.caroda.io/d"]);
+        assert_eq!(l.pages([strings(&json!({"chunks": [{"goal": plan}], "n": 1})).as_str()]), ["https://showcase.caroda.io/d"]);
+        assert_eq!(l.output_dir(), "dist");
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(dir_hash(&d.path().join("missing")), None);
+        std::fs::create_dir_all(d.path().join("js")).unwrap();
+        std::fs::write(d.path().join("js/a.js"), "1").unwrap();
+        let h1 = dir_hash(d.path()).unwrap();
+        assert_eq!(dir_hash(d.path()).unwrap(), h1);
+        std::fs::write(d.path().join("js/a.js"), "2").unwrap();
+        assert_ne!(dir_hash(d.path()).unwrap(), h1);
     }
 
     #[test]

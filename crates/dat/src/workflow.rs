@@ -35,7 +35,7 @@ pub fn resume_state(s: IssueState, prev: Option<IssueState>, track: Track) -> Is
     }
 }
 
-const ISSUE: &[IssueState] = &[Detected, Triage, NeedsInfo, Planning, PlanReview, Chunks, CodeReview, Verify,
+const ISSUE: &[IssueState] = &[Detected, Triage, NeedsInfo, Planning, PlanReview, Chunks, UatLocal, CodeReview, Verify,
     LocalReview, PrDraft, CiWait, Uat, PrReady, PrMonitor, Done, Escalated, WaitingQuota, WaitingHost];
 const REVIEW: &[IssueState] = &[Detected, ReviewContext, ReviewLoop, MyReview, ReviewWatch, Done, Escalated, WaitingQuota, WaitingHost];
 
@@ -57,7 +57,9 @@ pub fn allowed(track: Track, from: IssueState, to: IssueState) -> bool {
         // A light package's lead goes straight to the local review or the PR.
         (Track::Issue, Planning) => &[PlanReview, Chunks, LocalReview, PrDraft],
         (Track::Issue, PlanReview) => &[Chunks, Planning, Triage],
-        (Track::Issue, Chunks) => &[CodeReview, Planning],
+        (Track::Issue, Chunks) => &[UatLocal, CodeReview, Planning],
+        // The local browser check (ADR 0030): serious findings plan again, else code review.
+        (Track::Issue, UatLocal) => &[CodeReview, Planning],
         (Track::Issue, CodeReview) => &[LocalReview, PrDraft, Planning],
         // VERIFY is never entered (dropped after E4c, parity.md); a row stored in it resumes as
         // `before_pr` would have sent it.
@@ -339,6 +341,9 @@ mod tests {
         (Track::Issue, PlanReview, Triage, "answer_peers"),
         (Track::Issue, Chunks, CodeReview, "chunks"),
         (Track::Issue, Chunks, Planning, "chunks / green_everywhere"),
+        (Track::Issue, Chunks, UatLocal, "chunks -> after_gates"),
+        (Track::Issue, UatLocal, CodeReview, "uat_local"),
+        (Track::Issue, UatLocal, Planning, "uat_local"),
         (Track::Issue, CodeReview, LocalReview, "self_review -> before_pr"),
         (Track::Issue, CodeReview, PrDraft, "self_review -> before_pr"),
         (Track::Issue, CodeReview, Planning, "after_self_review"),

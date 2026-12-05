@@ -442,3 +442,46 @@ async fn a_major_browser_finding_sends_the_issue_run_back_to_planning() {
     assert_eq!(state, IssueState::Planning);
     assert!(ctx.feedback.last().unwrap().contains("slot filled: expected an ad, observed empty"), "{:?}", ctx.feedback);
 }
+
+/// ADR 0030 local mode: after green gates the browser gets the build gate's output at `serve_at`
+/// and the ticket's Sample URLs on `page_hosts`; an unchanged build isn't checked twice; a major
+/// finding plans again.
+#[tokio::test]
+async fn the_local_browser_check_serves_the_build_on_the_tickets_sample_urls() {
+    let local = format!("{UAT}    local: {{serve_at: 'https://uat-local.invalid/', page_hosts: [showcase.test], output: dist}}\n");
+    let (tmp, mut app, exec, src) = root_with(&local);
+    add_skill(&src);
+    app.local = Some(exec.clone());
+    app.db(|c| { c.execute("INSERT INTO issues (key, state, created_at, updated_at) VALUES ('L-1', 'UAT_LOCAL', 0, 0)", [])?; Ok(()) }).unwrap();
+    let wt = tmp.path().join("wt");
+    std::fs::create_dir_all(wt.join("dist")).unwrap();
+    std::fs::write(wt.join("dist/app.js"), "v1").unwrap();
+    let issue: Issue = serde_json::from_value(json!({"key": "L-1", "summary": "s", "description":
+        "Fix the slot.\n\n## Sample URLs\n- https://showcase.test/p1?x\n- https://elsewhere.test/p2\n\n## Notes\nhttps://showcase.test/not-a-sample"})).unwrap();
+    let mut ctx = Ctx { repo: Some("calc".into()), issue: Some(issue), ..Default::default() };
+    ctx.main.worktree = Some(wt.clone());
+    assert_eq!(app.after_gates(&ctx).unwrap(), IssueState::UatLocal);
+
+    assert_eq!(app.uat_local("L-1", &mut ctx).await.unwrap(), IssueState::CodeReview);
+    let input = uat_input(&exec);
+    assert_eq!(input["pages"], json!(["https://showcase.test/p1?x"]), "Sample URLs on page_hosts only");
+    assert_eq!((input["browser"]["built"].as_str(), input["browser"]["serve_at"].as_str()), (Some("dist"), Some("https://uat-local.invalid/")));
+    let first = ctx.uat_local.clone().unwrap();
+    assert!(first["hash"].is_string() && first["not_run"].is_null(), "{first}");
+
+    let jobs = exec.inputs.lock().unwrap().len();
+    assert_eq!(app.uat_local("L-1", &mut ctx).await.unwrap(), IssueState::CodeReview);
+    assert_eq!(exec.inputs.lock().unwrap().len(), jobs, "the same build is not checked again");
+
+    std::fs::write(wt.join("dist/app.js"), "v2").unwrap();
+    app.local = Some(Scripted::with("issue", None, json!({"uat": {"status": "done", "summary": "s",
+        "_checks": [{"page": "https://showcase.test/p1?x", "url": "https://showcase.test/p1?x", "debug_ok": true}], "payload": {
+        "pages": [{"url": "https://showcase.test/p1?x", "ran": true}],
+        "findings": [{"url": "https://showcase.test/p1?x", "check": "slot filled", "expected": "an ad", "observed": "empty", "severity": "major"}]}}})));
+    assert_eq!(app.uat_local("L-1", &mut ctx).await.unwrap(), IssueState::Planning, "a changed build is checked again");
+    assert!(ctx.feedback.last().unwrap().contains("local build found"), "{:?}", ctx.feedback);
+
+    std::fs::remove_dir_all(wt.join("dist")).unwrap();
+    ctx.uat_local = None;
+    assert_eq!(app.uat_local("L-1", &mut ctx).await.unwrap(), IssueState::CodeReview, "no build output: not run");
+}

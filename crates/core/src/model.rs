@@ -12,6 +12,8 @@ pub enum IssueState {
     Planning,
     PlanReview,
     Chunks,
+    /// The browser check on the local build, after gates and before code review (ADR 0030).
+    UatLocal,
     CodeReview,
     Verify,
     /// Branch is done locally; I review it in the app before anything is pushed.
