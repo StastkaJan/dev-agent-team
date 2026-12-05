@@ -58,7 +58,9 @@ pub fn allowed(track: Track, from: IssueState, to: IssueState) -> bool {
         (Track::Issue, Planning) => &[PlanReview, Chunks, LocalReview, PrDraft],
         (Track::Issue, PlanReview) => &[Chunks, Planning, Triage],
         (Track::Issue, Chunks) => &[CodeReview, Planning],
-        (Track::Issue, CodeReview) => &[Verify, LocalReview, PrDraft, Planning],
+        (Track::Issue, CodeReview) => &[LocalReview, PrDraft, Planning],
+        // VERIFY is never entered (dropped after E4c, parity.md); a row stored in it resumes as
+        // `before_pr` would have sent it.
         (Track::Issue, Verify) => &[LocalReview, PrDraft, Planning],
         (Track::Issue, LocalReview) => &[PrDraft, Planning],
         (Track::Issue, PrDraft) => &[CiWait, Planning],
@@ -228,6 +230,8 @@ mod tests {
         assert!(!allowed(Track::Issue, Detected, ReviewContext));
         assert!(!allowed(Track::Issue, Triage, PrDraft));
         assert!(!allowed(Track::Issue, PrMonitor, Chunks));
+        assert!(!allowed(Track::Issue, CodeReview, Verify), "VERIFY is never entered");
+        assert!(allowed(Track::Issue, Verify, LocalReview), "a stored VERIFY row still resumes");
         assert!(allowed(Track::Issue, Chunks, WaitingQuota) && allowed(Track::Issue, WaitingQuota, Chunks));
     }
 
