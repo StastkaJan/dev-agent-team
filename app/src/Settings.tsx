@@ -245,7 +245,8 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
             The app manages each checkout and uses the repository’s default branch. For GitLab, paste the repository URL to fill in the project and API URL on save.
             {data.repos.some((r) => r.vcs === "gitlab") && " GitLab “Request changes” removes your approval and posts a note; it does not set a blocking verdict."}</p>
         </section>
-        <h2 className="group-title">Maintenance</h2>
+      </>}
+      {section === "setup" && <>
         <div className="stack">
           <section className="card plain"><header><h2>Setup check</h2><button onClick={checkSetup}>Check again</button></header>
             {!doctor ? <p className="muted">Checking…</p> : <table><tbody>{doctor.map((c) => <tr key={c.name}>

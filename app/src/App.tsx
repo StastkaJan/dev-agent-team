@@ -143,7 +143,7 @@ function Workspace({ features }: { features: AppFeatures }) {
   /// ui.md › Settings sections; the route name, the label, and Settings' own section id.
   const SETTINGS: [string, string, string | null][] = [["workspace", "Workspace", "workspace"], ["connections", "Connections", "secrets"],
     ["subscriptions", "Subscriptions", null], ["packages", "Packages & workflows", "packages"],
-    ["machines", "Machines", "workers"], ["remote", "Remote", "remote"]];
+    ["machines", "Machines", "workers"], ["remote", "Remote", "remote"], ["setup", "Setup", "setup"]];
   const inner = SETTINGS.find(([r]) => r === settingsTab)?.[2];
 
   return (
