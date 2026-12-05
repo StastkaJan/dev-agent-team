@@ -560,3 +560,6 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .status-strip .ok { color: var(--ok, #1e8e3e); }
 .status-strip .warn { color: var(--warn); }
 .detail-meta { margin: -4px 0 8px; }
+/* ADR 0018: trace gaps and hunk links in the review pack. */
+.gap { color: var(--warn); font-weight: 600; }
+button.link { background: none; border: none; padding: 0; color: var(--accent); text-decoration: underline; font-family: monospace; cursor: pointer; }

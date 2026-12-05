@@ -50,6 +50,16 @@ pub struct Review {
     /// What the tiers or structure signals couldn't cover, shown as missing.
     #[serde(default)]
     pub tiers_missing: Vec<String>,
+    /// Issue runs: ADR 0018's trace, `{chunks: [{chunk, criteria, tests, hunks}], untraced}`
+    /// (hunk ids as in `tiers`), when the run built one.
+    #[serde(default)]
+    pub trace: Option<Value>,
+    /// Issue runs: each repo's latest result per gate, from its `gate` events: `{repo, name, ok, ts}`.
+    #[serde(default)]
+    pub evidence: Vec<Value>,
+    /// Issue runs: evidence ADR 0018 asks for that the pack doesn't have, shown as missing.
+    #[serde(default)]
+    pub evidence_missing: Vec<String>,
     /// Review track: the PR head this diff is of; sent back with the submission.
     pub head: Option<String>,
     /// What the diff is: `worktree` (a local issue run's worktree), `pr` (the full PR diff at
@@ -74,8 +84,9 @@ impl Host {
     pub async fn review(&self, key: String) -> Result<Review, String> {
         // SQLite (5 s busy timeout) and git block: they run off the async runtime.
         let h = Host::with_bin(self.root.clone(), self.bin.clone());
-        let (ctx, diff, scope, peers) = tokio::task::spawn_blocking(move || -> Result<(Value, String, &'static str, Vec<RepoReview>), String> {
-            let ctx: Value = h.open()?
+        let (ctx, diff, scope, peers, gates) = tokio::task::spawn_blocking(move || -> Result<(Value, String, &'static str, Vec<RepoReview>, Vec<Value>), String> {
+            let c = h.open()?;
+            let ctx: Value = c
                 .query_row("SELECT ctx FROM issues WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
                 .map_err(|e| format!("{key}: {e}"))
                 .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))?;
@@ -95,7 +106,8 @@ impl Host {
                     since: state["pushed_sha"].as_str().map(String::from),
                 }
             }).collect();
-            Ok((ctx, diff, scope, peers))
+            let gates = latest_gates(&c, &key, ctx["repo"].as_str().unwrap_or_default())?;
+            Ok((ctx, diff, scope, peers, gates))
         }).await.map_err(|e| e.to_string())??;
         let r = &ctx["review"];
         let base = match scope {
@@ -120,6 +132,9 @@ impl Host {
             ci: r["ci"].as_str().filter(|s| !s.is_empty()).map(String::from),
             uat_not_run: r["uat"]["not_run"].as_str().map(String::from),
             tiers: ctx["tiers"].as_array().cloned().unwrap_or_default(),
+            trace: ctx.get("trace").cloned(),
+            evidence: if r.is_object() { vec![] } else { gates },
+            evidence_missing: if r.is_object() { vec![] } else { EVIDENCE_MISSING.iter().map(|s| s.to_string()).collect() },
             tiers_missing: ctx["tiers_missing"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect(),
             scope: scope.into(),
             since: r["since"].as_str().map(String::from),
@@ -128,6 +143,26 @@ impl Host {
             peers,
         })
     }
+}
+
+/// What ADR 0018's evidence pack lists that runs don't produce yet (mutation testing is not built).
+const EVIDENCE_MISSING: &[&str] = &["gate logs: not available (gate events keep pass or fail only)",
+    "red → green test output: not available", "mutation testing: not available", "screenshots: not available",
+    "sample API requests: not available"];
+
+/// The latest `gate` event per (repo, gate name) of run `key`; events without a repo are `primary`'s.
+fn latest_gates(c: &rusqlite::Connection, key: &str, primary: &str) -> Result<Vec<Value>, String> {
+    let mut s = c.prepare("SELECT ts, json FROM events WHERE team_id = ?1 AND kind = 'gate' ORDER BY seq").map_err(|e| e.to_string())?;
+    let rows = s.query_map([key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+    let mut last: std::collections::BTreeMap<(String, String), Value> = Default::default();
+    for row in rows {
+        let (ts, json) = row.map_err(|e| e.to_string())?;
+        let e: Value = serde_json::from_str(&json).map_err(|e| format!("gate event: {e}"))?;
+        let repo = e["repo"].as_str().unwrap_or(primary).to_string();
+        let name = e["name"].as_str().unwrap_or_default().to_string();
+        last.insert((repo.clone(), name.clone()), serde_json::json!({"repo": repo, "name": name, "ok": e["ok"] == true, "ts": ts}));
+    }
+    Ok(last.into_values().collect())
 }
 
 /// Writable peers that aren't frozen: (repo, state).
@@ -302,6 +337,25 @@ mod tests {
         assert_eq!(r.head, None);
         let json = serde_json::to_value(&r).unwrap();
         assert!(json.get("repo").is_none() && json.get("peers").is_none(), "a single-repo review's JSON is as before: {json}");
+    }
+
+    /// ADR 0018: an issue run's review carries its trace, each gate's latest result per repo, and
+    /// the evidence it lacks as missing lines.
+    #[tokio::test]
+    async fn review_carries_the_trace_and_the_latest_gate_results() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let mut ctx: Value = serde_json::from_str(&repo_with_branch(&t, "two\n")).unwrap();
+        ctx["trace"] = serde_json::json!({"chunks": [{"chunk": "1", "criteria": ["c"], "tests": [], "hunks": ["a.txt:1"]}], "untraced": ["a.txt:1"]});
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'LOCAL_REVIEW', 1, 1, ?1)", [ctx.to_string()]).unwrap();
+        t.sql(r#"INSERT INTO events (ts, team_id, kind, json) VALUES (1, 'T-1', 'gate', '{"name":"test","ok":false}'),
+            (2, 'T-1', 'gate', '{"name":"test","ok":true}'), (3, 'T-1', 'gate', '{"name":"lint","ok":true,"repo":"web"}'),
+            (4, 'T-2', 'gate', '{"name":"test","ok":false}')"#);
+        let r = t.host.review("T-1".into()).await.unwrap();
+        assert_eq!(r.trace.unwrap()["untraced"][0], "a.txt:1");
+        assert_eq!(r.evidence, [serde_json::json!({"repo": "app", "name": "test", "ok": true, "ts": 2}),
+            serde_json::json!({"repo": "web", "name": "lint", "ok": true, "ts": 3})]);
+        assert!(r.evidence_missing.iter().any(|m| m == "mutation testing: not available"), "{:?}", r.evidence_missing);
     }
 
     #[tokio::test]
