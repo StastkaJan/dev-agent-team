@@ -11,7 +11,8 @@ use serde_json::Value;
 pub struct Uat {
     pub deploy: Option<String>,
     pub testing_url: Option<TestingUrl>,
-    /// Hosts a testing URL may point at.
+    /// Hosts a testing URL may point at; `*`: any host in the CI bot's comment (its links come
+    /// from the PR's Sample URLs, which point at a different publisher each time).
     pub hosts: Vec<String>,
     /// A skill in the repo's `.claude/skills` on the base branch.
     pub skill: Option<String>,
@@ -158,7 +159,7 @@ impl Uat {
         let body = comments.iter().rev().find(|k| Some(k.author.as_str()) == c.author.as_deref() && k.body.contains(&c.marker))
             .map(|k| k.body.as_str()).unwrap_or_default();
         let mut urls: Vec<String> = re.find_iter(body).map(|m| m.as_str().to_string())
-            .filter(|u| host(u).is_some_and(|h| self.hosts.iter().any(|x| x.eq_ignore_ascii_case(&h)))).collect();
+            .filter(|u| host(u).is_some_and(|h| self.host_ok(&h))).collect();
         urls.dedup();
         if urls.is_empty() { urls.push(first); }
         Ok(urls)
@@ -177,10 +178,14 @@ impl Uat {
             .find_map(|k| re.find(&k.body).map(|m| m.as_str().to_string()));
         let Some(url) = found else { return Err(format!("no testing URL from {author} yet")) };
         match host(&url) {
-            Some(h) if self.hosts.iter().any(|x| x.eq_ignore_ascii_case(&h)) => Ok(url),
+            Some(h) if self.host_ok(&h) => Ok(url),
             Some(h) => Err(format!("testing URL host {h} is not on uat.hosts")),
             None => Err("testing URL has no host".into()),
         }
+    }
+
+    fn host_ok(&self, h: &str) -> bool {
+        self.hosts.iter().any(|x| x == "*" || x.eq_ignore_ascii_case(h))
     }
 
     /// Every page URL with `debug_param` appended, before the first request.
@@ -326,6 +331,17 @@ mod tests {
         assert!(judge(&none).1.unwrap().contains("debug mode was not confirmed"));
         let forged = json!({"payload": {"pages": [{"url": "https://a/1", "ran": true, "debug_ok": true}], "findings": []}});
         assert_eq!(judge(&forged).1.unwrap(), "no listed page loaded in the browser");
+    }
+
+    #[test]
+    fn a_star_host_trusts_any_link_of_the_ci_bots_comment_only() {
+        let mut u = cfg();
+        u.hosts = vec!["*".into()];
+        let body = "Use the following links for testing:\n- https://new.hrot24.cz/?carodaCustomParams=1\n- https://ostravska.drbna.cz/a?carodaCustomParams=2";
+        assert_eq!(u.testing_urls(&[comment("ci-bot", body)]).unwrap(),
+            ["https://new.hrot24.cz/?carodaCustomParams=1", "https://ostravska.drbna.cz/a?carodaCustomParams=2"]);
+        assert!(u.testing_urls(&[comment("someone", body)]).is_err(), "still only the bot's comment");
+        assert!(u.egress(&["https://new.hrot24.cz/".into()]).iter().all(|h| h != "*"), "the egress lists real hosts");
     }
 
     #[test]
