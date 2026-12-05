@@ -177,8 +177,8 @@ function Workspace({ features }: { features: AppFeatures }) {
               {link("start/tickets", "Tickets", startTab === "tickets")}
               {features.reviews && link("start/reviews", "Review requests", startTab === "reviews")}
             </div>
-            {startTab === "tickets" && <Tickets coding={features.coding} issues={issues} onOpenIssue={openRun} />}
-            {startTab === "reviews" && <Reviews issues={issues} onOpenIssue={openRun} />}
+            {startTab === "tickets" && <Tickets compact coding={features.coding} issues={issues} onOpenIssue={openRun} />}
+            {startTab === "reviews" && <Reviews compact issues={issues} onOpenIssue={openRun} />}
           </>}
           {features.chat && <div className="chat-host" hidden={page !== "chat"}><Chat /></div>}
           {page === "terminals" && <Terminals />}
@@ -234,8 +234,11 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
   return (
     <section className={`card k-${item.kind}`} hidden={busy || resolving}>
       <header>
-        <strong>{item.title}</strong>
-        <span className="muted">{item.kind.replace("_", " ")} · {ago(item.created_at)}</span>
+        <div>
+          <strong>{item.title}</strong>
+          <div className="muted small">run {item.issue} · {ago(item.created_at)}</div>
+        </div>
+        <span className={`chip s-${item.kind}`}>{item.kind}</span>
       </header>
 
       {b.summary && <p>{b.summary}</p>}

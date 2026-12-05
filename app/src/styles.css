@@ -9,7 +9,10 @@
   --muted: #6b7486;
   --line: #e1e4ea;
   --accent: #3b6fd8;
-  --warn: #c2410c;
+  --warn: #b93d0b;
+  --ok: #15803d;
+  --wait: #a16207;
+  --muted: #5d6678;
   font: 14px/1.45 system-ui, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
@@ -21,6 +24,9 @@
     --line: #2c3240;
     --accent: #6ea8fe;
     --warn: #fb923c;
+    --ok: #4ade80;
+    --wait: #facc15;
+    --muted: #9aa2b3;
   }
 }
 * { box-sizing: border-box; }
@@ -564,3 +570,41 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 /* ADR 0018: trace gaps and hunk links in the review pack. */
 .gap { color: var(--warn); font-weight: 600; }
 button.link { background: none; border: none; padding: 0; color: var(--accent); text-decoration: underline; font-family: monospace; cursor: pointer; }
+
+
+/* ---- Mockup visual language (docs/ui-mockups/index.html): compact headings, underline tabs,
+   panel tables, plain buttons. Last in the file so it wins over the older per-screen rules. ---- */
+.sidebar-app main { padding: 20px 24px; gap: 14px; max-width: 1100px; width: 100%; }
+.sidebar-app main h1 { font-size: 20px; margin: 0; }
+.sidebar-app main h2 { font-size: 15px; margin: 0; }
+.sidebar-app main h3 { font-size: 15px; margin: 0 0 6px; }
+.sidebar-app button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); cursor: pointer; }
+.sidebar-app button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+@media (prefers-color-scheme: dark) { .sidebar-app button.primary, .sidebar-app .badge { color: #0b1220; } }
+.sidebar-app button:disabled { opacity: 0.55; cursor: default; }
+.sidebar-app .sidebar a, .sidebar-app .run-row { font: inherit; }
+.sidebar-app .run-row { padding: 10px 14px; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: none; }
+.sidebar-app .run-row:first-child { border-top: 0; }
+.subtabs, .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 0 0 4px; }
+.subtabs a, .tabs a, .tabs button { padding: 6px 12px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); text-decoration: none; margin-bottom: -1px; }
+.subtabs a:hover, .tabs a:hover, .tabs button:hover { color: var(--text); }
+.subtabs a.on, .tabs a.on, .tabs button.on { color: var(--text); background: none; border-bottom-color: var(--accent); font-weight: 600; }
+.sidebar-app table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.sidebar-app th, .sidebar-app td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.sidebar-app th { color: var(--muted); font-weight: 500; font-size: 12px; }
+.chip { background: var(--bg); }
+.chip.s-local_review, .chip.s-plan_review, .chip.s-needs_info, .chip.s-my_review, .chip.s-pr_ready, .chip.s-waiting_quota, .chip.s-waiting_host { color: var(--wait); }
+.ok { color: var(--ok); } .wt { color: var(--wait); } .er { color: var(--warn); }
+.cards-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (max-width: 900px) { .cards-2 { grid-template-columns: 1fr; } }
+.card.plain { border-left-color: var(--line); }
+.run-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.run-head h1 .title { font-weight: 600; }
+.run-head .actions { margin: 0; }
+a.backlink { color: var(--accent); font-size: 12px; text-decoration: underline; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0; }
+.kv dt { color: var(--muted); } .kv dd { margin: 0; }
+nav.tabs { background: none; padding: 0; }
+.sidebar-app .card header { align-items: flex-start; }
+.sidebar-app .card header .chip { flex: none; }
+.settings .card, .runs .card { border-left-color: var(--line); }

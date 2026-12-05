@@ -38,8 +38,8 @@ export default function IssueDetail({ issueKey, onBack, initialView }: { issueKe
   const [stopError, setStopError] = useState<string | null>(null);
   const [job, setJob] = useState<string | null>(null);
   const [reload, setReload] = useState(0);
-  type View = "overview" | "plan" | "review" | "findings";
-  const [view, setView] = useState<View>((["plan", "review", "findings"].includes(initialView ?? "") ? initialView : "overview") as View);
+  type View = "overview" | "timeline" | "plan" | "review" | "findings";
+  const [view, setView] = useState<View>((["timeline", "plan", "review", "findings"].includes(initialView ?? "") ? initialView : "overview") as View);
 
   useEffect(() => {
     const load = () =>
@@ -65,21 +65,26 @@ export default function IssueDetail({ issueKey, onBack, initialView }: { issueKe
 
   return (
     <div className="detail">
-      <button className="back" onClick={onBack}>← Runs</button>
-      <header className="detail-head">
-        <h2>{d.key} <span className="title">{issue.summary}</span></h2>
-        <span className={`state s-${d.state.toLowerCase()}`}>{d.state}</span>
-        {d.state !== "DONE" && <button disabled={stopping} onClick={async () => {
-          setStopping(true); setStopError(null);
-          try { await invoke("stop_action", { key: issueKey }); }
-          catch (e) { setStopError(String(e)); setStopping(false); }
-        }}>{stopping ? "Stopping…" : "Stop action"}</button>}
+      <a href="#/runs" className="backlink" onClick={(e) => { e.preventDefault(); onBack(); }}>← Runs</a>
+      <header className="run-head">
+        <div>
+          <h1>{d.key}{issue.summary || ctx.review?.info?.title ? <span className="title"> · {issue.summary ?? ctx.review?.info?.title}</span> : null}</h1>
+          <div className="muted small">
+            <span className={`chip s-${d.state.toLowerCase()}`}>{d.state.toLowerCase()}</span>{" · "}
+            {ctx.review ? "" : `route ${routeOf(ctx.route, ctx.package?.id)} · `}{d.worker ?? "this machine"}
+            {" · "}{ctx.package?.id ?? "team"}{ctx.package?.version ? `@${ctx.package.version}` : ""}
+            {ctx.repo ? ` · ${ctx.repo}` : ""} · ${d.cost_usd.toFixed(2)} so far
+            {d.suspension && d.suspension.kind !== "check" ? ` · suspended (${d.suspension.kind}), resumes ${d.suspension.resume.toLowerCase()}` : ""}
+          </div>
+        </div>
+        <div className="actions">
+          {d.state !== "DONE" && <button disabled={stopping} onClick={async () => {
+            setStopping(true); setStopError(null);
+            try { await invoke("stop_action", { key: issueKey }); }
+            catch (e) { setStopError(String(e)); setStopping(false); }
+          }}>{stopping ? "Stopping…" : "Stop"}</button>}
+        </div>
       </header>
-      <div className="detail-meta muted small">
-        {ctx.package?.id ?? "team"}{ctx.package?.version ? `@${ctx.package.version}` : ""}{ctx.review ? "" : ` · ${routeOf(ctx.route, ctx.package?.id)} route`} · {d.worker ?? "this machine"}
-        {ctx.repo ? ` · ${ctx.repo}` : ""} · ${d.cost_usd.toFixed(2)} so far
-        {d.suspension && d.suspension.kind !== "check" ? ` · suspended (${d.suspension.kind}), resumes ${d.suspension.resume.toLowerCase()}` : ""}
-      </div>
       {stopError && <div role="alert" className="error">{stopError}</div>}
       {ctx.note && <div className="note">{ctx.note}</div>}
       {running.map((e) => (
@@ -88,8 +93,9 @@ export default function IssueDetail({ issueKey, onBack, initialView }: { issueKe
         </div>
       ))}
       {job && <JobView id={job} onClose={() => setJob(null)} />}
-      <nav className="subnav inline">
+      <nav className="tabs" aria-label="Run">
         <button className={view === "overview" ? "on" : ""} onClick={() => setView("overview")}>Overview</button>
+        <button className={view === "timeline" ? "on" : ""} onClick={() => setView("timeline")}>Timeline</button>
         {(ctx.plan || d.state === "PLAN_REVIEW") && <button className={view === "plan" ? "on" : ""} onClick={() => setView("plan")}>
           Plan{d.state === "PLAN_REVIEW" && <span className="badge">!</span>}</button>}
         <button className={view === "review" ? "on" : ""} onClick={() => setView("review")}>Code review</button>
@@ -99,8 +105,32 @@ export default function IssueDetail({ issueKey, onBack, initialView }: { issueKe
       {view === "review" && <ReviewView issueKey={d.key} />}
       {view === "findings" && <Findings issueKey={d.key} />}
       {view === "overview" && <>
-
-      <dl className="facts">
+      <div className="cards-2">
+        <section className="card plain">
+          <h3>{ctx.review ? "Pull request" : `Issue ${issue.key ?? d.key}`}</h3>
+          {issue.description ? <pre className="text small">{issue.description}</pre> : <p className="muted small">No description.</p>}
+          {ctx.acceptance?.length > 0 && <><div className="muted small">Acceptance</div>
+            <ul className="small">{ctx.acceptance.map((a: string, i: number) => <li key={i}>{a}</li>)}</ul></>}
+          {ctx.answers?.length > 0 && <><div className="muted small">Your answers</div>
+            <ul className="small">{ctx.answers.map((a: string, i: number) => <li key={i}>{a}</li>)}</ul></>}
+        </section>
+        <section className="card plain">
+          <h3>{ctx.plan ? (d.state === "PLAN_REVIEW" ? "Plan waiting for you" : "Plan") : "Plan"}</h3>
+          {ctx.plan ? <>
+            <p className="small">{ctx.plan.approach} <span className="muted">({ctx.plan.size})</span></p>
+            <ol className="chunks small">
+              {chunks.map((c, i) => {
+                const status = i < ctx.chunk_idx ? "done" : i === ctx.chunk_idx && d.state === "CHUNKS" ? "active" : "todo";
+                return <li key={c.id} className={`chunk c-${status}`}>{c.title} <span className="muted">
+                  {status === "active" ? `· in progress: ${ctx.chunk_step || "starting"}` : status === "done" ? "· done" : ""}</span></li>;
+              })}
+            </ol>
+          </> : <p className="muted small">No plan yet.</p>}
+        </section>
+      </div>
+      <section className="card plain">
+      <h3>Details</h3>
+      <dl className="kv">
         <dt>Issue</dt><dd><Link url={issue.url} /></dd>
         <dt>Pull request</dt><dd>{ctx.pr ? <Link url={ctx.pr.url} /> : <span className="muted">not yet</span>}</dd>
         <dt>Package</dt><dd>{ctx.package?.id ?? "team"} · v{ctx.package?.version ?? 1}{ctx.package?.subagents ? " · subagents allowed" : ""}{ctx.package?.codex ? (ctx.package.claude === false ? " · Codex only" : " · + Codex") : ""}</dd>
@@ -144,45 +174,9 @@ export default function IssueDetail({ issueKey, onBack, initialView }: { issueKe
         <dt>Quota used</dt><dd><QuotaUsed q={d.quota} /> <span className="muted small">estimate</span></dd>
       </dl>
 
-      {issue.description && (
-        <section>
-          <h3>Description</h3>
-          <pre className="text">{issue.description}</pre>
-        </section>
-      )}
-      {ctx.acceptance?.length > 0 && (
-        <section>
-          <h3>Acceptance criteria</h3>
-          <ul>{ctx.acceptance.map((a: string, i: number) => <li key={i}>{a}</li>)}</ul>
-        </section>
-      )}
-      {ctx.answers?.length > 0 && (
-        <section>
-          <h3>Your answers</h3>
-          <ul>{ctx.answers.map((a: string, i: number) => <li key={i}>{a}</li>)}</ul>
-        </section>
-      )}
-      {ctx.plan && (
-        <section>
-          <h3>Plan <span className="muted">({ctx.plan.size})</span></h3>
-          <p>{ctx.plan.approach}</p>
-          <ol className="chunks">
-            {chunks.map((c, i) => {
-              const status = i < ctx.chunk_idx ? "done" : i === ctx.chunk_idx && d.state === "CHUNKS" ? "active" : "todo";
-              return (
-                <li key={c.id} className={`chunk c-${status}`}>
-                  <b>{c.title}</b>{" "}
-                  <span className="muted">
-                    {status === "active" ? `in progress: ${ctx.chunk_step || "starting"}` : status}
-                  </span>
-                  <p className="muted">{c.spec}</p>
-                </li>
-              );
-            })}
-          </ol>
-        </section>
-      )}
-
+      </section>
+      </>}
+      {view === "timeline" && <>
       <section>
         <h3>Timeline <span className="muted small">click a job for its transcript, input and output</span></h3>
         <ul className="timeline">
