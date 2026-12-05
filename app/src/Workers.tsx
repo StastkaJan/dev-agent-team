@@ -49,6 +49,10 @@ const CODE_PREFIX = "dat-worker-pair:v1:";
 const codeProblem = (code: string) => code.trim() === "" ? "Paste the code the worker printed."
   : code.trim().startsWith(CODE_PREFIX) ? null : `That is not a worker pairing code: one starts with ${CODE_PREFIX}`;
 
+/** This machine's facts in the `doctor` rows: shown here under Machines, not in Workspace › Setup check. */
+const isImage = (c: { name: string }) => c.name.startsWith("Image ") || c.name.startsWith("Box image ");
+export const isMachineCheck = (c: { name: string }) => isImage(c) || c.name === "Docker version" || c.name === "Agent network";
+
 const gib = (b: number) => `${(b / 2 ** 30).toFixed(1)} GiB`;
 const blank = (): WorkerRow => ({ name: "", ssh: null, root: "~/dat-worker", jobs: 3, drain: false, command: null });
 const MARK: Record<string, string> = { run: "…", ok: "✓", warn: "!", fail: "✗", info: "·" };
@@ -58,6 +62,13 @@ function RelayTokenLine({ t }: { t?: WorkerStatus["relay_token"] }) {
   if (!t) return null;
   return <div className="settings-warning">Relay token {relayTokenDay(t.expires_at, Date.now())}: ask an org admin for a new machine token, then run <code>dat worker connector relay token --token-file &lt;file&gt;</code> on the worker.</div>;
 }
+
+/** One check: name, a chip, and its detail (the fix when it needs setup). */
+const checkRow = (x: Check, n: number) => <tr key={n}>
+  <td className="nowrap">{x.name}</td>
+  <td className="nowrap"><span className={`chip ${!x.ok ? "er" : x.warn ? "wt" : "ok"}`}>{!x.ok ? "needs setup" : x.warn ? "warning" : "ok"}</span></td>
+  <td className={x.ok && !x.warn ? "muted" : ""}>{x.detail}</td>
+</tr>;
 
 function StatusCell({ s }: { s?: WorkerStatus }) {
   if (!s) return <span className="muted">Checking…</span>;
@@ -94,7 +105,9 @@ export default function Workers({ active }: { active: boolean }) {
   const [setup, setSetup] = useState<{ name: string; lines: SetupLine[]; done: boolean; ok?: boolean } | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [pair, setPair] = useState<PairState | null>(null);
+  // -1 = the local row.
   const [details, setDetails] = useState<number | null>(null);
+  const [local, setLocal] = useState<Check[] | null>(null);
   const [quick, setQuick] = useState({ name: "", code: "" });
   const [eps, setEps] = useState<{ name: string; code: string; running: boolean; error: string | null } | null>(null);
   const help = useRef<HTMLDialogElement>(null);
@@ -127,6 +140,12 @@ export default function Workers({ active }: { active: boolean }) {
     } finally { polling.current = false; }
   }, []);
   useEffect(() => { load(); }, [load]);
+  const loadLocal = useCallback(() => {
+    setLocal(null);
+    invoke<Check[]>("settings_action", { action: "doctor", input: {} })
+      .then((all) => setLocal(all.filter(isMachineCheck))).catch((e) => setError(String(e)));
+  }, []);
+  useEffect(() => { loadLocal(); }, [loadLocal]);
   // Live status while this tab is shown (once on showing, then every 30 s); `dat worker status`
   // bounds each worker to 15 s.
   useEffect(() => {
@@ -142,6 +161,8 @@ export default function Workers({ active }: { active: boolean }) {
     return () => window.removeEventListener("settings-changed", reload);
   }, [load]);
 
+  const docker = local?.find((c) => c.name === "Docker version")?.detail;
+  const localBad = local?.filter((c) => isImage(c) && !c.ok).length ?? 0;
   const problems = rows.map((r, i) => checkWorker(r.name, r)
     ?? (rows.findIndex((o) => o.name === r.name) !== i ? `two workers are named ${r.name}` : null));
   const edit = (i: number, fields: Partial<WorkerRow>) => { setRows(rows.map((r, n) => n === i ? { ...r, ...fields } : r)); setDirty(true); };
@@ -270,7 +291,18 @@ export default function Workers({ active }: { active: boolean }) {
     <table>
       <thead><tr><th>Machine</th><th>Link</th><th>Slots</th><th>Capabilities</th><th>Version</th><th>Status</th><th></th></tr></thead>
       <tbody>
-        <tr><td><b>local</b> <span className="small muted">this machine</span></td><td>local</td><td className="muted">—</td><td className="small muted">see Workspace › Setup check</td><td className="muted">—</td><td><span className="chip">runs here</span></td><td></td></tr>
+        <tr><td><b>local</b> <span className="small muted">this machine</span></td><td>local</td><td className="muted">—</td>
+          <td className="small muted">{docker ? `docker ${docker}` : "—"}</td><td className="muted">—</td>
+          <td><span className="chip">runs here</span>{!!localBad && <span className="chip er">{localBad} image{localBad === 1 ? "" : "s"} missing</span>}</td>
+          <td className="right"><button aria-expanded={details === -1} onClick={() => setDetails(details === -1 ? null : -1)}>{details === -1 ? "Close" : "Details"}</button></td></tr>
+        {details === -1 && <tr className="edit-row"><td colSpan={7}>
+          {!local ? <span className="muted">Checking…</span> : <>
+            <table><tbody>{local.filter((c) => !isImage(c)).map(checkRow)}</tbody></table>
+            <h3>Images</h3>
+            <table><tbody>{local.filter(isImage).map((c, n) => checkRow({ ...c, name: c.name.replace(/^(Box image|Image) /, "") }, n))}</tbody></table>
+          </>}
+          <div className="settings-worker-actions"><button onClick={loadLocal}>Check again</button></div>
+        </td></tr>}
         {rows.map((r, i) => {
         const report = checks[r.name];
         const how = transport(r);
@@ -322,11 +354,7 @@ export default function Workers({ active }: { active: boolean }) {
             {how === "paired" && <div className="muted small">Its images are built on that machine.</div>}
             {report !== undefined && (report === null ? <span className="muted">Testing {r.name}…</span>
               : typeof report === "string" ? <span className="error">{report}</span>
-              : <table><tbody>{report.checks.map((x, n) => <tr key={n}>
-                  <td className="nowrap">{x.name}</td>
-                  <td className="nowrap"><span className={`chip ${!x.ok ? "er" : x.warn ? "wt" : "ok"}`}>{!x.ok ? "needs setup" : x.warn ? "warning" : "ok"}</span></td>
-                  <td className={x.ok && !x.warn ? "muted" : ""}>{x.detail}</td>
-                </tr>)}</tbody></table>)}
+              : <table><tbody>{report.checks.map(checkRow)}</tbody></table>)}
           </td></tr>}
         </Fragment>;
       })}</tbody>

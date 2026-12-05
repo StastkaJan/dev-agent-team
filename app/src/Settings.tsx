@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { packageRoutes, type Package } from "./Packages";
-import Workers from "./Workers";
-import { LoginUrl, Modal, SecretInput, ago, masked, mcpLogin as startMcpLogin } from "./util";
+import Workers, { isMachineCheck } from "./Workers";
+import { Modal, SecretInput, ago, masked } from "./util";
 import type { Connection, Issue } from "./types";
 import RemoteSettings, { type RemoteInfo } from "./RemoteSettings";
 import { PackageDiagram } from "./Workflows";
@@ -67,8 +67,6 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
   const [subdir, setSubdir] = useState("");
   const [installing, setInstalling] = useState(false);
   const [doctor, setDoctor] = useState<{ name: string; ok: boolean; warn?: boolean; detail: string }[] | null>(null);
-  const [mcp, setMcp] = useState<{ servers: Record<string, string>; restart_pending: boolean } | null>(null);
-  const [loginUrl, setLoginUrl] = useState<string | null>(null);
   const [conns, setConns] = useState<Connection[] | null>(null);
   const [testing, setTesting] = useState(false);
   const [editRepo, setEditRepo] = useState<number | null>(null);
@@ -85,14 +83,10 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
   useEffect(() => { load(); }, [load]);
   const checkSetup = useCallback(() => {
     invoke<{ name: string; ok: boolean; warn?: boolean; detail: string }[]>("settings_action", { action: "doctor", input: {} })
-      .then(setDoctor).catch((e) => setError(String(e)));
+      // Images, Docker version and the agent network are shown under Machines › local.
+      .then((all) => setDoctor(all.filter((c) => !isMachineCheck(c)))).catch((e) => setError(String(e)));
   }, []);
   useEffect(() => { checkSetup(); }, [checkSetup]);
-  const loadMcp = useCallback(() => {
-    invoke<{ servers: Record<string, string>; restart_pending: boolean }>("mcp_status")
-      .then(setMcp).catch((e) => setError(String(e)));
-  }, []);
-  useEffect(() => { loadMcp(); }, [loadMcp]);
   // dat answers from a test of the last 10 minutes unless `fresh` ("Test again").
   const loadConns = useCallback((fresh: boolean) => {
     setTesting(true);
@@ -100,15 +94,6 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
   }, []);
   // Workspace shows the identities the connections log in as.
   useEffect(() => { if (section === "secrets" || section === "workspace") loadConns(false); }, [section, loadConns]);
-  const mcpLogin = async (server: string) => {
-    setBusy(true); setError(null); setNotice("");
-    try {
-      if (await startMcpLogin(server, setLoginUrl)) setNotice(`${server}: logged in.`);
-      loadMcp();
-    } catch (e) { setError(String(e)); }
-    finally { setBusy(false); setLoginUrl(null); }
-  };
-
   const run = async (action: string, input: unknown, message: string, replace = false) => {
     setBusy(true); setError(null); setNotice("");
     try {
@@ -261,7 +246,7 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
             {data.repos.some((r) => r.vcs === "gitlab") && " GitLab “Request changes” removes your approval and posts a note; it does not set a blocking verdict."}</p>
         </section>
         <h2 className="group-title">Maintenance</h2>
-        <div className="cards-2">
+        <div className="stack">
           <section className="card plain"><header><h2>Setup check</h2><button onClick={checkSetup}>Check again</button></header>
             {!doctor ? <p className="muted">Checking…</p> : <table><tbody>{doctor.map((c) => <tr key={c.name}>
               <td className="nowrap">{c.name}</td>
@@ -269,21 +254,10 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
               <td className={c.ok && !c.warn ? "muted" : ""}>{c.detail}</td>
             </tr>)}</tbody></table>}
           </section>
-          <div className="stack">
-            <section className="card plain"><header><h2>MCP servers</h2><button onClick={loadMcp}>Refresh</button></header>
-              {!mcp ? <p className="muted">Checking…</p> : Object.keys(mcp.servers).length === 0 ? <p className="muted">No MCP servers configured.</p> : <table><tbody>{Object.entries(mcp.servers).map(([name, state]) => <tr key={name}>
-                <td className="nowrap">{name}</td>
-                <td><span className={`chip ${state === "ok" ? "ok" : "er"}`}>{state === "ok" ? "ok" : state === "needs_login" ? "needs login" : "down"}</span></td>
-                <td className={state === "ok" ? "muted" : ""}>{state === "needs_login" ? <button disabled={busy} onClick={() => mcpLogin(name)}>Log in</button> : state === "ok" ? "" : state.replace(/^down:\s*/, "")}</td>
-              </tr>)}</tbody></table>}
-              <LoginUrl url={loginUrl} />
-              {mcp?.restart_pending && <p className="muted">Restart pending (new image).</p>}
-            </section>
-            <section className="card plain"><header><h2>Update dat</h2>
-              <button disabled={updating} onClick={() => { setUpdating(true); invoke<string>("update_dat").then((log) => setNotice(`Updating; the app restarts when done. Log: ${log}`)).catch((e) => { setUpdating(false); setError(String(e)); }); }}>{updating ? "Updating…" : "Update now"}</button></header>
-              <p className="small muted">Pulls the checkout, rebuilds dat and the app, waits for running jobs, then restarts everything.</p>
-            </section>
-          </div>
+          <section className="card plain"><header><h2>Update dat</h2>
+            <button disabled={updating} onClick={() => { setUpdating(true); invoke<string>("update_dat").then((log) => setNotice(`Updating; the app restarts when done. Log: ${log}`)).catch((e) => { setUpdating(false); setError(String(e)); }); }}>{updating ? "Updating…" : "Update now"}</button></header>
+            <p className="small muted">Pulls the checkout, rebuilds dat and the app, waits for running jobs, then restarts everything.</p>
+          </section>
         </div>
       </>}
       {section === "secrets" && <>
