@@ -27,10 +27,10 @@ pub enum Error {
 
 pub type Result<T> = std::result::Result<T, Error>;
 
-/// `git -C <dir> <args>`. `ok_codes` are exit codes that are not failures (`git grep` exits 1
+/// Hardened `git -C <dir> <args>` (no repo hooks or fsmonitor). `ok_codes` are exit codes that are not failures (`git grep` exits 1
 /// when nothing matches).
 pub(crate) fn git(dir: &Path, args: &[&str], ok_codes: &[i32]) -> Result<String> {
-    let out = std::process::Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    let out = dat_core::git::cmd_in(dir, None)?.args(args).output()?;
     let code = out.status.code().unwrap_or(-1);
     if code != 0 && !ok_codes.contains(&code) {
         return Err(Error::Git { args: args.join(" "), stderr: String::from_utf8_lossy(&out.stderr).trim().to_string() });

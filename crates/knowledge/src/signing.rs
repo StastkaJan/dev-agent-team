@@ -36,8 +36,8 @@ pub enum Refused {
 pub fn verify_tag(dir: &Path, tag: &str, allowed_signers: &Path, revoked: &Revoked) -> Result<(), Refused> {
     if revoked.tags.iter().any(|t| t == tag) { return Err(Refused::RevokedTag(tag.into())) }
     let run = |revocations: Option<&Path>| -> Result<(), String> {
-        let mut c = std::process::Command::new("git");
-        c.arg("-C").arg(dir).args(["-c", "gpg.format=ssh"])
+        let mut c = dat_core::git::cmd_in(dir, None).map_err(|e| e.to_string())?;
+        c.args(["-c", "gpg.format=ssh"])
             .arg("-c").arg(format!("gpg.ssh.allowedSignersFile={}", allowed_signers.display()));
         if let Some(r) = revocations { c.arg("-c").arg(format!("gpg.ssh.revocationFile={}", r.display())); }
         let out = c.args(["verify-tag", "--raw", "--end-of-options", &format!("refs/tags/{tag}")]).output().map_err(|e| e.to_string())?;

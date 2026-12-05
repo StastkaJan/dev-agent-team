@@ -4,6 +4,7 @@
 
 use crate::catalogue::{Catalogue, Kind};
 use crate::code::{self, CodeRepo};
+use dat_core::mcp::ASSETS_META;
 use rmcp::{handler::server::ServerHandler, model::*, service::RequestContext, ErrorData as McpError, RoleServer,
     transport::streamable_http_server::{session::local::LocalSessionManager, StreamableHttpServerConfig, StreamableHttpService}};
 use serde::{Deserialize, Serialize};
@@ -11,10 +12,6 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-
-/// `_meta` key of a result naming the assets it served (`name@version`); the gateway copies it
-/// into its audit line, and serve records it on the run.
-pub const ASSETS_META: &str = "dat/assets";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Member {

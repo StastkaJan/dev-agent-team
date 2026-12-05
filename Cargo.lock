@@ -1029,6 +1029,7 @@ dependencies = [
  "clap",
  "dat-api",
  "dat-core",
+ "dat-knowledge",
  "dat-org",
  "dat-relay",
  "dat-remote",
@@ -1099,6 +1100,7 @@ name = "dat-knowledge"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "dat-core",
  "rmcp",
  "serde",
  "serde_json",
@@ -1117,6 +1119,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "dat-core",
+ "dat-knowledge",
  "http",
  "http-body-util",
  "oauth2",
