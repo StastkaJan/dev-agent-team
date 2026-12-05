@@ -515,3 +515,8 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .connect-scan:disabled { opacity: 0.5; }
 .connect-host.idle { border-left-color: var(--line); }
 .connect-another { align-self: stretch; min-height: 44px; font: inherit; color: var(--accent); background: none; border: 1px dashed var(--line); border-radius: 8px; cursor: pointer; }
+
+/* ADR 0018: the must-read hunks a local approval has to open. */
+.must-read { margin: 0.5rem 0; }
+.must-read-item { margin: 0.25rem 0; }
+.must-read-item button { min-width: 5.5rem; }

@@ -57,8 +57,9 @@ pub async fn dispatch(host: Arc<Host>, call: &str, args: Value) -> Result<Value,
                 arg(&args, "head")?,
                 arg(&args, "previous_actions")?,
             );
+            let opened: Option<Value> = arg(&args, "opened")?;
             blocking(host, move |h| {
-                h.submit_review(key, verdict, summary, comments, head, previous)
+                h.submit_review(key, verdict, summary, comments, head, previous, opened)
             })
             .await
         }

@@ -25,6 +25,7 @@ mod vcs;
 mod net;
 mod workflow;
 mod uat;
+mod tiers;
 mod redact;
 mod boxshell;
 mod runner;

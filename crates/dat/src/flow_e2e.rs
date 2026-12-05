@@ -512,3 +512,50 @@ async fn a_candidate_the_verifier_names_a_duplicate_of_an_earlier_comment_is_rej
     let input = exec.inputs.lock().unwrap().iter().find(|(role, _)| role == "verifier").unwrap().1.clone();
     assert!(input["known"].as_array().unwrap().iter().any(|k| k.to_string().contains("p1")), "the verifier sees p1: {input}");
 }
+
+/// ADR 0018: an approval in LOCAL_REVIEW that didn't open every must-read hunk doesn't count, from
+/// the review tab or from the card; one that did goes on to the PR. Entering LOCAL_REVIEW tiers the
+/// branch from the worktree.
+#[tokio::test]
+async fn a_local_approval_without_the_must_read_hunks_is_refused() {
+    let (tmp, app, _exec, src) = root();
+    let wt = tmp.path().join("wt");
+    crate::worker::testing::git(tmp.path(), &["clone", "-q", src.to_str().unwrap(), wt.to_str().unwrap()]);
+    let g = |a: &[&str]| crate::worker::testing::git(&wt, a);
+    let base = String::from_utf8(std::process::Command::new("git").args(["rev-parse", "HEAD"]).current_dir(&wt).output().unwrap().stdout).unwrap();
+    std::fs::write(wt.join("package.json"), "{\"scripts\":{\"test\":\"x\"}}\n").unwrap();
+    std::fs::write(wt.join("calc.js"), "export const add = (a, b) => a + b;\n").unwrap();
+    g(&["add", "."]);
+    g(&["commit", "-qm", "change"]);
+    let mut ctx = Ctx { repo: Some("calc".into()), ..Default::default() };
+    ctx.main.worktree = Some(wt.clone());
+    ctx.main.base_sha = Some(base.trim().to_string());
+    app.db(|c| { c.execute("INSERT INTO issues (key, state, created_at, updated_at) VALUES ('LR-1', 'CODE_REVIEW', 0, 0)", [])?; Ok(()) }).unwrap();
+    assert_eq!(app.before_pr("LR-1", &mut ctx).unwrap(), IssueState::LocalReview);
+    let must: Vec<String> = ctx.tiers.iter().filter(|h| h.tier == crate::tiers::Tier::MustRead).map(|h| h.id.clone()).collect();
+    assert_eq!(must, ["package.json:1"], "{:?}", ctx.tiers);
+    app.save_unchecked("LR-1", IssueState::CodeReview, IssueState::LocalReview, None, &ctx).unwrap();
+
+    let review = |opened: Value| app.db(|c| { c.execute("INSERT INTO inbox (id, team_id, kind, title, body_json, state, created_at, answered_at, answer_json)
+        VALUES (?1, 'LR-1', 'review', 't', '{}', 'answered', 1, 1, ?2)", params![format!("r{}", opened.to_string().len()),
+        json!({"verdict": "approve", "comments": [], "opened": opened}).to_string()])?; Ok(()) }).unwrap();
+    review(json!([]));
+    app.step("LR-1").await.unwrap();
+    let (state, _, after) = app.load("LR-1").unwrap();
+    assert_eq!(state, IssueState::LocalReview);
+    assert!(after.note.as_deref().unwrap_or_default().contains("must-read hunk(s) not opened: package.json:1"), "{:?}", after.note);
+
+    // The card's plain `approve` opens nothing: refused too, and a new card says why.
+    let card = after.inbox.clone().unwrap();
+    app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='approve' WHERE id=?1", [&card])?; Ok(()) }).unwrap();
+    app.step("LR-1").await.unwrap();
+    let (state, _, after) = app.load("LR-1").unwrap();
+    assert_eq!(state, IssueState::LocalReview);
+    assert!(after.note.as_deref().unwrap_or_default().contains("Code review tab"), "{:?}", after.note);
+
+    review(json!(["package.json:1"]));
+    app.step("LR-1").await.unwrap();
+    assert_eq!(app.load("LR-1").unwrap().0, IssueState::PrDraft);
+    let n: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='local_review_answered'", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(n, 1, "review time recorded once");
+}

@@ -206,6 +206,16 @@ pub struct Ctx {
     /// `not_run`): it runs again only when the build output changed (ADR 0030).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uat_local: Option<Value>,
+    /// The branch's hunks with their risk tier when it entered `LOCAL_REVIEW` (ADR 0018): every
+    /// `must-read` one must be opened before an approval counts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiers: Vec<crate::tiers::Hunk>,
+    /// Why tiers or structure signals are missing for part of the change, shown in the pack.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tiers_missing: Vec<String>,
+    /// When `LOCAL_REVIEW` started waiting for me: ADR 0018's review-time measure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_review_since: Option<i64>,
     /// Other repos' stacks this run brings up in its box (peer repos spec §4).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub peers: Vec<crate::peers::Peer>,
@@ -1626,6 +1636,14 @@ impl App {
                 ctx.feedback.push(review_feedback(&review));
                 changes_requested = true;
             } else {
+                let opened: Vec<String> = review["opened"].as_array().into_iter().flatten().filter_map(|v| v.as_str().map(String::from)).collect();
+                let unopened = if state == IssueState::LocalReview { crate::tiers::unopened(&ctx.tiers, &opened) } else { vec![] };
+                if review["verdict"] == "approve" && !unopened.is_empty() {
+                    // ADR 0018: an approval that didn't open every must-read hunk doesn't count.
+                    ctx.note = Some(format!("approval refused: must-read hunk(s) not opened: {}", unopened.join(", ")));
+                    ctx.save_events.push(("approval_refused", json!({"unopened": unopened})));
+                    continue;
+                }
                 approved |= review["verdict"] == "approve";
                 self.db(|c| {
                     c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='pr_ready' AND state='open'", [key])?;
@@ -1636,6 +1654,7 @@ impl App {
         use IssueState::*;
         // The Code review tab answers LOCAL_REVIEW as well as its inbox item does.
         if state == LocalReview && (changes_requested || approved) {
+            self.local_review_answered(key, &mut ctx, if changes_requested { "request_changes" } else { "approve" })?;
             self.db(|c| {
                 c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='local_review' AND state='open'", [key])?;
                 Ok(())
@@ -1803,10 +1822,47 @@ impl App {
         if !self.profile.vcs_defaults.review_before_pr {
             return Ok(IssueState::PrDraft);
         }
+        self.compute_tiers(ctx);
+        ctx.local_review_since = Some(db::now());
         ctx.inbox = Some(self.inbox_add(key, "local_review", &format!("{key}: code ready, review before PR"),
             json!({"how": "check the Code review tab; answer `approve` to push, or give corrections",
                 "pr": ctx.main.pr, "continues": ctx.existing_pr.is_some(), "incremental": ctx.main.pushed_sha.is_some()}))?);
         Ok(IssueState::LocalReview)
+    }
+
+    /// ADR 0018's entry measure: minutes from the `local_review` card to my answer.
+    fn local_review_answered(&self, key: &str, ctx: &mut Ctx, verdict: &str) -> Result<()> {
+        if let Some(since) = ctx.local_review_since.take() {
+            let must_read = ctx.tiers.iter().filter(|h| h.tier == crate::tiers::Tier::MustRead).count();
+            self.event(key, "local_review_answered", json!({"verdict": verdict, "secs": db::now() - since,
+                "hunks": ctx.tiers.len(), "must_read": must_read}))?;
+        }
+        Ok(())
+    }
+
+    /// ADR 0018 tiers of the primary repo's branch against its base, from this machine's
+    /// worktree. What can't be computed is said in `tiers_missing`, never silently left out.
+    fn compute_tiers(&self, ctx: &mut Ctx) {
+        ctx.tiers.clear();
+        ctx.tiers_missing.clear();
+        let (Some(wt), Some(base)) = (ctx.main.worktree.clone().filter(|w| w.is_dir()), ctx.main.base_sha.clone()) else {
+            ctx.tiers_missing.push("risk tiers: the branch isn't checked out on this machine".into());
+            return;
+        };
+        let rules = self.repo(ctx).map(|r| r.review_tiers.clone()).unwrap_or_default();
+        let diff = match git::diff(&wt, &base, false, None) {
+            Ok(d) => d,
+            Err(e) => { ctx.tiers_missing.push(format!("risk tiers: {e:#}")); return; }
+        };
+        let mut facts = BTreeMap::new();
+        for file in crate::review::new_side_lines(&diff).into_keys() {
+            let old = git::show_file(&wt, &base, &file).map(|t| t.lines().count()).or(Some(0));
+            facts.insert(file.clone(), crate::tiers::FileFacts { old_lines: old, new_text: std::fs::read_to_string(wt.join(&file)).ok() });
+        }
+        ctx.tiers = crate::tiers::classify(&diff, &rules, &facts);
+        let none = crate::tiers::signals_unavailable(&diff);
+        if !none.is_empty() { ctx.tiers_missing.push(format!("structure signals: not available for {}", none.join(", "))); }
+        if !ctx.peers.is_empty() { ctx.tiers_missing.push("risk tiers: only the primary repo's hunks are tiered".into()); }
     }
 
     fn quota_available(&self) -> Result<bool> {
@@ -1847,6 +1903,19 @@ impl App {
         let prev = if a.eq_ignore_ascii_case("retry") || ctx.review.is_some() { self.load(key)?.1 } else { None };
         let facts = workflow::AnswerFacts { track: ctx.track(), repo_known: ctx.repo.is_some(), untouched: Self::untouched(ctx), prev };
         let d = workflow::answer(state, a, facts);
+        if state == LocalReview {
+            // The card's `approve` opens no hunk: with must-read hunks it can't approve (ADR 0018).
+            let unopened = crate::tiers::unopened(&ctx.tiers, &[]);
+            if d.next == PrDraft && !unopened.is_empty() {
+                let why = format!("approval refused: open the {} must-read hunk(s) in the Code review tab and approve there", unopened.len());
+                self.event(key, "approval_refused", json!({"unopened": unopened}))?;
+                ctx.note = Some(why.clone());
+                ctx.inbox = Some(self.inbox_add(key, "local_review", &format!("{key}: code ready, review before PR"),
+                    json!({"how": why, "pr": ctx.main.pr}))?);
+                return Ok(LocalReview);
+            }
+            self.local_review_answered(key, ctx, if d.next == PrDraft { "approve" } else { "request_changes" })?;
+        }
         ctx.answers.extend(d.answer);
         ctx.feedback.extend(d.feedback);
         Ok(d.next)

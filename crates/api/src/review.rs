@@ -43,6 +43,13 @@ pub struct Review {
     /// Review track: why the browser check didn't run, when it didn't (ADR 0030).
     #[serde(default)]
     pub uat_not_run: Option<String>,
+    /// Issue runs: the branch's hunks with their risk tier (ADR 0018): `{id, file, new_start,
+    /// tier, reasons}`; every `must-read` id goes back in the approval's `opened`.
+    #[serde(default)]
+    pub tiers: Vec<Value>,
+    /// What the tiers or structure signals couldn't cover, shown as missing.
+    #[serde(default)]
+    pub tiers_missing: Vec<String>,
     /// Review track: the PR head this diff is of; sent back with the submission.
     pub head: Option<String>,
     /// What the diff is: `worktree` (a local issue run's worktree), `pr` (the full PR diff at
@@ -112,6 +119,8 @@ impl Host {
             still_open: still_open(r),
             ci: r["ci"].as_str().filter(|s| !s.is_empty()).map(String::from),
             uat_not_run: r["uat"]["not_run"].as_str().map(String::from),
+            tiers: ctx["tiers"].as_array().cloned().unwrap_or_default(),
+            tiers_missing: ctx["tiers_missing"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect(),
             scope: scope.into(),
             since: r["since"].as_str().map(String::from),
             checkpoint: (scope == "checkpoint").then(|| ctx["synced_sha"].as_str().map(String::from)).flatten(),

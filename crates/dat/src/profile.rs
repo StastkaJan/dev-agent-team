@@ -666,6 +666,10 @@ pub struct Repo {
     /// `none` or a map, see profiles/r2b2/repos.yaml.
     #[serde(default)]
     pub uat: Value,
+    /// Risk-tier settings for `local_review` (ADR 0018, 0035): `sensitive_paths`,
+    /// `max_file_lines`, `max_nesting`. A repo may add must-read paths, never remove rules.
+    #[serde(default)]
+    pub review_tiers: crate::tiers::Rules,
     #[serde(default)]
     pub egress: Vec<String>,
     /// `name=ip` entries for the gate container's /etc/hosts: it has no DNS, only the proxy resolves.

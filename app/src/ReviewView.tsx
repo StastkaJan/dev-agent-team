@@ -5,6 +5,7 @@ import { Link, useNarrow } from "./util";
 
 /// A writable peer's diff in a multi-repo run.
 interface RepoReview { repo: string; diff: string; base: string; branch: string | null; pr_url: string | null; since?: string | null; error?: string }
+interface Tier { id: string; file: string; new_start: number; tier: "must-read" | "skim" | "skip"; reasons: string[] }
 interface Review {
   diff: string;
   base: string;
@@ -23,6 +24,10 @@ interface Review {
   uat_not_run?: string | null;
   /// Review track: the PR head this diff is of.
   head?: string | null;
+  /// Issue runs: the branch's hunks with their risk tier (ADR 0018); every must-read one must be opened to approve.
+  tiers?: Tier[];
+  /// What the tiers or structure signals couldn't cover.
+  tiers_missing?: string[];
   /// "worktree": a local issue run; "pr": the full PR diff at the current pass;
   /// "checkpoint": a worker issue run's last commit fetched back to this machine.
   scope: "worktree" | "pr" | "checkpoint";
@@ -63,6 +68,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
   /// What to do with each earlier comment still open: leave (default), reply on its thread, resolve.
   const [previous, setPrevious] = useState<Record<string, PreviousAction>>({});
   const [sent, setSent] = useState<string | null>(null);
+  /// Must-read hunk ids opened from the panel (ADR 0018): the approval sends them.
+  const [opened, setOpened] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   /// Comment the prev/next buttons last jumped to.
   const [focus, setFocus] = useState<Comment | null>(null);
@@ -142,7 +149,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
       setError(null);
       if (preview) await invoke("submit_pr_review", { ...preview, verdict, comments, head: review.head ?? "" });
       else await invoke("submit_review", { key: issueKey, verdict, summary, comments, head: review.head ?? null,
-        previous_actions: Object.entries(previous).filter(([, a]) => a.action !== "leave").map(([id, a]) => ({ id, ...a })) });
+        previous_actions: Object.entries(previous).filter(([, a]) => a.action !== "leave").map(([id, a]) => ({ id, ...a })), opened });
       setSent(review.pr_review
         ? verdict === "skip" ? "Skipped: nothing posted." : preview
           ? `Posted ${comments.length} comment(s), verdict ${verdict}.`
@@ -189,6 +196,30 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
     </details>
   );
 
+  const tiers = !preview && !review.pr_review ? review.tiers ?? [] : [];
+  const mustRead = tiers.filter((t) => t.tier === "must-read");
+  const unopened = mustRead.filter((t) => !opened.includes(t.id));
+  const openHunk = (t: Tier) => {
+    setOpened((o) => (o.includes(t.id) ? o : [...o, t.id]));
+    document.getElementById(`file-${t.file}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
+  };
+  const tierPanel = (tiers.length > 0 || (review.tiers_missing?.length ?? 0) > 0) && !review.pr_review && (
+    <details className="must-read" open={unopened.length > 0}>
+      <summary>
+        Must-read: {mustRead.length - unopened.length}/{mustRead.length} opened
+        <span className="muted small"> · {tiers.filter((t) => t.tier === "skim").length} skim · {tiers.filter((t) => t.tier === "skip").length} skip</span>
+      </summary>
+      {mustRead.map((t) => (
+        <div key={t.id} className="must-read-item">
+          <button className={opened.includes(t.id) ? undefined : "primary"} onClick={() => openHunk(t)}
+            aria-label={`Open ${t.id}`}>{opened.includes(t.id) ? "Opened" : "Open"}</button>{" "}
+          <code>{t.id}</code> <span className="muted small">{t.reasons.join(" · ")}</span>
+        </div>
+      ))}
+      {review.tiers_missing?.map((m) => <div key={m} className="muted small">Missing: {m}</div>)}
+    </details>
+  );
+
   const ciFailed = review.ci?.startsWith("failed: ") ? review.ci.slice("failed: ".length) : null;
   const flags = review.pr_review && (<>
     {review.ci && review.ci !== "green" && (
@@ -219,7 +250,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
     <textarea rows={3} placeholder="Overall comment for the team…" value={summary} onChange={(e) => setSummary(e.target.value)} />
     <div className="actions">
       {!narrow && nav}
-      <button disabled={busy || !!draft} onClick={() => submit("approve")}>Approve</button>
+      <button disabled={busy || !!draft || unopened.length > 0} onClick={() => submit("approve")}
+        title={unopened.length ? `Open the ${unopened.length} must-read hunk(s) first` : undefined}>Approve</button>
       <button
         className="primary"
         disabled={busy || !!draft || (!summary.trim() && comments.length === 0)}
@@ -250,6 +282,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
     <div className="review" inert={busy}>
       {error && <div className="error" role="alert">{error}</div>}
       {flags}
+      {tierPanel}
       {review.pr_review && review.provider === "gitlab" && <p className="muted">GitLab: “Request changes” removes your approval and posts a note; it does not set a blocking review verdict.</p>}
       <section>
         <div className="toolbar">
@@ -428,7 +461,7 @@ function FileDiff(props: {
   }, [searchHit, open]);
   const lineNo = (l: DiffLine) => l.new ?? l.old ?? 0;
   return (
-    <section className="file" ref={ref}>
+    <section className="file" ref={ref} id={`file-${file.path}`}>
       <div className="file-head" onClick={() => setOpen(!open)}>
         <span className="caret">{open ? "▾" : "▸"}</span> <b>{file.path}</b>{" "}
         <span className="add-n">+{file.adds}</span> <span className="del-n">−{file.dels}</span>
