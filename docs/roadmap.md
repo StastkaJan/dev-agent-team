@@ -234,6 +234,10 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   compact state diagram, Machines rows with Details and Add machine, Remote cards. `dat settings`
   adds member, profile source, check floor, forbidden routes, repo overrides, remote and credential
   limits. Not built: member-token expiry, jobs in use per credential, package upgrade, Variables.
+- **Plan review page** (workflows.md › Plan review): the plan laid out like the code review: the
+  plan and each chunk as a numbered "file", line comments, the plan reviewer's suggestions as
+  editable team comments (kept = accepted), the manager's questions in a panel, Ctrl+F search,
+  comment navigation, sticky verdict, phone bottom sheet; sends the same `plan_answer` JSON.
 
 ## Done
 The refactor is done when these hold over 20 consecutive real runs after the last step
