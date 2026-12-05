@@ -388,6 +388,10 @@ pub struct Ctx {
     /// crash before the save leaves them to be taken again (E4c).
     #[serde(skip)]
     pub(crate) close_on_save: Vec<String>,
+    /// Outbound writes this step decided, enqueued by the step's `save` in its transaction and
+    /// carried out by the effect runner (ADR 0013).
+    #[serde(skip)]
+    pub(crate) effects: Vec<crate::effects::Queued>,
 }
 
 /// Everything a run keeps per repo it can push to: the primary's flattened into `Ctx` (so old
@@ -599,6 +603,12 @@ impl Drop for RunningCredential<'_> {
         let count = running.entry(self.id.clone()).or_default();
         *count = count.saturating_sub(1);
     }
+}
+
+/// The PR-ready tracker comment as an effect, saved with the step that leaves PR_READY: keyed by
+/// the PR links, so a retried step or a restart posts it once (ADR 0013).
+fn pr_comment(key: &str, urls: &[&str], text: String) -> crate::effects::Queued {
+    crate::effects::Queued { idem_key: format!("{key}:pr_ready_comment:{}", urls.join(" ")), effect: crate::effects::Effect::TrackerComment { text } }
 }
 
 pub fn state_str(s: IssueState) -> String {
@@ -1014,6 +1024,9 @@ impl App {
             for id in &ctx.close_on_save {
                 tx.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
             }
+            for e in &ctx.effects {
+                crate::effects::enqueue(&tx, key, e)?;
+            }
             tx.commit()?;
             Ok(())
         })
@@ -1042,6 +1055,9 @@ impl App {
             }
             for id in &ctx.close_on_save {
                 tx.execute("UPDATE inbox SET state = 'closed' WHERE id = ?1", [id])?;
+            }
+            for e in &ctx.effects {
+                crate::effects::enqueue(&tx, key, e)?;
             }
             tx.commit()?;
             Ok(())
@@ -4821,9 +4837,10 @@ impl App {
             }
             text += ctx.plan.as_ref().and_then(|p| p["approach"].as_str()).unwrap_or("");
             let readonly: Vec<peers::Peer> = ctx.peers.iter().filter(|p| p.state.is_none()).cloned().collect();
-            self.tracker.comment(key, &with_tested_with(&text, &readonly, &ctx.peers_green)).await?;
+            let text = with_tested_with(&text, &readonly, &ctx.peers_green);
+            let urls: Vec<&str> = prs.iter().map(|(_, p)| p.url.as_str()).collect();
+            ctx.effects.push(pr_comment(key, &urls, text));
             ctx.main.pr_commented = true;
-            self.save_ctx(key, ctx)?;
         }
         // Whatever is on the MRs now is not news.
         for (name, pr) in &prs {
@@ -4855,9 +4872,8 @@ impl App {
                 ("pr_url", &pr.url), ("summary", ctx.plan.as_ref().and_then(|p| p["approach"].as_str()).unwrap_or("")),
             ]);
             let text = with_tested_with(&text, &ctx.peers, &ctx.peers_green);
-            self.tracker.comment(key, &text).await?;
+            ctx.effects.push(pr_comment(key, &[pr.url.as_str()], text));
             ctx.main.pr_commented = true;
-            self.save_ctx(key, ctx)?;
         }
         // Whatever is on the PR now (bot comments after CI, earlier feedback) is not news.
         if let Ok(cs) = vcs.pr_comments(&repo, &name, pr.id).await {
@@ -5159,6 +5175,8 @@ impl App {
         let mut next_reap = db::now() + 60;
         let mut next_cleanup = 0;
         let mut next_mcp_check = 0;
+        // One effect pass at a time; a pass that waits out a hung tracker doesn't hold up steps.
+        let mut effects: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             if crate::settings::revision(&self.root)? != revision {
                 if self.active.lock().unwrap().is_empty() {
@@ -5185,6 +5203,9 @@ impl App {
                 if let Err(e) = self.cleanup_answers() {
                     eprintln!("cleanup proposals: {e:#}");
                 }
+                if let Err(e) = self.effect_answers() {
+                    eprintln!("failed effects: {e:#}");
+                }
                 next_poll = db::now() + POLL_SECS;
             }
             if db::now() >= next_reap {
@@ -5194,6 +5215,12 @@ impl App {
             if db::now() >= next_cleanup {
                 next_cleanup = db::now() + 60;
                 tokio::spawn(self.clone().run_cleanups());
+            }
+            if effects.as_ref().is_none_or(tokio::task::JoinHandle::is_finished) {
+                let app = self.clone();
+                effects = Some(tokio::spawn(async move {
+                    if let Err(e) = app.run_effects().await { eprintln!("effects: {e:#}"); }
+                }));
             }
             if db::now() >= next_mcp_check {
                 next_mcp_check = db::now() + 60;
@@ -5668,7 +5695,7 @@ fn repo_question(profile: &profile::Profile) -> String {
 mod scripted_e2e;
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     #[test]
     fn missing_tests_go_to_the_test_author() {
         use serde_json::json;
@@ -6313,7 +6340,7 @@ mod tests {
         assert!(q.contains("add it to `profiles/t/repos.yaml`"), "{q}");
     }
 
-    pub(super) fn test_app(root: &std::path::Path, profile: profile::Profile, conn: Connection) -> App {
+    pub(crate) fn test_app(root: &std::path::Path, profile: profile::Profile, conn: Connection) -> App {
         App {
             profile, tracker: Tracker::Local { dir: root.into() }, creds: vec![], agents: Default::default(),
             model_override: None, conn: Mutex::new(conn), running: Default::default(), sem: tokio::sync::Semaphore::new(1),
@@ -7668,12 +7695,19 @@ mod tests {
         app.profile.tracker.comment_on_pr = true;
         assert_eq!(app.pr_ready("P-1", &mut ctx).await.unwrap(), IssueState::PrMonitor);
         assert!(!mrs(tmp.path(), "aym")[0]["draft"].as_bool().unwrap() && !mrs(tmp.path(), "pr")[0]["draft"].as_bool().unwrap());
+        // ADR 0013: the comment is an effect saved with the step, posted by the runner after.
+        assert!(!tmp.path().join("P-1.comments.log").exists());
+        assert_eq!(ctx.effects.len(), 1);
+        app.save_unchecked("P-1", IssueState::PrReady, IssueState::PrMonitor, None, &ctx).unwrap();
+        app.run_effects().await.unwrap();
         let log = std::fs::read_to_string(tmp.path().join("P-1.comments.log")).unwrap();
         let approach = ctx.plan.as_ref().and_then(|p| p["approach"].as_str()).unwrap_or("");
         assert!(log.starts_with(&format!("MRs ready for review:\n- aym: local://aym/pr/1\n- pr: local://pr/pr/1\nMerge order: pr → aym (pr's API goes first.)\n{approach}")), "{log}");
         assert!(!log.contains("Tested with"), "the writable pr is not a peer it was tested with: {log}");
         // A retry of the step: no second comment, a second item only because the step ran again.
         app.pr_ready("P-1", &mut ctx).await.unwrap();
+        app.save_unchecked("P-1", IssueState::PrReady, IssueState::PrMonitor, None, &ctx).unwrap();
+        app.run_effects().await.unwrap();
         assert_eq!(std::fs::read_to_string(tmp.path().join("P-1.comments.log")).unwrap().matches("MRs ready for review").count(), 1);
         let body: Value = app.db(|c| Ok(c.query_row("SELECT body_json FROM inbox WHERE kind='pr_ready' ORDER BY created_at LIMIT 1", [], |r| r.get::<_, String>(0))?)).map(|j| serde_json::from_str(&j).unwrap()).unwrap();
         assert_eq!(body["prs"], json!([{"repo": "aym", "url": "local://aym/pr/1"}, {"repo": "pr", "url": "local://pr/pr/1"}]));

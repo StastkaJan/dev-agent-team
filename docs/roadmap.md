@@ -135,6 +135,15 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   event; `dat knowledge sync|status|serve`. Not built: team-hosted server with VC access checks,
   facts tools, vector search, indexer on a compute unit, installing hooks/MCP configs into the
   agent CLI, gateway container reaching a host-run server, 10-min profile refresh.
+- **0013** (effects outbox, first slice): `effects` table (run, kind, `idem_key` UNIQUE, json,
+  state pending|done|failed, attempts, next_at, last_error); `ctx.effects` enqueued by `App::save`
+  (and `save_escalation`) in the state transaction; the effect runner in `serve` (`effects.rs`)
+  retries with jittered backoff (30 s doubling to 30 min) and after 8 attempts marks the row failed
+  with an `effect_failed` card (`retry` re-arms it). One kind moved: `tracker_comment`, the
+  PR-ready comment with the PR links (single and multi-repo), checked by a `(dat ref …)` marker line
+  before writing. Not built: pushes and PR create/update (they keep `intend_push`'s lease and the
+  lookup by branch), review posts (`Review.posted`), cleanup as an effect kind, tracker transitions
+  (no `transition` in `tracker.rs` yet).
 - **0022** (routes): `route` (+ reason) in the refiner's output, `ctx.route`, `allowed_on(track,
   route, from, to)` in `App::save`; quick = the lead's light path, standard = lead + the team's
   code review, full = the team engine; promotion on diff over `max_diff_lines`, a must-read hunk

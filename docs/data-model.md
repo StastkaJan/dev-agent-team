@@ -58,15 +58,16 @@ CREATE TABLE requests (                       -- the only table `api` writes (fo
 );
 CREATE TABLE effects (                        -- outbox, written in the state transaction (ADR 0013)
   id INTEGER PRIMARY KEY, run TEXT NOT NULL,
-  kind TEXT NOT NULL,                          -- start_job | cancel_job | open_pr | update_pr | comment
-                                               -- | post_review | transition | cleanup | …
-  json TEXT NOT NULL,
-  idem_key TEXT NOT NULL UNIQUE,               -- e.g. run + kind + state entry seq
-  machine TEXT,                                -- where it runs, if not here
-  attempts INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+  kind TEXT NOT NULL,                          -- tracker_comment (built) | start_job | cancel_job | open_pr
+                                               -- | update_pr | post_review | transition | cleanup | …
+  idem_key TEXT NOT NULL UNIQUE,               -- names the write, e.g. run + kind + PR links
+  json TEXT NOT NULL,                          -- the serialized `effects::Effect`
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending','done','failed')),
+  attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+  machine TEXT,                                -- (not built) where it runs, if not here
   created_at INTEGER NOT NULL, done_at INTEGER
 );
-CREATE INDEX effects_pending ON effects(done_at, run);
+CREATE INDEX effects_due ON effects(state, next_at);
 CREATE TABLE subscriptions (                  -- model subscriptions state (tokens in secret store)
   id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
   five_hour REAL, seven_day REAL, five_hour_reset INTEGER, seven_day_reset INTEGER,
