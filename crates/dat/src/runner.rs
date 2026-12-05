@@ -291,6 +291,9 @@ pub struct Outcome {
     pub timed_out: bool,
     /// Stopped at --max-turns, usually mid-work.
     pub max_turns: bool,
+    /// Turns the job took (ADR 0029: turns used against `max_turns`); absent when 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub turns: u32,
     /// A glob role's read-only files the executor put back after the job (Grill round 1):
     /// absent on the wire when none, so other jobs' outcomes are as before.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -299,6 +302,8 @@ pub struct Outcome {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restored_paths: Vec<String>,
 }
+
+fn is_zero_u32(n: &u32) -> bool { *n == 0 }
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -908,8 +913,9 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, std
                     out.is_error = true;
                     out.text = Some(text);
                 }
-                Signal::Result { is_error, subtype, cost_usd, structured_output, text, tokens, models } => {
+                Signal::Result { is_error, subtype, cost_usd, structured_output, text, tokens, models, turns } => {
                     ended = true;
+                    out.turns = turns;
                     out.is_error = is_error;
                     out.max_turns = subtype == "error_max_turns";
                     out.tokens = tokens;
@@ -2109,7 +2115,7 @@ exit 0
         let out = Outcome {
             output: Some(serde_json::json!({"status": "done"})), is_error: true, error: Some(ErrorKind::Transient),
             text: Some("t".into()), cost_usd: 0.25, tokens: dat_core::stream::Tokens { input: 1, output: 2, cache_read: 3, cache_write: 4 },
-            models: serde_json::json!({"haiku": {}}), timed_out: false, max_turns: true, restored: 2, restored_paths: vec![".gitignore".into()],
+            models: serde_json::json!({"haiku": {}}), timed_out: false, max_turns: true, turns: 41, restored: 2, restored_paths: vec![".gitignore".into()],
         };
         let back: Outcome = serde_json::from_value(serde_json::to_value(&out).unwrap()).unwrap();
         assert_eq!(format!("{back:?}"), format!("{out:?}"));

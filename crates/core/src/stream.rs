@@ -94,6 +94,8 @@ pub enum Signal {
         text: Option<String>,
         tokens: Tokens,
         models: serde_json::Value,
+        /// Turns the run took (Claude's `num_turns`; 0 when not reported).
+        turns: u32,
     },
     /// Codex: token counts of the run, after its last `Result`.
     Usage(Tokens),
@@ -113,6 +115,7 @@ struct Raw {
     subtype: Option<String>,
     is_error: Option<bool>,
     total_cost_usd: Option<f64>,
+    num_turns: Option<u32>,
     structured_output: Option<serde_json::Value>,
     result: Option<String>,
     #[serde(default, rename = "modelUsage")]
@@ -144,6 +147,7 @@ pub fn parse_line(line: &str) -> Signal {
             text: raw.result,
             tokens: tokens(&raw.model_usage),
             models: per_model(&raw.model_usage),
+            turns: raw.num_turns.unwrap_or(0),
         },
         _ => Signal::Other,
     }
@@ -165,6 +169,7 @@ fn parse_codex(v: &serde_json::Value) -> Option<Signal> {
                 text: Some(text.into()),
                 tokens: Tokens::default(),
                 models: serde_json::Value::Null,
+                turns: 0,
             }
         }
         "turn.completed" => Signal::Usage(Tokens {

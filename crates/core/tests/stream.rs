@@ -86,3 +86,12 @@ fn codex_run() {
         Signal::Result { structured_output: None, .. }));
     assert_eq!(parse_line(r#"{"type":"error","message":"Reconnecting... 1/5"}"#), Signal::Other);
 }
+
+#[test]
+fn a_result_carries_its_turns() {
+    let line = r#"{"type":"result","subtype":"error_max_turns","is_error":true,"num_turns":41,"total_cost_usd":0.5}"#;
+    let Signal::Result { turns, subtype, .. } = parse_line(line) else { panic!() };
+    assert_eq!((turns, subtype.as_str()), (41, "error_max_turns"));
+    let Signal::Result { turns, .. } = parse_line(r#"{"type":"result","subtype":"success","is_error":false}"#) else { panic!() };
+    assert_eq!(turns, 0, "not reported: 0");
+}

@@ -1359,6 +1359,7 @@ impl App {
                     db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
                         "role": role, "credential": cred_id, "error": out.error.as_ref().map(|e| format!("{e:?}")),
                         "timed_out": out.timed_out, "cost_usd": out.cost_usd, "tokens": out.tokens, "models": out.models,
+                        "turns": out.turns, "max_turns": agent.max_turns, "out_of_turns": out.max_turns,
                         "output": out.output, "op": op}))
                 })?;
             }

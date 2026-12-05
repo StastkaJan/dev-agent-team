@@ -67,10 +67,12 @@ def summarize(c, start, end):
         runs[key]["cards"].append((ts, json.loads(b or "{}").get("reason", "")))
     for key, ts, j in c.execute(f"SELECT team_id, ts, json FROM events WHERE kind='job_finished' AND team_id IN ({q})", keys):
         e = json.loads(j)
-        runs[key]["jobs"].append((ts, e.get("role") or "?", e.get("cost_usd") or 0.0, e.get("models") or []))
+        runs[key]["jobs"].append((ts, e.get("role") or "?", e.get("cost_usd") or 0.0, e.get("models") or [],
+                                  e.get("turns"), e.get("max_turns"), e.get("out_of_turns")))
 
     out = {"runs": len(runs), "tracks": {}, "causes": Counter(), "cause_rules": Counter(), "conn_split": Counter(),
-           "turns": Counter(), "cost_state": defaultdict(float), "cost_role": defaultdict(float), "sizes": Counter()}
+           "turns": Counter(), "cost_state": defaultdict(float), "cost_role": defaultdict(float), "sizes": Counter(),
+           "turns_used": defaultdict(list)}
     per_track = defaultdict(lambda: {"runs": 0, "clean": 0, "escalations": 0, "costs": []})
     for key, r in runs.items():
         t = per_track[r["track"]]
@@ -98,7 +100,9 @@ def summarize(c, start, end):
                 last = max((j for j in r["jobs"] if j[1] == role and j[0] <= ts + CARD_SLACK), default=None)
                 out["turns"][(role, ",".join(last[3]) if last else "?")] += 1
         states = sorted(r["states"])
-        for ts, role, cost, _ in r["jobs"]:
+        for ts, role, cost, _, turns, cap, hit in r["jobs"]:
+            if turns:
+                out["turns_used"][role].append((turns, cap, bool(hit)))
             st = next((to for sts, _, to in reversed(states) if sts <= ts), "DETECTED")
             out["cost_state"][st] += cost
             out["cost_role"][role] += cost
@@ -188,7 +192,13 @@ def report(o, start, end):
     p("\n## Ran out of turns (role, model of its last job)")
     for (role, model), n in sorted(o["turns"].items()):
         p(f"- {role} {model}: {n}")
-    p("  (turns used vs max_turns: not recorded in job_finished yet)")
+    p("\n## Turns used vs max_turns per role (jobs that report turns)")
+    if not o["turns_used"]:
+        p("no job_finished with turns yet")
+    for role, js in sorted(o["turns_used"].items()):
+        t = [x[0] for x in js]
+        p(f"- {role}: {len(js)} jobs, median {statistics.median(t):g}, max {max(t)} of {max(x[1] or 0 for x in js)}; "
+          f"hit the cap {sum(x[2] for x in js)}")
     p("\n## Cost by state\n" + "\n".join(f"- {s}: ${v:.2f}" for s, v in sorted(o["cost_state"].items(), key=lambda x: -x[1])))
     p("\n## Cost by role\n" + "\n".join(f"- {s}: ${v:.2f}" for s, v in sorted(o["cost_role"].items(), key=lambda x: -x[1])))
     p("\n## Size per track\n" + "\n".join(f"- {t} {s}: {n}" for (t, s), n in sorted(o["sizes"].items())))
@@ -213,7 +223,7 @@ def selftest():
       INSERT INTO issues VALUES ('A-1', 100, '{}', 'S'), ('a-pr1', 100, '{"review":{}}', NULL), ('B-1', 100, '{}', NULL);
       INSERT INTO events (ts, team_id, kind, json) VALUES
         (110, 'A-1', 'state', '{"from":"TRIAGE","to":"ESCALATED"}'),
-        (120, 'A-1', 'job_finished', '{"role":"lead","cost_usd":2.0,"models":["opus"]}'),
+        (120, 'A-1', 'job_finished', '{"role":"lead","cost_usd":2.0,"models":["opus"],"turns":12,"max_turns":60,"out_of_turns":false}'),
         (130, 'A-1', 'state', '{"from":"ESCALATED","to":"CHUNKS"}'),
         (200, 'a-pr1', 'job_finished', '{"role":"verifier","cost_usd":1.0,"models":["opus"]}'),
         (210, 'a-pr1', 'state', '{"from":"REVIEW_LOOP","to":"ESCALATED"}');
@@ -228,6 +238,7 @@ def selftest():
     assert o["causes"][("issue", "wrong or missing repo")] == 1
     assert o["causes"][("issue", "connection/cli")] == 1, "a card while escalated counts without a state event"
     assert o["turns"][("verifier", "opus")] == 1
+    assert o["turns_used"]["lead"] == [(12, 60, False)]
     assert o["cost_state"]["ESCALATED"] == 2.0 and o["cost_role"]["verifier"] == 1.0
     assert cause("package opus-light: unknown field `codex_model`")[0] == "package or config"
     assert cause("error sending request for url (x): client error (Connect): dns error")[0] == "connection/transport"
