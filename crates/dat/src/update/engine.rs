@@ -2128,7 +2128,10 @@ mod tests {
         let fx = fixture();
         let a = fx.start(req("0.2.0", By::Owner)).await;
         fx.up.stop_driver(&a.id);
-        std::fs::write(fx.root.join("config/local/worker/profile.yaml"), "update:\n  source: http://mirror.lan/dat\n").unwrap();
+        // Replaced in one rename: a step reading it mid-write would see an empty file (the default source).
+        let profile = fx.root.join("config/local/worker/profile.yaml");
+        std::fs::write(profile.with_extension("tmp"), "update:\n  source: http://mirror.lan/dat\n").unwrap();
+        std::fs::rename(profile.with_extension("tmp"), &profile).unwrap();
         let e = fx.up.request(req("0.3.0", By::Owner)).await.unwrap_err();
         assert!(e.contains("update.source \"http://mirror.lan/dat\"") && e.contains("profile.yaml"), "{e}");
         assert_eq!(fx.state().attempt.unwrap().id, a.id, "nothing changed");
