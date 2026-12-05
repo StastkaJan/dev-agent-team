@@ -13,3 +13,4 @@ description: Screenshot the dat desktop UI headlessly (Vite dev + mocked Tauri b
    - Channel args: send with `window.__cbs[args.onEvent.id]({ index: i++, message })`.
 4. Screenshot both `colorScheme: "dark"` and `"light"`, at 1100×760; Read the PNGs.
 Keep mocks in the scratch dir, not the repo.
+- Local review (issue run in LOCAL_REVIEW): mock `inbox` with a `local_review` item, `issues` with state `LOCAL_REVIEW`, `review_requests` → `{requests: [], errors: []}`; click "Open code review", then the `button` with text exactly "Code review" (`page.locator("button", { hasText: /^Code review$/ })`).
