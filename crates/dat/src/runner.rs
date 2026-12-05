@@ -1138,6 +1138,15 @@ pub(crate) fn require_isolated_gateways() -> Result<()> {
     }
 }
 
+/// The allowlist dir dat-proxy mounts, by its real path: a root whose `data/proxy` links to the
+/// owner's (a worktree, a test's temp root) creates the proxy on the owner's dir, so the proxy
+/// outlives that root.
+pub fn proxy_allow_dir(root: &Path) -> Result<PathBuf> {
+    let allow = root.join("data/proxy/allow");
+    std::fs::create_dir_all(&allow)?;
+    Ok(std::fs::canonicalize(&allow)?)
+}
+
 /// `docker run` arguments for dat-proxy. Forwarding is off: box root has NET_ADMIN in its own
 /// network namespace and could otherwise route through the proxy's addresses.
 pub fn proxy_run_args(allow: &Path) -> Vec<String> {
@@ -1282,8 +1291,7 @@ pub fn ensure_network(root: &Path) -> Result<()> {
     let lock = std::fs::File::create(root.join("data/.network.lock"))?;
     lock.lock()?;
     let reconnect = ensure_agents_network(docker)?;
-    let allow = root.join("data/proxy/allow");
-    std::fs::create_dir_all(&allow)?;
+    let allow = proxy_allow_dir(root)?;
     let inspect = out(&["inspect", "-f", &format!("{PROXY_STATE}\t{PROXY_ALLOW}"), PROXY])?;
     let text = String::from_utf8_lossy(&inspect.stdout);
     let (state, mounted) = text.trim_end_matches(['\r', '\n']).split_once('\t').unwrap_or((&text, ""));
@@ -2154,4 +2162,18 @@ exit 0
         let image = args.iter().position(|x| x == "dat/agent-base").unwrap();
         assert!(args.iter().position(|x| x == "DAT_MCP_KEY").unwrap() < image);
     }
+
+    #[test]
+    fn a_linked_root_mounts_the_owners_allowlist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = tmp.path().join("owner");
+        let linked = tmp.path().join("linked");
+        std::fs::create_dir_all(owner.join("data/proxy")).unwrap();
+        std::fs::create_dir_all(linked.join("data")).unwrap();
+        std::os::unix::fs::symlink(owner.join("data/proxy"), linked.join("data/proxy")).unwrap();
+        let want = std::fs::canonicalize(owner.join("data/proxy")).unwrap().join("allow");
+        assert_eq!(proxy_allow_dir(&linked).unwrap(), want);
+        assert_eq!(proxy_allow_dir(&owner).unwrap(), want);
+    }
+
 }
