@@ -35,7 +35,8 @@ target/release/dat doctor
 ```
 
 Every line marked `FIX` says what is missing and the command that fixes it. The
-same check is in the app under **Settings → Workspace → Setup check**.
+same check is in the app under **Settings → Workspace → Setup check**; its image, Docker version
+and agent network rows are under **Settings → Machines → local → Details**.
 
 ## 2. Connect your accounts
 
@@ -1065,7 +1066,7 @@ gets those tools, workflow packages included.
 
 **OAuth servers**: `dat mcp login <server>` lists the origins it will contact
 (confirm, or pass `--yes-origins a,b`), opens your browser and catches the login
-on a local 127.0.0.1 callback. Settings → MCP servers has a **Log in** button.
+on a local 127.0.0.1 callback. Chat → **MCP servers** (header) has a **Log in** button.
 
 **Status**: `dat mcp status [--json]` shows each server as `ok`, `down: <reason>`
 or `needs_login`, and whether a restart is pending. It never starts the gateway:

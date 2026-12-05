@@ -243,6 +243,9 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   plan and each chunk as a numbered "file", line comments, the plan reviewer's suggestions as
   editable team comments (kept = accepted), the manager's questions in a panel, Ctrl+F search,
   comment navigation, sticky verdict, phone bottom sheet; sends the same `plan_answer` JSON.
+- **MCP servers and images moved**: MCP servers (status, log in, add, tools) are a Chat header
+  panel (McpServers.tsx), no longer a Settings card; the doctor's image, Docker version and agent
+  network rows show under Settings › Machines › local, not in Workspace › Setup check.
 
 ## Done
 The refactor is done when these hold over 20 consecutive real runs after the last step

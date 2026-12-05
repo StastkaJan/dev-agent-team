@@ -383,6 +383,8 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .chat-history-row button:first-child { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: baseline; }
 .chat-history-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .chat-history-row .icon { flex: none; width: auto; opacity: 0.5; }
+/* A row action after the name (MCP servers: Log in, Tools…), not the full-width row button. */
+.chat-history-row > button:not(:first-child):not(.icon) { flex: none; width: auto; }
 .chat-history-row .icon:hover { opacity: 1; }
 .chat-popover-foot { border-top: 1px solid var(--line); border-radius: 0; color: var(--muted); padding: 6px 10px; }
 
