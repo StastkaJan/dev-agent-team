@@ -209,7 +209,7 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
                   {data.profiles.map((p) => <option key={p}>{p}</option>)}
                 </select>
                 <button disabled={data.profile_from_env || dirty || profile === data.profile} onClick={() => run("profile", { profile }, "Profile selected.", true)}>Switch</button>
-                {data.profile_from_env && <span className="chip" title="This session's profile is set by DAT_PROFILE: remove it and restart to switch here">locked by DAT_PROFILE</span>}
+                {data.profile_from_env && <span className="chip" title="This session's profile is set by DAT_PROFILE: remove it and restart to switch here">DAT_PROFILE</span>}
               </div>],
               ["Source", src ? <><code>{src.remote ?? "this checkout"}</code> <span className="small muted">profiles/{data.profile}</span></> : "—"],
               ["Fetched", src?.fetched ? <>{ago(src.fetched)} <span className="small muted">· kept in the checkout for offline</span></> : <span className="muted">never</span>],

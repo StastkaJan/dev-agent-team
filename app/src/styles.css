@@ -653,7 +653,7 @@ details.card[open] summary { margin-bottom: 8px; }
 .settings .cards-2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 @media (max-width: 900px) { .settings .cards-2 { grid-template-columns: minmax(0, 1fr); } }
 .kv-table code { overflow-wrap: anywhere; }
-.kv-table .settings-row { flex-wrap: nowrap; gap: 8px; }
+.kv-table .settings-row { gap: 6px 8px; }
 .sidebar-app td .meter { width: 90px; } .sidebar-app td .meter-row b { min-width: 0; }
 span.nowrap { white-space: nowrap; }
 .settings-workers td { vertical-align: middle; }
