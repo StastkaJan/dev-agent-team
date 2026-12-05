@@ -37,7 +37,8 @@ agents:
   uat:
     model: opus
     image: dat/agent-playwright
-    tools: [Bash]
+    # The browser is the `browser` MCP server the runner adds (browser.mjs); Read is for /job/input.json.
+    tools: [Read]
     workspace: { mode: none }
   pr_writer:      { model: haiku, max_turns: 15 }
   curator:        { model: opus }

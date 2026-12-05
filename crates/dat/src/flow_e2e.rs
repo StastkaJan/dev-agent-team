@@ -384,7 +384,9 @@ async fn the_issue_track_checks_the_ci_bots_pages_in_the_browser_after_ci() {
     let input = uat_input(&exec);
     assert_eq!(input["pages"], json!(["https://showcase.test/p1"]), "only the CI bot's links on uat.hosts");
     assert_eq!(input["skill"], "Open each page; the ad slot must be filled.");
-    assert_eq!(input["debug_check"], "window.debugOn === true");
+    assert_eq!(input["browser"]["debug_check"], "window.debugOn === true");
+    assert_eq!(input["browser"]["pages"], input["pages"]);
+    assert_eq!(input["browser"]["hosts"], json!(["ads.test", "showcase.test"]));
     assert!(input.get("_egress").is_none(), "consumed by code");
     assert_eq!(exec.egress.lock().unwrap().get("uat").cloned().unwrap(), ["api.anthropic.com", "ads.test", "showcase.test"]);
 }
@@ -422,8 +424,9 @@ async fn a_major_browser_finding_sends_the_issue_run_back_to_planning() {
     let (tmp, mut app, _, src) = root_with(UAT);
     add_skill(&src);
     ci_bot_links(tmp.path(), 1);
-    let exec = Scripted::with("issue", None, json!({"uat": {"status": "done", "summary": "s", "payload": {
-        "pages": [{"url": "https://showcase.test/p1", "ran": true, "debug_ok": true}],
+    let exec = Scripted::with("issue", None, json!({"uat": {"status": "done", "summary": "s",
+        "_checks": [{"page": "https://showcase.test/p1", "url": "https://showcase.test/p1", "debug_ok": true}], "payload": {
+        "pages": [{"url": "https://showcase.test/p1", "ran": true}],
         "findings": [{"url": "https://showcase.test/p1", "check": "slot filled", "expected": "an ad", "observed": "empty", "severity": "major"}]}}}));
     app.local = Some(exec.clone());
     let issue: Issue = serde_json::from_value(json!({"key": "U-2", "summary": "Add add(a, b)"})).unwrap();

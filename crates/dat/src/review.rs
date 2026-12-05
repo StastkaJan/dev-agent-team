@@ -726,7 +726,7 @@ impl App {
                 Err(_) => None,
                 Ok(pages) => {
                     let context = json!({"title": r.info.title, "description": r.info.description});
-                    let (findings, why) = self.run_uat(key, ctx, &cfg, &pages, context).await?;
+                    let (findings, why) = self.run_uat(key, ctx, &cfg, &pages, context, None).await?;
                     let rv = Self::rv(ctx)?;
                     for mut f in findings {
                         f["round"] = json!(rv.round);

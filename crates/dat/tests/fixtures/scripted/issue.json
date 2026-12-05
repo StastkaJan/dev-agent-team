@@ -53,11 +53,17 @@
       "pages": [
         {
           "url": "https://showcase.test/p1?x",
-          "ran": true,
-          "debug_ok": true
+          "ran": true
         }
       ],
       "findings": []
-    }
+    },
+    "_checks": [
+      {
+        "page": "https://showcase.test/p1?x",
+        "url": "https://showcase.test/p1?x",
+        "debug_ok": true
+      }
+    ]
   }
 }

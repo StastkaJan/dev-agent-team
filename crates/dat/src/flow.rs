@@ -4763,8 +4763,9 @@ impl App {
     /// The browser check (ADR 0030): the repo's skill from its base branch, the pages with the
     /// debug parameter, egress limited to the pages' hosts and `allow_hosts`. Returns review
     /// candidates and, when it didn't run, why.
-    pub(crate) async fn run_uat(&self, key: &str, ctx: &mut Ctx, cfg: &crate::uat::Uat, pages: &[String], context: Value)
-        -> Result<(Vec<Value>, Option<String>)> {
+    /// `built`: the build output, relative to the worktree, for `local` mode's `serve_at` and rewrites.
+    pub(crate) async fn run_uat(&self, key: &str, ctx: &mut Ctx, cfg: &crate::uat::Uat, pages: &[String], context: Value,
+        built: Option<&str>) -> Result<(Vec<Value>, Option<String>)> {
         let Some(skill) = cfg.skill.as_deref() else { return Ok((vec![], Some("uat.skill is not set".into()))) };
         let repo = self.repo(ctx)?.clone();
         let base = repo.base_branch()?;
@@ -4775,8 +4776,8 @@ impl App {
         });
         let Some(text) = text else { return Ok((vec![], Some(format!("skill {skill} isn't in .claude/skills on {base}")))) };
         let shown: Vec<String> = pages.iter().map(|p| cfg.with_debug(p)).collect();
-        let out = self.agent(key, ctx, "uat", json!({"pages": shown, "skill": text, "debug_check": cfg.debug_check,
-            "context": context, "_egress": cfg.egress(pages)})).await?;
+        let out = self.agent(key, ctx, "uat", json!({"pages": shown, "skill": text, "context": context,
+            "browser": cfg.browser(&shown, pages, built), "_egress": cfg.egress(pages)})).await?;
         let (findings, not_run) = crate::uat::judge(&out);
         self.event(key, "uat", json!({"pages": pages.len(), "findings": findings.len(), "not_run": not_run}))?;
         Ok((findings, not_run))
@@ -4808,7 +4809,7 @@ impl App {
         };
         ctx.uat_since = None;
         let context = json!({"title": ctx.issue.as_ref().map(|i| i.summary.clone()), "acceptance": ctx.acceptance});
-        let (findings, _) = self.run_uat(key, ctx, &cfg, &pages, context).await?;
+        let (findings, _) = self.run_uat(key, ctx, &cfg, &pages, context, None).await?;
         let serious: Vec<String> = findings.iter().filter(|f| f["severity"] != "nit")
             .map(|f| format!("- {} ({})", f["claim"].as_str().unwrap_or_default(), f["evidence"].as_str().unwrap_or_default())).collect();
         if serious.is_empty() { return Ok(IssueState::PrReady); }

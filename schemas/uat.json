@@ -28,17 +28,13 @@
       "type": "object",
       "required": [
        "url",
-       "ran",
-       "debug_ok"
+       "ran"
       ],
       "properties": {
        "url": {
         "type": "string"
        },
        "ran": {
-        "type": "boolean"
-       },
-       "debug_ok": {
         "type": "boolean"
        },
        "note": {

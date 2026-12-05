@@ -7,8 +7,7 @@
       "pages": [
         {
           "url": "https://showcase.test/p1",
-          "ran": true,
-          "debug_ok": true
+          "ran": true
         }
       ],
       "findings": [
@@ -20,6 +19,13 @@
           "severity": "major"
         }
       ]
-    }
+    },
+    "_checks": [
+      {
+        "page": "https://showcase.test/p1",
+        "url": "https://showcase.test/p1",
+        "debug_ok": true
+      }
+    ]
   }
 }

@@ -128,6 +128,18 @@ impl Uat {
         out
     }
 
+    /// The browser's config (`browser.mjs`): the pages it may open (`shown`, with the debug param),
+    /// the hosts it may reach, and in `local` mode what it serves from the build output.
+    pub fn browser(&self, shown: &[String], pages: &[String], built: Option<&str>) -> Value {
+        let local = self.local.as_ref().filter(|_| built.is_some());
+        serde_json::json!({
+            "pages": shown, "hosts": self.egress(pages), "block_hosts": self.block_hosts,
+            "debug_check": self.debug_check, "built": built,
+            "serve_at": local.map(|l| l.serve_at.as_str()).filter(|s| !s.is_empty()),
+            "rewrite": local.map(|l| l.rewrite.clone()).unwrap_or_default(),
+        })
+    }
+
     /// The hosts a job may reach: the pages' hosts plus `allow_hosts`, minus `block_hosts`.
     pub fn egress(&self, pages: &[String]) -> Vec<String> {
         let mut hosts: Vec<String> = pages.iter().filter_map(|p| host(p)).chain(self.allow_hosts.iter().cloned()).collect();
@@ -138,15 +150,20 @@ impl Uat {
     }
 }
 
-/// A `uat` job's output, judged by code (ADR 0030): a page whose `debug_check` wasn't `true` didn't
-/// run, so its findings are dropped; no page that ran = "not run". The rest become review
-/// candidates (they have no file: the member reads them beside the diff).
+/// A `uat` job's output, judged by code (ADR 0030). A page ran only when the agent says so and the
+/// browser itself (`_checks`, written by `browser.mjs`, attached by the runner) saw it load with
+/// `debug_check` true; other pages' findings are dropped; no page that ran = "not run". The rest
+/// become review candidates (they have no file: the member reads them beside the diff).
 pub fn judge(out: &Value) -> (Vec<Value>, Option<String>) {
     let pages = out["payload"]["pages"].as_array().cloned().unwrap_or_default();
-    let ran: Vec<&str> = pages.iter().filter(|p| p["ran"] == true && p["debug_ok"] == true).filter_map(|p| p["url"].as_str()).collect();
+    let checks = out["_checks"].as_array().cloned().unwrap_or_default();
+    let confirmed = |url: &str| checks.iter().any(|c| c["page"].as_str() == Some(url) && c["debug_ok"] == true);
+    let ran: Vec<&str> = pages.iter().filter(|p| p["ran"] == true).filter_map(|p| p["url"].as_str()).filter(|u| confirmed(u)).collect();
     if ran.is_empty() {
-        let why = pages.iter().filter_map(|p| p["note"].as_str()).find(|n| !n.is_empty())
-            .map_or("debug mode was not confirmed on any page (debug_check not true)".to_string(), str::to_string);
+        let loaded = checks.iter().any(|c| !c["page"].is_null());
+        let why = pages.iter().filter_map(|p| p["note"].as_str()).find(|n| !n.is_empty()).map(str::to_string)
+            .unwrap_or_else(|| if loaded { "debug mode was not confirmed on any page (debug_check not true)".into() }
+                else { "no listed page loaded in the browser".into() });
         return (vec![], Some(why));
     }
     let findings = out["payload"]["findings"].as_array().cloned().unwrap_or_default().into_iter()
@@ -226,8 +243,10 @@ mod tests {
 
     #[test]
     fn a_page_without_debug_mode_counts_as_not_run() {
-        let out = json!({"payload": {
-            "pages": [{"url": "https://a/1", "ran": true, "debug_ok": true}, {"url": "https://a/2", "ran": true, "debug_ok": false}],
+        // The agent claims debug mode on both; only the browser's own record counts.
+        let out = json!({"_checks": [{"page": "https://a/1", "url": "https://a/1", "debug_ok": true},
+                {"page": "https://a/2", "url": "https://a/2", "debug_ok": false}], "payload": {
+            "pages": [{"url": "https://a/1", "ran": true, "debug_ok": true}, {"url": "https://a/2", "ran": true, "debug_ok": true}],
             "findings": [
                 {"url": "https://a/1", "check": "slot filled", "expected": "ad", "observed": "empty", "severity": "major", "screenshot": "/job/out/1.png"},
                 {"url": "https://a/2", "check": "slot filled", "expected": "ad", "observed": "empty", "severity": "blocker"}]}});
@@ -235,8 +254,11 @@ mod tests {
         assert_eq!((f.len(), not_run), (1, None));
         assert_eq!(f[0]["claim"], "slot filled: expected ad, observed empty");
         assert_eq!((f[0]["severity"].as_str(), f[0]["source"].as_str()), (Some("major"), Some("uat")));
-        let none = json!({"payload": {"pages": [{"url": "https://a/1", "ran": true, "debug_ok": false}], "findings": []}});
+        let none = json!({"_checks": [{"page": "https://a/1", "url": "https://a/1", "debug_ok": false}],
+            "payload": {"pages": [{"url": "https://a/1", "ran": true}], "findings": []}});
         assert!(judge(&none).1.unwrap().contains("debug mode was not confirmed"));
+        let forged = json!({"payload": {"pages": [{"url": "https://a/1", "ran": true, "debug_ok": true}], "findings": []}});
+        assert_eq!(judge(&forged).1.unwrap(), "no listed page loaded in the browser");
     }
 
     #[test]

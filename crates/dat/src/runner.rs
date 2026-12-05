@@ -169,6 +169,44 @@ pub(crate) fn base_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &
     args
 }
 
+/// The role whose job gets the browser MCP (`images/agent-playwright/browser.mjs`).
+pub const BROWSER_ROLE: &str = "uat";
+
+/// The browser job's two directories in its job dir: `uat-out` (empty; the browser writes its
+/// `checks.jsonl` there) and `built`, a link to the build output named by `browser.built` in
+/// the input (relative to the worktree, kept inside it), else an empty directory.
+fn prepare_browser(job: &Job) -> Result<()> {
+    let (out, built) = (job.job_dir.join("uat-out"), job.job_dir.join("built"));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out)?;
+    match std::fs::symlink_metadata(&built) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&built)?,
+        Ok(_) => std::fs::remove_file(&built)?,
+        Err(_) => {}
+    }
+    let input: serde_json::Value = serde_json::from_slice(&std::fs::read(job.job_dir.join("input.json"))?)?;
+    match (input["browser"]["built"].as_str(), job.worktree) {
+        (Some(rel), Some(wt)) => {
+            let root = wt.canonicalize()?;
+            let dir = root.join(rel).canonicalize().with_context(|| format!("build output {rel}"))?;
+            anyhow::ensure!(dir.starts_with(&root) && dir.is_dir(), "build output {rel} is not a directory inside the worktree");
+            std::os::unix::fs::symlink(&dir, &built)?;
+        }
+        _ => std::fs::create_dir_all(&built)?,
+    }
+    Ok(())
+}
+
+/// The browser's own record of each page load (`page`, `url`, `debug_ok`) as `_checks` in the
+/// output, always set: an agent can't put its own there.
+fn attach_checks(out: &mut Outcome, job_dir: &Path) {
+    let lines = std::fs::read_to_string(job_dir.join("uat-out/checks.jsonl")).unwrap_or_default();
+    let checks: Vec<serde_json::Value> = lines.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    if let Some(serde_json::Value::Object(o)) = out.output.as_mut() {
+        o.insert("_checks".into(), checks.into());
+    }
+}
+
 /// `docker run` arguments for a job. Pure, so the access rules are testable.
 pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) -> Vec<String> {
     let a = job.agent;
@@ -179,6 +217,11 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     }
 
     args.extend(mount(job.job_dir, "/job", "ro"));
+    if a.role == BROWSER_ROLE {
+        // `prepare_browser` made both: the browser's checks out, the build output in (ADR 0030).
+        args.extend(mount(&job.job_dir.join("uat-out"), "/uat-out", "rw"));
+        args.extend(mount(&job.job_dir.join("built"), "/built", "ro"));
+    }
     if let (Some(wt), mode) = (job.worktree, a.workspace.mode.as_str()) {
         match mode {
             // A glob path can't be mounted (glob layouts spec §5.1): its files are put back
@@ -256,10 +299,13 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
         ]
         .map(String::from),
     );
-    if let Some(m) = job.mcp {
-        let servers: serde_json::Map<String, serde_json::Value> = m.servers.iter().map(|s| (s.clone(), serde_json::json!({
-            "type": "http", "url": format!("{}/{s}", m.base()),
-            "headers": {"Authorization": "Bearer ${DAT_MCP_KEY}"}}))).collect();
+    let mut servers: serde_json::Map<String, serde_json::Value> = job.mcp.iter().flat_map(|m| m.servers.iter().map(|s| (s.clone(), serde_json::json!({
+        "type": "http", "url": format!("{}/{s}", m.base()),
+        "headers": {"Authorization": "Bearer ${DAT_MCP_KEY}"}})))).collect();
+    if a.role == BROWSER_ROLE {
+        servers.insert("browser".into(), serde_json::json!({"type": "stdio", "command": "node", "args": ["/opt/dat-uat/browser.mjs"]}));
+    }
+    if !servers.is_empty() {
         args.extend(["--mcp-config".into(), serde_json::json!({"mcpServers": servers}).to_string(), "--strict-mcp-config".into()]);
     }
     if a.subagents {
@@ -774,6 +820,10 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
     if codex {
         std::fs::write(job.job_dir.join("schema.json"), strict_schema(&serde_json::from_str(schema)?).to_string())?;
     }
+    if a.role == BROWSER_ROLE {
+        anyhow::ensure!(!codex, "{model}: the browser check needs a Claude model (its browser is an MCP server)");
+        prepare_browser(job)?;
+    }
     let allow = allow_dir(job.job_dir).join(job.proxy_key);
     std::fs::write(&allow, egress(&a.egress, model).join("\n"))?;
     let name = format!("dat-{}", job.id);
@@ -809,6 +859,9 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
     }
     freeze.unpause();
     let mut out = read(docker, job, child, stderr, on_line).await?;
+    if a.role == BROWSER_ROLE {
+        attach_checks(&mut out, job.job_dir);
+    }
     if codex {
         out.output = out.output.map(|o| from_strict(o, &serde_json::from_str(schema).unwrap_or_default()));
         // Codex reports tokens but no per-model breakdown or cost.
@@ -1480,6 +1533,39 @@ mod tests {
         assert!(s.contains("--network dat-agents"));
         assert!(s.contains("HTTPS_PROXY=http://k1:x@dat-proxy:3128"));
         assert!(s.contains("-e CLAUDE_CODE_OAUTH_TOKEN ") && !s.contains("secret-value"));
+    }
+
+    /// ADR 0030: the browser job gets the browser MCP, its checks dir and the build output, and
+    /// the output carries the browser's own record, never one the agent wrote.
+    #[test]
+    fn the_browser_job_gets_its_mcp_its_dirs_and_codes_checks() {
+        let d = tempfile::tempdir().unwrap();
+        let (wt, jd) = (d.path().join("K-1"), d.path().join("data/jobs/j1"));
+        std::fs::create_dir_all(wt.join("dist")).unwrap();
+        std::fs::create_dir_all(&jd).unwrap();
+        let token = ("T".to_string(), "v".to_string());
+        let mut a = agent("none", &[], &[]);
+        a.role = BROWSER_ROLE.into();
+        let job = Job { id: "j1", agent: &a, worktree: Some(&wt), job_dir: &jd,
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None, peers: None };
+        let s = docker_args(&job, "1000:1000", "{}", "role").join(" ");
+        assert!(s.contains(&format!("-v {}:/uat-out:rw", jd.join("uat-out").display())) && s.contains(&format!("-v {}:/built:ro", jd.join("built").display())), "{s}");
+        assert!(s.contains(r#""browser":{"args":["/opt/dat-uat/browser.mjs"],"command":"node","type":"stdio"}"#) && s.contains("--strict-mcp-config"), "{s}");
+        let other = agent("none", &[], &[]);
+        assert!(!docker_args(&Job { agent: &other, ..job }, "1000:1000", "{}", "role").join(" ").contains("browser"));
+
+        for (built, ok) in [(Some("dist"), true), (Some("../"), false), (None, true)] {
+            std::fs::write(jd.join("input.json"), serde_json::json!({"browser": {"built": built}}).to_string()).unwrap();
+            assert_eq!(prepare_browser(&job).is_ok(), ok, "{built:?}");
+            if ok {
+                assert!(jd.join("uat-out").is_dir() && jd.join("built").is_dir());
+                assert_eq!(jd.join("built").canonicalize().unwrap() == wt.join("dist").canonicalize().unwrap(), built.is_some());
+            }
+        }
+        std::fs::write(jd.join("uat-out/checks.jsonl"), "{\"page\":\"https://a/1\",\"debug_ok\":true}\nnot json\n").unwrap();
+        let mut out = Outcome { output: Some(serde_json::json!({"payload": {}, "_checks": [{"page": "forged", "debug_ok": true}]})), ..Default::default() };
+        attach_checks(&mut out, &jd);
+        assert_eq!(out.output.unwrap()["_checks"], serde_json::json!([{"page": "https://a/1", "debug_ok": true}]));
     }
 
     #[test]
