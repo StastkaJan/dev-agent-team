@@ -94,6 +94,8 @@ export default function Workers({ active }: { active: boolean }) {
   const [setup, setSetup] = useState<{ name: string; lines: SetupLine[]; done: boolean; ok?: boolean } | null>(null);
   const [warnings, setWarnings] = useState<string[]>([]);
   const [pair, setPair] = useState<PairState | null>(null);
+  const [details, setDetails] = useState<number | null>(null);
+  const [quick, setQuick] = useState({ name: "", code: "" });
   const [eps, setEps] = useState<{ name: string; code: string; running: boolean; error: string | null } | null>(null);
   const help = useRef<HTMLDialogElement>(null);
   const pairDialog = useRef<HTMLDialogElement>(null);
@@ -185,15 +187,16 @@ export default function Workers({ active }: { active: boolean }) {
     setPair({ name: "", jobs: 3, code: "", running: false, first: null, error: null, attempt: "" });
     pairDialog.current?.showModal();
   };
-  const runPair = async () => {
-    if (!pair) return;
-    const { name, jobs } = pair;
-    const code = pair.code.trim();
+  // `p`: the Add machine card passes its name and code before `pair` state has them.
+  const runPair = async (p: PairState | null = pair) => {
+    if (!p) return;
+    const { name, jobs } = p;
+    const code = p.code.trim();
     const onEvent = new Channel<PairLine>();
     onEvent.onmessage = (line) => setPair((p) => p && { ...p, first: line });
     // Names this attempt, so a Cancel stops it even before it started, and no other.
     const attempt = crypto.randomUUID();
-    setPair({ ...pair, running: true, first: null, error: null, attempt });
+    setPair({ ...p, running: true, first: null, error: null, attempt });
     setError(null); setNotice(""); setWarnings([]);
     try {
       const r = await invoke<PairDone>("worker_pair", { name, attempt, code, jobs, onEvent });
@@ -255,74 +258,104 @@ export default function Workers({ active }: { active: boolean }) {
     <button onClick={openFile}>Open config file</button>
   </section>;
   const setupRunning = setup !== null && !setup.done;
-  return <section className="card settings-workers">
-    <div className="toolbar"><h3>Workers</h3>
-      <div className="settings-row">
-        <button onClick={() => { help.current?.showModal(); help.current?.scrollTo(0, 0); }}>How to add a PC</button>
-        <button onClick={openFile}>Open config file</button>
-        <button onClick={refresh}>Refresh status</button>
-        <button className="primary" disabled={busy || !dirty || problems.some(Boolean)}
-          onClick={() => save(rows, "Workers saved. `dat serve` picks them up after its current steps.", true)}>{saving ? "Saving…" : busy ? "Working…" : dirty ? "Save workers" : "Saved"}</button>
-      </div>
-    </div>
-    <p>Other Linux PCs on your network that run issue-track jobs and boxes for this laptop. They are saved for you only, in <code>config/local/{data.profile}/profile.yaml</code>; the rest of that file stays as it is.</p>
+  const quickName = quick.name.trim();
+  const quickProblem = quickName === "" ? null : checkWorker(quickName, { ...blank(), name: quickName, ssh: "a@b", jobs: 1 }) ?? codeProblem(quick.code);
+  return <section className="settings-workers">
     {error && <div role="alert" className="error">{error} {error.includes("reload") && <button onClick={load}>Reload</button>}</div>}
     {notice && <p role="status" className="settings-notice">{notice}</p>}
     {warnings.map((w, n) => <p key={n} role="alert" className="settings-warning">{w}</p>)}
+    {dirty && <div className="card warn save-bar"><span>Unsaved machine changes, saved for you only in <code>config/local/{data.profile}/profile.yaml</code>.</span>
+      <span><button className="primary" disabled={busy || problems.some(Boolean)}
+        onClick={() => save(rows, "Machines saved. `dat serve` picks them up after its current steps.", true)}>{saving ? "Saving…" : busy ? "Working…" : "Save machines"}</button> <button disabled={busy} onClick={load}>Discard</button></span></div>}
     <table>
-      <thead><tr><th>Name</th><th>Connection</th><th>Root</th><th>Jobs</th><th>Status</th><th></th></tr></thead>
-      <tbody>{rows.map((r, i) => {
+      <thead><tr><th>Machine</th><th>Link</th><th>Slots</th><th>Capabilities</th><th>Version</th><th>Status</th><th></th></tr></thead>
+      <tbody>
+        <tr><td><b>local</b> <span className="small muted">this machine</span></td><td>local</td><td className="muted">—</td><td className="small muted">see Workspace › Setup check</td><td className="muted">—</td><td><span className="chip">runs here</span></td><td></td></tr>
+        {rows.map((r, i) => {
         const report = checks[r.name];
         const how = transport(r);
+        const s = saved(r.name) && !dirty ? status[r.name] : undefined;
+        const c = s?.capacity && !s.capacity.error ? s.capacity : undefined;
+        const open = details === i || !saved(r.name) || !!problems[i];
+        const failing = c?.checks.filter((x) => !x.ok) ?? [];
+        const chip = !saved(r.name) || dirty ? ["", "not saved"] : !s ? ["", "checking…"]
+          : !c ? ["er", s.reachable ? "reachable, no status" : "unreachable"]
+          : s.update ? ["wt", updateText(s.update)]
+          : failing.length ? ["er", `needs setup · ${failing.map((x) => x.name).join(", ")}`]
+          : s.relay_token ? ["wt", `relay token ${relayTokenDay(s.relay_token.expires_at, Date.now())}`]
+          : r.drain ? ["wt", "draining"] : ["ok", "ok"];
         return <Fragment key={i}>
           <tr>
-            <td><input className="name" disabled={busy} aria-label="Worker name" value={r.name} onChange={(e) => edit(i, { name: e.target.value })} /></td>
-            <td>{how === "paired" && r.paired
-              ? <div>paired<div className="muted small settings-worker-endpoints">{endpointsText(r.paired)}</div></div>
-              : how === "command" && r.command
-              ? <span className="muted" title={r.command.join(" ")}>custom <code>command:</code></span>
-              : <input className="ssh" disabled={busy} aria-label="SSH target" placeholder="user@host[:port]" value={r.ssh ?? ""} onChange={(e) => edit(i, { ssh: e.target.value || null })} />}</td>
-            <td>{how === "paired"
-              ? <input className="root" readOnly title={`${r.root} (from the pairing; display only)`} aria-label="Worker root" value={r.root} />
-              : <input className="root" disabled={busy} aria-label="Worker root" value={r.root} onChange={(e) => edit(i, { root: e.target.value })} />}</td>
-            <td><input className="jobs" disabled={busy} aria-label="Jobs at once" type="number" min={1} value={r.jobs} onChange={(e) => edit(i, { jobs: Number(e.target.value) })} /></td>
-            <td>{r.drain && <div className="settings-warning">Draining</div>}
-              {saved(r.name) && !dirty ? <StatusCell s={status[r.name]} /> : <span className="muted">Save to see its status</span>}</td>
-            <td><div className="settings-worker-actions">
+            <td><b>{r.name || <span className="muted">new</span>}</b></td>
+            <td>{how === "paired" && r.paired ? <>via {s?.via ?? "pairing"}<div className="muted small settings-worker-endpoints">{endpointsText(r.paired)}</div></>
+              : how === "command" && r.command ? <span className="muted" title={r.command.join(" ")}>custom <code>command:</code></span>
+              : r.ssh ? <>ssh · <code>{r.ssh}</code></> : <span className="muted">—</span>}</td>
+            <td>{c ? `${c.jobs.mine} / ${r.jobs}` : `— / ${r.jobs}`}</td>
+            <td className="small">{c ? `${c.arch} · ${c.docker ? `docker ${c.docker}` : "no docker"}${c.sysbox ? " · sysbox" : ""} · ${gib(c.boxes.budget)} for boxes` : <span className="muted">—</span>}</td>
+            <td>{s?.release ?? c?.version ?? <span className="muted">—</span>}</td>
+            <td><span className={`chip ${chip[0]}`}>{chip[1]}</span>{r.drain && chip[1] !== "draining" && <span className="chip wt">draining</span>}</td>
+            <td className="right">{saved(r.name) && !problems[i] && <button aria-expanded={open} onClick={() => setDetails(open ? null : i)}>{open ? "Close" : "Details"}</button>}</td>
+          </tr>
+          {open && <tr className="edit-row"><td colSpan={7}>
+            {saved(r.name) && !dirty && <StatusCell s={status[r.name]} />}
+            <div className="settings-grid">
+              <label>Name<input className="name" disabled={busy} value={r.name} onChange={(e) => edit(i, { name: e.target.value })} /></label>
+              {how === "paired" ? <label>Root<input className="root" readOnly title={`${r.root} (from the pairing; display only)`} value={r.root} /></label> : <>
+                {how !== "command" && <label>SSH target<input className="ssh" disabled={busy} placeholder="user@host[:port]" value={r.ssh ?? ""} onChange={(e) => edit(i, { ssh: e.target.value || null })} /></label>}
+                <label>Root<input className="root" disabled={busy} value={r.root} onChange={(e) => edit(i, { root: e.target.value })} /></label>
+              </>}
+              <label>Jobs at once<input className="jobs" disabled={busy} type="number" min={1} value={r.jobs} onChange={(e) => edit(i, { jobs: Number(e.target.value) })} /></label>
+            </div>
+            {problems[i] && <div className="settings-field-error">{problems[i]}</div>}
+            <div className="settings-worker-actions">
               <button disabled={dirty || !saved(r.name)} onClick={() => test(r.name)}>Test connection</button>
               {how === "paired"
-                ? <button disabled title="A paired worker is set up on its own machine: see How to add a PC">Set up</button>
+                ? <button disabled title="A paired machine is set up on its own: see How to add a PC">Set up</button>
                 : <button disabled={dirty || !saved(r.name) || setupRunning} onClick={() => runSetup(r.name)}>Set up</button>}
               <button disabled={dirty || busy || !saved(r.name)} onClick={() => save(rows.map((w, n) => n === i ? { ...w, drain: !w.drain } : w),
                 r.drain ? `${r.name} takes new runs again.` : `${r.name} is draining: no new runs; its runs finish.`)}>{r.drain ? "Undrain" : "Drain"}</button>
               {how === "paired" && <button disabled={dirty || busy || !saved(r.name)} onClick={() => openEndpoints(r.name)}>Update endpoints…</button>}
               {how === "paired"
                 ? <button disabled={dirty || busy || !saved(r.name)} onClick={() => unpair(r.name)}>Unpair</button>
-                : <button disabled={busy} onClick={() => { setRows(rows.filter((_, n) => n !== i)); setDirty(true); }}>Remove</button>}
-            </div></td>
-          </tr>
-          {how === "paired" && <tr><td colSpan={6} className="muted small">Its images are built on that machine (How to add a PC, Pair a PC).</td></tr>}
-          {problems[i] && <tr><td colSpan={6} className="settings-field-error">{problems[i]}</td></tr>}
-          {report !== undefined && <tr><td colSpan={6}>{report === null ? <span className="muted">Testing {r.name}…</span>
-            : typeof report === "string" ? <span className="error">{report}</span>
-            : <table><tbody>{report.checks.map((x, n) => <tr key={n}>
-                <td className="nowrap">{x.name}</td>
-                <td className="nowrap"><span className={!x.ok ? "error" : x.warn ? "settings-warning" : "settings-configured"}>{!x.ok ? "Needs setup" : x.warn ? "Warning" : "OK"}</span></td>
-                <td className={x.ok && !x.warn ? "muted" : ""}>{x.detail}</td>
-              </tr>)}</tbody></table>}</td></tr>}
+                : <button disabled={busy} onClick={() => { setRows(rows.filter((_, n) => n !== i)); setDirty(true); setDetails(null); }}>Remove</button>}
+            </div>
+            {how === "paired" && <div className="muted small">Its images are built on that machine.</div>}
+            {report !== undefined && (report === null ? <span className="muted">Testing {r.name}…</span>
+              : typeof report === "string" ? <span className="error">{report}</span>
+              : <table><tbody>{report.checks.map((x, n) => <tr key={n}>
+                  <td className="nowrap">{x.name}</td>
+                  <td className="nowrap"><span className={`chip ${!x.ok ? "er" : x.warn ? "wt" : "ok"}`}>{!x.ok ? "needs setup" : x.warn ? "warning" : "ok"}</span></td>
+                  <td className={x.ok && !x.warn ? "muted" : ""}>{x.detail}</td>
+                </tr>)}</tbody></table>)}
+          </td></tr>}
         </Fragment>;
       })}</tbody>
     </table>
-    <div className="settings-row">
-      <button disabled={busy} onClick={() => { setRows([...rows, blank()]); setDirty(true); }}>Add SSH worker</button>
-      <button disabled={busy || dirty} onClick={openPair}>Pair a worker…</button>
-      {dirty && <span className="muted">Save before testing, setting up, pairing or unpairing a worker.</span>}
-    </div>
+    <div className="settings-row"><button onClick={refresh}>Refresh status</button><span className="small muted">A drained machine takes no new runs; the runs already there finish.</span></div>
+    <section className="card plain"><h2>Add machine</h2>
+      <div className="small muted">On the machine: <code>dat worker setup --local --systemd</code>, then <code>dat worker pair</code>. Paste the code it prints.</div>
+      <div className="add-machine">
+        <input placeholder="Name, e.g. gpu-box" aria-label="Machine name" value={quick.name} onChange={(e) => setQuick({ ...quick, name: e.target.value })} />
+        <input placeholder="Pairing code" aria-label="Pairing code" spellCheck={false} value={quick.code} onChange={(e) => setQuick({ ...quick, code: e.target.value })} />
+        <button className="primary" disabled={busy || dirty || !quickName || !!quickProblem} onClick={() => {
+          const p: PairState = { name: quickName, jobs: 3, code: quick.code.trim(), running: false, first: null, error: null, attempt: "" };
+          setPair(p); setQuick({ name: "", code: "" }); pairDialog.current?.showModal(); runPair(p);
+        }}>Pair</button>
+      </div>
+      {quickProblem && <div className="settings-field-error">{quickProblem}</div>}
+      <div className="small muted">Next: both sides show a fingerprint; confirm they match.</div>
+      <div className="settings-row">
+        <button disabled={busy} onClick={() => { setRows([...rows, blank()]); setDirty(true); }}>Add SSH worker</button>
+        <button disabled={busy || dirty} onClick={openPair}>Pair with more options…</button>
+        <button onClick={() => { help.current?.showModal(); help.current?.scrollTo(0, 0); }}>How to add a PC</button>
+        <button onClick={openFile}>Open config file</button>
+      </div>
+      <p className="small muted">Set up checks an SSH worker, copies this laptop’s dat when the versions differ, builds dat’s images there and starts its daemon. It never runs sudo: it prints the commands that need it.</p>
+    </section>
     {setup && <div className="settings-worker-setup">
       <h4>Set up {setup.name} {setup.done ? (setup.ok ? <span className="settings-configured">done</span> : <span className="error">needs attention</span>) : <span className="muted">running…</span>}</h4>
       <pre className="settings-worker-log">{setup.lines.map((l) => "log" in l ? `    ${l.log}` : `${MARK[l.state] ?? "·"} ${l.step}: ${l.detail}`).join("\n")}</pre>
     </div>}
-    <p className="muted">Set up checks a worker over SSH, copies this laptop’s dat when the versions differ, builds dat’s images there and starts its daemon. It never runs sudo: it prints the commands that need it. A drained worker takes no new runs; the runs already there finish.</p>
     <dialog ref={help} className="start-dialog help-dialog" onClick={(e) => e.stopPropagation()}>
       <h3>How to add a PC</h3>
       <h4>Before you start (on the PC, once)</h4>
@@ -333,7 +366,7 @@ export default function Workers({ active }: { active: boolean }) {
         <li>A worker folder whose <code>data/worktrees</code> is on a <code>nosuid,nodev</code> mount. Set up prints the exact <code>mount</code> and fstab lines; <code>/tmp</code> usually already qualifies.</li>
       </ol>
       <h4>Add it here</h4>
-      <p><strong>Add SSH worker</strong>, then fill in Name, SSH target (<code>you@&lt;pc-ip&gt;</code> or <code>you@&lt;pc-ip&gt;:port</code>), Root (e.g. <code>~/dat-worker</code>) and Jobs, and press <strong>Save workers</strong>.</p>
+      <p><strong>Add SSH worker</strong>, then fill in Name, SSH target (<code>you@&lt;pc-ip&gt;</code> or <code>you@&lt;pc-ip&gt;:port</code>), Root (e.g. <code>~/dat-worker</code>) and Jobs, and press <strong>Save machines</strong>.</p>
       <h4>Then press Set up</h4>
       <p>It copies this laptop’s dat to <code>~/.local/bin/dat</code> (same architecture only), starts the worker’s daemon, checks Docker, Sysbox, git and the mount and prints a fix for anything missing, and builds dat’s images there. It never runs sudo: it prints the commands that need it. Running it again is safe.</p>
       <h4>If dat isn’t found after the copy</h4>
@@ -344,7 +377,7 @@ export default function Workers({ active }: { active: boolean }) {
         <li>On the PC, run <code>loginctl enable-linger</code>, so the worker keeps running after you log out. Then unpack this laptop’s release tarball and run <code>&lt;unpacked&gt;/dev-agent-team/target/release/dat --root /home/owner/dat-worker worker setup --local --systemd</code>. It installs dat, builds its images and starts the worker and its connector.</li>
         <li>Still on the PC, naming its worker root: <code>dat --root /home/owner/dat-worker worker connector relay init &lt;relay url&gt; --token-file &lt;file&gt;</code> (the machine token from your org admin, for the hosted relay; leave <code>--token-file</code> out for a relay of your own). The tarball puts no <code>dat</code> on PATH: here and below, <code>dat</code> is the installed one, <code>~/.local/share/dat-worker/current/dev-agent-team/target/release/dat</code> (its home is elsewhere when <code>DAT_WORKER_HOME</code> or <code>XDG_DATA_HOME</code> is set).</li>
         <li>Then: <code>dat --root /home/owner/dat-worker worker pair</code>. It prints a code.</li>
-        <li>Here: <strong>Pair a worker…</strong>, paste the code, then read the fingerprint it shows to the PC’s owner, who confirms it there.</li>
+        <li>Here: Add machine, enter a name and paste the code, then read the fingerprint it shows to the PC’s owner, who confirms it there.</li>
       </ol>
       <p>More in docs/features/workers.md (Paired workers).</p>
       <h4>Drain</h4>
@@ -380,7 +413,7 @@ export default function Workers({ active }: { active: boolean }) {
           {dirty && <p className="muted">Save before testing, setting up, pairing or unpairing a worker.</p>}
           <div className="dialog-actions">
             <button onClick={cancelPair}>{pair.running ? "Cancel pairing" : "Cancel"}</button>
-            <button className="primary" disabled={pair.running || dirty || !!nameProblem || !!jobsProblem || !!codeErr} onClick={runPair}>Pair</button>
+            <button className="primary" disabled={pair.running || dirty || !!nameProblem || !!jobsProblem || !!codeErr} onClick={() => runPair()}>Pair</button>
           </div>
         </>;
       })()}
