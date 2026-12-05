@@ -150,8 +150,12 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   runs, duplicated logic in 6 sales-agent and 6 video-player runs, all from reviews of others'
   PRs); reviewers give `rule_key`, `CODE_REVIEW` findings are stored, 3 runs raise a
   `guardrail_proposal` (labelled when from others' PRs), `start run` enqueues a `GUARD-` run with
-  ADR 0036's baseline in its ticket. 0036's code side (`cleanup_proposal`, baseline wrapper) waits
-  for the first large guardrail.
+  ADR 0036's baseline in its ticket.
+- **0036** code side: `dat baseline check|update <rule>` (`baseline.rs`: `path:fingerprint`
+  entries counted per fingerprint, fails on a new occurrence or a file grown against `--base`);
+  a GUARD- PR adding `checks/baseline/*.txt` or `eslint-suppressions.json` raises one
+  `cleanup_proposal` per repo and rule, `create run` enqueues a CLEANUP- run (≤ 30 occurrences),
+  whose shrinking PR raises the next card. Not built: the size test in code (the agent decides).
 - **0028** waits for its condition (a repo needing a variable `files:` can't give).
 
 ## Done

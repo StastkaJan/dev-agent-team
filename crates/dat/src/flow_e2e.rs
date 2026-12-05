@@ -707,6 +707,40 @@ async fn three_runs_with_one_rule_key_raise_one_guardrail_proposal() {
     assert_eq!(n, 1, "never twice");
 }
 
+/// ADR 0036: a GUARD- run's PR adding a baseline raises one cleanup_proposal per repo and rule;
+/// `create run` enqueues a CLEANUP- run, whose shrinking PR raises the next card.
+#[tokio::test]
+async fn a_guard_runs_baseline_raises_one_cleanup_proposal() {
+    let (_tmp, app, _, _) = root();
+    let diff = "diff --git a/checks/baseline/unwrap.txt b/checks/baseline/unwrap.txt\nnew file mode 100644\n--- /dev/null\n\
+        +++ b/checks/baseline/unwrap.txt\n@@ -0,0 +1,2 @@\n+src/a.rs:x.unwrap()\n+src/b.rs:y.unwrap()\n";
+    app.cleanup_check("R-1", "calc", diff).unwrap();
+    app.cleanup_check("GUARD-1", "calc", diff).unwrap();
+    app.cleanup_check("GUARD-1", "calc", diff).unwrap();
+    app.cleanup_check("GUARD-2", "calc", diff).unwrap();
+    let cards = |app: &App| app.db(|c| {
+        let mut s = c.prepare("SELECT id, title, json_extract(body_json, '$.entries') FROM inbox WHERE kind='cleanup_proposal' ORDER BY rowid")?;
+        let r: Vec<(String, String, i64)> = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(r)
+    }).unwrap();
+    let first = cards(&app);
+    assert_eq!(first.len(), 1, "once per repo and rule: {first:?}");
+    assert!(first[0].1.contains("calc: unwrap baseline (2 left)"), "{}", first[0].1);
+    app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='create run' WHERE id=?1", [&first[0].0])?; Ok(()) }).unwrap();
+    app.cleanup_answers().unwrap();
+    let (key, desc): (String, String) = app.db(|c| Ok(c.query_row(
+        "SELECT key, json_extract(ctx, '$.issue.description') FROM issues WHERE key LIKE 'CLEANUP-%'", [], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
+    assert!(desc.starts_with("Repo: calc") && desc.contains("`unwrap`") && desc.contains("up to 30"), "{key}: {desc}");
+    // The cleanup run shrinks the baseline: the next slice gets its card.
+    let shrink = "diff --git a/checks/baseline/unwrap.txt b/checks/baseline/unwrap.txt\n--- a/checks/baseline/unwrap.txt\n\
+        +++ b/checks/baseline/unwrap.txt\n@@ -1,2 +1 @@\n-src/a.rs:x.unwrap()\n src/b.rs:y.unwrap()\n";
+    app.cleanup_check(&key, "calc", shrink).unwrap();
+    app.cleanup_check(&key, "calc", shrink).unwrap();
+    let after = cards(&app);
+    assert_eq!(after.len(), 2, "{after:?}");
+    assert_eq!(after[1].2, 1, "{after:?}");
+}
+
 /// Plan review (workflows.md): before plan approval a plan_reviewer reviews the plan; blocking
 /// findings go back to the manager (2 rounds); what is left, the manager's rejections and its
 /// questions land on the plan card; the screen's structured answer approves with answers or asks

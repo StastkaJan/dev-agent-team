@@ -3985,6 +3985,12 @@ impl App {
             None => vcs.create_pr(&repo, &repo_name, &branch, &repo.base_branch()?, &text("title"), &body, draft).await?,
         };
         self.event(key, "pr", json!({"url": pr.url, "draft": draft}))?;
+        // ADR 0036: a baseline this PR adds or shrinks raises its cleanup card; the PR is out either way.
+        if crate::guardrails::baseline_run(key) {
+            if let Err(e) = async { self.cleanup_check(key, &repo_name, &exec.diff(&wt, &base, false).await?) }.await {
+                eprintln!("{key}: cleanup proposal: {e:#}");
+            }
+        }
         if ctx.existing_pr.is_none() {
             ctx.main.pr_body = Some(body);
         }
@@ -4686,6 +4692,9 @@ impl App {
                 }
                 if let Err(e) = self.guardrail_answers() {
                     eprintln!("guardrail proposals: {e:#}");
+                }
+                if let Err(e) = self.cleanup_answers() {
+                    eprintln!("cleanup proposals: {e:#}");
                 }
                 next_poll = db::now() + POLL_SECS;
             }

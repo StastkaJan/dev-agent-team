@@ -28,6 +28,7 @@ mod uat;
 mod tiers;
 mod trace;
 mod guardrails;
+mod baseline;
 mod redact;
 mod boxshell;
 mod runner;
@@ -258,6 +259,37 @@ enum Cmd {
     Inbox,
     /// Answer an inbox item: `approve`, `retry`, `stop`, or free text.
     Answer { id: String, text: Vec<String> },
+    /// A rule's shrink-only baseline (ADR 0036), for a repo's check command; no dat root needed.
+    Baseline {
+        #[command(subcommand)]
+        action: BaselineCmd,
+    },
+}
+
+/// Occurrences come from stdin or `--cmd`, one per line as grep's `path:line:text` or `path:text`.
+#[derive(Subcommand)]
+enum BaselineCmd {
+    /// Fail on an occurrence the baseline doesn't list, or a baseline that grew against `--base`.
+    Check {
+        rule: String,
+        /// Default: checks/baseline/<rule>.txt.
+        #[arg(long)]
+        file: Option<String>,
+        /// Shell command printing the occurrences, instead of stdin.
+        #[arg(long)]
+        cmd: Option<String>,
+        /// The ref the baseline may not grow against; skipped when git or the ref isn't there.
+        #[arg(long, default_value = "origin/HEAD")]
+        base: String,
+    },
+    /// Rewrite the baseline after a cleanup (removals only); a missing file starts with every occurrence.
+    Update {
+        rule: String,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        cmd: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -764,6 +796,13 @@ async fn main() -> Result<()> {
         println!("{}", update::cli::release_policy(root, version)?);
         return Ok(());
     }
+    // Runs in a repo's check command, which has no dat root.
+    if let Cmd::Baseline { action } = &cli.cmd {
+        return match action {
+            BaselineCmd::Check { rule, file, cmd, base } => baseline::cli_check(rule, file.as_deref(), cmd.as_deref(), base),
+            BaselineCmd::Update { rule, file, cmd } => baseline::cli_update(rule, file.as_deref(), cmd.as_deref()),
+        };
+    }
     // Refused before any root is read: only a harness build has the op.
     if let Cmd::Worker { action: WorkerCmd::E2eOp { .. } } = &cli.cmd {
         worker::e2e::refuse_without_hooks()?;
@@ -967,7 +1006,7 @@ async fn main() -> Result<()> {
     }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
-        Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::Org { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
+        Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::Org { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck | Cmd::Baseline { .. } => unreachable!(),
         Cmd::Worker { action } => match action {
             WorkerCmd::List { json } => worker::cli::list(&root, json)?,
             WorkerCmd::Add { name, ssh, worker_root, pair, update_endpoints, jobs, json, replace_key } => match (ssh, pair, update_endpoints) {
