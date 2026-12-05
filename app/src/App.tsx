@@ -239,6 +239,9 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
       </header>
 
       {b.summary && <p>{b.summary}</p>}
+      {item.kind === "local_review" && typeof b.must_read === "number" && (
+        <p className="muted small">{b.must_read} must-read hunk(s) to open · {b.findings ?? 0} verified finding(s)</p>
+      )}
       {Array.isArray(b.questions) && (
         <ol>{b.questions.map((q: string | { question: string }, i: number) => <li key={i}>{typeof q === "string" ? q : q.question}</li>)}</ol>
       )}

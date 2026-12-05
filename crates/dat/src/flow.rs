@@ -1832,7 +1832,9 @@ impl App {
         ctx.local_review_since = Some(db::now());
         ctx.inbox = Some(self.inbox_add(key, "local_review", &format!("{key}: code ready, review before PR"),
             json!({"how": "check the Code review tab; answer `approve` to push, or give corrections",
-                "pr": ctx.main.pr, "continues": ctx.existing_pr.is_some(), "incremental": ctx.main.pushed_sha.is_some()}))?);
+                "pr": ctx.main.pr, "continues": ctx.existing_pr.is_some(), "incremental": ctx.main.pushed_sha.is_some(),
+                "must_read": ctx.tiers.iter().filter(|h| h.tier == crate::tiers::Tier::MustRead).count(),
+                "findings": ctx.self_review.as_ref().map_or(0, |s| s.findings.len())}))?);
         Ok(IssueState::LocalReview)
     }
 
