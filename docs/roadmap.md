@@ -62,15 +62,15 @@ Read 2026-11-30 from the live `state.db`, runs created 2026-11-15 to 2026-11-30 
 ## Progress on `refactor`
 Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-refactor-branch.md)).
 - **E0** done: `e8fd9fb` (refiner may return no repo), `a08a573` (a stored prev is never a waiting
-  state), `19a24ae` (quota fallback per track), each with a test. Watched e2e: the review loopback
-  printed `PASS:`; the issue loopback can't run on the dev laptop (no Sysbox, `/tmp` not
-  `nosuid,nodev`), still open.
+  state), `19a24ae` (quota fallback per track), each with a test. Watched e2e: both loopbacks printed
+  `PASS:` (the issue loopback on 2026-12-05, after Sysbox was installed and dat-proxy's allowlist
+  path for linked roots and the e2e boxes' memory were fixed).
 - **E1**: tests green (`30e5eb9`), `eval_summary.py` and its reference output in
   [docs/eval/](eval/) (`f1812fa`), edge fixture (`a5be37f`, 60 edges), `scripts/check`
   (`78d5eac`, `a112f6b`), scripted e2e for both tracks in `crates/dat/src/flow_e2e.rs` (`598e478`).
   `cargo test -p dat` green 20 times in a row locally on 2026-12-05 after three flaky-test fixes
-  (`0947000`, rekey keepalive). Open: `.github/workflows/check.yml` waits for a push with the
-  `workflow` token scope, so `scripts/check` has not run in CI yet; one rare failure of
+  (`0947000`, rekey keepalive). `scripts/check` runs in CI on every push (green since
+  `b28cac5`). One rare failure of
   `update::engine::…an_owner_request_with_a_bad_source…` (1 in 30 runs) is unexplained and now
   prints the URL it saw.
 - **E2** done: `d057abb` (`net.rs`: 5xx/429/send/body errors, `bkt`/`acli` network stderr and
@@ -101,13 +101,32 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   writes). Tests panic on an illegal edge and the whole suite passes with the check on; a
   release run records `illegal_transition` and escalates with a card. Every fixture edge is
   allowed (one, PR_MONITOR → CI_WAIT, came from a member's manual MR consolidation from chat).
-  Not done: the walk test that every table edge is produced by some step input.
+  Walk test (`80cd839`): every table edge has a witness (pure decision, live fixture, stop, or a
+  handler named in `HANDLER_EDGES`, hand-written from reading the handlers). `7e8d441`: nothing
+  enters `VERIFY` (Later row met after E4c).
 - **E4c** (`3d75544`, `5e27062`, `37f4382`, `44c5c09` and the `reviews_taken` commit): pure
   `workflow::after` (outcome → next, prev, retry, waits, escalation card), `workflow::answer` (a
   card's answer → next state, answers/feedback), `workflow::reviews_taken`; an escalation's card
   and its state in one transaction; taken review submissions close in the save's transaction.
   Not done: nothing in the compiler stops a new direct `save` call; today all 6 production call
   sites are in `flow.rs`'s step, stop and poll paths.
+
+### Accepted ADRs built on `refactor` (2026-12-05)
+- **0031** (posted once): `b28cac5`, `ada5a4b`, `3840a89`. Not tested: the verifier's
+  `duplicate_of: p…` path. GitHub thread resolve is refused with a hint (GraphQL only).
+- **0032** item 3 (escape metrics): `6da260d` (`pushed`, `merged` events; `eval_summary.py`
+  reverts, follow-up fixes, rework, size). The tracker issue type isn't stored (printed `-`).
+  Items 2 (turn handoff) and 4 (base failing tests) wait for their evidence conditions.
+- **0029**: turns used vs `max_turns` per role (`3bf73b0`). C, D, E wait for their conditions.
+- **0030** (browser check): `e3f776d`, `d2bc354`, `3840a89`: typed `uat:` config, trusted testing
+  URL (CI bot author, `uat.hosts`), `debug_param` and egress set by code, `uat` role, review-track
+  check (once per pass when CI is green), issue-track `UAT`, CI flag and not-run reason in
+  MyReview. Deviations waiting for a decision: Playwright from Bash in `dat/agent-playwright`
+  instead of a gateway Playwright MCP; `debug_check` evaluated by the agent and judged by code;
+  the review-track check holds its round while it runs. Not built: `UatLocal` (local mode,
+  `own-site-crawl`, `built` mount, `serve_at`). Values to confirm in the team profile: the CI bot
+  account, `uat.hosts`, `debug_param`, video-player's `rewrite` match.
+- **0028** waits for its condition (a repo needing a variable `files:` can't give).
 
 ## Done
 The refactor is done when these hold over 20 consecutive real runs after the last step
