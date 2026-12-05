@@ -153,6 +153,7 @@ pub fn release_info_for(v: &Release, asset_root: &Path) -> Result<ReleaseInfo> {
     Ok(ReleaseInfo {
         version: v.as_str(),
         proto: crate::worker::proto::VERSION,
+        proto_min: Some(crate::worker::proto::MIN_VERSION),
         auto: policy.auto(v),
         rollback_to_previous: policy.rollback_to_previous(v),
         min_updater: policy.min_updater,
@@ -318,7 +319,7 @@ mod tests {
     fn v(s: &str) -> Release { Release::parse(s).unwrap() }
 
     fn info(version: &str) -> ReleaseInfo {
-        ReleaseInfo { version: version.into(), proto: crate::worker::proto::VERSION, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }
+        ReleaseInfo { version: version.into(), proto: crate::worker::proto::VERSION, proto_min: None, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }
     }
 
     /// A source tree as a release tarball unpacks: dat (0755), dat-proxy, dat-mcp, images/, release/policy.json.
@@ -462,7 +463,7 @@ mod tests {
         std::fs::write(root.join("release/policy.json"),
             r#"{"min_updater": "0.2.0", "no_rollback": {"0.3.0": "x"}, "not_auto": {"0.3.0": "x"}}"#).unwrap();
         let i = release_info_for(&v("0.3.0"), &root).unwrap();
-        assert_eq!(i, ReleaseInfo { version: "0.3.0".into(), proto: crate::worker::proto::VERSION, min_updater: "0.2.0".into(),
+        assert_eq!(i, ReleaseInfo { version: "0.3.0".into(), proto: crate::worker::proto::VERSION, proto_min: Some(crate::worker::proto::MIN_VERSION), min_updater: "0.2.0".into(),
             auto: false, rollback_to_previous: false });
         let i = release_info_for(&v("0.3.1"), &root).unwrap();
         assert!(i.auto && i.rollback_to_previous && i.version == "0.3.1");

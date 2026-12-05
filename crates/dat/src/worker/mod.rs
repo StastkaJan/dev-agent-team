@@ -69,16 +69,16 @@ impl std::fmt::Display for WorkerRestarted {
 }
 impl std::error::Error for WorkerRestarted {}
 
-/// The worker speaks another protocol version; never retried.
+/// The worker's protocol range and ours don't overlap; never retried.
 #[derive(Debug)]
 pub struct VersionMismatch {
     pub worker: String,
-    pub theirs: u32,
+    pub theirs: proto::Range,
 }
 
 impl std::fmt::Display for VersionMismatch {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "update dat on {}: it speaks protocol {}, this dat speaks {}", self.worker, self.theirs, proto::VERSION)
+        write!(f, "update dat on {}: it speaks protocol {}, this dat speaks {}", self.worker, self.theirs, proto::SUPPORTED)
     }
 }
 impl std::error::Error for VersionMismatch {}
@@ -390,7 +390,7 @@ mod tests {
     fn escalations_are_exactly_the_spec_rows() {
         let esc: Vec<bool> = all_new("d").iter().map(escalates).collect();
         assert_eq!(esc, [false, false, false, true, true, true, true, true, true]);
-        assert!(escalates(&VersionMismatch { worker: "d".into(), theirs: 2 }.into()));
+        assert!(escalates(&VersionMismatch { worker: "d".into(), theirs: proto::Range::exact(2) }.into()));
         assert!(!escalates(&WorkerLost { worker: "d".into(), secs: 1, last: "x".into() }.into()));
         let errs = all_new("d");
         let nop: Vec<Option<&str>> = errs.iter().map(refused_op).collect();

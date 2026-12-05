@@ -1505,7 +1505,7 @@ mod tests {
         let at = l.asset_root(&v(r));
         tree(&at);
         std::fs::write(at.join("release/policy.json"), policy).unwrap();
-        let info = ReleaseInfo { version: r.into(), proto: crate::worker::proto::VERSION, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true };
+        let info = ReleaseInfo { version: r.into(), proto: crate::worker::proto::VERSION, proto_min: None, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true };
         std::fs::write(l.release(&v(r)).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
         for c in stage::contexts(&Install::Layout { layout: l.clone(), version: v(r) }).unwrap() {
             d.put(&format!("{}:dat-{r}", c.image), &c.digest);
@@ -2078,7 +2078,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_newer_retained_previous_goes_through_its_policy() {
         let fx = fixture_with(Some("0.2.0"));
-        let mut info = ReleaseInfo { version: "0.2.0".into(), proto: crate::worker::proto::VERSION, min_updater: "0.1.0".into(), auto: false,
+        let mut info = ReleaseInfo { version: "0.2.0".into(), proto: crate::worker::proto::VERSION, proto_min: None, min_updater: "0.1.0".into(), auto: false,
             rollback_to_previous: true };
         std::fs::write(fx.layout.release(&v("0.2.0")).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
         let a = fx.start(req("0.2.0", By::Controller)).await;
@@ -2144,7 +2144,7 @@ mod tests {
     async fn a_reused_release_marked_not_auto_is_manual_for_a_controller() {
         let fx = fixture();
         install(&fx.layout, &FakeDocker::new(), "0.2.0", NOT_AUTO);
-        let info = ReleaseInfo { version: "0.2.0".into(), proto: crate::worker::proto::VERSION, min_updater: "0.1.0".into(), auto: false, rollback_to_previous: true };
+        let info = ReleaseInfo { version: "0.2.0".into(), proto: crate::worker::proto::VERSION, proto_min: None, min_updater: "0.1.0".into(), auto: false, rollback_to_previous: true };
         std::fs::write(fx.layout.release(&v("0.2.0")).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
         fx.start(req("0.2.0", By::Controller)).await;
         let s = fx.until_ended().await;

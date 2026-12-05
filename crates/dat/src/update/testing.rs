@@ -65,6 +65,7 @@ pub fn manifest_for(version: &str, tarball: &[u8]) -> Manifest {
         version: version.into(),
         released_at: "2026-11-05T00:00:00Z".into(),
         proto: crate::worker::proto::VERSION,
+        proto_min: Some(crate::worker::proto::MIN_VERSION),
         min_updater: "0.0.0".into(),
         auto: true,
         rollback_to_previous: true,

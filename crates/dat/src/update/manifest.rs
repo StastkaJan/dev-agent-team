@@ -25,6 +25,9 @@ pub struct Manifest {
     pub version: String,
     pub released_at: String,
     pub proto: u32,
+    /// The oldest protocol the release speaks (ADR 0017); absent before ranges: `proto` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto_min: Option<u32>,
     pub min_updater: String,
     pub auto: bool,
     pub rollback_to_previous: bool,
@@ -85,6 +88,9 @@ impl Policy {
 pub struct ReleaseInfo {
     pub version: String,
     pub proto: u32,
+    /// As `Manifest::proto_min`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proto_min: Option<u32>,
     pub min_updater: String,
     pub auto: bool,
     pub rollback_to_previous: bool,
@@ -95,10 +101,18 @@ impl From<&Manifest> for ReleaseInfo {
         ReleaseInfo {
             version: m.version.clone(),
             proto: m.proto,
+            proto_min: m.proto_min,
             min_updater: m.min_updater.clone(),
             auto: m.auto,
             rollback_to_previous: m.rollback_to_previous,
         }
+    }
+}
+
+impl ReleaseInfo {
+    /// The protocol versions the release speaks.
+    pub fn proto_range(&self) -> crate::worker::proto::Range {
+        crate::worker::proto::Range { min: self.proto_min.unwrap_or(self.proto), max: self.proto }
     }
 }
 
