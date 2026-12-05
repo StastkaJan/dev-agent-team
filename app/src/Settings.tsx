@@ -164,14 +164,8 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
   };
   /** The connection login a repo without its own token uses, as the Login column shows it. */
   const connLogin = (c?: Connection) => !c ? <span className="muted">checking…</span>
-    : c.auth === "secret" ? <><code>{c.via}</code> {masked(secret(c.via))}</>
+    : c.auth === "secret" ? <>API token {masked(secret(c.via))}</>
     : c.auth === "cli" ? <><code>{c.via}</code> login</> : c.auth === "local" ? "local" : <span className="muted">not connected</span>;
-  const repoToken = (r: Repository) => {
-    const own = data.repo_info?.[r.name]?.token_secret;
-    if (r.vcs === "local") return <span className="muted">—</span>;
-    if (own) return <>own token <span className="nowrap">{masked(secret(own))}</span></>;
-    return <>{connLogin(conns?.find((c, i) => i > 0 && c.kind === r.vcs))} <span className="small muted nowrap">· from Connections</span></>;
-  };
   const trackerForm = <div className="settings-grid">
     <label>Tracker<select value={data.tracker.kind} onChange={(e) => patch({ tracker: { ...data.tracker, kind: e.target.value } })}><option value="jira">Jira</option><option value="local">Local sandbox</option></select></label>
     <label>Jira URL<input type="url" placeholder="https://your-team.atlassian.net" value={data.tracker.base_url} onChange={(e) => patch({ tracker: { ...data.tracker, base_url: e.target.value } })} /></label>
@@ -239,14 +233,13 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
         <section className="card plain"><header><h2>Repos</h2>
           <button onClick={() => { patch({ repos: [...data.repos, { name: "", vcs: "github", workspace: "", project: "", api_url: "", source: null, base: "" }] }); setEditRepo(data.repos.length); }}>Add repository</button></header>
           <table>
-            <thead><tr><th>Repo</th><th>Connection</th><th>Token</th><th>Default machine</th><th>Overrides</th><th></th></tr></thead>
+            <thead><tr><th>Repo</th><th>Connection</th><th>Default machine</th><th>Overrides</th><th></th></tr></thead>
             <tbody>{data.repos.map((r, i) => {
               const info = data.repo_info?.[r.name];
               const open = editRepo === i || !r.name;
               return [<tr key={i}>
                 <td>{r.name || <span className="muted">new</span>}</td>
                 <td>{connOf(r.vcs)}</td>
-                <td>{repoToken(r)}</td>
                 <td>{info?.run_on ?? data.run_on ?? "local"}</td>
                 <td className="muted">{info?.overrides.length ? info.overrides.join(", ") : "—"}</td>
                 <td className="right nowrap">
