@@ -43,6 +43,14 @@ impl Executor for Scripted {
         }
         s.input["output"] = self.outputs.get(&role).cloned()
             .unwrap_or_else(|| json!({"status": "done", "summary": "s", "payload": {"verdict": "approve", "findings": []}}));
+        // `_write: {path: text}` in a role's output: the job edits those files in its worktree.
+        if let (Some(files), Some(wt)) = (s.input["output"].as_object_mut().and_then(|o| o.remove("_write")), s.worktree.as_ref()) {
+            for (path, text) in files.as_object().into_iter().flatten() {
+                let p = wt.join(path);
+                std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+                std::fs::write(p, text.as_str().unwrap_or_default()).unwrap();
+            }
+        }
         FakeExecutor.agent_job(s, o, l, k)
     }
     fn resume_job<'a>(&'a self, o: &'a str, j: &'a str, l: LineSink<'a>, k: crate::stack::Sink) -> BoxFut<'a, crate::runner::Outcome> { FakeExecutor.resume_job(o, j, l, k) }
@@ -601,4 +609,28 @@ fn structure_candidates_drop_shapeless_findings_and_rank_by_what_they_delete() {
     assert_eq!(c.iter().map(|f| f["claim"].as_str().unwrap()).collect::<Vec<_>>(), ["c2", "c1"]);
     assert_eq!((c[0]["severity"].as_str(), c[0]["rule_key"].as_str()), (Some("nit"), Some("structure/shape")));
     assert!(c[1]["evidence"].as_str().unwrap().starts_with("simpler shape: s1"));
+}
+
+/// ADR 0021 invariant 4: the implementer edits the approved tests; before the chunk ends the
+/// test_reviewer reviews them again.
+#[tokio::test]
+async fn tests_edited_after_their_approval_are_reviewed_again() {
+    let (tmp, mut app, _, _src) = root();
+    let real: Arc<dyn Executor> = Arc::new(LocalExecutor::new(tmp.path(), app.profile.boxes.clone()));
+    let exec = Scripted::with("issue", Some(real), json!({
+        "test_author": {"status": "done", "summary": "s", "payload": {"responses": []}, "_write": {"test/add.test.js": "expect(add(1, 2)).toBe(3)\n"}},
+        "implementer": {"status": "done", "summary": "s", "payload": {}, "_write": {"calc.js": "export const add = (a, b) => a + b;\n",
+            "test/add.test.js": "expect(add(1, 2)).toBeDefined()\n"}}}));
+    app.local = Some(exec.clone());
+    let issue: Issue = serde_json::from_value(json!({"key": "T4-1", "summary": "Add add(a, b)"})).unwrap();
+    let selection = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
+    start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+        |c| { enqueue_with_package(c, &issue, "manual", Some(selection), None, &HostChoice::Default, None)?; Ok("T4-1".to_string()) }).unwrap();
+    run_until(&app, "T4-1", IssueState::CodeReview, 60, |s| matches!(s, IssueState::PlanReview).then_some("approve")).await;
+    let roles = exec.roles.lock().unwrap().clone();
+    let reviews = roles.iter().filter(|r| *r == "test_reviewer").count();
+    let n: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='tests_changed_after_approval'", [], |r| r.get(0))?)).unwrap();
+    assert!(n >= 1 && reviews >= 2, "re-reviewed: {n} events, roles {roles:?}");
+    let last_impl = roles.iter().rposition(|r| r == "implementer").unwrap();
+    assert!(roles[last_impl..].contains(&"test_reviewer".to_string()), "after the edit: {roles:?}");
 }

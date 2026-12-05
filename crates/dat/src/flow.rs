@@ -153,6 +153,10 @@ pub struct Ctx {
     pub feedback: Vec<String>,
     pub chunk_idx: usize,
     pub chunk_step: String,
+    /// The chunk's test changes as `test_reviewer` approved them (a digest of their diff): changed
+    /// by the chunk's end, they are reviewed again (ADR 0021 invariant 4).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tests_approved: Option<String>,
     /// The repo the current chunk changes (P2): set by `chunk()`, cleared when CHUNKS ends and
     /// on entering PLANNING. `None`: the primary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3589,17 +3593,48 @@ impl App {
                     ctx.chunk_step = "tests_approved".into();
                 }
                 "tests_approved" => {
+                    if ctx.tests_approved.is_none() {
+                        ctx.tests_approved = Some(self.tests_digest(ctx).await?);
+                        self.save_ctx(key, ctx)?;
+                    }
                     self.implement(key, ctx, chunk, &repo).await?;
                     ctx.chunk_step = "review_code".into();
                 }
                 "review_code" => {
                     self.review_loop(key, ctx, chunk, "chunk_reviewer", "implementer", true).await?;
+                    // ADR 0021 invariant 4: tests edited after their approval are reviewed again.
+                    let now = self.tests_digest(ctx).await?;
+                    if ctx.tests_approved.as_ref().is_some_and(|d| *d != now) {
+                        self.event(key, "tests_changed_after_approval", json!({"chunk": chunk["id"]}))?;
+                        self.review_loop(key, ctx, chunk, "test_reviewer", "test_author", false).await?;
+                        if self.tests_digest(ctx).await? != now {
+                            self.review_loop(key, ctx, chunk, "chunk_reviewer", "implementer", true).await?;
+                        }
+                    }
+                    ctx.tests_approved = None;
                     return Ok(());
                 }
                 other => bail!("unknown chunk step {other}"),
             }
             self.save_ctx(key, ctx)?;
         }
+    }
+
+    /// A digest of the chunk's diff in test files (`tiers::is_test`) since its base.
+    async fn tests_digest(&self, ctx: &Ctx) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let (name, _, wt) = self.work(ctx)?;
+        let since = ctx.repo_state(&name).and_then(|s| s.chunk_base.clone()).context("chunk_base")?;
+        let diff = self.executor(ctx)?.diff(&wt, &since, false).await?;
+        let mut h = Sha256::new();
+        let mut on = false;
+        for line in diff.lines() {
+            if let Some(rest) = line.strip_prefix("diff --git ") {
+                on = rest.rsplit_once(" b/").is_some_and(|(_, f)| crate::tiers::is_test(f));
+            }
+            if on { h.update(line.as_bytes()); h.update(b"\n"); }
+        }
+        Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
     }
 
     async fn implement(&self, key: &str, ctx: &mut Ctx, chunk: &Value, repo: &profile::Repo) -> Result<()> {

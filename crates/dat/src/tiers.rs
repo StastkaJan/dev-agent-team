@@ -83,7 +83,7 @@ fn glob_match(pattern: &str, path: &str) -> bool {
     regex::Regex::new(&re).is_ok_and(|r| r.is_match(path))
 }
 
-fn is_test(path: &str) -> bool {
+pub fn is_test(path: &str) -> bool {
     let p = path.to_lowercase();
     p.contains("/test/") || p.contains("/tests/") || p.starts_with("test/") || p.starts_with("tests/")
         || p.contains("__tests__") || p.contains(".test.") || p.contains(".spec.") || p.ends_with("_test.rs")
