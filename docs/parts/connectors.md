@@ -22,6 +22,12 @@ Auth resolution, one function for all kinds, in this order:
 2. Vendor CLI login: `acli` (Jira), `gh`, `glab`, `bkt`. Token read through the CLI, never stored.
 3. Otherwise: error naming both ways to connect, shown on the connection and in `dat doctor`.
 
+A repo may have its own token (Settings › Repos): `token_secret` (and `user_secret` for
+Bitbucket) on its entry in the member's `config/local/<profile>/repos.yaml`, never the team
+profile, naming `.env` keys `REPO_<NAME>_TOKEN`/`_EMAIL`. Everything that authenticates for that
+repo (API calls, gate tokens, the Git credential helper) checks it before step 1
+(`connections::resolve_for_repo`).
+
 Connection test: `whoami` + scope check, run on save, on demand, in `dat doctor` and before a run
 starts (cached for 10 min).
 
