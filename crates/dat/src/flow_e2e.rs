@@ -8,12 +8,20 @@ use crate::executor::{BoxFut, GitOp, GitOut, LineSink, Reaped};
 
 /// `FakeExecutor` whose agent jobs answer from the track's fixture; it logs the roles it ran.
 /// With `real`, checkouts and git go to that executor (a review pass checks the real head).
-struct Scripted { outputs: Value, roles: Mutex<Vec<String>>, real: Option<Arc<dyn Executor>>, fail: Mutex<Option<&'static str>> }
+struct Scripted { outputs: Value, roles: Mutex<Vec<String>>, real: Option<Arc<dyn Executor>>, fail: Mutex<Option<&'static str>>,
+    inputs: Mutex<Vec<(String, Value)>>, egress: Mutex<HashMap<String, Vec<String>>> }
 
 impl Scripted {
     fn new(track: &str, real: Option<Arc<dyn Executor>>) -> Arc<Self> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/scripted/{track}.json"));
-        Arc::new(Scripted { outputs: serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap(), roles: Default::default(), real, fail: Default::default() })
+        Arc::new(Scripted { outputs: serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap(), roles: Default::default(), real, fail: Default::default(),
+            inputs: Default::default(), egress: Default::default() })
+    }
+    /// `new` with some roles' outputs replaced.
+    fn with(track: &str, real: Option<Arc<dyn Executor>>, outputs: Value) -> Arc<Self> {
+        let mut s = Arc::try_unwrap(Self::new(track, real)).ok().unwrap();
+        for (k, v) in outputs.as_object().unwrap() { s.outputs[k] = v.clone(); }
+        Arc::new(s)
     }
     fn files(&self) -> &dyn Executor { self.real.as_deref().unwrap_or(&FakeExecutor) }
 }
@@ -28,6 +36,8 @@ impl Executor for Scripted {
     fn agent_job<'a>(&'a self, mut s: JobSpec, o: &'a str, l: LineSink<'a>, k: crate::stack::Sink) -> BoxFut<'a, crate::runner::Outcome> {
         let role = s.agent.role.clone();
         self.roles.lock().unwrap().push(role.clone());
+        self.inputs.lock().unwrap().push((role.clone(), s.input.clone()));
+        self.egress.lock().unwrap().insert(role.clone(), s.agent.egress.clone());
         if let Some(kind) = *self.fail.lock().unwrap() {
             return Box::pin(async move { Err(connection_failure(kind).await) });
         }
@@ -79,10 +89,15 @@ async fn connection_failure(kind: &str) -> anyhow::Error {
 
 /// A laptop root with repo `calc` (local VCS, a real source repo) and the repo's own agents.
 fn root() -> (tempfile::TempDir, App, Arc<Scripted>, PathBuf) {
+    root_with("")
+}
+
+/// `root` with `extra` YAML lines (indented two spaces) on calc's repo entry.
+fn root_with(extra: &str) -> (tempfile::TempDir, App, Arc<Scripted>, PathBuf) {
     let tmp = tempfile::tempdir().unwrap();
     let src = tmp.path().join("src");
     crate::worker::testing::repo_with_commits(&src, 2);
-    profile::test_bundle(tmp.path(), "{}\n", &format!("calc: {{vcs: local, source: '{}', base: master}}\n", src.display()));
+    profile::test_bundle(tmp.path(), "{}\n", &format!("calc:\n  vcs: local\n  source: '{}'\n  base: master\n{extra}", src.display()));
     let mut app = super::tests::test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(),
         db::open(&tmp.path().join("data/state.db")).unwrap());
     app.agents = crate::config::load_agents(Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../.."))).unwrap();
@@ -324,4 +339,103 @@ fn an_illegal_transition_in_a_release_run_escalates_with_a_card_and_retry_resume
     assert!(ctx.inbox.is_some());
     let n: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='illegal_transition'", [], |r| r.get(0))?)).unwrap();
     assert_eq!(n, 1);
+}
+
+/// A browser-check config on calc: the CI bot's links on showcase.test, a skill on master.
+const UAT: &str = "  uat:\n    testing_url: {pr_comment: {marker: 'Links for testing:', url_regex: 'https://\\S+', author: ci-bot}}\n    \
+    hosts: [showcase.test]\n    skill: check\n    debug_check: 'window.debugOn === true'\n    block_hosts: [data.test]\n    \
+    allow_hosts: [ads.test]\n    tracks: [issue, review]\n";
+
+fn add_skill(src: &Path) {
+    let g = |a: &[&str]| crate::worker::testing::git(src, a);
+    std::fs::create_dir_all(src.join(".claude/skills/check")).unwrap();
+    std::fs::write(src.join(".claude/skills/check/SKILL.md"), "Open each page; the ad slot must be filled.\n").unwrap();
+    g(&["add", "."]);
+    g(&["commit", "-qm", "browser skill"]);
+}
+
+fn ci_bot_links(root: &Path, pr: u64) {
+    let dir = root.join("data/local/prs/calc");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(format!("{pr}.comments.yaml")), "- {id: b1, by_me: false, author: ci-bot, created: '', \
+        body: 'Links for testing: https://showcase.test/p1 https://elsewhere.test/p2'}\n").unwrap();
+}
+
+/// The uat job's input as the scripted executor saw it.
+fn uat_input(exec: &Scripted) -> Value {
+    exec.inputs.lock().unwrap().iter().rev().find(|(r, _)| r == "uat").map(|(_, i)| i.clone()).expect("uat ran")
+}
+
+#[tokio::test]
+async fn the_issue_track_checks_the_ci_bots_pages_in_the_browser_after_ci() {
+    let (tmp, mut app, exec, src) = root_with(UAT);
+    add_skill(&src);
+    ci_bot_links(tmp.path(), 1);
+    app.local = Some(exec.clone());
+    let issue: Issue = serde_json::from_value(json!({"key": "U-1", "summary": "Add add(a, b)"})).unwrap();
+    let selection = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
+    start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+        |c| { enqueue_with_package(c, &issue, "manual", Some(selection), None, &HostChoice::Default, None)?; Ok("U-1".to_string()) }).unwrap();
+    let path = run_until(&app, "U-1", IssueState::PrMonitor, 60, |s| match s {
+        IssueState::PlanReview | IssueState::LocalReview | IssueState::PrReady => Some("approve"),
+        _ => None,
+    }).await;
+    assert!(path.contains(&IssueState::Uat), "{path:?}");
+    let input = uat_input(&exec);
+    assert_eq!(input["pages"], json!(["https://showcase.test/p1"]), "only the CI bot's links on uat.hosts");
+    assert_eq!(input["skill"], "Open each page; the ad slot must be filled.");
+    assert_eq!(input["debug_check"], "window.debugOn === true");
+    assert!(input.get("_egress").is_none(), "consumed by code");
+    assert_eq!(exec.egress.lock().unwrap().get("uat").cloned().unwrap(), ["api.anthropic.com", "ads.test", "showcase.test"]);
+}
+
+#[tokio::test]
+async fn the_review_track_runs_the_browser_check_once_ci_is_green() {
+    let (tmp, mut app, _, src) = root_with(UAT);
+    add_skill(&src);
+    let exec = Scripted::new("review", Some(Arc::new(LocalExecutor::new(tmp.path(), app.profile.boxes.clone()))));
+    app.local = Some(exec.clone());
+    let g = |a: &[&str]| crate::worker::testing::git(&src, a);
+    g(&["checkout", "-qb", "feature"]);
+    std::fs::write(src.join("f"), "pr change\n").unwrap();
+    g(&["add", "f"]);
+    g(&["commit", "-qm", "pr"]);
+    g(&["checkout", "-q", "master"]);
+    let prs = tmp.path().join("data/local/prs/calc");
+    std::fs::create_dir_all(&prs).unwrap();
+    std::fs::write(prs.join("1.json"), json!({"pr": {"id": 1, "url": "local://calc/pr/1"}, "title": "t", "body": "b",
+        "branch": "feature", "author": "colleague", "reviewers": ["me"], "state": "OPEN"}).to_string()).unwrap();
+    ci_bot_links(tmp.path(), 1);
+    let repo = app.profile.repos["calc"].clone();
+    let info = Vcs::for_repo(&app.root, &repo).unwrap().pr_info(&repo, "calc", 1).await.unwrap();
+    let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
+    run_until(&app, &key, IssueState::MyReview, 30, |_| None).await;
+    assert_eq!(uat_input(&exec)["pages"], json!(["https://showcase.test/p1"]));
+    let r = app.load(&key).unwrap().2.review.unwrap();
+    assert_eq!(r.uat["done"], true);
+    // The scripted check found the slot empty on the one page that ran in debug mode: a candidate, verified.
+    assert!(r.findings.iter().chain(&r.rejected).any(|f| f["source"] == "uat"), "{:?}", r.findings);
+}
+
+#[tokio::test]
+async fn a_major_browser_finding_sends_the_issue_run_back_to_planning() {
+    let (tmp, mut app, _, src) = root_with(UAT);
+    add_skill(&src);
+    ci_bot_links(tmp.path(), 1);
+    let exec = Scripted::with("issue", None, json!({"uat": {"status": "done", "summary": "s", "payload": {
+        "pages": [{"url": "https://showcase.test/p1", "ran": true, "debug_ok": true}],
+        "findings": [{"url": "https://showcase.test/p1", "check": "slot filled", "expected": "an ad", "observed": "empty", "severity": "major"}]}}}));
+    app.local = Some(exec.clone());
+    let issue: Issue = serde_json::from_value(json!({"key": "U-2", "summary": "Add add(a, b)"})).unwrap();
+    let selection = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
+    start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+        |c| { enqueue_with_package(c, &issue, "manual", Some(selection), None, &HostChoice::Default, None)?; Ok("U-2".to_string()) }).unwrap();
+    run_until(&app, "U-2", IssueState::Uat, 60, |s| matches!(s, IssueState::PlanReview | IssueState::LocalReview).then_some("approve")).await;
+    let mut ctx = app.load("U-2").unwrap().2;
+    ctx.next_check = 0;
+    app.save_ctx("U-2", &ctx).unwrap();
+    app.step("U-2").await.unwrap();
+    let (state, _, ctx) = app.load("U-2").unwrap();
+    assert_eq!(state, IssueState::Planning);
+    assert!(ctx.feedback.last().unwrap().contains("slot filled: expected an ad, observed empty"), "{:?}", ctx.feedback);
 }

@@ -82,8 +82,22 @@ impl Uat {
         self.wait.unwrap_or(DEFAULT_WAIT_SECS)
     }
 
-    /// The testing URL from the CI bot's comment (the newest that matches), its host on `hosts`.
-    /// `Err` is why there is none, for "browser check not run: …".
+    /// The testing URLs from the CI bot's newest matching comment, each host on `hosts` (others
+    /// dropped). `Err` is why there are none, for "browser check not run: …".
+    pub fn testing_urls(&self, comments: &[Comment]) -> Result<Vec<String>, String> {
+        let first = self.testing_url(comments)?;
+        let c = &self.testing_url.as_ref().expect("checked").pr_comment;
+        let re = regex::Regex::new(&c.url_regex).map_err(|e| e.to_string())?;
+        let body = comments.iter().rev().find(|k| Some(k.author.as_str()) == c.author.as_deref() && k.body.contains(&c.marker))
+            .map(|k| k.body.as_str()).unwrap_or_default();
+        let mut urls: Vec<String> = re.find_iter(body).map(|m| m.as_str().to_string())
+            .filter(|u| host(u).is_some_and(|h| self.hosts.iter().any(|x| x.eq_ignore_ascii_case(&h)))).collect();
+        urls.dedup();
+        if urls.is_empty() { urls.push(first); }
+        Ok(urls)
+    }
+
+    /// The first trusted testing URL; `Err` is why there is none.
     pub fn testing_url(&self, comments: &[Comment]) -> Result<String, String> {
         let Some(t) = &self.testing_url else { return Err("no uat.testing_url".into()) };
         let c = &t.pr_comment;
@@ -122,6 +136,32 @@ impl Uat {
         hosts.dedup();
         hosts
     }
+}
+
+/// A `uat` job's output, judged by code (ADR 0030): a page whose `debug_check` wasn't `true` didn't
+/// run, so its findings are dropped; no page that ran = "not run". The rest become review
+/// candidates (they have no file: the member reads them beside the diff).
+pub fn judge(out: &Value) -> (Vec<Value>, Option<String>) {
+    let pages = out["payload"]["pages"].as_array().cloned().unwrap_or_default();
+    let ran: Vec<&str> = pages.iter().filter(|p| p["ran"] == true && p["debug_ok"] == true).filter_map(|p| p["url"].as_str()).collect();
+    if ran.is_empty() {
+        let why = pages.iter().filter_map(|p| p["note"].as_str()).find(|n| !n.is_empty())
+            .map_or("debug mode was not confirmed on any page (debug_check not true)".to_string(), str::to_string);
+        return (vec![], Some(why));
+    }
+    let findings = out["payload"]["findings"].as_array().cloned().unwrap_or_default().into_iter()
+        .filter(|f| f["url"].as_str().is_some_and(|u| ran.contains(&u)))
+        .map(|f| serde_json::json!({
+            "claim": format!("{}: expected {}, observed {}", f["check"].as_str().unwrap_or("check"),
+                f["expected"].as_str().unwrap_or("?"), f["observed"].as_str().unwrap_or("?")),
+            "file": "", "line": null, "source": "uat",
+            "severity": match f["severity"].as_str() { Some("blocker") => "blocker", Some("major") => "major", _ => "nit" },
+            "evidence": format!("browser check on {}{}{}", f["url"].as_str().unwrap_or("?"),
+                f["screenshot"].as_str().filter(|s| !s.is_empty()).map(|s| format!("; screenshot {s}")).unwrap_or_default(),
+                f["console"].as_str().filter(|s| !s.is_empty()).map(|s| format!("; console {s}")).unwrap_or_default()),
+            "suggestion": "",
+        })).collect();
+    (findings, None)
 }
 
 /// `name=value`: the value percent-encoded (it is JSON in Caroda's case), the name kept.
@@ -182,6 +222,30 @@ mod tests {
         let mut no_author = u.clone();
         no_author.testing_url.as_mut().unwrap().pr_comment.author = None;
         assert!(no_author.testing_url(&[comment("ci-bot", good)]).unwrap_err().contains("author is not set"));
+    }
+
+    #[test]
+    fn a_page_without_debug_mode_counts_as_not_run() {
+        let out = json!({"payload": {
+            "pages": [{"url": "https://a/1", "ran": true, "debug_ok": true}, {"url": "https://a/2", "ran": true, "debug_ok": false}],
+            "findings": [
+                {"url": "https://a/1", "check": "slot filled", "expected": "ad", "observed": "empty", "severity": "major", "screenshot": "/job/out/1.png"},
+                {"url": "https://a/2", "check": "slot filled", "expected": "ad", "observed": "empty", "severity": "blocker"}]}});
+        let (f, not_run) = judge(&out);
+        assert_eq!((f.len(), not_run), (1, None));
+        assert_eq!(f[0]["claim"], "slot filled: expected ad, observed empty");
+        assert_eq!((f[0]["severity"].as_str(), f[0]["source"].as_str()), (Some("major"), Some("uat")));
+        let none = json!({"payload": {"pages": [{"url": "https://a/1", "ran": true, "debug_ok": false}], "findings": []}});
+        assert!(judge(&none).1.unwrap().contains("debug mode was not confirmed"));
+    }
+
+    #[test]
+    fn every_trusted_link_of_the_comment_is_a_page() {
+        let u = cfg();
+        let body = "Use the following links for testing:\n- https://showcase.caroda.io/a?carodaCustomParams=1\n\
+            - https://evil.example/b?carodaCustomParams=1\n- https://showcase.caroda.io/c?carodaCustomParams=2";
+        assert_eq!(u.testing_urls(&[comment("ci-bot", body)]).unwrap(),
+            ["https://showcase.caroda.io/a?carodaCustomParams=1", "https://showcase.caroda.io/c?carodaCustomParams=2"]);
     }
 
     #[test]

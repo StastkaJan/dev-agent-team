@@ -559,6 +559,11 @@ pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
     git_cmd(dir).and_then(|mut c| Ok(c.args(["merge-base", "--is-ancestor", a, b]).status()?)).is_ok_and(|s| s.success())
 }
 
+/// `path` as committed at `rev` (a branch, tag or sha); `None` when it isn't there.
+pub fn show_file(repo: &Path, rev: &str, path: &str) -> Option<String> {
+    git(repo, &["show", &format!("{rev}:{path}")]).ok()
+}
+
 pub fn changed_files(wt: &Path, base: &str) -> Result<Vec<String>> {
     Ok(git(wt, &["diff", "--no-ext-diff", "--no-textconv", "--name-only", &format!("{base}...HEAD")])?.lines().map(String::from).collect())
 }

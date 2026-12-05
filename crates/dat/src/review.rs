@@ -60,6 +60,9 @@ pub struct Review {
     /// `outdated`), the latest reviewer's word, or `open` when the verifier matched a candidate to it.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub previous_status: BTreeMap<String, Value>,
+    /// The browser check on this pass (ADR 0030): `{since, done, not_run}`; empty when the repo has none.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub uat: Value,
     /// `<id>:<action>` of the member's replies and resolves already done this pass.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub previous_done: Vec<String>,
@@ -582,6 +585,7 @@ impl App {
         r.previous = carry_previous(&r.previous, &r.previous_status, std::mem::take(&mut r.posted));
         r.previous_status.clear();
         r.previous_done.clear();
+        r.uat = Value::Null;
         // `carried` and `verdict_set` (#24) are left alone: they belong to my submissions.
         r.head = pass.head.clone();
         r.merge_base = pass.merge_base.clone();
@@ -642,6 +646,9 @@ impl App {
                 continue;
             }
 
+            // The browser check joins the first round it can run in (CI green, a testing URL).
+            self.review_uat(key, ctx).await?;
+            let r = Self::rv(ctx)?.clone();
             let mut jobs: Vec<(&str, &str, &str)> = vec![];
             if r.round == 0 {
                 jobs.extend(LENSES.iter().map(|(l, f)| ("code_reviewer", *l, *f)));
@@ -687,6 +694,50 @@ impl App {
             Self::rv(ctx)?.stage = "verify".into();
             self.save_ctx(key, ctx)?;
         }
+    }
+
+    /// The review track's browser check (ADR 0030), for repos whose `uat.tracks` has `review`.
+    /// Runs once per pass, in the first round where CI is green on the head and the CI bot's
+    /// testing URL is there; gives up after `uat.wait`. Its findings join this round's candidates.
+    async fn review_uat(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        let repo = self.repo(ctx)?.clone();
+        let Some(cfg) = crate::uat::parse(&serde_json::to_value(&repo.uat)?)? else { return Ok(()) };
+        if !cfg.on_track("review") || Self::rv(ctx)?.uat["done"] == true { return Ok(()) }
+        let now = db::now();
+        let name = ctx.repo.clone().unwrap_or_default();
+        let r = Self::rv(ctx)?.clone();
+        let since = r.uat["since"].as_i64().unwrap_or(now);
+        let give_up = now - since >= cfg.wait_secs() as i64;
+        let not_run = |why: String| json!({"since": since, "done": true, "not_run": why});
+        let decided: Option<Value> = 'check: {
+            let Some(t) = &cfg.testing_url else { break 'check Some(not_run("no uat.testing_url (local mode runs on the issue track)".into())) };
+            if let Some(sec) = t.pr_comment.requires_section.as_deref().filter(|s| !r.info.description.contains(*s)) {
+                break 'check Some(not_run(format!("the PR body has no `{sec}`")));
+            }
+            let vcs = Vcs::for_repo(&self.root, &repo)?;
+            if r.ci != "green" {
+                let ci = vcs.ci(&repo, &name, &r.head).await?;
+                if ci != Ci::Success {
+                    break 'check give_up.then(|| not_run(format!("CI not green on the head within {} min", cfg.wait_secs() / 60)));
+                }
+            }
+            match cfg.testing_urls(&vcs.pr_comments(&repo, &name, r.info.id).await?) {
+                Err(why) if give_up || why.contains("not set") || why.contains("not on uat.hosts") => Some(not_run(why)),
+                Err(_) => None,
+                Ok(pages) => {
+                    let context = json!({"title": r.info.title, "description": r.info.description});
+                    let (findings, why) = self.run_uat(key, ctx, &cfg, &pages, context).await?;
+                    let rv = Self::rv(ctx)?;
+                    for mut f in findings {
+                        f["round"] = json!(rv.round);
+                        rv.candidates.push(f);
+                    }
+                    Some(json!({"since": since, "done": true, "not_run": why}))
+                }
+            }
+        };
+        Self::rv(ctx)?.uat = decided.unwrap_or_else(|| json!({"since": since, "done": false}));
+        self.save_ctx(key, ctx)
     }
 
     pub(crate) async fn light_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
@@ -876,6 +927,9 @@ impl App {
         }
         if kept > 0 {
             summary.push_str(&format!(" {kept} of my comment(s) carried over from the earlier review, which wasn't posted because the PR changed."));
+        }
+        if let Some(why) = r.uat["not_run"].as_str() {
+            summary.push_str(&format!(" Browser check not run: {why}."));
         }
         let still_open = open_previous(&r).len();
         if still_open > 0 {
