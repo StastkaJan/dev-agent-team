@@ -35,6 +35,12 @@ CREATE TABLE IF NOT EXISTS cleanup (
   key TEXT NOT NULL, gen INTEGER NOT NULL, host TEXT NOT NULL, root TEXT NOT NULL DEFAULT '',
   source TEXT, op TEXT, op_worker TEXT, created_at INTEGER NOT NULL, tries INTEGER NOT NULL DEFAULT 0,
   error TEXT, next_at INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (key, gen));
+CREATE TABLE IF NOT EXISTS effects (
+  id INTEGER PRIMARY KEY, run TEXT NOT NULL, kind TEXT NOT NULL, idem_key TEXT NOT NULL UNIQUE, json TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'done', 'failed')),
+  attempts INTEGER NOT NULL DEFAULT 0, next_at INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+  created_at INTEGER NOT NULL, done_at INTEGER);
+CREATE INDEX IF NOT EXISTS effects_due ON effects (state, next_at);
 CREATE TABLE IF NOT EXISTS seen (
   source TEXT, external_id TEXT, hash TEXT, PRIMARY KEY (source, external_id));
 "#;

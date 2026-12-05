@@ -194,6 +194,19 @@ impl Tracker {
         }
     }
 
+    /// Whether a comment on `key` contains `marker`: the effect runner's check before it writes
+    /// a comment again (ADR 0013).
+    pub async fn has_comment(&self, key: &str, marker: &str) -> Result<bool> {
+        match self {
+            Tracker::Local { dir } => match std::fs::read_to_string(dir.join(format!("{key}.comments.log"))) {
+                Ok(log) => Ok(log.contains(marker)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e.into()),
+            },
+            Tracker::Jira { .. } | Tracker::Acli { .. } => Ok(self.get(key).await?.comments.iter().any(|c| c.body.contains(marker))),
+        }
+    }
+
     pub async fn comment(&self, key: &str, text: &str) -> Result<()> {
         match self {
             Tracker::Local { dir } => {

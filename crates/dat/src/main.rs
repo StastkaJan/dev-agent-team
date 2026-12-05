@@ -6,6 +6,7 @@ mod hosted_vcs;
 mod packages;
 mod config;
 mod db;
+mod effects;
 mod executor;
 mod flow;
 mod host;
