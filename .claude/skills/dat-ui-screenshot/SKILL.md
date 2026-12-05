@@ -14,3 +14,4 @@ description: Screenshot the dat desktop UI headlessly (Vite dev + mocked Tauri b
 4. Screenshot both `colorScheme: "dark"` and `"light"`, at 1100×760; Read the PNGs.
 Keep mocks in the scratch dir, not the repo.
 - Local review (issue run in LOCAL_REVIEW): mock `inbox` with a `local_review` item, `issues` with state `LOCAL_REVIEW`, `review_requests` → `{requests: [], errors: []}`; click "Open code review", then the `button` with text exactly "Code review" (`page.locator("button", { hasText: /^Code review$/ })`).
+- Settings: mock `settings` with real data (`DAT_PROFILE=e2e target/release/dat settings`), `settings_action` → for `workers` the output of `echo '{}' | dat settings --action workers`, for `doctor` `[]`. Routes: `#/runs`, `#/runs/<key>/plan|review`, `#/settings/<section>`; `page.goto(url + "#/…")` lands there directly.

@@ -139,7 +139,12 @@ function Workspace({ features }: { features: AppFeatures }) {
     <a href={`#/${to}`} className={on ? "on" : ""} aria-current={on ? "page" : undefined}>{label}</a>
   );
   const startTab = sub === "reviews" && features.reviews ? "reviews" : "tickets";
-  const settingsTab = sub ?? "general";
+  const settingsTab = sub ?? "workspace";
+  /// ui.md › Settings sections; the route name, the label, and Settings' own section id.
+  const SETTINGS: [string, string, string | null][] = [["workspace", "Workspace", "workspace"], ["connections", "Connections", "secrets"],
+    ["repositories", "Repositories", "repositories"], ["subscriptions", "Subscriptions", null], ["packages", "Packages & workflows", "packages"],
+    ["machines", "Machines", "workers"], ["remote", "Remote", "remote"]];
+  const inner = SETTINGS.find(([r]) => r === settingsTab)?.[2];
 
   return (
     <div className="app sidebar-app">
@@ -181,13 +186,12 @@ function Workspace({ features }: { features: AppFeatures }) {
           {page === "settings" && <>
             <h1>Settings</h1>
             <div className="subtabs" role="tablist">
-              {link("settings/general", "Workspace & connections", settingsTab === "general")}
-              {link("settings/subscriptions", "Subscriptions", settingsTab === "subscriptions")}
-              {automation && link("settings/workflows", "Packages & workflows", settingsTab === "workflows")}
+              {SETTINGS.map(([r, label]) => <Fragment key={r}>{link(`settings/${r}`, label, settingsTab === r)}</Fragment>)}
             </div>
-            {settingsTab === "general" && <Settings />}
+            {/* One instance: unsaved edits survive a section switch. */}
+            <div hidden={!inner}><Settings section={inner ?? "workspace"} /></div>
             {settingsTab === "subscriptions" && <Credentials creds={creds} />}
-            {settingsTab === "workflows" && <Workflows issues={issues} onOpenIssue={openRun} />}
+            {settingsTab === "packages" && automation && <Workflows issues={issues} onOpenIssue={openRun} />}
           </>}
         </main>
       </div>

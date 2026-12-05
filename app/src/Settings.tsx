@@ -26,13 +26,14 @@ const APP_PACKAGES = {
   chat: ["Chat", "Chat on your Claude or Codex subscriptions (in the agent container) or OpenAI-compatible providers (keys in Secrets)."],
 } as const;
 
-export default function Settings() {
+/// `section` comes from the route (`#/settings/<section>`): workspace, secrets (Connections),
+/// repositories, packages, workers (Machines), remote.
+export default function Settings({ section = "workspace" }: { section?: string }) {
   const [data, setData] = useState<SettingsData | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
-  const [section, setSection] = useState("workspace");
   const [updating, setUpdating] = useState(false);
   const [profile, setProfile] = useState("");
   const [url, setUrl] = useState("");
@@ -124,12 +125,8 @@ export default function Settings() {
   if (!data) return <div>{error ? <div className="error">{error}<button onClick={load}>Retry</button></div> : "Loading settings…"}</div>;
   return <div className="settings">
     <div className="toolbar">
-      <div><h2>Settings</h2><span className="muted">Workspace: {data.profile}</span></div>
+      <span className="muted">Workspace: {data.profile}</span>
       {!["workers", "remote"].includes(section) && <button className="primary" disabled={busy || !dirty} onClick={save}>{busy ? "Working…" : dirty ? "Save changes" : "Saved"}</button>}
-    </div>
-    <div className="settings-tabs" role="tablist" aria-label="Settings sections">
-      {[["workspace", "Workspace"], ["packages", "Packages"], ["secrets", "Secrets"], ["repositories", "Repositories"], ["workers", "Workers"], ["remote", "Remote"]].map(([id, label]) =>
-        <button key={id} role="tab" aria-selected={section === id} className={section === id ? "on" : ""} onClick={() => setSection(id)}>{label}</button>)}
     </div>
     {error && <div role="alert" className="error">{error}</div>}
     {notice && <p role="status" className="settings-notice">{notice}</p>}

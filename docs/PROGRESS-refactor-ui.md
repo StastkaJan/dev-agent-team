@@ -17,10 +17,10 @@ Built: `aa89249` (backend), UI commit after it.
 
 ## 2. App design (ui.md, mockups)
 - [x] Sidebar, hash routes, Runs grouped (`99c9ab3`).
-- [ ] Runs: connection/machine status strip; machine column.
-- [ ] Run detail header: state or suspension, route, machine, package@version, cost; actions.
+- [x] Runs: machine status strip (connections: no status API yet); machine column.
+- [x] Run detail header: state or suspension, route, machine, package@version, cost; actions.
 - [ ] Needs you: cards rendered from a kind → actions table.
-- [ ] Settings sections: Workspace · Connections · Subscriptions · Packages & workflows · Machines · Remote.
+- [x] Settings sections: Workspace · Connections · Subscriptions · Packages & workflows · Machines · Remote.
 - [ ] Start: Tickets / Reviews per mockup.
 - [ ] Usage per mockup; mobile shares routes.
 

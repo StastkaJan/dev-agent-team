@@ -18,6 +18,11 @@ export interface Issue {
   tokens: number;
   kind: "issue" | "review";
   package: string;
+  /// The worker the run is on; null: this machine.
+  machine?: string | null;
+  /// Why it waits or stopped.
+  note?: string | null;
+  package_version?: number | null;
 }
 export interface Cred {
   id: string;

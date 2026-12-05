@@ -27,6 +27,11 @@ pub struct Issue {
     /// `issue` (my ticket) or `review` (someone else's PR, §3.5).
     pub kind: String,
     pub package: String,
+    /// The worker the run is on; `None`: this machine.
+    pub machine: Option<String>,
+    /// Why it waits or stopped (`ctx.note`), for the Runs list.
+    pub note: Option<String>,
+    pub package_version: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -216,7 +221,8 @@ impl Host {
                                    + COALESCE(json_extract(e.json, '$.tokens.cache_read'), 0)
                                    + COALESCE(json_extract(e.json, '$.tokens.cache_write'), 0)), 0),
                         CASE WHEN json_type(i.ctx, '$.review') = 'object' THEN 'review' ELSE 'issue' END,
-                        COALESCE(json_extract(i.ctx, '$.package.id'), 'team')
+                        COALESCE(json_extract(i.ctx, '$.package.id'), 'team'),
+                        json_extract(i.ctx, '$.worker'), json_extract(i.ctx, '$.note'), json_extract(i.ctx, '$.package.version')
                  FROM issues i LEFT JOIN events e ON e.team_id = i.key AND e.kind = 'job_finished'
                  GROUP BY i.key ORDER BY i.updated_at DESC",
             )
@@ -233,6 +239,9 @@ impl Host {
                     tokens: r.get(6)?,
                     kind: r.get(7)?,
                     package: r.get(8)?,
+                    machine: r.get(9)?,
+                    note: r.get(10)?,
+                    package_version: r.get(11)?,
                 })
             })
             .map_err(|e| e.to_string())?;

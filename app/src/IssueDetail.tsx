@@ -75,6 +75,11 @@ export default function IssueDetail({ issueKey, onBack, initialView }: { issueKe
           catch (e) { setStopError(String(e)); setStopping(false); }
         }}>{stopping ? "Stopping…" : "Stop action"}</button>}
       </header>
+      <div className="detail-meta muted small">
+        {ctx.package?.id ?? "team"}{ctx.package?.version ? `@${ctx.package.version}` : ""} · {d.worker ?? "this machine"}
+        {ctx.repo ? ` · ${ctx.repo}` : ""} · ${d.cost_usd.toFixed(2)} so far
+        {["ESCALATED", "WAITING_QUOTA", "WAITING_HOST"].includes(d.state) && d.prev_state ? ` · suspended in ${d.prev_state.toLowerCase()}` : ""}
+      </div>
       {stopError && <div role="alert" className="error">{stopError}</div>}
       {ctx.note && <div className="note">{ctx.note}</div>}
       {running.map((e) => (
