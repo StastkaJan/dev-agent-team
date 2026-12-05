@@ -91,6 +91,11 @@ impl Host {
 }
 
 fn dat_bin(root: &Path) -> PathBuf {
+    // DAT_BIN: this app's own dat when it runs on another checkout's data root (whose
+    // target/release/dat may be an older build without the commands this app calls).
+    if let Some(p) = std::env::var_os("DAT_BIN").map(PathBuf::from).filter(|p| p.exists()) {
+        return p;
+    }
     // A deb/rpm install puts dat next to dat-app in /usr/bin.
     let sibling = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("dat")));
     ["target/release/dat", "target/debug/dat"].iter().map(|p| root.join(p)).chain(sibling)
