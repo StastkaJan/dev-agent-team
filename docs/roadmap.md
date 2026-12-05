@@ -139,8 +139,14 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   `3a11a90`): structure signals in the tiers (Rust, TS/JS) and the `structure_reviewer` in
   `CODE_REVIEW` (shape required, 3 kept, outside the diff = nit, `rule_key structure/…`).
   Descriptive, no code: 0002, 0005, 0010, 0012. Waiting for the evidence their rows in "Later"
-  name: 0004, 0006, 0007, 0008, 0009, 0013, 0014, 0015, 0016, 0017, 0021 (lead), 0022, 0023, 0024
-  (proposals; `rule_key` starts with structure findings), 0036.
+  name: 0004, 0006, 0007, 0008, 0009, 0013, 0014, 0015, 0016, 0017, 0021 (lead), 0022, 0023.
+  **0021** invariant 4 (`230b6b1`): tests edited after approval are reviewed again. **0024**
+  (`f6846e8`): its condition was met (a read of the 237 kept findings: stale docs in 11 sales-agent
+  runs, duplicated logic in 6 sales-agent and 6 video-player runs, all from reviews of others'
+  PRs); reviewers give `rule_key`, `CODE_REVIEW` findings are stored, 3 runs raise a
+  `guardrail_proposal` (labelled when from others' PRs), `start run` enqueues a `GUARD-` run with
+  ADR 0036's baseline in its ticket. 0036's code side (`cleanup_proposal`, baseline wrapper) waits
+  for the first large guardrail.
 - **0028** waits for its condition (a repo needing a variable `files:` can't give).
 
 ## Done
