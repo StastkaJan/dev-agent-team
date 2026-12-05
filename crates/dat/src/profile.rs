@@ -285,6 +285,10 @@ pub struct Commands {
     /// Runs on the host in the worktree, with the user's own git/npm access (private
     /// dependencies), before `setup`. Must not run package scripts (e.g. `npm ci --ignore-scripts`).
     pub setup_host: Option<String>,
+    /// Why `setup_host` must run on the host (e.g. private git dependencies only the member's
+    /// login can fetch). Recorded once, it stops the setup check's warning for this repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_host_why: Option<String>,
     pub setup: Option<String>,
     pub test: Option<String>,
     pub lint: Option<String>,

@@ -1337,7 +1337,8 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
             }
         }
     }
-    for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()) {
+    for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()
+        && r.commands.setup_host_why.as_deref().is_none_or(|w| w.trim().is_empty())) {
         out.push(warn(&format!("setup_host ({name})"),
             "setup_host runs on the host in the agent-edited worktree; prefer setup (runs in a container)".into()));
     }
