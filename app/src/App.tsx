@@ -11,11 +11,10 @@ import Settings from "./Settings";
 import Credentials from "./Credentials";
 import Chat from "./Chat";
 import Terminals from "./Terminals";
+import Runs from "./Runs";
 import { HostSelect } from "./Packages";
 import { ago, Link, ModelUsage, POLL_MS, QuotaUsed } from "./util";
 import { codeSpans } from "./reasons";
-
-type Tab = "tickets" | "reviews" | "chat" | "inbox" | "workflows" | "usage" | "creds" | "terminals" | "settings";
 
 // Vite folds the constant, so the desktop bundle has no mobile chunk (nor the barcode scanner).
 const MobileApp = import.meta.env.VITE_MOBILE ? lazy(() => import("./Mobile")) : null;
@@ -118,61 +117,80 @@ export function useWorkspace(features: AppFeatures, withCreds: boolean) {
   return { automation, inbox, inboxCount, pending, issues, creds, error, refresh, resolveInbox };
 }
 
+/// Hash routes (ui.md › Navigation): `#/inbox`, `#/runs`, `#/runs/<key>`, `#/start/tickets`,
+/// `#/start/reviews`, `#/chat`, `#/terminals`, `#/usage`, `#/settings/<section>`. Back and deep links work.
+function useRoute(fallback: string): [string[], (to: string) => void] {
+  const read = () => (window.location.hash.replace(/^#\/?/, "") || fallback).split("/").map(decodeURIComponent);
+  const [route, setRoute] = useState(read);
+  useEffect(() => {
+    const on = () => setRoute(read());
+    window.addEventListener("hashchange", on);
+    return () => window.removeEventListener("hashchange", on);
+  }, []);
+  return [route, (to: string) => { window.location.hash = `#/${to}`; }];
+}
+
 function Workspace({ features }: { features: AppFeatures }) {
   const { automation, inbox, inboxCount, pending, issues, creds, error, resolveInbox } = useWorkspace(features, true);
-  const [tab, setTab] = useState<Tab>(automation ? "inbox" : "tickets");
-  const [openIssue, setOpenIssue] = useState<string | null>(null);
-
-  const openIn = (key: string) => setOpenIssue(key);
-  const go = (t: Tab) => { setTab(t); setOpenIssue(null); };
-  const shown = openIssue ? null : tab;
+  const [route, go] = useRoute(automation ? "inbox" : "start/tickets");
+  const [page, sub] = route;
+  const openRun = (key: string) => go(`runs/${encodeURIComponent(key)}`);
+  const link = (to: string, label: React.ReactNode, on = page === to.split("/")[0]) => (
+    <a href={`#/${to}`} className={on ? "on" : ""} aria-current={on ? "page" : undefined}>{label}</a>
+  );
+  const startTab = sub === "reviews" && features.reviews ? "reviews" : "tickets";
+  const settingsTab = sub ?? "general";
 
   return (
-    <div className="app">
-      <nav>
-        <button className={tab === "tickets" ? "on" : ""} onClick={() => go("tickets")}>
-          My tickets
-        </button>
-        {features.reviews && <button className={tab === "reviews" ? "on" : ""} onClick={() => go("reviews")}>
-          Reviews
-        </button>}
-        {features.chat && <button className={tab === "chat" ? "on" : ""} onClick={() => go("chat")}>
-          Chat
-        </button>}
-        {automation && <button className={tab === "inbox" ? "on" : ""} onClick={() => go("inbox")}>
-          Inbox {inboxCount > 0 && <span className="badge">{inboxCount}</span>}
-        </button>}
-        {automation && <button className={tab === "workflows" ? "on" : ""} onClick={() => go("workflows")}>
-          Workflows
-        </button>}
-        <button className={tab === "usage" ? "on" : ""} onClick={() => go("usage")}>
-          Usage
-        </button>
-        <button className={tab === "creds" ? "on" : ""} onClick={() => go("creds")}>
-          Subscriptions
-        </button>
-        <button className={tab === "terminals" ? "on" : ""} onClick={() => go("terminals")}>
-          Terminals
-        </button>
-        <button className={tab === "settings" ? "on" : ""} onClick={() => go("settings")}>Settings</button>
+    <div className="app sidebar-app">
+      <nav className="sidebar" aria-label="Main">
+        <div className="brand">dat</div>
+        <div className="nav-group">Work</div>
+        {automation && link("inbox", <>Needs you {inboxCount > 0 && <span className="badge">{inboxCount}</span>}</>)}
+        {link("runs", "Runs")}
+        {link("start/tickets", "Start", page === "start")}
+        {features.chat && link("chat", "Chat")}
+        <div className="nav-group">Tools</div>
+        {link("terminals", "Terminals")}
+        <div className="nav-group">Admin</div>
+        {link("usage", "Usage")}
+        {link("settings", "Settings")}
       </nav>
-      {error && <div className="error">{error}</div>}
-      <main>
-        {shown === "settings" && <Settings />}
-        {shown === "tickets" && <Tickets coding={features.coding} issues={issues} onOpenIssue={openIn} />}
-        {shown === "reviews" && <Reviews issues={issues} onOpenIssue={openIn} />}
-        {features.chat && <div className="chat-host" hidden={shown !== "chat"}><Chat /></div>}
-        {shown === "usage" && <Usage />}
-        {shown === "terminals" && <Terminals />}
-        {shown === "workflows" && <Workflows issues={issues} onOpenIssue={openIn} />}
-        {shown === "inbox" &&
-          <>
+      <div className="content">
+        {error && <div className="error">{error}</div>}
+        <main>
+          {page === "inbox" && <>
+            <h1>Needs you</h1>
             {inboxCount === 0 && <p className="empty">Nothing needs you right now.</p>}
-            {inbox.map((item) => <InboxCard key={item.id} item={item} resolving={pending.has(item.id)} onResolve={resolveInbox} onOpen={openIn} />)}
+            {inbox.map((item) => <InboxCard key={item.id} item={item} resolving={pending.has(item.id)} onResolve={resolveInbox} onOpen={openRun} />)}
           </>}
-        {openIssue && <IssueDetail issueKey={openIssue} onBack={() => setOpenIssue(null)} />}
-        {shown === "creds" && <Credentials creds={creds} />}
-      </main>
+          {page === "runs" && !sub && <Runs issues={issues} onOpen={openRun} />}
+          {page === "runs" && sub && <IssueDetail issueKey={sub} onBack={() => go("runs")} />}
+          {page === "start" && <>
+            <h1>Start</h1>
+            <div className="subtabs" role="tablist">
+              {link("start/tickets", "Tickets", startTab === "tickets")}
+              {features.reviews && link("start/reviews", "Review requests", startTab === "reviews")}
+            </div>
+            {startTab === "tickets" && <Tickets coding={features.coding} issues={issues} onOpenIssue={openRun} />}
+            {startTab === "reviews" && <Reviews issues={issues} onOpenIssue={openRun} />}
+          </>}
+          {features.chat && <div className="chat-host" hidden={page !== "chat"}><Chat /></div>}
+          {page === "terminals" && <Terminals />}
+          {page === "usage" && <Usage />}
+          {page === "settings" && <>
+            <h1>Settings</h1>
+            <div className="subtabs" role="tablist">
+              {link("settings/general", "Workspace & connections", settingsTab === "general")}
+              {link("settings/subscriptions", "Subscriptions", settingsTab === "subscriptions")}
+              {automation && link("settings/workflows", "Packages & workflows", settingsTab === "workflows")}
+            </div>
+            {settingsTab === "general" && <Settings />}
+            {settingsTab === "subscriptions" && <Credentials creds={creds} />}
+            {settingsTab === "workflows" && <Workflows issues={issues} onOpenIssue={openRun} />}
+          </>}
+        </main>
+      </div>
     </div>
   );
 }

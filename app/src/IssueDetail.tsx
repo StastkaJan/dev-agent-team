@@ -63,7 +63,7 @@ export default function IssueDetail({ issueKey, onBack }: { issueKey: string; on
 
   return (
     <div className="detail">
-      <button className="back" onClick={onBack}>← Issues</button>
+      <button className="back" onClick={onBack}>← Runs</button>
       <header className="detail-head">
         <h2>{d.key} <span className="title">{issue.summary}</span></h2>
         <span className={`state s-${d.state.toLowerCase()}`}>{d.state}</span>

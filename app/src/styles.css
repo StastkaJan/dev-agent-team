@@ -520,3 +520,28 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .must-read { margin: 0.5rem 0; }
 .must-read-item { margin: 0.25rem 0; }
 .must-read-item button { min-width: 5.5rem; }
+
+/* Sidebar layout (ui.md › Navigation by intent; docs/ui-mockups). */
+.app.sidebar-app { flex-direction: row; }
+.sidebar { flex-direction: column; gap: 2px; width: 200px; flex: none; padding: 16px 10px; border-bottom: 0; border-right: 1px solid var(--line); overflow-y: auto; flex-wrap: nowrap; }
+.sidebar .brand { font-weight: 700; font-size: 1.1rem; padding: 4px 10px 12px; }
+.sidebar .nav-group { font-size: 0.75rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); padding: 14px 10px 4px; }
+.sidebar a { display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; border-radius: 6px; color: var(--text); text-decoration: none; }
+.sidebar a:hover { background: var(--bg); }
+.sidebar a.on { background: var(--bg); font-weight: 600; }
+.sidebar-app .content { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.sidebar-app .content main { flex: 1; overflow-y: auto; }
+.subtabs { display: flex; gap: 6px; margin: 0 0 12px; }
+.subtabs a { padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); color: var(--text); text-decoration: none; }
+.subtabs a.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.group-title { font-size: 0.8rem; font-weight: 500; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); margin: 18px 0 6px; }
+.run-list { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); overflow: hidden; }
+.run-row { display: grid; grid-template-columns: minmax(0, 3fr) auto minmax(0, 1.4fr) minmax(0, 1fr) 70px; gap: 12px; align-items: center;
+  width: 100%; padding: 10px 14px; background: none; border: 0; border-top: 1px solid var(--line); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.run-row:first-child { border-top: 0; }
+.run-row:hover { background: var(--bg); }
+.run-row .run-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-row .cost { text-align: right; }
+.chip { font-size: 0.75rem; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); white-space: nowrap; }
+.chip.s-escalated { color: var(--bad, #c0392b); }
+.chip.s-done { color: var(--ok, #1e8e3e); }
