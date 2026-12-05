@@ -959,7 +959,7 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Cmd::PackageCheck => {
-            println!("{}", serde_json::to_string(&packages::list(&root)?)?);
+            println!("{}", serde_json::to_string(&packages::check(&root)?)?);
             return Ok(());
         }
         _ => {}

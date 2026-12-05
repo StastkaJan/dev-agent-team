@@ -12,9 +12,14 @@ pub enum Engine { Team, SingleAgent }
 #[serde(rename_all = "snake_case")]
 pub enum Capability { Ticket, Review }
 
+/// The newest package manifest this dat reads (ADR 0015). Within a version changes are additive;
+/// every older one keeps loading. 0: a package from before manifests.
+pub const MANIFEST: u32 = 1;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct Package {
+    #[serde(default)]
+    pub manifest: u32,
     pub id: String,
     pub version: u32,
     pub name: String,
@@ -28,6 +33,9 @@ pub struct Package {
     /// Codex model a review run can add as a second reviewer.
     #[serde(default)]
     pub codex_model: Option<String>,
+    /// Author fields under `x-*` (ADR 0015); any other unknown field is refused at load.
+    #[serde(flatten, default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub extra: std::collections::BTreeMap<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -57,6 +65,10 @@ pub fn load(root: &Path, id: &str) -> Result<Package> {
     let p: Package = serde_json::from_str(&std::fs::read_to_string(dir.join("package.json"))?)
         .with_context(|| format!("package {id}"))?;
     ensure!(p.id == id && p.version > 0 && !p.name.trim().is_empty(), "invalid package metadata: {id}");
+    ensure!(p.manifest <= MANIFEST, "package {id} has manifest {}; this dat reads up to {MANIFEST}: update dat", p.manifest);
+    if let Some(k) = p.extra.keys().find(|k| !k.starts_with("x-")) {
+        bail!("package {id}: unknown field `{k}` (author fields go under `x-…`)");
+    }
     ensure!(!p.capabilities.is_empty(), "package {id} has no workflows");
     if p.engine == Engine::Team {
         ensure!(id == "team" && !p.subagents && p.codex_model.is_none(), "team engine is reserved for the existing workflows");
@@ -87,7 +99,7 @@ pub fn create(root: &Path, id: &str, model: &str) -> Result<Package> {
         description: "Single lead for ticket implementation and PR review.".into(),
         engine: Engine::SingleAgent,
         capabilities: vec![Capability::Ticket, Capability::Review],
-        model: Some(model.into()), subagents: false, codex_model: None,
+        model: Some(model.into()), subagents: false, codex_model: None, manifest: MANIFEST, extra: Default::default(),
     };
     std::fs::write(dir.join("package.json"), serde_json::to_vec_pretty(&package)?)?;
     for (name, prompt) in [
@@ -118,6 +130,15 @@ pub fn list(root: &Path) -> Result<Vec<Package>> {
     }
     packages.sort_by_key(|p| (p.id != "team", p.name.clone()));
     Ok(packages)
+}
+
+/// `package check`: every package loads, and states its manifest (ADR 0015: required for authors).
+pub fn check(root: &Path) -> Result<Vec<Package>> {
+    let all = list(root)?;
+    if let Some(p) = all.iter().find(|p| p.manifest == 0) {
+        bail!("package {}: add `\"manifest\": {MANIFEST}` to its package.json", p.id);
+    }
+    Ok(all)
 }
 
 pub fn select(root: &Path, id: &str, capability: Capability, subagents: bool) -> Result<Selection> {
@@ -250,5 +271,37 @@ mod tests {
         assert!(selection.package(&root).is_err());
         let old: crate::flow::Ctx = serde_json::from_str("{}").unwrap();
         assert!(old.package.is_none());
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    use super::*;
+
+    fn write(root: &Path, id: &str, json: serde_json::Value) {
+        let dir = root.join("packages").join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in ["triage.md", "work.md", "review.md"] { std::fs::write(dir.join(f), "x").unwrap(); }
+        std::fs::write(dir.join("package.json"), json.to_string()).unwrap();
+    }
+
+    /// ADR 0015's confirmation: an old package still loads; an unknown field is refused, `x-*` kept;
+    /// a newer manifest asks for a newer dat; `package check` wants the manifest stated.
+    #[test]
+    fn manifests_load_old_refuse_unknown_and_newer() {
+        let d = tempfile::tempdir().unwrap();
+        let base = |extra: serde_json::Value| { let mut v = serde_json::json!({"id": "p", "version": 1, "name": "P", "description": "d",
+            "engine": "single_agent", "capabilities": ["ticket", "review"], "model": "opus"});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); v };
+        write(d.path(), "p", base(serde_json::json!({})));
+        assert_eq!(load(d.path(), "p").unwrap().manifest, 0, "from before manifests: still loads");
+        assert!(check(d.path()).unwrap_err().to_string().contains("\"manifest\": 1"));
+        write(d.path(), "p", base(serde_json::json!({"manifest": 1, "x-team": {"owner": "jan"}})));
+        assert_eq!(load(d.path(), "p").unwrap().extra["x-team"]["owner"], "jan");
+        assert_eq!(check(d.path()).unwrap().len(), 1);
+        write(d.path(), "p", base(serde_json::json!({"manifest": 1, "modle": "typo"})));
+        assert!(load(d.path(), "p").unwrap_err().to_string().contains("unknown field `modle`"));
+        write(d.path(), "p", base(serde_json::json!({"manifest": MANIFEST + 1})));
+        assert!(load(d.path(), "p").unwrap_err().to_string().contains("update dat"));
     }
 }
