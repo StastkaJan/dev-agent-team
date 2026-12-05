@@ -75,6 +75,10 @@ pub(crate) struct Session {
     pub client: String,
     /// True for a `key:` principal (a connector.sock session with a preamble).
     pub paired: bool,
+    /// The protocol version the hello agreed (ADR 0017): a message that changes within the
+    /// supported range branches on it.
+    #[allow(dead_code)] // one version is supported today
+    pub version: u32,
     pub tx: mpsc::Sender<Msg>,
     /// At most `MAX_FOLLOWS` follows at once on this connection.
     follows: Arc<Semaphore>,
@@ -92,7 +96,7 @@ impl Session {
 #[cfg(test)]
 impl Session {
     pub(crate) fn for_test(id: u64, client: &str, tx: mpsc::Sender<Msg>) -> Session {
-        Session { id, client: client.into(), paired: proto::is_key_principal(client), tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) }
+        Session { id, client: client.into(), paired: proto::is_key_principal(client), version: proto::VERSION, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) }
     }
 }
 
@@ -972,7 +976,7 @@ impl Daemon {
             (Door::Daemon, Msg::Hello { client, .. }) if proto::is_key_principal(&client) => {
                 refuse(r, w, format!("{} the client `key:…` names a paired laptop; an SSH session can't", proto::FORBIDDEN)).await
             }
-            (Door::Daemon, Msg::Hello { version, client }) => self.hello(sid, version, client, false, r, w).await,
+            (Door::Daemon, Msg::Hello { protocol, client, .. }) => self.hello(sid, protocol, client, false, r, w).await,
             (Door::Daemon, Msg::Pipe { id, git_protocol }) => self.pipe_session(id, git_protocol, r, w),
             (Door::Daemon, m @ (Msg::Via { .. } | Msg::Admin(_))) => {
                 let what = if matches!(m, Msg::Via { .. }) { "via" } else { "admin" };
@@ -1002,14 +1006,14 @@ impl Daemon {
                 }
                 let Some(second) = first_line(&mut r, &mut w, "hello after the preamble").await? else { return Ok(()) };
                 match proto::decode(&second) {
-                    Ok(Msg::Hello { version, client }) => {
+                    Ok(Msg::Hello { protocol, client, .. }) => {
                         self.paired_sessions.fetch_add(1, Ordering::SeqCst);
                         // The laptop chose `client`, and maybe `controller` (each up to LINE_MAX): log
                         // at most 200 chars of each, escaped, so neither forges a log line.
                         let shown: String = client.chars().take(200).collect();
                         let controller: String = controller.chars().take(200).collect();
                         eprintln!("worker daemon: session {sid}: {controller:?} ({principal}); its hello names {shown:?}");
-                        self.hello(sid, version, principal, true, r, w).await
+                        self.hello(sid, protocol, principal, true, r, w).await
                     }
                     _ => refuse(r, w, "rpc: expected hello after the connector's preamble".into()).await,
                 }
@@ -1020,13 +1024,14 @@ impl Daemon {
         }
     }
 
-    /// Answers `hello`; on this protocol version, serves the session as `principal`.
-    async fn hello(self: Arc<Self>, sid: u64, version: u32, principal: String, paired: bool, r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) -> Result<()> {
-        proto::write_msg(&mut w, &Msg::Ok(json!({"version": proto::VERSION, "worker": self.name, "release": self.dat_release}))).await?;
-        if version != proto::VERSION {
+    /// Answers `hello`; when the laptop's protocol range overlaps ours, serves the session as `principal`.
+    async fn hello(self: Arc<Self>, sid: u64, theirs: proto::Range, principal: String, paired: bool, r: BufReader<OwnedReadHalf>, mut w: OwnedWriteHalf) -> Result<()> {
+        let (reply, agreed) = proto::hello_reply(theirs, &self.name, self.dat_release.as_deref());
+        proto::write_msg(&mut w, &reply).await?;
+        let Some(version) = agreed else {
             return Ok(()); // the laptop reports "update dat on <worker>"
-        }
-        self.rpc_loop(sid, principal, paired, r, w).await
+        };
+        self.rpc_loop(sid, principal, paired, version, r, w).await
     }
 
     /// An admin session (plan decision 2): `first`, then any further `admin` lines.
@@ -1208,13 +1213,13 @@ impl Daemon {
     /// socket never blocks the reader and the reader never blocks the writer.
     /// Every line is capped at `LINE_MAX`: an over-long one ends this session (after an error
     /// the writer delivers), never the daemon.
-    async fn rpc_loop(self: Arc<Self>, sid: u64, client: String, paired: bool, mut r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
+    async fn rpc_loop(self: Arc<Self>, sid: u64, client: String, paired: bool, version: u32, mut r: BufReader<OwnedReadHalf>, w: OwnedWriteHalf) -> Result<()> {
         let (tx, rx) = mpsc::channel::<Msg>(OUT_CAP);
         let (writer, close) = spawn_writer(w, rx);
         if !self.add_task(sid, writer.abort_handle()) {
             return Ok(()); // ended meanwhile (`cancel_principal`)
         }
-        let me = Session { id: sid, client, paired, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) };
+        let me = Session { id: sid, client, paired, version, tx, follows: Arc::new(Semaphore::new(MAX_FOLLOWS)), status: Arc::new(Semaphore::new(1)) };
         loop {
             match proto::read_line_capped(&mut r, LINE_MAX).await? {
                 Line::Eof => return Ok(()),
@@ -2444,7 +2449,7 @@ mod tests {
             assert!(refused(&mut c).await.contains("expected hello"), "{second:?} after a preamble");
         }
         let mut c = Client::connect(&conn).await;
-        c.send(&Msg::Hello { version: proto::VERSION, client: "t".into() }).await;
+        c.send(&Msg::hello("t")).await;
         assert!(refused(&mut c).await.contains("via or admin"), "no bare hello on connector.sock");
         let mut c = Client::connect(&conn).await;
         c.send(&Msg::Via { principal: "key:short".into(), controller: "x".into() }).await;
@@ -2456,7 +2461,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _d = up(tmp.path()).await;
         let mut s = Client::connect(&socket_path(tmp.path())).await;
-        s.send(&Msg::Hello { version: proto::VERSION, client: key(1) }).await;
+        s.send(&Msg::hello(key(1))).await;
         assert!(refused(&mut s).await.starts_with("forbidden:"));
         // A laptop whose hostname is `key` is an ordinary SSH client.
         let mut ok = Client::hello_as(&socket_path(tmp.path()), "key:/home/alice/dat").await;
@@ -2893,7 +2898,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _d = up(tmp.path()).await;
         let mut c = Client::connect(&socket_path(tmp.path())).await;
-        c.send(&Msg::Hello { version: proto::VERSION, client: "t".into() }).await;
+        c.send(&Msg::hello("t")).await;
         assert_eq!(c.recv().await, Some(Msg::Ok(json!({"version": proto::VERSION, "worker": "test-worker", "release": crate::worker::link::release()}))));
         c.send(&Msg::Ping(3)).await;
         assert_eq!(c.recv().await, Some(Msg::Pong(3)));
@@ -2926,8 +2931,30 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _d = up(tmp.path()).await;
         let mut c = Client::connect(&socket_path(tmp.path())).await;
-        c.send(&Msg::Hello { version: 99, client: "t".into() }).await;
-        assert_eq!(c.recv().await, Some(Msg::Ok(json!({"version": proto::VERSION, "worker": "test-worker", "release": crate::worker::link::release()}))));
+        c.send(&Msg::Hello { protocol: proto::Range::exact(99), caps: vec![], client: "t".into() }).await;
+        let want = json!({"version": proto::VERSION, "protocol": proto::SUPPORTED, "caps": [], "worker": "test-worker", "release": crate::worker::link::release()});
+        assert_eq!(c.recv().await, Some(Msg::Ok(want)));
+        assert_eq!(c.recv().await, None);
+    }
+
+    /// ADR 0017, the daemon's half: a laptop whose range reaches into ours is served at the
+    /// highest common version (here a laptop at N+1 that still speaks N); one past it is
+    /// answered and closed.
+    #[tokio::test]
+    async fn a_laptop_range_that_overlaps_is_served_at_the_common_version() {
+        let tmp = tempfile::tempdir().unwrap();
+        let _d = up(tmp.path()).await;
+        let newer = proto::Range { min: proto::VERSION, max: proto::VERSION + 1 };
+        let mut c = Client::connect(&socket_path(tmp.path())).await;
+        c.send(&Msg::Hello { protocol: newer, caps: vec!["later".into()], client: "t".into() }).await;
+        let reply = c.recv().await.unwrap();
+        assert_eq!(proto::check_hello_reply("w", &reply).unwrap().version, proto::VERSION);
+        assert!(matches!(&reply, Msg::Ok(v) if v["version"] == proto::VERSION));
+        c.send(&Msg::Ping(1)).await;
+        assert_eq!(c.recv().await, Some(Msg::Pong(1)));
+        let mut c = Client::connect(&socket_path(tmp.path())).await;
+        c.send(&Msg::Hello { protocol: proto::Range { min: proto::VERSION + 1, max: proto::VERSION + 2 }, caps: vec![], client: "t".into() }).await;
+        assert!(matches!(c.recv().await, Some(Msg::Ok(_))));
         assert_eq!(c.recv().await, None);
     }
 
@@ -4580,7 +4607,7 @@ exit 0
         .expect("the daemon read the preamble within 5 s");
         let mut admin = Client::admin(&conn, json!({"cancel_principal": key(1)})).await;
         assert_eq!(admin.recv().await, Some(Msg::Ok(json!({"cancelled": 0}))));
-        let hello = Msg::Hello { version: proto::VERSION, client: "test".into() };
+        let hello = Msg::hello("test");
         let job = serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap();
         a.send_raw(format!("{}\n{}\n", proto::encode(&hello), proto::encode(&start("late", "agent_job", job))).as_bytes()).await;
         assert_eq!(a.recv().await, None, "the session was ended before its hello");
@@ -4597,7 +4624,7 @@ exit 0
         let hold = d.daemon.first_lines.write().await;
         let mut a = Client::connect(&conn).await;
         let via = Msg::Via { principal: key(1), controller: "test-laptop".into() };
-        let hello = Msg::Hello { version: proto::VERSION, client: "test".into() };
+        let hello = Msg::hello("test");
         let job = serde_json::to_value(fake_job(&["x"; 20], 100)).unwrap();
         let lines = [via, hello, start("late", "agent_job", job)].iter().map(|m| format!("{}\n", proto::encode(m))).collect::<String>();
         a.send_raw(lines.as_bytes()).await;

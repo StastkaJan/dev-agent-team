@@ -9,6 +9,7 @@ use dat_remote::ws::WsLink;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
+use crate::worker::proto::Range;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -35,7 +36,14 @@ pub enum Ctl {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Hello {
+    /// The laptop's highest protocol version: all a worker from before ranges reads.
     pub proto: u32,
+    /// The laptop's protocol range (ADR 0017); absent from a laptop before ranges, which speaks `proto` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<Range>,
+    /// The laptop's optional message types (ADR 0017).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub caps: Vec<String>,
     #[serde(default)]
     pub release: Option<String>,
     #[serde(default)]
@@ -43,6 +51,19 @@ pub struct Hello {
     /// The laptop's arch (R2d decision 1); absent from an R1 laptop.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub arch: Option<String>,
+}
+
+impl Hello {
+    /// This laptop's hello: its protocol range and caps, the rest left for the caller.
+    pub fn ours() -> Hello {
+        let p = crate::worker::proto::SUPPORTED;
+        Hello { proto: p.max, protocol: Some(p), caps: crate::worker::proto::caps(), ..Default::default() }
+    }
+
+    /// The laptop's protocol range.
+    pub fn range(&self) -> Range {
+        self.protocol.unwrap_or(Range::exact(self.proto))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -708,7 +729,7 @@ pub async fn unpair_client(eps: &Endpoints, key: &[u8; 32], me: &Keypair) -> Res
     let direct_failed = legs.direct_failed;
     let (mut s, _) = legs.result.map_err(|e| e.context(DirectFailed(direct_failed)))?;
     s.cap_json(JSON_CAP);
-    let hello = Hello { proto: crate::worker::proto::VERSION, ..Default::default() };
+    let hello = Hello::ours();
     hello_by(&mut s, &hello, deadline).await.map_err(|e| if direct_failed { e.context(DirectFailed(true)) } else { e })?;
     tokio::time::timeout_at(deadline, send_ctl(&mut s, &Ctl::Unpair {})).await.map_err(|_| anyhow!("the worker didn't take the unpair request in time"))??;
     let answer = tokio::time::timeout(UNPAIR_LIMIT, async {
@@ -779,7 +800,7 @@ pub(crate) mod tests {
     fn connector_messages_have_fixed_spellings() {
         let j = |m: &Ctl| serde_json::to_value(m).unwrap();
         assert_eq!(
-            j(&Ctl::Hello(Hello { proto: 4, release: Some("0.1.0-alpha.6".into()), images: [("dat/agent-base".into(), "sha".into())].into(), arch: None })),
+            j(&Ctl::Hello(Hello { proto: 4, release: Some("0.1.0-alpha.6".into()), images: [("dat/agent-base".into(), "sha".into())].into(), arch: None, ..Default::default() })),
             json!({"hello": {"proto": 4, "release": "0.1.0-alpha.6", "images": {"dat/agent-base": "sha"}}})
         );
         let with_arch = json!({"hello": {"proto": 4, "release": "0.2.0", "images": {"dat/box": "b"}, "arch": "x86_64"}});

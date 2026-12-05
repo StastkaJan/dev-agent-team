@@ -8,13 +8,75 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWrite, AsyncWriteExt};
 
-/// Protocol version; laptop and worker must match. 2: blobs (`blob_put`, `blob_get`, results
+/// The highest protocol version this dat speaks (ADR 0017: the two sides agree on the highest
+/// version both support, see `Range::agree`). 2: blobs (`blob_put`, `blob_get`, results
 /// over `BLOB_INLINE_MAX` as `{"$blob": …}`), `GitOp::ChangedFiles`, detached `prepare_worktree`.
 /// 3: MCP calls (`mcp_call`, `mcp_reply`), `blob_get` of a stored blob, `mcp_probe`.
 /// 4: the connector's `via` principal, op owners, `forbidden:`, `updating:`, `admin` (relay spec §5.3).
 /// 6: peer worktrees (`PeerCheckout.branch`, `reset`), `refresh_peer`, peer files, `GateSpec.target`,
 /// `SyncSpec.extra`, dat-box cwd, `JobSpec.peers`.
 pub const VERSION: u32 = 6;
+/// The oldest protocol version this dat still speaks: 6 and older differ in fields an older
+/// peer would silently drop, so nothing older is compatible.
+pub const MIN_VERSION: u32 = 6;
+/// The protocol versions this dat speaks, sent in every hello.
+pub const SUPPORTED: Range = Range { min: MIN_VERSION, max: VERSION };
+/// Optional message types this dat handles within the agreed version (ADR 0017): a peer sends one
+/// only when the other's `caps` names it. None yet.
+pub const CAPS: &[&str] = &[];
+
+/// A supported protocol version range, `{"min": …, "max": …}` on the wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Range {
+    pub min: u32,
+    pub max: u32,
+}
+
+impl Range {
+    /// A peer from before ranges sends one `version`: it speaks exactly that one.
+    pub fn exact(v: u32) -> Range {
+        Range { min: v, max: v }
+    }
+
+    /// The `protocol` field of a hello or its reply, else its old `version` field.
+    fn of(v: &Value) -> Option<Range> {
+        if let Ok(r) = serde_json::from_value::<Range>(v["protocol"].clone()) {
+            return Some(r);
+        }
+        u32::try_from(v["version"].as_u64()?).ok().map(Range::exact)
+    }
+
+    /// The highest version both ranges hold, or `None` (one side must update).
+    pub fn agree(self, other: Range) -> Option<u32> {
+        let v = self.max.min(other.max);
+        (v >= self.min.max(other.min)).then_some(v)
+    }
+}
+
+impl std::fmt::Display for Range {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        if self.min == self.max { write!(f, "{}", self.max) } else { write!(f, "{}..{}", self.min, self.max) }
+    }
+}
+
+/// The caps a hello or its reply names; absent from a peer before ADR 0017.
+fn caps_of(v: &Value) -> Vec<String> {
+    v["caps"].as_array().map(|a| a.iter().filter_map(|c| c.as_str().map(String::from)).collect()).unwrap_or_default()
+}
+
+/// `CAPS`, owned, for a hello.
+pub fn caps() -> Vec<String> {
+    CAPS.iter().map(|c| c.to_string()).collect()
+}
+
+/// What a hello agreed: the worker's name, the protocol version both sides speak from now on (later
+/// code branches on it) and the worker's optional message types.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Agreed {
+    pub worker: String,
+    pub version: u32,
+    pub caps: Vec<String>,
+}
 /// A refusal that is an escalation, never a retry (spec §5.3).
 pub const FORBIDDEN: &str = "forbidden:";
 /// A `start` refused while the daemon drains for an update (spec §5.3): a wait.
@@ -121,10 +183,12 @@ pub fn as_blob_result(v: &Value) -> Option<BlobRef> {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Msg {
-    /// Handshake; encoded by hand as `{"op":"hello",…}`.
+    /// Handshake; encoded by hand as `{"op":"hello","version":max,"protocol":{"min","max"},"caps":[…],…}`.
+    /// `version` stays for a daemon from before ranges, which reads only it; a hello with only
+    /// `version` is `Range::exact(version)`.
     #[serde(skip)]
-    Hello { version: u32, client: String },
-    /// Handshake reply: `{"version": N, "worker": "<name>"}`.
+    Hello { protocol: Range, caps: Vec<String>, client: String },
+    /// Handshake reply: `{"version": agreed, "protocol": {…}, "caps": […], "worker": "<name>"}`.
     Ok(Value),
     /// A message the other side could not handle.
     Error(String),
@@ -223,7 +287,7 @@ impl Msg {
 /// One line, without the newline.
 pub fn encode(m: &Msg) -> String {
     match m {
-        Msg::Hello { version, client } => json!({"op": "hello", "version": version, "client": client}).to_string(),
+        Msg::Hello { protocol, caps, client } => json!({"op": "hello", "version": protocol.max, "protocol": protocol, "caps": caps, "client": client}).to_string(),
         m => serde_json::to_string(m).expect("rpc messages serialize"),
     }
 }
@@ -231,9 +295,8 @@ pub fn encode(m: &Msg) -> String {
 pub fn decode(line: &str) -> Result<Msg> {
     let v: Value = serde_json::from_str(line.trim()).context("rpc: not a JSON line")?;
     if v["op"] == "hello" {
-        let version = v["version"].as_u64().context("rpc: hello without a version")?;
-        let version = u32::try_from(version).context("rpc: hello version out of range")?;
-        return Ok(Msg::Hello { version, client: v["client"].as_str().unwrap_or_default().into() });
+        let protocol = Range::of(&v).context("rpc: hello without a protocol version")?;
+        return Ok(Msg::Hello { protocol, caps: caps_of(&v), client: v["client"].as_str().unwrap_or_default().into() });
     }
     serde_json::from_value(v).context("rpc: unknown message")
 }
@@ -309,15 +372,32 @@ impl SeqGate {
     }
 }
 
-/// The daemon's reply to `hello`; returns the worker's own name.
-pub fn check_hello_reply(worker: &str, reply: &Msg) -> Result<String> {
+impl Msg {
+    /// This dat's hello as `client`.
+    pub fn hello(client: impl Into<String>) -> Msg {
+        Msg::Hello { protocol: SUPPORTED, caps: caps(), client: client.into() }
+    }
+}
+
+/// The daemon's answer to a hello from `theirs`: its reply, and the agreed version (`None`: the
+/// daemon closes after the reply and the laptop reports "update dat on …"). The reply's `version`
+/// is the agreed one, so a laptop from before ranges, which demands an exact match, still works
+/// when its version is in `SUPPORTED`.
+pub fn hello_reply(theirs: Range, worker: &str, release: Option<&str>) -> (Msg, Option<u32>) {
+    let agreed = SUPPORTED.agree(theirs);
+    let reply = json!({"version": agreed.unwrap_or(VERSION), "protocol": SUPPORTED, "caps": CAPS, "worker": worker, "release": release});
+    (Msg::Ok(reply), agreed)
+}
+
+/// The daemon's reply to `hello`: the worker's own name and the agreed version.
+pub fn check_hello_reply(worker: &str, reply: &Msg) -> Result<Agreed> {
     match reply {
         Msg::Ok(v) => {
-            let theirs = v["version"].as_u64().map_or(0, |n| u32::try_from(n).unwrap_or(u32::MAX));
-            if theirs != VERSION {
+            let theirs = Range::of(v).unwrap_or(Range::exact(0));
+            let Some(version) = SUPPORTED.agree(theirs) else {
                 return Err(crate::worker::VersionMismatch { worker: worker.into(), theirs }.into());
-            }
-            Ok(v["worker"].as_str().unwrap_or(worker).to_string())
+            };
+            Ok(Agreed { worker: v["worker"].as_str().unwrap_or(worker).to_string(), version, caps: caps_of(v) })
         }
         // The daemon's `forbidden:` refusal of the session (the tombstone after a removal is a wait).
         Msg::Error(e) if e.starts_with(FORBIDDEN) => Err(crate::worker::forbidden(worker, e)),
@@ -358,7 +438,8 @@ mod tests {
 
     #[test]
     fn messages_match_the_wire_format() {
-        wire(&Msg::Hello { version: 1, client: "laptop".into() }, r#"{"op":"hello","version":1,"client":"laptop"}"#);
+        wire(&Msg::Hello { protocol: Range { min: 6, max: 7 }, caps: vec!["x".into()], client: "laptop".into() },
+            r#"{"op":"hello","version":7,"protocol":{"min":6,"max":7},"caps":["x"],"client":"laptop"}"#);
         wire(&Msg::Ok(json!({"version": 1, "worker": "desk"})), r#"{"ok":{"version":1,"worker":"desk"}}"#);
         wire(&Msg::Error("bad".into()), r#"{"error":"bad"}"#);
         wire(&Msg::Start { id: "a1".into(), op: "git".into(), args: json!({"wt": "/w"}) }, r#"{"start":{"id":"a1","op":"git","args":{"wt":"/w"}}}"#);
@@ -409,6 +490,7 @@ mod tests {
         assert!(decode("not json").is_err());
         assert!(decode(r#"{"bogus":1}"#).is_err());
         assert!(decode(r#"{"op":"hello"}"#).is_err(), "hello needs a version");
+        assert!(decode(r#"{"op":"hello","protocol":{"min":6}}"#).is_err(), "a half range and no version is no version");
         assert!(decode(r#"{"op":"hello","version":4294967297}"#).is_err(), "a version past u32 does not wrap to 1");
     }
 
@@ -504,9 +586,54 @@ mod tests {
         assert_eq!(updating_text("0.1.0-alpha.7", 3), "updating: 0.1.0-alpha.7, waiting for 3 jobs");
     }
 
+    /// ADR 0017: the highest version in both ranges, or none.
+    #[test]
+    fn ranges_agree_on_the_highest_common_version() {
+        let r = |min, max| Range { min, max };
+        assert_eq!(r(5, 6).agree(r(6, 6)), Some(6), "a laptop at N and a daemon at N-1..N");
+        assert_eq!(r(6, 6).agree(r(5, 6)), Some(6));
+        assert_eq!(r(5, 7).agree(r(4, 6)), Some(6));
+        assert_eq!(r(5, 6).agree(r(5, 5)), Some(5), "a laptop at N-1 still talks to a daemon at N-1..N");
+        assert_eq!(r(6, 6).agree(r(7, 8)), None);
+        assert_eq!(r(6, 7).agree(r(4, 5)), None);
+        assert_eq!((r(6, 6).to_string(), r(5, 6).to_string()), ("6".into(), "5..6".into()));
+    }
+
+    /// A peer from before ranges sends and answers with `version` only: it speaks exactly that one.
+    #[test]
+    fn an_old_peer_s_version_is_a_one_version_range() {
+        let old = decode(r#"{"op":"hello","version":6,"client":"laptop"}"#).unwrap();
+        assert_eq!(old, Msg::Hello { protocol: Range::exact(6), caps: vec![], client: "laptop".into() });
+        // Its reply too: what an old daemon at VERSION says is agreed at VERSION.
+        let a = check_hello_reply("desk", &Msg::Ok(json!({"version": VERSION, "worker": "desk-pc"}))).unwrap();
+        assert_eq!(a, Agreed { worker: "desk-pc".into(), version: VERSION, caps: vec![] });
+        // An old laptop demands `version == its own`: the reply's version is the agreed one.
+        let (reply, agreed) = hello_reply(Range::exact(VERSION), "w", None);
+        assert_eq!((reply.clone(), agreed), (Msg::Ok(json!({"version": VERSION, "protocol": SUPPORTED, "caps": [], "worker": "w", "release": null})), Some(VERSION)));
+        // An old one below MIN_VERSION hears our max and closes with "update dat".
+        let (reply, agreed) = hello_reply(Range::exact(MIN_VERSION - 1), "w", None);
+        assert_eq!((reply.clone(), agreed), (Msg::Ok(json!({"version": VERSION, "protocol": SUPPORTED, "caps": [], "worker": "w", "release": null})), None));
+    }
+
+    /// ADR 0017's confirmation, the laptop's half: this dat at N talks to a daemon that speaks
+    /// N-1..N, and a daemon with no overlap is refused at the hello with "update dat".
+    #[test]
+    fn the_hello_reply_agrees_within_the_range() {
+        let a = check_hello_reply("desk", &Msg::Ok(json!({"version": VERSION, "protocol": {"min": VERSION - 1, "max": VERSION}, "caps": ["later"], "worker": "d"}))).unwrap();
+        assert_eq!(a, Agreed { worker: "d".into(), version: VERSION, caps: vec!["later".into()] });
+        let a = check_hello_reply("desk", &Msg::Ok(json!({"version": VERSION, "protocol": {"min": MIN_VERSION, "max": VERSION + 3}, "worker": "d"}))).unwrap();
+        assert_eq!(a.version, VERSION, "a newer daemon speaks down to us");
+        for theirs in [json!({"min": VERSION + 1, "max": VERSION + 2}), json!({"min": 2, "max": MIN_VERSION - 1})] {
+            let e = check_hello_reply("desk", &Msg::Ok(json!({"version": 0, "protocol": theirs, "worker": "d"}))).unwrap_err();
+            let m = e.downcast_ref::<crate::worker::VersionMismatch>().expect("a version mismatch");
+            assert_eq!(serde_json::to_value(m.theirs).unwrap(), theirs);
+            assert!(e.to_string().starts_with("update dat on desk") && e.to_string().contains(&SUPPORTED.to_string()), "{e}");
+        }
+    }
+
     #[test]
     fn handshake_checks_the_version() {
-        assert_eq!(check_hello_reply("desk", &Msg::Ok(json!({"version": VERSION, "worker": "desk-pc"}))).unwrap(), "desk-pc");
+        assert_eq!(check_hello_reply("desk", &Msg::Ok(json!({"version": VERSION, "worker": "desk-pc"}))).unwrap().worker, "desk-pc");
         let e = check_hello_reply("desk", &Msg::Ok(json!({"version": 99, "worker": "desk-pc"}))).unwrap_err();
         assert!(e.downcast_ref::<crate::worker::VersionMismatch>().is_some());
         assert!(e.to_string().starts_with("update dat on desk"), "{e}");
@@ -514,7 +641,7 @@ mod tests {
         // R2c: the daemon's reply names its release; a laptop that doesn't know the field ignores it.
         for release in [json!("0.2.0"), json!(null)] {
             let reply = Msg::Ok(json!({"version": VERSION, "worker": "desk-pc", "release": release}));
-            assert_eq!(check_hello_reply("desk", &reply).unwrap(), "desk-pc");
+            assert_eq!(check_hello_reply("desk", &reply).unwrap().worker, "desk-pc");
         }
     }
 

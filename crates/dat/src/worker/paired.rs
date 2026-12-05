@@ -85,8 +85,8 @@ pub async fn open(root: &Path, name: &str, p: &Paired) -> Result<link::Opened> {
     let key = p.key_bytes().with_context(|| format!("worker {name}: bad paired.key"))?;
     let me = laptop_key_for_link(root)?;
     let eps = endpoints(root, name, p);
-    let hello = link::Hello { proto: super::proto::VERSION, release: link::release(), images: super::stale::expected(root, name),
-        arch: Some(std::env::consts::ARCH.into()) };
+    let hello = link::Hello { release: link::release(), images: super::stale::expected(root, name),
+        arch: Some(std::env::consts::ARCH.into()), ..link::Hello::ours() };
     match link::open_client(&eps, &key, &me, &hello).await {
         Ok(opened) => {
             if opened.direct_failed {
@@ -112,8 +112,8 @@ pub async fn try_endpoints(root: &Path, name: &str, p: &Paired) -> Result<Via> {
     let key = p.key_bytes().with_context(|| format!("worker {name}: bad paired.key"))?;
     let me = laptop_key_for_link(root)?;
     let eps = p.endpoints();
-    let hello = link::Hello { proto: super::proto::VERSION, release: link::release(), images: super::stale::expected(root, name),
-        arch: Some(std::env::consts::ARCH.into()) };
+    let hello = link::Hello { release: link::release(), images: super::stale::expected(root, name),
+        arch: Some(std::env::consts::ARCH.into()), ..link::Hello::ours() };
     match link::open_client(&eps, &key, &me, &hello).await {
         Ok(opened) => Ok(opened.via),
         Err(e) => Err(open_failed(name, &eps, e)),

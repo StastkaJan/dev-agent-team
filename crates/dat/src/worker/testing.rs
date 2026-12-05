@@ -372,7 +372,7 @@ impl Client {
 
     pub async fn hello_as(sock: &Path, client: &str) -> Client {
         let mut c = Self::connect(sock).await;
-        c.send(&Msg::Hello { version: proto::VERSION, client: client.into() }).await;
+        c.send(&Msg::hello(client)).await;
         assert!(matches!(c.recv().await, Some(Msg::Ok(_))));
         c
     }
@@ -385,7 +385,7 @@ impl Client {
     pub async fn via_as(sock: &Path, principal: &str, client: &str) -> Client {
         let mut c = Self::connect(sock).await;
         c.send(&Msg::Via { principal: principal.into(), controller: "test-laptop".into() }).await;
-        c.send(&Msg::Hello { version: proto::VERSION, client: client.into() }).await;
+        c.send(&Msg::hello(client)).await;
         assert!(matches!(c.recv().await, Some(Msg::Ok(_))));
         c
     }

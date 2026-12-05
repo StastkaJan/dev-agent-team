@@ -5694,13 +5694,13 @@ mod tests {
         }
         let lost = anyhow::Error::new(crate::worker::WorkerLost { worker: "w".into(), secs: 900, last: "refused".into() });
         assert_eq!(crate::host::wait_cause(&lost), Some(("w".into(), "unreachable for 900 s: refused".into())), "the name once, in the note's prefix");
-        let mismatch = anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: 0 });
+        let mismatch = anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: crate::worker::proto::Range::exact(0) });
         assert!(crate::host::wait_cause(&mismatch).is_none(), "a protocol mismatch escalates at once");
         assert!(crate::host::wait_cause(&anyhow::anyhow!("run key")).is_none());
         // A failed probe waits, unless the worker speaks another protocol (spec §3.5).
         let failed = probe_failed("w", anyhow::anyhow!("connection refused"));
         assert_eq!(crate::host::wait_cause(&failed).map(|c| c.0), Some("w".into()));
-        let mismatch = probe_failed("w", anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: 0 }));
+        let mismatch = probe_failed("w", anyhow::Error::new(crate::worker::VersionMismatch { worker: "w".into(), theirs: crate::worker::proto::Range::exact(0) }));
         assert!(crate::host::wait_cause(&mismatch).is_none() && mismatch.is::<crate::worker::VersionMismatch>());
         // Each text names the worker once: the note is "waiting for w: <why>".
         let offline = || anyhow::Error::new(crate::worker::WorkerOffline { worker: "w".into(), why: "relay: host offline".into() });

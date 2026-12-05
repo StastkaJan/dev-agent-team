@@ -25,6 +25,7 @@ jq -n \
   $policy[0] as $p | $info[0] as $i | {
     version: $version,
     proto: $i.proto,
+    proto_min: $i.proto_min,
     auto: (($p.not_auto // {}) | has($version) | not),
     rollback_to_previous: (($p.no_rollback // {}) | has($version) | not),
     min_updater: $p.min_updater,

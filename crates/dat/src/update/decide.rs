@@ -315,7 +315,7 @@ mod tests {
     }
 
     fn side(base: &str, proto: u32) -> Side {
-        Side { proto, contexts: [("dat/agent-base", base), ("dat/box", "bbbb")].map(|(i, d)| (i.to_string(), d.to_string())).into() }
+        Side { proto: crate::worker::proto::Range::exact(proto), contexts: [("dat/agent-base", base), ("dat/box", "bbbb")].map(|(i, d)| (i.to_string(), d.to_string())).into() }
     }
     fn side_02() -> Side {
         side("a02", 3)
@@ -349,8 +349,8 @@ mod tests {
             updater: true,
             side: side_02(),
             previous: Some((v("0.1.0"), side_01())),
-            previous_info: Some(ReleaseInfo { version: "0.1.0".into(), proto: 4, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }),
-            current_info: Some(ReleaseInfo { version: "0.2.0".into(), proto: 4, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }),
+            previous_info: Some(ReleaseInfo { version: "0.1.0".into(), proto: 4, proto_min: None, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }),
+            current_info: Some(ReleaseInfo { version: "0.2.0".into(), proto: 4, proto_min: None, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true }),
             state: State { current: Some("0.2.0".into()), previous: Some("0.1.0".into()), ..Default::default() },
             installing: false,
             recovering: false,
@@ -387,7 +387,7 @@ mod tests {
     }
 
     fn hello(release: Option<&str>, side: &Side) -> Hello {
-        Hello { proto: side.proto, release: release.map(String::from), images: side.contexts.clone(), arch: Some(ARCH.into()) }
+        Hello { proto: side.proto.max, protocol: Some(side.proto), release: release.map(String::from), images: side.contexts.clone(), arch: Some(ARCH.into()), caps: vec![] }
     }
 
     fn attempt(to: &str, step: Step, by: By, mode: Mode) -> Attempt {
@@ -613,7 +613,7 @@ mod tests {
         assert_eq!(kind(&a.reply), "laptop_older", "not the retained previous");
         assert_eq!(a.action, Action::None);
 
-        let a = run(&f, &hello(Some("0.1.0"), &side("a00", prev.proto)));
+        let a = run(&f, &hello(Some("0.1.0"), &side("a00", prev.proto.max)));
         assert_eq!(kind(&a.reply), "laptop_older", "the previous doesn't fit this laptop either");
     }
 

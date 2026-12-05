@@ -175,6 +175,10 @@ impl Fwd {
 
 /// One connection to a worker daemon; dead for good once any of its tasks ends.
 pub struct Conn {
+    /// The protocol version the hello agreed (ADR 0017): a message that changes within the
+    /// supported range branches on it.
+    #[allow(dead_code)] // one version is supported today
+    pub version: u32,
     tx: mpsc::Sender<Msg>,
     /// Op id → its followers: a call, and a cancel waiting for the op to end.
     subs: Mutex<HashMap<String, Vec<mpsc::UnboundedSender<Msg>>>>,
@@ -202,11 +206,11 @@ pub struct Conn {
 }
 
 impl Conn {
-    fn spawn(r: BufReader<BoxRead>, w: BoxWrite, child: Option<tokio::process::Child>, pid_file: Option<(PathBuf, String)>,
+    fn spawn(r: BufReader<BoxRead>, w: BoxWrite, version: u32, child: Option<tokio::process::Child>, pid_file: Option<(PathBuf, String)>,
         alive: Option<Arc<AtomicU64>>, relay: Option<Arc<mcp_relay::Relay>>) -> Arc<Conn> {
         let (tx, rx) = mpsc::channel(super::daemon::OUT_CAP);
         let conn = Arc::new(Conn {
-            tx, subs: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()), asks: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()),
+            version, tx, subs: Mutex::new(HashMap::new()), starts: Mutex::new(HashMap::new()), asks: Mutex::new(HashMap::new()), tunnels: Mutex::new(HashMap::new()),
             fwds: Mutex::new(HashMap::new()), follows: Semaphore::new(FOLLOWS),
             dead: AtomicBool::new(false), heard_ms: AtomicU64::new(now_ms()), scaled: alive.is_some(), alive, tasks: Mutex::new(vec![]), child: Mutex::new(child),
             pid_file, relay,
@@ -892,7 +896,7 @@ impl RemoteExecutor {
         };
         let mut r = BufReader::new(r);
         let handshake = async {
-            proto::write_msg(&mut w, &Msg::Hello { version: proto::VERSION, client: self.client_id() }).await?;
+            proto::write_msg(&mut w, &Msg::hello(self.client_id())).await?;
             let reply = match tokio::time::timeout(HELLO_TIMEOUT, proto::read_line_capped(&mut r, LINE_MAX)).await.context("no handshake reply")?? {
                 Line::Text(l) => l,
                 Line::TooLong => bail!("the worker's handshake reply is longer than {LINE_MAX} bytes"),
@@ -900,16 +904,19 @@ impl RemoteExecutor {
             };
             proto::check_hello_reply(&self.name, &proto::decode(&reply)?)
         };
-        if let Err(e) = handshake.await {
-            if let Some((path, _)) = &pid_file {
-                let _ = std::fs::remove_file(path); // the child dies with this scope
+        let agreed = match handshake.await {
+            Ok(a) => a,
+            Err(e) => {
+                if let Some((path, _)) = &pid_file {
+                    let _ = std::fs::remove_file(path); // the child dies with this scope
+                }
+                return Err(e);
             }
-            return Err(e);
-        }
+        };
         if let Some(via) = via {
             self.record_link(via);
         }
-        Ok(Conn::spawn(r, w, child, pid_file, alive, Some(self.relay.clone())))
+        Ok(Conn::spawn(r, w, agreed.version, child, pid_file, alive, Some(self.relay.clone())))
     }
 
     /// `data/workers/<name>/link.json` `{via, at}` (`at` in unix s): how the runs' connection
@@ -3729,7 +3736,7 @@ exit 0
             let (ours, mut theirs) = tokio::io::duplex(1 << 16);
             let (r, w) = tokio::io::split(ours);
             let alive = paired.then(|| Arc::new(AtomicU64::new(now_ms())));
-            let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), None, None, alive.clone(), None);
+            let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), proto::VERSION, None, None, alive.clone(), None);
             let feed = tokio::spawn(async move {
                 use tokio::io::AsyncWriteExt;
                 for _ in 0..25 {
@@ -3756,7 +3763,7 @@ exit 0
         let (ours, _theirs) = tokio::io::duplex(1 << 16);
         let (r, w) = tokio::io::split(ours);
         let alive = Some(Arc::new(AtomicU64::new(now_ms())));
-        let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), None, None, alive, None);
+        let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), proto::VERSION, None, None, alive, None);
         tokio::time::sleep(SILENCE_LIMIT + Duration::from_millis(500)).await;
         assert!(!c.is_dead(), "past SILENCE_LIMIT, within the paired one");
         tokio::time::sleep(PAIRED_SILENCE_LIMIT - SILENCE_LIMIT + Duration::from_millis(500)).await;
@@ -3771,7 +3778,7 @@ exit 0
             let (ours, theirs) = tokio::io::duplex(64 << 10);
             let (r, w) = tokio::io::split(ours);
             let alive = paired.then(|| Arc::new(AtomicU64::new(now_ms())));
-            let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), None, None, alive.clone(), None);
+            let c = Conn::spawn(BufReader::new(Box::new(r)), Box::new(w), proto::VERSION, None, None, alive.clone(), None);
             let (mut tr, mut tw) = tokio::io::split(theirs);
             // Reads the slow way: 64 KiB every 125 ms, 512 KiB/s.
             let reader = tokio::spawn(async move {
