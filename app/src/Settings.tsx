@@ -170,10 +170,7 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
     const own = data.repo_info?.[r.name]?.token_secret;
     if (r.vcs === "local") return <span className="muted">—</span>;
     if (own) return <>own token <span className="nowrap">{masked(secret(own))}</span></>;
-    // One provider token serves every repo of that provider without its own (decided 2026-12-05).
-    const sharing = data.repos.filter((x) => x.vcs === r.vcs && !data.repo_info?.[x.name]?.token_secret).length;
-    return <>{connLogin(conns?.find((c, i) => i > 0 && c.kind === r.vcs))}{" "}
-      <span className="small muted nowrap">· shared by {sharing} repo{sharing === 1 ? "" : "s"}</span></>;
+    return <>{connLogin(conns?.find((c, i) => i > 0 && c.kind === r.vcs))} <span className="small muted nowrap">· from Connections</span></>;
   };
   const trackerForm = <div className="settings-grid">
     <label>Tracker<select value={data.tracker.kind} onChange={(e) => patch({ tracker: { ...data.tracker, kind: e.target.value } })}><option value="jira">Jira</option><option value="local">Local sandbox</option></select></label>
