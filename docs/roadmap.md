@@ -156,6 +156,10 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   a GUARD- PR adding `checks/baseline/*.txt` or `eslint-suppressions.json` raises one
   `cleanup_proposal` per repo and rule, `create run` enqueues a CLEANUP- run (≤ 30 occurrences),
   whose shrinking PR raises the next card. Not built: the size test in code (the agent decides).
+- **0023**: its context corrected (no caching mirror on `main`; `setup_host` with the app's
+  login). dat-proxy serves a read-only credentialed mirror on 3129; repo `registries:` (npm,
+  composer) give gate containers mirror URLs, the token stays in the proxy. Not built: boxes,
+  caching, scoped-npm and composer lockfile URLs, cargo/PyPI.
 - **0028** waits for its condition (a repo needing a variable `files:` can't give).
 
 ## Done

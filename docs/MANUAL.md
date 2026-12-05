@@ -319,6 +319,25 @@ aym:
   A host that is only on a private network (an internal registry on a VPN) can't be
   reached from a box in either mode.
 
+### Private registries (`registries:`)
+
+A repository without a box whose gates install from a private npm or composer registry lists
+it on its entry; the token stays in dat's secrets (`.env`) and only dat-proxy uses it:
+
+```yaml
+  registries:
+    - {name: gh, kind: npm, url: https://npm.pkg.github.com, secret: NPM_GH, scope: "@acme"}
+    - {name: packagist, kind: composer, url: https://repo.packagist.com/acme, secret: PACKAGIST}
+```
+
+A secret with a `:` (`token:<token>` for Private Packagist) is sent as HTTP Basic, else as
+`Bearer`. The gate container gets mirror URLs only (`http://dat-proxy:3129/<job>/<name>/`, read
+only): npm through `npm_config_registry` or `npm_config_@scope:registry`; composer has no env for
+repositories, so its setup command adds `$DAT_REGISTRY_<NAME>` itself, e.g.
+`composer config -g secure-http false && composer config -g repositories.acme composer "$DAT_REGISTRY_PACKAGIST" && composer install`.
+Lockfile URLs on a private host go through the mirror only for an unscoped npm registry.
+Repositories with `stack` don't get the mirror yet ([ADR 0023](adr/0023-private-registries-via-mirror.md)).
+
 ### Agent shell (`agent_shell`)
 
 Normally agents only see their gates' results after a job. With `agent_shell: true` (needs
