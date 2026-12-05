@@ -1827,7 +1827,11 @@ impl App {
             PrDraft => self.pr_draft(key, ctx).await?,
             CiWait => self.ci_wait(key, ctx).await?,
             Uat => self.issue_uat(key, ctx).await?,
-            PrReady => self.pr_ready(key, ctx).await?,
+            // Without `remote_review` the run ends once its PR is ready, unwatched (ADR 0004).
+            PrReady => match self.pr_ready(key, ctx).await? {
+                PrMonitor if !self.checks(ctx)?.remote_review => Done,
+                next => next,
+            },
             PrMonitor => self.pr_monitor(ctx).await?,
             WaitingQuota => {
                 let (_, prev, _) = self.load(key)?;
@@ -1910,7 +1914,12 @@ impl App {
     /// The routes this run may take: its package's, minus the profile's forbidden ones. A run
     /// without a package is the team's, which allows every route.
     pub(crate) fn routes(&self, ctx: &Ctx) -> Result<Vec<Route>> {
-        let forbid = &self.profile.routes.forbid;
+        let mut forbid = self.profile.routes.forbid.clone();
+        // A floor that always checks the plan allows only the route that has one (workflows.md).
+        if self.profile.checks_floor.plan_approve == Some(crate::packages::PlanApprove::Always) {
+            forbid.extend([Route::Quick, Route::Standard]);
+        }
+        let forbid = &forbid;
         Ok(match &ctx.package {
             Some(s) => s.package(&self.root)?.allowed_routes(forbid),
             None => Route::ALL.into_iter().filter(|r| !forbid.contains(r)).collect(),
@@ -1946,9 +1955,23 @@ impl App {
         Ok(IssueState::Planning)
     }
 
-    /// PR_DRAFT, or LOCAL_REVIEW first when the profile wants the branch looked at before a push.
+    /// The run's user checks (ADR 0004): its package's, else the built-in ones (`big_only` plan
+    /// check, the profile's `review_before_pr`, PR monitoring), never below the check floor. A
+    /// package below the floor is refused.
+    pub(crate) fn checks(&self, ctx: &Ctx) -> Result<crate::packages::RunChecks> {
+        let builtin = crate::packages::RunChecks { plan_approve: crate::packages::PlanApprove::BigOnly,
+            local_review: self.profile.vcs_defaults.review_before_pr, remote_review: true };
+        let floor = &self.profile.checks_floor;
+        let declared = match &ctx.package {
+            Some(s) => { let p = s.package(&self.root)?; p.keeps_floor(floor)?; p.checks.unwrap_or_default() }
+            None => Default::default(),
+        };
+        Ok(declared.resolve(builtin, floor))
+    }
+
+    /// PR_DRAFT, or LOCAL_REVIEW first when the run's checks want the branch looked at before a push.
     pub(crate) fn before_pr(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
-        if !self.profile.vcs_defaults.review_before_pr {
+        if !self.checks(ctx)?.local_review {
             return Ok(IssueState::PrDraft);
         }
         self.compute_tiers(ctx);
@@ -2605,6 +2628,7 @@ impl App {
             input["repos"] = self.repos_json(ctx);
         }
         input["feedback"] = json!(ctx.feedback);
+        self.checks(ctx)?;
         let mut plan = self.manager_plan(key, ctx, &mut input).await?;
         // Plan review (workflows.md): before a plan the member approves, a fresh plan_reviewer;
         // blocking findings go back to the manager up to PLAN_REVIEW_ROUNDS times.
@@ -2697,13 +2721,22 @@ impl App {
         json!(repos)
     }
 
-    /// The plan review card when the plan waits for the requester: a big plan, many chunks, the
-    /// review label, or a run with peers (spec §4: a big ticket, which shows its peers).
+    /// The plan review card when the plan waits for the requester: the run's `plan_approve` check
+    /// (ADR 0004); on `big_only`, a big plan, many chunks, the review label, or a run with peers
+    /// (spec §4: a big ticket, which shows its peers). `planning` surfaces a checks error first;
+    /// here one asks (fails closed).
     fn plan_review_card(&self, ctx: &Ctx, plan: &Value) -> Option<Value> {
+        use crate::packages::PlanApprove;
         let chunks = plan["chunks"].as_array().map_or(0, Vec::len);
         let pr = &self.profile.plan_review;
         let labelled = ctx.issue.as_ref().is_some_and(|i| i.labels.contains(&pr.label));
-        if !(plan["size"] == "big" || chunks > pr.max_chunks || labelled || !ctx.peers.is_empty()) {
+        let big = plan["size"] == "big" || chunks > pr.max_chunks || labelled || !ctx.peers.is_empty();
+        let asks = match self.checks(ctx).map_or(PlanApprove::Always, |c| c.plan_approve) {
+            PlanApprove::Always => true,
+            PlanApprove::BigOnly => big,
+            PlanApprove::Never => false,
+        };
+        if !asks {
             return None;
         }
         // The peers clause only where another repo could be a peer.
@@ -6393,6 +6426,41 @@ mod tests {
         let alone = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         let card = alone.plan_review_card(&single, &big).unwrap();
         assert_eq!(card["how"], "answer `approve`, or give corrections", "no other repo can be a peer: as before");
+    }
+
+    /// ADR 0004: a package's `checks` replace the built-in plan check and `review_before_pr`
+    /// where it declares them, never below the profile's floor; without `checks` nothing changes.
+    #[test]
+    fn package_checks_drive_the_plan_and_local_review_over_the_floor() {
+        use crate::packages::{PlanApprove, RunChecks, Selection};
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "checks_floor: {remote_review: true}\n", "aym: {vcs: local}\n");
+        let pkg = |id: &str, engine: &str, extra: Value| {
+            let dir = tmp.path().join("packages").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in ["triage.md", "work.md", "review.md"] { std::fs::write(dir.join(f), "x").unwrap(); }
+            let mut v = json!({"manifest": 1, "id": id, "version": 1, "name": id, "description": "d", "engine": engine, "capabilities": ["ticket"]});
+            if engine == "single_agent" { v["model"] = json!("m"); }
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            std::fs::write(dir.join("package.json"), v.to_string()).unwrap();
+        };
+        let run = |id: &str| Ctx { repo: Some("aym".into()), package: Some(Selection { id: id.into(), version: 1, subagents: false, claude: true, codex: false }), ..Default::default() };
+        pkg("plain", "single_agent", json!({}));
+        pkg("lax", "single_agent", json!({"checks": {"local_review": false}}));
+        pkg("unwatched", "single_agent", json!({"checks": {"remote_review": false}}));
+        pkg("team", "team", json!({"routes": ["full"], "checks": {"plan_approve": "always"}}));
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let builtin = RunChecks { plan_approve: PlanApprove::BigOnly, local_review: true, remote_review: true };
+        assert_eq!(app.checks(&run("plain")).unwrap(), builtin, "no `checks`: as before");
+        assert_eq!(app.checks(&Ctx::default()).unwrap(), builtin);
+        let mut lax = run("lax");
+        assert_eq!(app.before_pr("L-1", &mut lax).unwrap(), IssueState::PrDraft, "the package drops the local review");
+        assert!(app.checks(&run("unwatched")).unwrap_err().to_string().contains("below the team's check floor"));
+        // `plan_approve: always`: even a small plan waits; the built-in check lets it go on.
+        let small = json!({"size": "small", "chunks": [{"title": "c"}]});
+        assert!(app.plan_review_card(&run("team"), &small).is_some());
+        assert_eq!(app.plan_review_card(&run("plain"), &small), None);
     }
 
     /// A root with primary `aym` and peer `pr` (both local VCS with commits and compose stacks);

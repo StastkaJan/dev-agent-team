@@ -92,6 +92,9 @@ pub struct Profile {
     pub plan_review: PlanReview,
     #[serde(default)]
     pub routes: Routes,
+    /// The checks every package keeps at least (ADR 0004); unset: none required.
+    #[serde(default)]
+    pub checks_floor: crate::packages::Checks,
     #[serde(default)]
     pub pr: PrRules,
     #[serde(default)]

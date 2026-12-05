@@ -348,8 +348,10 @@ assets: [skills/repo-conventions@^1]
   their limits set, checks valid for the routes, skill sizes (description ≤ 1 KB, body ≤ 8 KB;
   the error says "distill it for the role"), and checks **not below the team's check floor**
   (which may also forbid routes).
-- **Check floor:** the team profile sets the minimum checks (e.g. `local_review: true` for every
-  issue-track package). Packages may add checks but never lower them; installs of a package below
+- **Check floor:** the team profile sets the minimum checks in `checks_floor:` (same keys as a
+  package's `checks`, e.g. `local_review: true` for every issue-track package). A package without
+  `checks` (or a key it leaves out) runs as before: `plan_approve: big_only`, `local_review` from
+  `vcs_defaults.review_before_pr`, `remote_review: true`; a run never goes below the floor. Packages may add checks but never lower them; installs of a package below
   the floor are refused, including chat-drafted ones (threat model #14).
 - A run pins `id@version`; upgrades apply to new runs only.
 - Built-in: `team` (all routes), `light` (`quick`, `standard`; `opus-light` on `main`, renamed

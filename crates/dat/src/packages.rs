@@ -13,6 +13,57 @@ pub enum Engine { Team, SingleAgent }
 #[serde(rename_all = "snake_case")]
 pub enum Capability { Ticket, Review }
 
+/// When the manager's plan waits for the member (workflows.md › User checks), weakest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlanApprove { Never, BigOnly, Always }
+
+impl PlanApprove {
+    pub fn as_str(self) -> &'static str {
+        match self { PlanApprove::Never => "never", PlanApprove::BigOnly => "big_only", PlanApprove::Always => "always" }
+    }
+}
+
+/// User checks a package declares, or the team's check floor (ADR 0004). Unset: the package
+/// leaves that check as dat runs it without `checks` (the floor: requires nothing).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Checks {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_approve: Option<PlanApprove>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub local_review: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub remote_review: Option<bool>,
+}
+
+/// The checks a run takes, every one decided.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RunChecks { pub plan_approve: PlanApprove, pub local_review: bool, pub remote_review: bool }
+
+impl Checks {
+    /// The first check this package sets below `floor`, said as the error a refusal shows.
+    pub fn below(&self, floor: &Checks) -> Option<String> {
+        let why = |own: String, min: String| format!("`{own}` is below the team's check floor (`{min}`); a package may add checks, never remove them");
+        if let Some((own, min)) = self.plan_approve.zip(floor.plan_approve).filter(|(own, min)| own < min) {
+            return Some(why(format!("plan_approve: {}", own.as_str()), format!("plan_approve: {}", min.as_str())));
+        }
+        [("local_review", self.local_review, floor.local_review), ("remote_review", self.remote_review, floor.remote_review)]
+            .into_iter().find(|(_, own, min)| *own == Some(false) && *min == Some(true))
+            .map(|(name, _, _)| why(format!("{name}: false"), format!("{name}: true")))
+    }
+
+    /// A run's checks: what the package declares, else `default` (dat's behaviour without
+    /// `checks`), never below `floor`.
+    pub fn resolve(&self, default: RunChecks, floor: &Checks) -> RunChecks {
+        RunChecks {
+            plan_approve: self.plan_approve.unwrap_or(default.plan_approve).max(floor.plan_approve.unwrap_or(PlanApprove::Never)),
+            local_review: self.local_review.unwrap_or(default.local_review) || floor.local_review == Some(true),
+            remote_review: self.remote_review.unwrap_or(default.remote_review) || floor.remote_review == Some(true),
+        }
+    }
+}
+
 /// The newest package manifest this dat reads (ADR 0015). Within a version changes are additive;
 /// every older one keeps loading. 0: a package from before manifests.
 pub const MANIFEST: u32 = 1;
@@ -37,6 +88,9 @@ pub struct Package {
     /// Routes a run of this package may take (ADR 0022); empty: what its engine can run.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<Route>,
+    /// User checks (ADR 0004); unset: dat's built-in ones.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checks: Option<Checks>,
     /// Author fields under `x-*` (ADR 0015); any other unknown field is refused at load.
     #[serde(flatten, default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
@@ -76,6 +130,10 @@ pub fn load(root: &Path, id: &str) -> Result<Package> {
     ensure!(!p.capabilities.is_empty(), "package {id} has no workflows");
     // `standard` reviews with the team's code_reviewer and verifier; `full` is the team itself.
     ensure!(p.engine == Engine::Team || p.routes.iter().all(|r| *r == Route::Quick), "package {id}: a single-agent package runs only the quick route");
+ // Only `full` has a plan to approve (workflows.md › Plan check).
+    if p.checks.as_ref().is_some_and(|c| c.plan_approve == Some(PlanApprove::Always)) {
+        ensure!(p.engine == Engine::Team && p.routes == [Route::Full], "package {id}: `plan_approve: always` needs `routes: [full]`");
+    }
     if p.engine == Engine::Team {
         ensure!(id == "team" && !p.subagents && p.codex_model.is_none(), "team engine is reserved for the existing workflows");
     } else {
@@ -105,7 +163,7 @@ pub fn create(root: &Path, id: &str, model: &str) -> Result<Package> {
         description: "Single lead for ticket implementation and PR review.".into(),
         engine: Engine::SingleAgent,
         capabilities: vec![Capability::Ticket, Capability::Review],
-        model: Some(model.into()), subagents: false, codex_model: None, routes: vec![], manifest: MANIFEST, extra: Default::default(),
+        model: Some(model.into()), subagents: false, codex_model: None, routes: vec![], checks: None, manifest: MANIFEST, extra: Default::default(),
     };
     std::fs::write(dir.join("package.json"), serde_json::to_vec_pretty(&package)?)?;
     for (name, prompt) in [
@@ -138,12 +196,14 @@ pub fn list(root: &Path) -> Result<Vec<Package>> {
     Ok(packages)
 }
 
-/// `package check`: every package loads, and states its manifest (ADR 0015: required for authors).
-pub fn check(root: &Path) -> Result<Vec<Package>> {
+/// `package check`: every package loads, states its manifest (ADR 0015: required for authors)
+/// and keeps the team's check floor (ADR 0004).
+pub fn check(root: &Path, floor: &Checks) -> Result<Vec<Package>> {
     let all = list(root)?;
     if let Some(p) = all.iter().find(|p| p.manifest == 0) {
         bail!("package {}: add `\"manifest\": {MANIFEST}` to its package.json", p.id);
     }
+    for p in &all { p.keeps_floor(floor)?; }
     Ok(all)
 }
 
@@ -174,6 +234,14 @@ impl Selection {
 }
 
 impl Package {
+    /// Refused when its checks go below the team's floor (installs, `package check`, a run).
+    pub fn keeps_floor(&self, floor: &Checks) -> Result<()> {
+        match self.checks.as_ref().and_then(|c| c.below(floor)) {
+            Some(why) => bail!("package {}: {why}", self.id),
+            None => Ok(()),
+        }
+    }
+
     /// The routes this package allows, minus those the team profile forbids (its check floor).
     pub fn allowed_routes(&self, forbid: &[Route]) -> Vec<Route> {
         let own: &[Route] = match (self.routes.is_empty(), self.engine) {
@@ -311,10 +379,10 @@ mod manifest_tests {
             v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); v };
         write(d.path(), "p", base(serde_json::json!({})));
         assert_eq!(load(d.path(), "p").unwrap().manifest, 0, "from before manifests: still loads");
-        assert!(check(d.path()).unwrap_err().to_string().contains("\"manifest\": 1"));
+        assert!(check(d.path(), &Checks::default()).unwrap_err().to_string().contains("\"manifest\": 1"));
         write(d.path(), "p", base(serde_json::json!({"manifest": 1, "x-team": {"owner": "jan"}})));
         assert_eq!(load(d.path(), "p").unwrap().extra["x-team"]["owner"], "jan");
-        assert_eq!(check(d.path()).unwrap().len(), 1);
+        assert_eq!(check(d.path(), &Checks::default()).unwrap().len(), 1);
         write(d.path(), "p", base(serde_json::json!({"manifest": 1, "modle": "typo"})));
         assert!(load(d.path(), "p").unwrap_err().to_string().contains("unknown field `modle`"));
         write(d.path(), "p", base(serde_json::json!({"manifest": MANIFEST + 1})));
@@ -338,5 +406,34 @@ mod manifest_tests {
         let team = load(&root, "team").unwrap();
         assert_eq!(team.allowed_routes(&[]), Route::ALL);
         assert_eq!(team.allowed_routes(&[Route::Quick]), [Route::Standard, Route::Full]);
+    }
+
+    /// ADR 0004: a package adds checks over the floor but can't remove one it requires; one that
+    /// declares nothing runs dat's built-in checks.
+    #[test]
+    fn checks_add_to_the_floor_never_below_it() {
+        let floor: Checks = serde_json::from_value(serde_json::json!({"local_review": true, "plan_approve": "big_only"})).unwrap();
+        let builtin = RunChecks { plan_approve: PlanApprove::BigOnly, local_review: false, remote_review: true };
+        assert_eq!(Checks::default().resolve(builtin, &Checks::default()), builtin, "no checks: unchanged");
+        assert_eq!(Checks::default().resolve(builtin, &floor).local_review, true, "the floor wins over the profile default");
+        let adds: Checks = serde_json::from_value(serde_json::json!({"plan_approve": "always", "remote_review": true})).unwrap();
+        assert_eq!((adds.below(&floor), adds.resolve(builtin, &floor).plan_approve), (None, PlanApprove::Always));
+        let removes: Checks = serde_json::from_value(serde_json::json!({"local_review": false})).unwrap();
+        assert!(removes.below(&floor).unwrap().contains("`local_review: false` is below the team's check floor"));
+        assert_eq!(removes.resolve(builtin, &floor).local_review, true, "a run never goes below the floor");
+        assert!(removes.below(&Checks::default()).is_none(), "without a floor a package may drop it");
+        let never: Checks = serde_json::from_value(serde_json::json!({"plan_approve": "never"})).unwrap();
+        assert!(never.below(&floor).unwrap().contains("plan_approve: big_only"));
+        assert!(serde_json::from_value::<Checks>(serde_json::json!({"local_reviw": true})).is_err(), "a typo is refused");
+
+        // In a manifest: `package check` refuses a package below the floor; `always` needs `full`.
+        let d = tempfile::tempdir().unwrap();
+        let p = |checks: serde_json::Value| serde_json::json!({"manifest": 1, "id": "p", "version": 1, "name": "P",
+            "description": "d", "engine": "single_agent", "capabilities": ["ticket"], "model": "m", "checks": checks});
+        write(d.path(), "p", p(serde_json::json!({"local_review": false})));
+        assert!(check(d.path(), &Checks::default()).is_ok());
+        assert!(check(d.path(), &floor).unwrap_err().to_string().contains("package p: `local_review: false`"));
+        write(d.path(), "p", p(serde_json::json!({"plan_approve": "always"})));
+        assert!(load(d.path(), "p").unwrap_err().to_string().contains("needs `routes: [full]`"));
     }
 }
