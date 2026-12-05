@@ -125,12 +125,21 @@ impl std::fmt::Display for McpUnavailable {
 }
 impl std::error::Error for McpUnavailable {}
 
-/// Job hit its turn limit; whatever it wrote is committed as a wip commit.
+/// Job hit its turn limit; whatever it wrote is committed as a wip commit. The loops it
+/// repeated are named, so an escalation or the next attempt sees where the turns went.
 #[derive(Debug)]
-pub struct OutOfTurns(String);
+pub struct OutOfTurns(String, Vec<dat_core::stream::Loop>);
 impl std::fmt::Display for OutOfTurns {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "{} ran out of turns; its work so far is committed", self.0)
+        write!(f, "{} ran out of turns; its work so far is committed", self.0)?;
+        self.1.iter().try_for_each(|l| write!(f, "; it hit {} {} times", l.pattern, l.times))
+    }
+}
+
+impl OutOfTurns {
+    /// One line per loop for the next attempt's feedback (ADR 0009: a redirect note, no model call).
+    fn hints(&self) -> impl Iterator<Item = String> + '_ {
+        self.1.iter().map(|l| format!("Your previous run hit {} {} times; change approach instead of repeating it.", l.pattern, l.times))
     }
 }
 impl std::error::Error for OutOfTurns {}
@@ -1175,6 +1184,11 @@ impl App {
                     round with the new packages installed. Code against the new API as far as you can read it (e.g. from /refs)."));
             }
         }
+        if let (false, Some(_), Some(obj)) = (finalize, &work_cfg, input.as_object_mut()) {
+            if let Some(facts) = crate::facts::text(&self.root, &self.profile.name, &work_repo(ctx)) {
+                obj.insert("repo_facts".into(), json!(facts));
+            }
+        }
         if let Some(repo) = &work_cfg {
             agent.workspace = repo.workspace(&agent.workspace).with_context(|| format!("role {role}: workspace"))?;
             // Every round of a glob role says which files are whose, not only the first.
@@ -1255,10 +1269,14 @@ impl App {
             // `recorded`: a crash came after this op's `job_finished` but before the run forgot
             // the op; its events (and quota) are not written twice. `started`: this attempt's
             // `job_started` row.
+            // Repeated failures in the job's stream (ADR 0009): a settled job's are in its transcript.
+            let mut watch = dat_core::stream::LoopWatch::default();
             let (cred_id, state, op, recorded, started, out) = match settled.take() {
                 Some((r, out)) => {
                     // This machine's copy of input.json and the transcript (the app reads them here).
                     runner::job_dir(&self.root, &job_id, &input)?;
+                    let transcript = std::fs::read_to_string(self.root.join("data/jobs").join(&job_id).join("stream.jsonl")).unwrap_or_default();
+                    transcript.lines().for_each(|l| watch.line(l));
                     let state = self.db(|c| db::cred_state(c, &r.credential))?;
                     let recorded = self.db(|c| Ok(c.query_row(
                         "SELECT EXISTS(SELECT 1 FROM events WHERE job_id = ?1 AND kind = 'job_finished' AND json_extract(json, '$.op') = ?2)",
@@ -1331,7 +1349,7 @@ impl App {
                         self.save_ctx(key, ctx)?;
                         drop(op_lock);
                     }
-                    let out = exec.agent_job(spec, &op, &mut |_: &str, sig: &Signal| pool::apply(&mut state, sig, db::now()), self.box_sink(key)).await;
+                    let out = exec.agent_job(spec, &op, &mut |line: &str, sig: &Signal| { watch.line(line); pool::apply(&mut state, sig, db::now()) }, self.box_sink(key)).await;
                     drop(reservation);
                     (cred_id, state, remote.then_some(op), false, Some(started), out)
                 }
@@ -1388,14 +1406,18 @@ impl App {
                     return Err(e);
                 }
             };
+            let loops = watch.loops();
             if !recorded {
                 self.db(|c| {
                     db::save_cred_state(c, &state)?;
+                    for l in &loops {
+                        db::event(c, Some(key), Some(&job_id), "failure_loop", &json!({"role": role, "pattern": l.pattern, "times": l.times}))?;
+                    }
                     db::event(c, Some(key), Some(&job_id), "job_finished", &json!({
                         "role": role, "credential": cred_id, "error": out.error.as_ref().map(|e| format!("{e:?}")),
                         "timed_out": out.timed_out, "cost_usd": out.cost_usd, "tokens": out.tokens, "models": out.models,
                         "turns": out.turns, "max_turns": agent.max_turns, "out_of_turns": out.max_turns,
-                        "output": out.output, "op": op}))
+                        "loops": loops, "output": out.output, "op": op}))
                 })?;
             }
             self.forget_op(key, ctx, &*exec, op.as_deref())?;
@@ -1456,7 +1478,7 @@ impl App {
                     if let (Some(w), true) = (&wt, writes) {
                         self.checkpoint(key, ctx, &*exec, w, &format!("wip({role}): ran out of turns")).await?;
                     }
-                    return Err(OutOfTurns(role.into()).into());
+                    return Err(OutOfTurns(role.into(), loops).into());
                 }
                 _ => bail!("{role} failed (timed_out={}): {}", out.timed_out, out.text.unwrap_or_default()),
             }
@@ -1809,6 +1831,7 @@ impl App {
                 ctx.feedback.push("Your previous run ran out of turns before finishing. Its changes are committed \
                     (see `git diff` against base_sha in /work). Do not redo them: continue the remaining work, \
                     then return the structured output.".into());
+                ctx.feedback.extend(e.downcast_ref::<OutOfTurns>().into_iter().flat_map(OutOfTurns::hints));
                 self.save_ctx(key, ctx)?;
                 return Ok(IssueState::Planning);
             }
@@ -4692,6 +4715,9 @@ impl App {
                 }
                 if let Err(e) = self.guardrail_answers() {
                     eprintln!("guardrail proposals: {e:#}");
+                }
+                if let Err(e) = self.fact_answers() {
+                    eprintln!("fact proposals: {e:#}");
                 }
                 if let Err(e) = self.cleanup_answers() {
                     eprintln!("cleanup proposals: {e:#}");

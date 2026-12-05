@@ -50,6 +50,7 @@ impl App {
             let examples: Vec<String> = rows.iter().filter_map(|r| r.1.clone()).take(3).collect();
             Ok((runs, from_reviews, examples, proposed))
         })?;
+        if runs.len() >= RUNS { self.fact_check(key, repo, rule, &runs, finding)?; }
         if proposed || runs.len() < RUNS { return Ok(()) }
         let from = if from_reviews { " (from reviews of others' PRs: the rule would land in a repo others own; raise it with them first)" } else { "" };
         self.inbox_add(key, "guardrail_proposal", &format!("Guardrail for {repo}: {rule} in {} runs{from}", runs.len()), json!({

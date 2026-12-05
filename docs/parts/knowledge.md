@@ -133,3 +133,7 @@ Three file-based steps, each kept only if `eval_summary.py` shows fewer turns or
 2. **Skills for roles** as in the section above, from `packages/<id>/skills/` and `skills/`.
 3. **Facts file.** `facts.md` beside the repo entry in the profile, mounted like a skill; new
    lines are proposed as a confirm card with evidence. Confirmation counting waits for the server.
+   Built (ADR 0009): the team file is `profiles/<profile>/facts/<repo>.md` (changed by PR); a
+   `config`/`docs` `rule_key` kept in 3 distinct runs raises a `fact_proposal` card, and `keep`
+   appends its line to the member's `config/local/<profile>/facts/<repo>.md`. Both reach every job
+   on the repo as `repo_facts` (8 KB bound).
