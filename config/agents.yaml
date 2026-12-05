@@ -13,6 +13,8 @@ agents:
   scout:          { model: opus, max_turns: 30 }
   manager:        { model: opus }
   manager_tiebreak: { model: opus, max_turns: 20 }
+  # ADR 0021: called only where the chunk loop would escalate; reads its input, returns one action.
+  chunk_lead:     { model: sonnet, max_turns: 10, tools: [Read], workspace: { mode: none } }
   test_author:
     model: opus
     tools: [Read, Grep, Glob, Edit, Write, Bash]

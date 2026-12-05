@@ -144,6 +144,114 @@ impl OutOfTurns {
 }
 impl std::error::Error for OutOfTurns {}
 
+/// A role returned `blocked`; the implementer's is a chunk lead point (ADR 0021).
+#[derive(Debug)]
+pub struct Blocked { pub role: String, pub summary: String }
+impl std::fmt::Display for Blocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{} blocked: {}", self.role, self.summary)
+    }
+}
+impl std::error::Error for Blocked {}
+
+/// Lead calls per chunk before a plain escalation with the history (ADR 0021 invariant 6).
+const CHUNK_LEAD_CALLS: u32 = 3;
+
+/// Where the chunk loop gave up after its rounds (ADR 0021): the error the loop returns, and
+/// what the chunk lead gets. Without a lead it escalates with `failure`, as before.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Stuck {
+    /// `red`, `guard`, `dispute`, `blocked`, `gates` or `review`.
+    pub point: String,
+    pub failure: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub gate_output: String,
+}
+impl Stuck {
+    fn err(point: &str, failure: String, gate_output: String) -> anyhow::Error {
+        Stuck { point: point.into(), failure, gate_output }.into()
+    }
+}
+impl std::fmt::Display for Stuck {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(&self.failure) }
+}
+impl std::error::Error for Stuck {}
+
+/// A step the chunk lead may rerun. Review steps aren't: a reviewer sees a head once (invariant 3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LeadStep { WriteTests, Implement }
+impl LeadStep {
+    fn chunk_step(self) -> &'static str {
+        match self { LeadStep::WriteTests => "write_tests", LeadStep::Implement => "tests_approved" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorRole { TestAuthor, Implementer }
+impl AuthorRole {
+    fn role(self) -> &'static str {
+        match self { AuthorRole::TestAuthor => "test_author", AuthorRole::Implementer => "implementer" }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReplanKind { MergeNext, Split, Reorder }
+
+/// The chunk lead's one action (ADR 0021 › The chunk lead). There is no `done`: a chunk ends only
+/// through the loop's own checks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum LeadAction {
+    Retry { step: LeadStep, note: String },
+    Route { role: AuthorRole, findings: Vec<Value> },
+    Reclassify { reason: String },
+    RequestReplan { kind: ReplanKind, reason: String },
+    Escalate { reason: String },
+}
+
+/// The chunk lead's state in the current chunk. The chosen action is saved in `runs.ctx` before
+/// its effect runs, and a restart replays it instead of asking the lead again (invariant 7).
+/// That save is the one write ADR 0013's outbox would make; the outbox itself isn't built.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChunkLead {
+    pub calls: u32,
+    /// `LeadStep`s retried in this chunk: once each.
+    pub retried: Vec<LeadStep>,
+    /// One line per step, stuck point and lead action: the lead's input and the escalation's body.
+    pub history: Vec<String>,
+    /// The point waiting for an action.
+    pub stuck: Option<Stuck>,
+    /// Chosen and allowed, its effect not yet applied.
+    pub action: Option<LeadAction>,
+    /// A retry's note, given to the jobs of the retried step.
+    pub note: Option<String>,
+    /// The lead escalated: the member's answer goes back to it with the chunk's state.
+    pub escalated: bool,
+    pub answer: Option<String>,
+}
+impl ChunkLead {
+    fn is_empty(&self) -> bool { *self == Self::default() }
+}
+
+/// Whether the lead's action may run at the chunk's current step; `Err` says why not.
+fn lead_allows(a: &LeadAction, chunk: &Value, step: &str, lead: &ChunkLead) -> std::result::Result<(), String> {
+    // Invariant 2: nothing reaches the implementer before test_reviewer approved the tests.
+    let tests_approved = chunk["tests"] == false || matches!(step, "tests_approved" | "review_code");
+    let untested = "the implementer works only after test_reviewer approved the chunk's tests";
+    match a {
+        LeadAction::Retry { step: s, .. } if lead.retried.contains(s) => Err(format!("{} was retried in this chunk already", s.chunk_step())),
+        LeadAction::Retry { step: LeadStep::Implement, .. } | LeadAction::Route { role: AuthorRole::Implementer, .. } if !tests_approved => Err(untested.into()),
+        LeadAction::Route { findings, .. } if findings.is_empty() => Err("route needs the findings to send".into()),
+        LeadAction::Reclassify { .. } if chunk["refactor"] != true => Err("only a refactor chunk can become a behaviour chunk".into()),
+        LeadAction::Retry { .. } | LeadAction::Route { .. } | LeadAction::Reclassify { .. }
+        | LeadAction::RequestReplan { .. } | LeadAction::Escalate { .. } => Ok(()),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Ctx {
@@ -173,6 +281,18 @@ pub struct Ctx {
     /// by the chunk's end, they are reviewed again (ADR 0021 invariant 4).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tests_approved: Option<String>,
+    /// The chunk lead's state for the current chunk (ADR 0021); reset when a chunk ends or a plan starts.
+    #[serde(default, skip_serializing_if = "ChunkLead::is_empty")]
+    pub chunk_lead: ChunkLead,
+    /// Rounds the current chunk step's loops have used, by loop (`write_tests`, `implement`,
+    /// `gates`, `review:<role>`): a restart goes on counting instead of starting over (ADR 0021
+    /// invariant 7). Cleared when the step changes.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub chunk_rounds: BTreeMap<String, usize>,
+    /// The head the last all-green Green gate of a chunk ran on: a chunk ends only on a head both
+    /// green and approved by `chunk_reviewer` (ADR 0021 invariant 1).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub green_head: Option<String>,
     /// The repo the current chunk changes (P2): set by `chunk()`, cleared when CHUNKS ends and
     /// on entering PLANNING. `None`: the primary.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1169,6 +1289,10 @@ impl App {
         if let (Some(text), Some(obj)) = (&ctx.instructions, input.as_object_mut()) {
             obj.insert("requester_instructions".into(), json!(text));
         }
+        // A chunk lead's `retry` note reaches every job of the retried step (ADR 0021).
+        if let (Some(n), Some(obj), false) = (&ctx.chunk_lead.note, input.as_object_mut(), finalize) {
+            obj.insert("lead_note".into(), json!(n));
+        }
         if let (Some(n), Some(obj), false) = (ctx.put_back.get(role), input.as_object_mut(), finalize) {
             obj.insert("put_back".into(), json!(put_back_note(*n, ctx.put_back_paths.get(role).map_or(&[], Vec::as_slice))));
         }
@@ -1475,7 +1599,7 @@ impl App {
                     tokio::time::sleep(std::time::Duration::from_secs(30 * (3 - transient_left))).await;
                 }
                 (_, Some(output)) if !out.is_error && output["status"] == "blocked" => {
-                    bail!("{role} blocked: {}", output["summary"].as_str().unwrap_or_default());
+                    return Err(Blocked { role: role.into(), summary: output["summary"].as_str().unwrap_or_default().into() }.into());
                 }
                 (_, Some(mut output)) if !out.is_error => {
                     if let (Some(w), true) = (&wt, writes) {
@@ -2032,6 +2156,9 @@ impl App {
             ctx.planning_rounds = if ctx.route() != Route::Full {
                 0
             } else { ctx.planning_rounds.min(MAX_PLANNING_ROUNDS).saturating_sub(1) };
+            // ADR 0021: and the chunk's loops and lead one more go.
+            ctx.chunk_rounds.clear();
+            ctx.chunk_lead.calls = ctx.chunk_lead.calls.saturating_sub(1);
         }
         if matches!(state, NeedsInfo | PlanReview | Escalated) && ctx.review.is_none() {
             if let Some(parsed) = peers::parse_answer(a) {
@@ -2049,6 +2176,16 @@ impl App {
             if let Some(r) = a.strip_prefix("route:") {
                 let pick = r.parse::<Route>().map_err(anyhow::Error::msg)?;
                 return self.promote(ctx, workflow::Trigger::Member(pick));
+            }
+        }
+        // ADR 0021: the chunk lead escalated: a direction goes back to it with the chunk's state;
+        // a retry reruns the step.
+        if state == Escalated && std::mem::take(&mut ctx.chunk_lead.escalated) {
+            if a.eq_ignore_ascii_case("retry") {
+                ctx.chunk_lead.stuck = None;
+            } else if !a.eq_ignore_ascii_case("stop") {
+                ctx.chunk_lead.answer = Some(a.into());
+                return Ok(Chunks);
             }
         }
         // The stored prev only matters to a retry or a review's answer.
@@ -2626,6 +2763,8 @@ impl App {
         ctx.feedback.clear();
         ctx.chunk_idx = 0;
         ctx.chunk_step.clear();
+        ctx.chunk_lead = ChunkLead::default();
+        ctx.chunk_rounds.clear();
         if let Some(mut card) = self.plan_review_card(ctx, &plan) {
             if !suggestions.is_empty() { card["suggestions"] = json!(suggestions); }
             if let Some(q) = plan["questions"].as_array().filter(|q| !q.is_empty()) { card["questions"] = json!(q); }
@@ -2722,12 +2861,17 @@ impl App {
         if ctx.chunk_idx == 0 && ctx.chunk_step.is_empty() && ctx.peers.iter().any(untold) {
             return Ok(IssueState::Planning);
         }
-        let chunks: Vec<Value> = ctx.plan.as_ref().and_then(|p| p["chunks"].as_array().cloned()).unwrap_or_default();
-        while ctx.chunk_idx < chunks.len() {
-            let chunk = chunks[ctx.chunk_idx].clone();
-            self.chunk(key, ctx, &chunk).await?;
+        // Read from the plan each time: a chunk lead's `reclassify` changes the chunk.
+        while let Some(chunk) = ctx.plan.as_ref().and_then(|p| p["chunks"].get(ctx.chunk_idx)).cloned() {
+            match self.chunk(key, ctx, &chunk).await? {
+                Some(IssueState::Chunks) => continue,
+                Some(next) => return Ok(next),
+                None => {}
+            }
             ctx.chunk_idx += 1;
             ctx.chunk_step.clear();
+            ctx.chunk_lead = ChunkLead::default();
+            ctx.chunk_rounds.clear();
             self.save_ctx(key, ctx)?;
         }
         set_chunk_repo(ctx, None);
@@ -3741,7 +3885,10 @@ impl App {
         ctx.main.worktree.clone().context("no worktree")
     }
 
-    async fn chunk(&self, key: &str, ctx: &mut Ctx, chunk: &Value) -> Result<()> {
+    /// One chunk's fixed sequence (workflows.md › Chunk loop). Where it gives up, the chunk lead
+    /// acts if the package has one (ADR 0021). `None`: the chunk ended; `Some(Chunks)`: it starts
+    /// again from the plan; another state: the run moves there.
+    async fn chunk(&self, key: &str, ctx: &mut Ctx, chunk: &Value) -> Result<Option<IssueState>> {
         if ctx.chunk_step.is_empty() {
             enter_chunk_repo(ctx, chunk);
         }
@@ -3749,7 +3896,12 @@ impl App {
         let layout = layout_json(&repo);
         let base = |ctx: &Ctx| json!({"chunk": chunk, "layout": layout, "brief": ctx.brief});
         loop {
-            match ctx.chunk_step.as_str() {
+            // A stuck point waiting for the lead, or its stored action after a restart.
+            if let Some(next) = self.chunk_lead(key, ctx, chunk).await? {
+                return Ok(Some(next));
+            }
+            let step = ctx.chunk_step.clone();
+            let r = async { match step.as_str() {
                 "" => {
                     // A chunk's rounds all see the peers as they are now (spec §6.5).
                     self.refresh_peers(key, ctx).await?;
@@ -3766,7 +3918,7 @@ impl App {
                 }
                 "write_tests" => {
                     let mut findings = Value::Null;
-                    for round in 0..=MAX_DEBATE_ROUNDS {
+                    for round in round_of(ctx, "write_tests", MAX_DEBATE_ROUNDS)..=MAX_DEBATE_ROUNDS {
                         let mut input = base(ctx);
                         input["findings"] = findings;
                         self.agent(key, ctx, "test_author", input).await?;
@@ -3783,19 +3935,21 @@ impl App {
                         if ok {
                             break;
                         }
+                        let output = run.map(|r| r.output).unwrap_or_default();
                         if round == MAX_DEBATE_ROUNDS {
-                            bail!(if refactor { "guard tests fail on the current code" } else { "new tests still pass before any implementation" });
+                            return Err(if refactor { Stuck::err("guard", "guard tests fail on the current code".into(), output) }
+                                else { Stuck::err("red", "new tests still pass before any implementation".into(), output) });
                         }
                         findings = if refactor {
                             json!([{"id": "guard", "severity": "blocker", "file": tests_file(&repo),
                                 "claim": "This is a refactor, but the tests fail on the current code.",
-                                "suggestion": format!("Tests must pin today's behaviour. Output:\n{}",
-                                    run.map(|r| r.output).unwrap_or_default())}])
+                                "suggestion": format!("Tests must pin today's behaviour. Output:\n{output}")}])
                         } else {
                             json!([{"id": "red", "severity": "blocker", "file": tests_file(&repo),
                                 "claim": "The test suite passes, so the new tests don't exercise the new behaviour.",
                                 "suggestion": "Assert the behaviour described in the chunk acceptance criteria."}])
                         };
+                        self.round_done(key, ctx, "write_tests", round)?;
                     }
                     ctx.chunk_step = "review_tests".into();
                 }
@@ -3829,18 +3983,159 @@ impl App {
                             self.review_loop(key, ctx, chunk, "chunk_reviewer", "implementer", true).await?;
                         }
                     }
+                    // ADR 0021 invariant 1: the chunk ends on a head the green gate and
+                    // chunk_reviewer both saw (a test edit above, or a lead's route, may follow
+                    // the last gate run).
+                    for round in 0.. {
+                        let head = self.executor(ctx)?.head(&wt).await?;
+                        if ctx.green_head.as_deref() == Some(head.as_str()) { break; }
+                        if round > MAX_DEBATE_ROUNDS {
+                            return Err(Stuck::err("gates", "the chunk's head keeps changing between the green gate and chunk review".into(), String::new()));
+                        }
+                        self.green_fix(key, ctx, chunk, &repo).await?;
+                        if self.executor(ctx)?.head(&wt).await? != head {
+                            self.review_loop(key, ctx, chunk, "chunk_reviewer", "implementer", true).await?;
+                        }
+                    }
                     ctx.tests_approved = None;
                     if name == ctx.repo.as_deref().unwrap_or_default() {
                         let head = self.executor(ctx)?.head(&wt).await?;
                         let id = chunk_id(chunk);
                         if let Some(s) = ctx.chunk_spans.last_mut().filter(|s| s.id == id) { s.end = Some(head); }
                     }
-                    return Ok(());
+                    return Ok(true);
                 }
                 other => bail!("unknown chunk step {other}"),
+            } Ok::<_, anyhow::Error>(false) }.await;
+            match r {
+                Ok(true) => return Ok(None),
+                Ok(false) => {}
+                Err(e) => {
+                    let stuck = match (e.downcast_ref::<Stuck>(), e.downcast_ref::<Blocked>()) {
+                        (Some(s), _) => s.clone(),
+                        (None, Some(b)) if b.role == "implementer" => Stuck { point: "blocked".into(), failure: b.to_string(), gate_output: String::new() },
+                        _ => return Err(e),
+                    };
+                    if !self.chunk_lead_on(ctx) {
+                        return Err(e);
+                    }
+                    ctx.chunk_lead.history.push(format!("{step}: stuck ({}): {}", stuck.point, stuck.failure.lines().next().unwrap_or_default()));
+                    ctx.chunk_lead.stuck = Some(stuck);
+                    self.save_ctx(key, ctx)?;
+                    continue;
+                }
+            }
+            if ctx.chunk_step != step {
+                ctx.chunk_rounds.clear();
+                ctx.chunk_lead.note = None;
+                if self.chunk_lead_on(ctx) {
+                    ctx.chunk_lead.history.push(format!("{} done", if step.is_empty() { "start" } else { step.as_str() }));
+                }
             }
             self.save_ctx(key, ctx)?;
         }
+    }
+
+    /// Whether the run's package has the chunk lead (ADR 0021); a run without a package is `team`'s.
+    fn chunk_lead_on(&self, ctx: &Ctx) -> bool {
+        let p = match &ctx.package {
+            Some(s) => s.package(&self.root),
+            None => crate::packages::load(&self.root, "team"),
+        };
+        self.agents.contains_key("chunk_lead") && p.is_ok_and(|p| p.chunk_lead())
+    }
+
+    /// The chunk lead at the stuck point in `ctx.chunk_lead` (ADR 0021): a stored action is
+    /// replayed, else the lead is asked, at most `CHUNK_LEAD_CALLS` times per chunk; a refused
+    /// action counts as a call. `None`: no point, or the chunk goes on at `ctx.chunk_step`.
+    async fn chunk_lead(&self, key: &str, ctx: &mut Ctx, chunk: &Value) -> Result<Option<IssueState>> {
+        loop {
+            let Some(stuck) = ctx.chunk_lead.stuck.clone() else { return Ok(None) };
+            if let Some(a) = ctx.chunk_lead.action.clone() {
+                return self.apply_lead(key, ctx, chunk, &stuck, a).await;
+            }
+            if ctx.chunk_lead.calls >= CHUNK_LEAD_CALLS {
+                ctx.chunk_lead.stuck = None;
+                bail!("{}\n\nThe chunk lead was called {CHUNK_LEAD_CALLS} times for this chunk:\n{}", stuck.failure, ctx.chunk_lead.history.join("\n"));
+            }
+            ctx.chunk_lead.calls += 1;
+            let out = self.agent(key, ctx, "chunk_lead", json!({"chunk": chunk, "plan": ctx.plan, "done_chunks": done_chunks(ctx),
+                "step": ctx.chunk_step, "point": stuck.point, "failure": stuck.failure,
+                "gate_failure": {"output": crate::gates::tail(&stuck.gate_output)},
+                "history": ctx.chunk_lead.history, "answer": ctx.chunk_lead.answer,
+                "calls_left": CHUNK_LEAD_CALLS - ctx.chunk_lead.calls})).await?;
+            ctx.chunk_lead.answer = None;
+            let chosen = serde_json::from_value::<LeadAction>(out["payload"].clone()).map_err(|e| format!("unreadable action: {e}"))
+                .and_then(|a| lead_allows(&a, chunk, &ctx.chunk_step, &ctx.chunk_lead).map(|()| a));
+            match chosen {
+                Ok(a) => {
+                    ctx.chunk_lead.history.push(format!("lead: {}", serde_json::to_string(&a)?));
+                    self.event(key, "chunk_lead", json!({"chunk": chunk["id"], "point": stuck.point, "action": a}))?;
+                    ctx.chunk_lead.action = Some(a);
+                }
+                Err(why) => {
+                    ctx.chunk_lead.history.push(format!("lead: refused: {why}"));
+                    self.event(key, "chunk_lead", json!({"chunk": chunk["id"], "point": stuck.point, "refused": why}))?;
+                }
+            }
+            // Invariant 7: the action is stored before its effect runs.
+            self.save_ctx(key, ctx)?;
+        }
+    }
+
+    /// Carries out an allowed lead action. Every one sends the chunk back into its fixed
+    /// sequence, which alone ends a chunk.
+    async fn apply_lead(&self, key: &str, ctx: &mut Ctx, chunk: &Value, stuck: &Stuck, a: LeadAction) -> Result<Option<IssueState>> {
+        ctx.chunk_rounds.clear();
+        let next = match a {
+            LeadAction::Retry { step, note } => {
+                ctx.chunk_lead.retried.push(step);
+                if step == LeadStep::WriteTests { ctx.tests_approved = None; }
+                ctx.chunk_step = step.chunk_step().into();
+                ctx.chunk_lead.note = Some(note);
+                None
+            }
+            LeadAction::Route { role, findings } => {
+                let (_, repo, _) = self.work(ctx)?;
+                self.agent(key, ctx, role.role(), json!({"chunk": chunk, "brief": ctx.brief, "layout": layout_json(&repo),
+                    "findings": findings})).await?;
+                None
+            }
+            LeadAction::Reclassify { reason } => {
+                // Shown with the plan in the review pack; no member approval (ADR 0021).
+                if let Some(c) = ctx.plan.as_mut().and_then(|p| p["chunks"].get_mut(ctx.chunk_idx)) {
+                    c["refactor"] = json!(false);
+                    c["reclassified"] = json!(reason);
+                }
+                self.event(key, "chunk_reclassified", json!({"chunk": chunk["id"], "reason": reason}))?;
+                ctx.tests_approved = None;
+                ctx.chunk_step = "write_tests".into();
+                Some(IssueState::Chunks)
+            }
+            LeadAction::RequestReplan { kind, reason } => {
+                let (name, _, wt) = self.work(ctx)?;
+                let since = ctx.repo_state(&name).and_then(|s| s.chunk_base.clone()).context("chunk_base")?;
+                let diff = self.executor(ctx)?.diff(&wt, &since, false).await?;
+                ctx.feedback.push(format!("The chunk lead asks for a replan ({}) at chunk {}: {reason}\nThis chunk's partial diff since its base:\n{}",
+                    serde_json::to_value(kind)?.as_str().unwrap_or_default(), chunk_id(chunk), crate::gates::tail(&diff)));
+                Some(IssueState::Planning)
+            }
+            LeadAction::Escalate { reason } => {
+                ctx.chunk_lead.action = None;
+                ctx.chunk_lead.escalated = true;
+                bail!("chunk lead: {reason}\n\nWhere the chunk stopped: {}\n\nHistory:\n{}", stuck.failure, ctx.chunk_lead.history.join("\n"));
+            }
+        };
+        ctx.chunk_lead.action = None;
+        ctx.chunk_lead.stuck = None;
+        self.save_ctx(key, ctx)?;
+        Ok(next)
+    }
+
+    /// Records that loop `name` finished `round` (ADR 0021 invariant 7).
+    fn round_done(&self, key: &str, ctx: &mut Ctx, name: &str, round: usize) -> Result<()> {
+        ctx.chunk_rounds.insert(name.into(), round + 1);
+        self.save_ctx(key, ctx)
     }
 
     /// A digest of the chunk's diff in test files (`tiers::is_test`) since its base.
@@ -3865,7 +4160,7 @@ impl App {
         let mut input = json!({"chunk": chunk, "brief": ctx.brief, "failing": failing});
         // Each dispute ends with a ruling (and maybe fixed tests); the implementer always gets
         // another attempt after it, so only a dispute on the last attempt escalates.
-        for round in 0..=MAX_DEBATE_ROUNDS {
+        for round in round_of(ctx, "implement", MAX_DEBATE_ROUNDS)..=MAX_DEBATE_ROUNDS {
             let out = self.agent(key, ctx, "implementer", input.clone()).await?;
             if out["status"] != "dispute" {
                 return self.green_fix(key, ctx, chunk, repo).await;
@@ -3883,20 +4178,25 @@ impl App {
                                   "claim": out["payload"]["dispute"]["reason"], "suggestion": instruction}]})).await?;
             }
             input["instruction"] = instruction;
+            self.round_done(key, ctx, "implement", round)?;
         }
-        bail!("implementer kept disputing the tests")
+        Err(Stuck::err("dispute", "implementer kept disputing the tests".into(), input["failing"].as_str().unwrap_or_default().into()))
     }
 
     async fn green_fix(&self, key: &str, ctx: &mut Ctx, chunk: &Value, repo: &profile::Repo) -> Result<()> {
-        let name = work_repo(ctx);
-        for attempt in 0..=MAX_GATE_FIXES {
+        let (name, _, wt) = self.work(ctx)?;
+        for attempt in round_of(ctx, "gates", MAX_GATE_FIXES)..=MAX_GATE_FIXES {
             let results = self.run_gate_in(key, ctx, &name, GateKind::Green).await?;
             for r in &results {
                 self.gate_event_in(key, ctx, &name, r)?;
             }
-            let Some(failed) = results.iter().find(|r| !r.ok) else { return Ok(()) };
+            let Some(failed) = results.iter().find(|r| !r.ok) else {
+                ctx.chunk_rounds.remove("gates");
+                ctx.green_head = Some(self.executor(ctx)?.head(&wt).await?);
+                return Ok(());
+            };
             if attempt == MAX_GATE_FIXES {
-                bail!("{} still failing after {MAX_GATE_FIXES} fixes:\n{}", failed.name, failed.output);
+                return Err(Stuck::err("gates", format!("{} still failing after {MAX_GATE_FIXES} fixes:\n{}", failed.name, failed.output), failed.output.clone()));
             }
             let out = self.agent(key, ctx, "implementer", json!({"chunk": chunk, "brief": ctx.brief,
                 "gate_failure": {"gate": failed.name, "output": failed.output}})).await?;
@@ -3908,6 +4208,7 @@ impl App {
                     "findings": [{"id": "gate", "severity": "blocker", "file": d["test"], "claim": d["reason"],
                                   "suggestion": format!("Fix this {} failure in the tests; keep what they assert:\n{}", failed.name, failed.output)}]})).await?;
             }
+            self.round_done(key, ctx, "gates", attempt)?;
         }
         Ok(())
     }
@@ -3933,13 +4234,15 @@ impl App {
         let since = ctx.repo_state(&name).and_then(|s| s.chunk_base.clone()).context("chunk_base")?;
         let mut responses = Value::Null;
         let mut open: Vec<Value> = vec![];
-        for _ in 0..=MAX_DEBATE_ROUNDS {
+        let rounds = format!("review:{reviewer}");
+        for round in round_of(ctx, &rounds, MAX_DEBATE_ROUNDS)..=MAX_DEBATE_ROUNDS {
             let diff = exec.diff(&wt, &since, false).await?;
             let r = self.agent(key, ctx, reviewer, json!({"chunk": chunk, "diff": diff, "responses": responses})).await?;
             let findings: Vec<Value> = r["payload"]["findings"].as_array().cloned().unwrap_or_default();
             self.defer_nits(key, ctx, reviewer, &findings)?;
             open = findings.into_iter().filter(finding_blocks).collect();
             if r["payload"]["verdict"] == "approve" || open.is_empty() {
+                ctx.chunk_rounds.remove(&rounds);
                 return Ok(());
             }
             let mut replies = vec![];
@@ -3952,6 +4255,7 @@ impl App {
             if green {
                 self.green_fix(key, ctx, chunk, &repo).await?;
             }
+            self.round_done(key, ctx, &rounds, round)?;
         }
         let t = self.agent(key, ctx, "manager_tiebreak", json!({"chunk": chunk,
             "dispute": {"findings": open, "responses": responses, "diff": exec.diff(&wt, &since, false).await?},
@@ -3974,9 +4278,10 @@ impl App {
             let left: Vec<String> = findings.iter().filter(|f| finding_blocks(f))
                 .map(|f| format!("- {}: {}", f["file"].as_str().unwrap_or("?"), f["claim"].as_str().unwrap_or(""))).collect();
             if r["payload"]["verdict"] != "approve" && !left.is_empty() {
-                bail!("{reviewer} still finds blocking issues after the tiebreak's instruction was applied:\n{}", left.join("\n"));
+                return Err(Stuck::err("review", format!("{reviewer} still finds blocking issues after the tiebreak's instruction was applied:\n{}", left.join("\n")), String::new()));
             }
         }
+        ctx.chunk_rounds.remove(&rounds);
         Ok(())
     }
 
@@ -4897,6 +5202,12 @@ fn push_lease(r: &RepoState, continues_existing_pr: bool) -> Option<String> {
 
 /// What a gate finding about the tests names as its file: the tests directory, or `tests` on
 /// a glob layout (the glob is no file).
+/// Where loop `name` of the chunk step starts: after its saved rounds, but always with one round
+/// left (a restart's lost findings get one more look rather than none).
+fn round_of(ctx: &Ctx, name: &str, max: usize) -> usize {
+    ctx.chunk_rounds.get(name).copied().unwrap_or(0).min(max)
+}
+
 /// Earlier plans' finished chunks plus the current plan's chunks before `chunk_idx` (built and
 /// committed; `chunks` advances `chunk_idx` only after a chunk is approved).
 fn done_chunks(ctx: &Ctx) -> Vec<Value> {
@@ -5328,6 +5639,45 @@ mod tests {
         assert_eq!(ids, ["\"old\"", "\"c1\"", "\"c2\""]);
         ctx.chunk_idx = 0; // plan-review corrections: nothing built yet
         assert_eq!(super::done_chunks(&ctx).len(), 1);
+    }
+
+    /// ADR 0021: each lead action allowed and refused by the invariants.
+    #[test]
+    fn chunk_lead_actions_are_held_to_the_invariants() {
+        use super::{lead_allows, AuthorRole, ChunkLead, LeadAction, LeadStep, ReplanKind};
+        use serde_json::json;
+        let behaviour = json!({"id": "c1"});
+        let refactor = json!({"id": "c1", "refactor": true});
+        let none = ChunkLead::default();
+        let retry = |step| LeadAction::Retry { step, note: "n".into() };
+        let route = |role| LeadAction::Route { role, findings: vec![json!({"id": "f"})] };
+        // Invariant 2: nothing reaches the implementer before the tests are approved.
+        for step in ["write_tests", "review_tests"] {
+            assert!(lead_allows(&retry(LeadStep::Implement), &behaviour, step, &none).unwrap_err().contains("approved"));
+            assert!(lead_allows(&route(AuthorRole::Implementer), &behaviour, step, &none).is_err());
+            assert!(lead_allows(&route(AuthorRole::TestAuthor), &behaviour, step, &none).is_ok());
+        }
+        assert!(lead_allows(&retry(LeadStep::Implement), &behaviour, "review_code", &none).is_ok());
+        assert!(lead_allows(&route(AuthorRole::Implementer), &behaviour, "tests_approved", &none).is_ok());
+        assert!(lead_allows(&retry(LeadStep::Implement), &json!({"tests": false}), "write_tests", &none).is_ok(), "no tests to approve");
+        // A step is retried once per chunk.
+        let retried = ChunkLead { retried: vec![LeadStep::WriteTests], ..Default::default() };
+        assert!(lead_allows(&retry(LeadStep::WriteTests), &behaviour, "write_tests", &retried).is_err());
+        assert!(lead_allows(&retry(LeadStep::WriteTests), &behaviour, "write_tests", &none).is_ok());
+        assert!(lead_allows(&LeadAction::Route { role: AuthorRole::TestAuthor, findings: vec![] }, &behaviour, "review_code", &none).is_err());
+        // Only refactor → behaviour.
+        let reclassify = LeadAction::Reclassify { reason: "r".into() };
+        assert!(lead_allows(&reclassify, &refactor, "write_tests", &none).is_ok());
+        assert!(lead_allows(&reclassify, &behaviour, "write_tests", &none).is_err());
+        for a in [LeadAction::RequestReplan { kind: ReplanKind::MergeNext, reason: "r".into() }, LeadAction::Escalate { reason: "r".into() }] {
+            assert!(lead_allows(&a, &behaviour, "write_tests", &none).is_ok());
+        }
+        // There is no action that passes a chunk, and no retry of a review (invariants 1, 3).
+        for p in [json!({"action": "done"}), json!({"action": "expect_red"}), json!({"action": "retry", "step": "review_code", "note": "n"})] {
+            assert!(serde_json::from_value::<LeadAction>(p).is_err());
+        }
+        let a: LeadAction = serde_json::from_value(json!({"action": "request_replan", "kind": "merge_next", "reason": "r", "note": ""})).unwrap();
+        assert_eq!(a, LeadAction::RequestReplan { kind: ReplanKind::MergeNext, reason: "r".into() });
     }
 
     #[test]

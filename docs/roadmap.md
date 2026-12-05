@@ -135,6 +135,13 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   lower; `dat start --route`, start dialog, Runs list and run header; profile `routes:` (forbid,
   per-route `max_diff_lines`/`rounds`). Not built: chat `start_run.route`, `plan_approve: always`
   ⇒ full-only in `package check`, quick's single `code_reviewer` pass, standard's one-role review.
+- **0021** (chunk lead): `chunk_lead` role (sonnet, workspace `none`) at the chunk loop's give-up
+  points, actions `retry`/`route`/`reclassify`/`request_replan`/`escalate` checked by
+  `lead_allows` (invariants 2, 3), 3 calls per chunk; invariant 1 (green + approved on one head);
+  action, stuck point and round counters in ctx (invariant 7; the ctx save stands in for ADR
+  0013's unbuilt outbox); package field `chunk_lead` (on for `team`, against the ADR's "off until
+  the eval set"). Not built: `bounds.chunk_lead_calls` (a constant), reclassify shown in the
+  review pack UI (it is in the plan's chunk and a `chunk_reclassified` event), the eval set.
 - **0031** (posted once): `b28cac5`, `ada5a4b`, `3840a89`; the verifier's `duplicate_of: p…`
   path has its test. GitHub thread resolve is refused with a hint (GraphQL only).
 - **0032** item 3 (escape metrics): `6da260d` (`pushed`, `merged` events; `eval_summary.py`
