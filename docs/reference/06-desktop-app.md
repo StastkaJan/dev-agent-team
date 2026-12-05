@@ -244,6 +244,7 @@ Desktop handler list: [`desktop.rs:229`](../../app/src-tauri/src/desktop.rs#L229
 | `review_requests` | none | Open PRs where you are reviewer | Dispatch: `dat review-requests`, writes cache |
 | `start_review` | `repo, id, package?, subagents?, claude?, codex?, instructions?, host?` | Start a review run | Dispatch: `dat review --package=… [--subagents] [--codex] [--no-claude] [--instructions=…] [--on=host] -- repo id` |
 | `hosts` | `repo?, review?` | Machines a run can go to, and the default with its reason | Dispatch: `dat hosts --json [--review] [--repo=…]` |
+| `connections` | `fresh?` | Each tracker/VC connection: auth (secret / CLI login / missing), status, whoami, scopes | Dispatch: `dat connections --json [--fresh]` |
 | `move_run` | `key, host` | Move a run that has no work yet to another machine | Dispatch: `dat move --on=host -- key` |
 | `stop_action` | `key` | Stop a run | Dispatch: `dat stop -- key` |
 | `packages` | none | Workflow packages | Dispatch: `dat packages` |
@@ -421,7 +422,7 @@ The `dat` CLI wrappers, and the app's own files. All caller values reach argv as
 
 ### app/src/Settings.tsx, Workers.tsx, workers.ts, RemoteSettings.tsx
 
-- `Settings`: `settings`, `settings_action doctor`, `mcp_status`. Sections Workspace, Packages, Secrets, Repositories, Workers, Remote ([`Settings.tsx:29`](../../app/src/Settings.tsx#L29)). Form fields (tracker, app packages, `review_auto`, repos) only edit local state (`patch` sets `dirty`). "Save changes" sends `save`. Other buttons apply at once: profile switch, reset, secret save or remove, package install or remove ([`Settings.tsx:89`](../../app/src/Settings.tsx#L89)). "Test connections" calls `tickets` and `review_requests`. "Update now" calls `update_dat` ([`Settings.tsx:159`](../../app/src/Settings.tsx#L159)).
+- `Settings`: `settings`, `settings_action doctor`, `mcp_status`. Sections Workspace, Packages, Secrets, Repositories, Workers, Remote ([`Settings.tsx:29`](../../app/src/Settings.tsx#L29)). Form fields (tracker, app packages, `review_auto`, repos) only edit local state (`patch` sets `dirty`). "Save changes" sends `save`. Other buttons apply at once: profile switch, reset, secret save or remove, package install or remove ([`Settings.tsx:89`](../../app/src/Settings.tsx#L89)). The Connections list calls `connections` (dat's cached test; "Test again" passes `fresh`). "Update now" calls `update_dat` ([`Settings.tsx:159`](../../app/src/Settings.tsx#L159)).
 - `Workers`: stays mounted while hidden. `settings_action workers` / `workers-save` (with the file's `revision`). `worker_status` on show and every 30 s, `worker_check`, and `worker_setup` streamed into a log ([`Workers.tsx:84`](../../app/src/Workers.tsx#L84)).
 - `workers.ts`: `parseSsh` and `checkWorker` mirror `profile::Worker::check` and share a cases file with the Rust test. The name `local` is reserved for this machine ([`workers.ts:68`](../../app/src/workers.ts#L68)).
 - `RemoteSettings`: `remote_devices`, `remote_pair` (QR shown as a data-URL `<img>`, countdown, `remote_devices` every 3 s while the code is valid), `remote_revoke`, `open_config` ([`RemoteSettings.tsx:17`](../../app/src/RemoteSettings.tsx#L17)).

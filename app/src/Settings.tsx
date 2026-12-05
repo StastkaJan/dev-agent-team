@@ -2,7 +2,8 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Package } from "./Packages";
 import Workers from "./Workers";
-import { LoginUrl, mcpLogin as startMcpLogin } from "./util";
+import { LoginUrl, ago, mcpLogin as startMcpLogin } from "./util";
+import type { Connection } from "./types";
 import RemoteSettings from "./RemoteSettings";
 
 interface Repository {
@@ -44,7 +45,8 @@ export default function Settings({ section = "workspace" }: { section?: string }
   const [doctor, setDoctor] = useState<{ name: string; ok: boolean; warn?: boolean; detail: string }[] | null>(null);
   const [mcp, setMcp] = useState<{ servers: Record<string, string>; restart_pending: boolean } | null>(null);
   const [loginUrl, setLoginUrl] = useState<string | null>(null);
-  const [checks, setChecks] = useState<{ name: string; error: string | null }[] | null>(null);
+  const [conns, setConns] = useState<Connection[] | null>(null);
+  const [testing, setTesting] = useState(false);
 
   const load = useCallback(async () => {
     try {
@@ -63,6 +65,12 @@ export default function Settings({ section = "workspace" }: { section?: string }
       .then(setMcp).catch((e) => setError(String(e)));
   }, []);
   useEffect(() => { loadMcp(); }, [loadMcp]);
+  // dat answers from a test of the last 10 minutes unless `fresh` ("Test again").
+  const loadConns = useCallback((fresh: boolean) => {
+    setTesting(true);
+    invoke<Connection[]>("connections", { fresh }).then(setConns).catch((e) => setError(String(e))).finally(() => setTesting(false));
+  }, []);
+  useEffect(() => { if (section === "secrets") loadConns(false); }, [section, loadConns]);
   const mcpLogin = async (server: string) => {
     setBusy(true); setError(null); setNotice("");
     try {
@@ -108,20 +116,8 @@ export default function Settings({ section = "workspace" }: { section?: string }
   const secretRows = others.filter((s) => usedBy(s.key).length || s.configured || added.includes(s.key)).map((s) => ({ ...s, usedBy: usedBy(s.key) }));
   const addable = others.filter((s) => !secretRows.some((r) => r.key === s.key)).map((s) => s.key);
 
-  // Every provider also works with its CLI's own login (tracker.rs, vcs.rs, config::provider_token).
+  // Every provider also works with its CLI's own login (connections::resolve).
   const CLI: Record<string, string> = { JIRA_EMAIL: "acli", JIRA_TOKEN: "acli", BITBUCKET_EMAIL: "bkt", BITBUCKET_TOKEN: "bkt", GITHUB_TOKEN: "gh", GITLAB_TOKEN: "glab" };
-  const test = async () => {
-    setChecks(null); setBusy(true);
-    const result: { name: string; error: string | null }[] = [];
-    if (data?.tracker.kind === "jira") {
-      await invoke("tickets").then(() => result.push({ name: "Jira", error: null }), (e) => result.push({ name: "Jira", error: String(e) }));
-    }
-    await invoke<{ errors: { repo: string; error: string }[] }>("review_requests").then((r) => {
-      for (const repo of data?.repos ?? []) result.push({ name: repo.name, error: r.errors.find((e) => e.repo === repo.name)?.error ?? null });
-    }, (e) => result.push({ name: "Repositories", error: String(e) }));
-    setChecks(result); setBusy(false);
-  };
-
   if (!data) return <div>{error ? <div className="error">{error}<button onClick={load}>Retry</button></div> : "Loading settings…"}</div>;
   return <div className="settings">
     <div className="toolbar">
@@ -201,7 +197,15 @@ export default function Settings({ section = "workspace" }: { section?: string }
           <button disabled={!url.trim()} onClick={() => run("install", { url: url.trim(), revision: revision.trim(), subdir: subdir.trim() }, "Package installed. It is now available when starting a run.")}>Install package</button>
         </section>
       </>}
-      {section === "secrets" && <section className="card"><h3>Connections</h3>
+      {section === "secrets" && <section className="card"><div className="toolbar"><h3>Connections</h3>
+          <button disabled={testing || dirty} onClick={() => loadConns(true)}>{testing ? "Testing…" : "Test again"}</button>{dirty && <span className="muted">Save first.</span>}</div>
+        {!conns ? <p className="muted">Checking…</p> : <table><tbody>{conns.map((c) => <tr key={c.name}>
+          <td className="nowrap">{c.name}</td>
+          <td><span className={c.status === "ok" ? "settings-configured" : "error"}>{c.status === "ok" ? "OK" : c.status}</span></td>
+          <td className="muted nowrap">{c.auth === "secret" ? <><code>{c.via}</code> token</> : c.auth === "cli" ? <><code>{c.via}</code> login</> : c.auth === "local" ? "Local" : "Not connected"}</td>
+          <td className={c.status === "ok" ? "muted" : ""}>{c.status === "ok" ? [c.identity, c.scopes?.length ? `scopes: ${c.scopes.join(", ")}` : null].filter(Boolean).join(" · ") : c.detail}</td>
+        </tr>)}</tbody></table>}
+        {conns?.[0] && <p className="muted small">Tested {ago(conns[0].checked_at)}</p>}
         <p>Only the credentials this workspace’s tracker and repositories use. Saved values stay on this computer and are never sent back to this screen. Claude and Codex subscriptions live in the Subscriptions tab.</p>
         <table>
           <thead><tr><th>Credential</th><th>Used by</th><th>Status</th><th>New value</th><th></th></tr></thead>
@@ -227,11 +231,6 @@ export default function Settings({ section = "workspace" }: { section?: string }
           <option value="" disabled>Choose…</option>
           {addable.map((k) => <option key={k}>{k}</option>)}
         </select></label></div>}
-        <div className="settings-row"><button disabled={dirty} onClick={test}>Test connections</button>{dirty && <span className="muted">Save first.</span>}</div>
-        {checks && <table>
-          <tbody>{checks.map((c) => <tr key={c.name}><td>{c.name}</td>
-            <td>{c.error ? <span className="error">{c.error}</span> : <span className="settings-configured">Connected</span>}</td></tr>)}</tbody>
-        </table>}
         <p className="muted">GitHub: a token with repository, PR, and checks access, or <code>gh auth login</code>. GitLab: a personal token with API access, or <code>glab auth login</code>. Bitbucket and Jira: set both email and token, or leave both empty and log in with <code>bkt auth login</code> / <code>acli jira auth login --web</code>. Tokens are saved in the app’s private .env file (owner access only). Managed repositories use these credentials for Git as well. Existing checkouts keep their Git authentication.</p>
       </section>}
       {section === "repositories" && <section className="card"><h3>Repositories</h3>

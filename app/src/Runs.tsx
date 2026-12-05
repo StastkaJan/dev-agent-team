@@ -1,16 +1,24 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import type { Issue } from "./types";
+import type { Connection, Issue } from "./types";
 import { ago } from "./util";
 
 interface Hosts { default?: { host: string }; hosts?: { name: string; drain?: boolean; reviews?: boolean; unavailable?: string | null }[] }
 
-/// Machines strip (ui.md › Runs): each machine and whether it takes runs; refreshed with the list.
+/// Connection and machine strip (ui.md › Runs): each connection's last test (cached 10 min by
+/// dat) and each machine and whether it takes runs; refreshed with the list.
 function Strip({ stamp }: { stamp: number }) {
   const [hosts, setHosts] = useState<Hosts | null>(null);
+  const [conns, setConns] = useState<Connection[]>([]);
   useEffect(() => { invoke<Hosts>("hosts", { repo: null, review: null }).then(setHosts).catch(() => setHosts(null)); }, [stamp]);
+  useEffect(() => { invoke<Connection[]>("connections", { fresh: null }).then(setConns).catch(() => setConns([])); }, [stamp]);
   return (
     <div className="status-strip">
+      {conns.map((c) => (
+        <a key={c.name} href="#/settings/connections" className={c.status === "ok" ? "ok" : "warn"} title={c.status === "ok" ? c.identity ?? "" : c.detail ?? c.status}>
+          ● {c.name}{c.status === "ok" ? "" : ` ${c.status}`}
+        </a>
+      ))}
       {(hosts?.hosts ?? []).map((h) => (
         <span key={h.name} className={h.drain || h.unavailable ? "warn" : "ok"}>
           ● {h.name === "local" ? "this machine" : h.name}{h.drain ? " draining" : h.unavailable ? ` ${h.unavailable}` : ""}

@@ -559,4 +559,5 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .status-strip { display: flex; flex-wrap: wrap; gap: 14px; padding: 8px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 0.85rem; }
 .status-strip .ok { color: var(--ok, #1e8e3e); }
 .status-strip .warn { color: var(--warn); }
+.status-strip a { text-decoration: none; }
 .detail-meta { margin: -4px 0 8px; }
