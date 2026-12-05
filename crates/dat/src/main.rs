@@ -1030,7 +1030,9 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Cmd::PackageCheck => {
-            println!("{}", serde_json::to_string(&packages::check(&root)?)?);
+            // No profile yet: no floor to keep.
+            let floor = profile::load(&root, &profile::active_name(&root)).map(|p| p.checks_floor).unwrap_or_default();
+            println!("{}", serde_json::to_string(&packages::check(&root, &floor)?)?);
             return Ok(());
         }
         Cmd::Connections { json, fresh } => {

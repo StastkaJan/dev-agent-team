@@ -9,6 +9,7 @@ use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExe
 use crate::gates::GateResult;
 use crate::{db, git, peers, pool, profile, runner};
 use crate::workflow;
+use dat_core::model::Suspension;
 pub(crate) use crate::workflow::{worker_free, Route, Track};
 use crate::boxshell::ShellSpec;
 use crate::host::{Host, HostChoice};
@@ -318,6 +319,10 @@ pub struct Ctx {
     pub host_choice: crate::host::HostChoice,
     /// Set while the run is in `WAITING_HOST` (spec §3.5).
     pub host_wait: Option<crate::host::HostWait>,
+    /// Why a suspended run waits and where it resumes (ADR 0004); `write_state` keeps it in step
+    /// with the state, `App::load` derives it for older rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suspension: Option<Suspension>,
     /// The machine a worktree is being made on: set before `prepare_worktree` is sent, cleared
     /// once its result is certain. Until then the run counts as having work there (spec §3.6).
     pub worktree_intent: Option<crate::host::Host>,
@@ -616,6 +621,11 @@ pub(crate) fn write_tx(c: &Connection) -> rusqlite::Result<rusqlite::Transaction
 fn write_state(c: &rusqlite::Connection, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx,
                cleanup: Option<&db::Cleanup>) -> Result<()> {
     let stored: Option<String> = c.query_row("SELECT state FROM issues WHERE key=?1", [key], |r| r.get(0)).optional()?;
+    // ADR 0004: the suspension follows the state written; a host wait ends with WAITING_HOST.
+    let mut ctx = ctx.clone();
+    ctx.suspension = workflow::settle(to, prev, ctx.track(), ctx.suspension.take(), ctx.note.as_deref(), ctx.inbox.as_deref(), db::now());
+    if to != IssueState::WaitingHost { ctx.host_wait = None; }
+    let ctx = &ctx;
     c.execute(
         "UPDATE issues SET state=?2, prev_state=?3, ctx=?4, repo=?5, updated_at=?6 WHERE key=?1",
         params![key, state_str(to), prev.map(state_str), serde_json::to_string(ctx)?, ctx.repo, db::now()],
@@ -954,7 +964,18 @@ impl App {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?)
         })?;
-        Ok((parse_state(&s)?, p.as_deref().map(parse_state).transpose()?, serde_json::from_str(&ctx)?))
+        let (state, prev, raw) = (parse_state(&s)?, p.as_deref().map(parse_state).transpose()?, ctx);
+        let mut ctx: Ctx = serde_json::from_str(&raw)?;
+        // A row from before the suspension record (or set up without one): derived from the
+        // old fields. A wait's `prev` is its suspension's resume.
+        if ctx.suspension.as_ref().map(|s| s.kind) != state.suspension_kind() {
+            ctx.suspension = Suspension::of(state, prev, &serde_json::from_str(&raw)?);
+        }
+        let prev = match &ctx.suspension {
+            Some(s) if s.kind != dat_core::model::SuspensionKind::Check => Some(s.resume),
+            _ => prev,
+        };
+        Ok((state, prev, ctx))
     }
 
     fn save(&self, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
@@ -1012,6 +1033,8 @@ impl App {
                 params![id, key, title, body.to_string(), now],
             ))?.with_context(|| format!("no free inbox id for {key} escalation"))?;
             db::event(&tx, Some(key), None, "inbox", &json!({"id": id, "kind": "escalation", "title": title}))?;
+            ctx.suspension = Some(Suspension { kind: dat_core::model::SuspensionKind::Escalation, reason: reason.into(),
+                resume: Suspension::resume_of(IssueState::Escalated, prev, ctx.review.is_some()), since: now, card: Some(id.clone()) });
             ctx.inbox = Some(id);
             write_state(&tx, key, from, IssueState::Escalated, prev, ctx, None)?;
             for (kind, data) in &ctx.save_events {
@@ -1865,28 +1888,24 @@ impl App {
             },
         };
         let now = db::now();
-        let facts = workflow::Facts { now, offline_since: ctx.offline_since,
-            host_wait_resume: ctx.host_wait.as_ref().map(|w| w.resume_state), card_open: ctx.inbox.is_some() };
+        let facts = workflow::Facts { now, offline_since: ctx.offline_since, card_open: ctx.inbox.is_some() };
         let d = workflow::after(ctx.track(), state, prev, outcome, &facts);
         self.apply(key, state, d, &mut ctx)
     }
 
     /// Carries out the outer step's decision: the run's fields, an escalation card, the write.
     fn apply(&self, key: &str, state: IssueState, d: workflow::Decision, ctx: &mut Ctx) -> Result<()> {
+        use dat_core::model::SuspensionKind;
         if let Some(note) = d.note { ctx.note = Some(note); }
         ctx.offline_since = d.offline_since;
-        match d.host_wait {
-            workflow::HostWaitChange::Keep => {}
-            workflow::HostWaitChange::Clear => ctx.host_wait = None,
-            workflow::HostWaitChange::Start { why } => {
-                let now = db::now();
-                ctx.host_wait = Some(crate::host::HostWait { resume_state: state, wait_started_at: now, next_probe: now + PROBE_EVERY, why });
-            }
+        let Some(s) = d.suspend else { return self.save(key, state, d.next, d.prev, ctx) };
+        match s.kind {
+            SuspensionKind::Escalation => return self.save_escalation(key, state, d.prev, ctx, &s.reason),
+            SuspensionKind::Host => ctx.host_wait = Some(crate::host::HostWait { wait_started_at: s.since, next_probe: s.since + PROBE_EVERY }),
+            SuspensionKind::Quota | SuspensionKind::Check => {}
         }
-        match d.card {
-            Some(reason) => self.save_escalation(key, state, d.prev, ctx, &reason),
-            None => self.save(key, state, d.next, d.prev, ctx),
-        }
+        ctx.suspension = Some(s);
+        self.save(key, state, d.next, d.prev, ctx)
     }
 
     async fn handle(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {
@@ -1932,7 +1951,11 @@ impl App {
             PrDraft => self.pr_draft(key, ctx).await?,
             CiWait => self.ci_wait(key, ctx).await?,
             Uat => self.issue_uat(key, ctx).await?,
-            PrReady => self.pr_ready(key, ctx).await?,
+            // Without `remote_review` the run ends once its PR is ready, unwatched (ADR 0004).
+            PrReady => match self.pr_ready(key, ctx).await? {
+                PrMonitor if !self.checks(ctx)?.remote_review => Done,
+                next => next,
+            },
             PrMonitor => self.pr_monitor(ctx).await?,
             WaitingQuota => {
                 let (_, prev, _) = self.load(key)?;
@@ -2015,7 +2038,12 @@ impl App {
     /// The routes this run may take: its package's, minus the profile's forbidden ones. A run
     /// without a package is the team's, which allows every route.
     pub(crate) fn routes(&self, ctx: &Ctx) -> Result<Vec<Route>> {
-        let forbid = &self.profile.routes.forbid;
+        let mut forbid = self.profile.routes.forbid.clone();
+        // A floor that always checks the plan allows only the route that has one (workflows.md).
+        if self.profile.checks_floor.plan_approve == Some(crate::packages::PlanApprove::Always) {
+            forbid.extend([Route::Quick, Route::Standard]);
+        }
+        let forbid = &forbid;
         Ok(match &ctx.package {
             Some(s) => s.package(&self.root)?.allowed_routes(forbid),
             None => Route::ALL.into_iter().filter(|r| !forbid.contains(r)).collect(),
@@ -2051,9 +2079,23 @@ impl App {
         Ok(IssueState::Planning)
     }
 
-    /// PR_DRAFT, or LOCAL_REVIEW first when the profile wants the branch looked at before a push.
+    /// The run's user checks (ADR 0004): its package's, else the built-in ones (`big_only` plan
+    /// check, the profile's `review_before_pr`, PR monitoring), never below the check floor. A
+    /// package below the floor is refused.
+    pub(crate) fn checks(&self, ctx: &Ctx) -> Result<crate::packages::RunChecks> {
+        let builtin = crate::packages::RunChecks { plan_approve: crate::packages::PlanApprove::BigOnly,
+            local_review: self.profile.vcs_defaults.review_before_pr, remote_review: true };
+        let floor = &self.profile.checks_floor;
+        let declared = match &ctx.package {
+            Some(s) => { let p = s.package(&self.root)?; p.keeps_floor(floor)?; p.checks.unwrap_or_default() }
+            None => Default::default(),
+        };
+        Ok(declared.resolve(builtin, floor))
+    }
+
+    /// PR_DRAFT, or LOCAL_REVIEW first when the run's checks want the branch looked at before a push.
     pub(crate) fn before_pr(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
-        if !self.profile.vcs_defaults.review_before_pr {
+        if !self.checks(ctx)?.local_review {
             return Ok(IssueState::PrDraft);
         }
         self.compute_tiers(ctx);
@@ -2723,6 +2765,7 @@ impl App {
             input["repos"] = self.repos_json(ctx);
         }
         input["feedback"] = json!(ctx.feedback);
+        self.checks(ctx)?;
         let mut plan = self.manager_plan(key, ctx, &mut input).await?;
         // Plan review (workflows.md): before a plan the member approves, a fresh plan_reviewer;
         // blocking findings go back to the manager up to PLAN_REVIEW_ROUNDS times.
@@ -2817,13 +2860,22 @@ impl App {
         json!(repos)
     }
 
-    /// The plan review card when the plan waits for the requester: a big plan, many chunks, the
-    /// review label, or a run with peers (spec §4: a big ticket, which shows its peers).
+    /// The plan review card when the plan waits for the requester: the run's `plan_approve` check
+    /// (ADR 0004); on `big_only`, a big plan, many chunks, the review label, or a run with peers
+    /// (spec §4: a big ticket, which shows its peers). `planning` surfaces a checks error first;
+    /// here one asks (fails closed).
     fn plan_review_card(&self, ctx: &Ctx, plan: &Value) -> Option<Value> {
+        use crate::packages::PlanApprove;
         let chunks = plan["chunks"].as_array().map_or(0, Vec::len);
         let pr = &self.profile.plan_review;
         let labelled = ctx.issue.as_ref().is_some_and(|i| i.labels.contains(&pr.label));
-        if !(plan["size"] == "big" || chunks > pr.max_chunks || labelled || !ctx.peers.is_empty()) {
+        let big = plan["size"] == "big" || chunks > pr.max_chunks || labelled || !ctx.peers.is_empty();
+        let asks = match self.checks(ctx).map_or(PlanApprove::Always, |c| c.plan_approve) {
+            PlanApprove::Always => true,
+            PlanApprove::BigOnly => big,
+            PlanApprove::Never => false,
+        };
+        if !asks {
             return None;
         }
         // The peers clause only where another repo could be a peer.
@@ -3122,12 +3174,13 @@ impl App {
     /// again, `stop` ends the run). The wait keeps its start until the probe succeeds.
     async fn waiting_host(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         let mut wait = ctx.host_wait.clone().context("WAITING_HOST without its wait")?;
+        let mut s = ctx.suspension.clone().context("WAITING_HOST without its suspension")?;
         let now = db::now();
         let host = self.run_host(ctx).name().to_string();
         if let Some(id) = ctx.inbox.clone() {
             match self.inbox_answer(&id)? {
                 None => {
-                    ctx.note = Some(format!("waiting for {host}: {}", wait.why));
+                    ctx.note = Some(format!("waiting for {host}: {}", s.reason));
                     return Ok(IssueState::WaitingHost);
                 }
                 Some(a) if a.trim().eq_ignore_ascii_case("stop") => {
@@ -3147,26 +3200,27 @@ impl App {
                 Ok(()) => {
                     ctx.host_wait = None;
                     ctx.note = None;
-                    return Ok(wait.resume_state);
+                    return Ok(s.resume);
                 }
                 Err(e) => {
                     let Some((_, why)) = crate::host::wait_cause(&e) else { return Err(e) };
-                    wait.why = why;
+                    s.reason = why;
                     wait.next_probe = now + PROBE_EVERY;
                 }
             }
         }
         if now - wait.wait_started_at >= self.profile.host_wait_secs() && ctx.inbox.is_none() {
             let work_on = has_work(ctx);
-            ctx.inbox = Some(self.inbox_add(key, "host_wait", &host_wait_title(key, &host, &wait.why), json!({
-                "host": host, "reason": wait.why, "resume_state": wait.resume_state,
+            ctx.inbox = Some(self.inbox_add(key, "host_wait", &host_wait_title(key, &host, &s.reason), json!({
+                "host": host, "reason": s.reason, "resume_state": s.resume,
                 "waited_secs": now - wait.wait_started_at,
                 "can_move": work_on.is_none(), "move_blocked": work_on.map(|h| format!("already has work on {h}")),
                 "how": "answer `retry` to wait again or `stop` to end the run; with no worktree yet, it can move to another machine",
             }))?);
         }
-        ctx.note = Some(format!("waiting for {host}: {}", wait.why));
+        ctx.note = Some(format!("waiting for {host}: {}", s.reason));
         ctx.host_wait = Some(wait);
+        ctx.suspension = Some(s);
         Ok(IssueState::WaitingHost)
     }
 
@@ -5442,7 +5496,7 @@ pub(crate) static STOP_HANDOFF: std::sync::Mutex<Option<(PathBuf, StopHook)>> = 
 #[cfg(test)]
 pub(crate) type StopHook = Box<dyn FnOnce() -> Result<()> + Send>;
 
-/// A `host_wait` card's title, by the wait's reason (`HostWait.why`, read after "worker <host>
+/// A `host_wait` card's title, by the wait's reason (the suspension's, read after "worker <host>
 /// is"): a worker updating dat answers, just not with work, so it isn't "not answering".
 fn host_wait_title(key: &str, host: &str, why: &str) -> String {
     if why.starts_with("updating") || why.starts_with("being updated") {
@@ -5696,11 +5750,12 @@ mod tests {
         let own = ["package", "instructions", "lead_output", "issue", "repo", "acceptance", "fields", "answers", "brief", "plan",
             "feedback", "chunk_idx", "chunk_step", "chunk_repo", "existing_pr", "planning_rounds", "next_check", "inbox", "sticky", "note",
             "review", "self_review", "worker", "host", "host_choice", "host_wait", "worktree_intent", "remote_op", "stopped_op",
-            "put_back", "put_back_paths", "offline_since", "peers", "peers_fixed", "peers_green", "peers_stale", "done_chunks", "route"];
+            "put_back", "put_back_paths", "offline_since", "peers", "peers_fixed", "peers_green", "peers_stale", "done_chunks", "route", "suspension"];
         let repo = ["worktree", "source", "branch", "base_sha", "baseline_ok", "chunk_base", "synced_sha", "pushed_sha", "remote_tip",
             "publishing", "pr", "pr_body", "pr_title", "pr_commented", "pr_seen", "ci_since", "ci_seen", "ci_waived", "ci_fix", "linked", "merged", "closed"];
         let ctx = Ctx {
             route: Some(Route::Quick),
+            suspension: Suspension::of(IssueState::WaitingQuota, None, &json!({})),
             chunk_repo: Some("pr".into()),
             stopped_op: Some(StoppedOp::default()),
             put_back: BTreeMap::from([("r".to_string(), 1)]),
@@ -6221,6 +6276,34 @@ mod tests {
         assert_eq!(app.load(&key).unwrap().0, IssueState::ReviewContext, "not TRIAGE: a review has no triage");
     }
 
+    /// ADR 0004 / 0034: a WAITING_HOST row written before the suspension record (its resume in
+    /// `host_wait`, apart from `prev_state`) loads with one, and resumes the state it stored.
+    #[tokio::test]
+    async fn an_old_host_wait_row_loads_its_suspension_and_resumes_its_state() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = db::open(&tmp.path().join("state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(&root, "e2e").unwrap(), conn);
+        let info = crate::vcs::PrInfo { id: 1, state: "OPEN".into(), ..Default::default() };
+        let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
+        let mut old = serde_json::to_value(app.load(&key).unwrap().2).unwrap();
+        old["host_wait"] = json!({"resume_state": "REVIEW_LOOP", "wait_started_at": 1, "next_probe": 2, "why": "draining"});
+        app.db(|c| { c.execute("UPDATE issues SET state='WAITING_HOST', prev_state='REVIEW_CONTEXT', ctx=?2 WHERE key=?1",
+            params![key, old.to_string()])?; Ok(()) }).unwrap();
+        let (state, prev, ctx) = app.load(&key).unwrap();
+        let s = ctx.suspension.clone().unwrap();
+        assert_eq!((state, prev, s.kind, s.reason.as_str(), s.resume, s.since),
+            (IssueState::WaitingHost, Some(IssueState::ReviewLoop), dat_core::model::SuspensionKind::Host, "draining", IssueState::ReviewLoop, 0));
+        assert_eq!(ctx.host_wait, Some(crate::host::HostWait { wait_started_at: 1, next_probe: 2 }));
+        // Saved again, the record is stored and stays; leaving the wait drops it and the host wait.
+        app.save_unchecked(&key, state, state, prev, &ctx).unwrap();
+        let raw: String = app.db(|c| Ok(c.query_row("SELECT ctx FROM issues WHERE key=?1", [&key], |r| r.get(0))?)).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&raw).unwrap()["suspension"]["resume"], "REVIEW_LOOP");
+        app.save_unchecked(&key, state, s.resume, prev, &ctx).unwrap();
+        let (_, _, ctx) = app.load(&key).unwrap();
+        assert_eq!((ctx.suspension, ctx.host_wait), (None, None));
+    }
+
     #[test]
     fn the_repo_question_lists_the_repos_and_says_how_to_add_a_missing_one() {
         let tmp = tempfile::tempdir().unwrap();
@@ -6693,6 +6776,41 @@ mod tests {
         let alone = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         let card = alone.plan_review_card(&single, &big).unwrap();
         assert_eq!(card["how"], "answer `approve`, or give corrections", "no other repo can be a peer: as before");
+    }
+
+    /// ADR 0004: a package's `checks` replace the built-in plan check and `review_before_pr`
+    /// where it declares them, never below the profile's floor; without `checks` nothing changes.
+    #[test]
+    fn package_checks_drive_the_plan_and_local_review_over_the_floor() {
+        use crate::packages::{PlanApprove, RunChecks, Selection};
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), "checks_floor: {remote_review: true}\n", "aym: {vcs: local}\n");
+        let pkg = |id: &str, engine: &str, extra: Value| {
+            let dir = tmp.path().join("packages").join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            for f in ["triage.md", "work.md", "review.md"] { std::fs::write(dir.join(f), "x").unwrap(); }
+            let mut v = json!({"manifest": 1, "id": id, "version": 1, "name": id, "description": "d", "engine": engine, "capabilities": ["ticket"]});
+            if engine == "single_agent" { v["model"] = json!("m"); }
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            std::fs::write(dir.join("package.json"), v.to_string()).unwrap();
+        };
+        let run = |id: &str| Ctx { repo: Some("aym".into()), package: Some(Selection { id: id.into(), version: 1, subagents: false, claude: true, codex: false }), ..Default::default() };
+        pkg("plain", "single_agent", json!({}));
+        pkg("lax", "single_agent", json!({"checks": {"local_review": false}}));
+        pkg("unwatched", "single_agent", json!({"checks": {"remote_review": false}}));
+        pkg("team", "team", json!({"routes": ["full"], "checks": {"plan_approve": "always"}}));
+        let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
+        let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
+        let builtin = RunChecks { plan_approve: PlanApprove::BigOnly, local_review: true, remote_review: true };
+        assert_eq!(app.checks(&run("plain")).unwrap(), builtin, "no `checks`: as before");
+        assert_eq!(app.checks(&Ctx::default()).unwrap(), builtin);
+        let mut lax = run("lax");
+        assert_eq!(app.before_pr("L-1", &mut lax).unwrap(), IssueState::PrDraft, "the package drops the local review");
+        assert!(app.checks(&run("unwatched")).unwrap_err().to_string().contains("below the team's check floor"));
+        // `plan_approve: always`: even a small plan waits; the built-in check lets it go on.
+        let small = json!({"size": "small", "chunks": [{"title": "c"}]});
+        assert!(app.plan_review_card(&run("team"), &small).is_some());
+        assert_eq!(app.plan_review_card(&run("plain"), &small), None);
     }
 
     /// A root with primary `aym` and peer `pr` (both local VCS with commits and compose stacks);
@@ -9282,8 +9400,8 @@ mod tests {
         app.step("D-1").await.unwrap();
         let (state, _, ctx) = app.load("D-1").unwrap();
         assert_eq!((state, ctx.host.clone()), (IssueState::WaitingHost, None));
-        let wait = ctx.host_wait.clone().unwrap();
-        assert!(wait.why.contains("draining") && wait.resume_state == IssueState::Planning, "{wait:?}");
+        let wait = ctx.suspension.clone().unwrap();
+        assert!(ctx.host_wait.is_some() && wait.reason.contains("draining") && wait.resume == IssueState::Planning, "{wait:?}");
 
         // Before the repo is known, a draining profile default takes no refiner job either; after
         // host_wait the Inbox has it, and `stop` ends the run.
@@ -9291,7 +9409,7 @@ mod tests {
         app.step("D-2").await.unwrap();
         let (state, _, ctx) = app.load("D-2").unwrap();
         assert_eq!((state, ctx.host.clone()), (IssueState::WaitingHost, None));
-        assert!(ctx.host_wait.unwrap().why.contains("draining"));
+        assert!(ctx.host_wait.is_some() && ctx.suspension.unwrap().reason.contains("draining"));
         age_wait(&app, "D-2");
         app.step("D-2").await.unwrap();
         let id = app.load("D-2").unwrap().2.inbox.expect("a host_wait card");
@@ -9380,7 +9498,7 @@ mod tests {
         let (state, _, ctx) = app.load("T-1").unwrap();
         assert_eq!((state, ctx.host.clone()), (IssueState::WaitingHost, None));
         let wait = ctx.host_wait.clone().unwrap();
-        assert_eq!(wait.resume_state, IssueState::Triage);
+        assert_eq!(ctx.suspension.as_ref().map(|s| s.resume), Some(IssueState::Triage));
         let mut ctx = ctx;
         ctx.host_wait.as_mut().unwrap().next_probe = 0;
         app.save_ctx("T-1", &ctx).unwrap();
@@ -9410,9 +9528,9 @@ mod tests {
         set_state(&app, "A.1", IssueState::Triage, &Ctx { repo: Some("aym".into()), ..Default::default() });
         // Inside a host wait once the repo is known: the wait ends, and a retry resumes the
         // state the run waited in.
-        let ctx = Ctx { repo: Some("aym".into()), host_wait: Some(crate::host::HostWait {
-            resume_state: IssueState::Planning, wait_started_at: db::now(), next_probe: 0, why: "down".into() }), ..Default::default() };
-        set_state(&app, "A.2", IssueState::WaitingHost, &ctx);
+        let ctx = Ctx { repo: Some("aym".into()), note: Some("down".into()),
+            host_wait: Some(crate::host::HostWait { wait_started_at: db::now(), next_probe: 0 }), ..Default::default() };
+        app.save_unchecked("A.2", IssueState::Detected, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
         for key in ["A.1", "A.2"] {
             app.step(key).await.unwrap();
             app.step(key).await.unwrap();
@@ -9571,14 +9689,14 @@ mod tests {
         let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         let mut ctx = app.load("M-3").unwrap().2;
         ctx.repo = Some("calc".into());
-        ctx.host_wait = Some(crate::host::HostWait { resume_state: IssueState::Planning, wait_started_at: db::now() - 16 * 60,
-            next_probe: db::now() + 60, why: "unreachable: down".into() });
+        ctx.host_wait = Some(crate::host::HostWait { wait_started_at: db::now() - 16 * 60, next_probe: db::now() + 60 });
+        ctx.note = Some("unreachable: down".into());
         let id = app.inbox_add("M-3", "host_wait", "desk isn't answering", json!({})).unwrap();
         ctx.inbox = Some(id.clone());
         // An op recorded on lab: cancelled there, where it runs, not on the run's host.
         ctx.remote_op = Some(RemoteOp { op: "op3".into(), job: "M-3-refiner-x".into(), role: "refiner".into(),
             worker: Some("lab".into()), ..Default::default() });
-        set_state(&app, "M-3", IssueState::WaitingHost, &ctx);
+        app.save_unchecked("M-3", IssueState::Detected, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
         app.db(|c| move_run(tmp.path(), "t", c, "M-3", "local")).unwrap();
         app.step("M-3").await.unwrap();
         let (state, _, ctx) = app.load("M-3").unwrap();
@@ -10696,7 +10814,7 @@ mod tests {
         let (state, _, ctx) = app.load("W-1").unwrap();
         assert_eq!(state, IssueState::WaitingHost);
         let wait = ctx.host_wait.clone().unwrap();
-        assert_eq!(wait.resume_state, IssueState::Chunks);
+        assert_eq!(ctx.suspension.as_ref().map(|s| s.resume), Some(IssueState::Chunks));
         assert!(ctx.note.unwrap().contains("waiting for w"));
         // Within the minute: no probe, nothing changes.
         app.step("W-1").await.unwrap();
@@ -10754,7 +10872,8 @@ mod tests {
         let (state, _, saved) = app.load("W-1").unwrap();
         assert_eq!(state, IssueState::WaitingHost, "{:?}", saved.note);
         assert!(saved.note.as_deref().is_some_and(|n| n.contains("updating dat to 0.1.0-alpha.7")), "{:?}", saved.note);
-        assert_eq!(saved.host_wait.map(|h| h.resume_state), Some(IssueState::Chunks));
+        assert!(saved.host_wait.is_some());
+        assert_eq!(saved.suspension.map(|s| s.resume), Some(IssueState::Chunks));
         assert!(saved.remote_op.is_none());
         drop(admin);
         let mut ok = None;
@@ -10858,7 +10977,7 @@ mod tests {
         let (state, _, ctx) = app.load("W-1").unwrap();
         let why = "images out of date on w (dat/agent-base) — run `dat worker setup w`";
         assert_eq!(state, IssueState::WaitingHost);
-        assert_eq!(ctx.host_wait.as_ref().map(|h| (h.resume_state, h.why.as_str())), Some((IssueState::Chunks, why)));
+        assert_eq!(ctx.suspension.as_ref().map(|s| (s.resume, s.reason.as_str())), Some((IssueState::Chunks, why)));
         assert_eq!(ctx.note.as_deref(), Some(format!("waiting for w: {why}").as_str()));
         // Setup rebuilt dat/agent-base; the next probe resumes the run.
         labels.insert("dat/agent-base".into(), crate::worker::stale::expected(w.laptop.path(), "w")["dat/agent-base"].clone());

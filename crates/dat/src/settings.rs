@@ -977,7 +977,11 @@ fn install_checkout(root: &Path, url: &str, subdir: &str, checkout: &Path) -> Re
             std::fs::write(dir.join(file), bytes)?;
         }
     }
-    packages::load(staging.path(), &package.id)?;
+    let loaded = packages::load(staging.path(), &package.id)?;
+    // Threat model #14: an install below the team's check floor is refused (no profile: no floor).
+    if let Ok(p) = profile::load(root, &profile::active_name(root)) {
+        loaded.keeps_floor(&p.checks_floor)?;
+    }
     let commit = std::process::Command::new("git")
         .arg("-C")
         .arg(checkout)

@@ -112,6 +112,13 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   sites are in `flow.rs`'s step, stop and poll paths.
 
 ### Accepted ADRs built on `refactor` (2026-12-05)
+- **0004**: one `Suspension {kind: quota|host|escalation|check, reason, resume, since, card}` in
+  the run's ctx, settled by `write_state` on every write and derived on load for older rows (the
+  stored states and `prev_state` stay, ADR 0034); `HostWait` keeps only its probe schedule; the
+  API's issues/issue_detail carry it and Runs › Suspended shows `kind: reason`. Packages declare
+  `checks` (`plan_approve`, `local_review`, `remote_review`) over the profile's `checks_floor`,
+  refused below it at `package check`, install and run time. Not built: inbox items as data
+  (cards still have kinds), state names aliases (no states removed).
 - **0006** (connections): `connections::resolve`, one auth order per provider (Settings →
   Connections token, else the `gh`/`glab`/`acli`/`bkt` login, else an error naming both fixes),
   used by `tracker.rs`, `vcs.rs`, `hosted_vcs.rs`, `config::provider_token`/`git_auth` and

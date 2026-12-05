@@ -25,6 +25,15 @@ export interface Issue {
   package_version?: number | null;
   /// ADR 0022's route; null: the package's path.
   route?: string | null;
+  /// ADR 0004: why a suspended run waits and where it resumes; null while it works.
+  suspension?: Suspension | null;
+}
+export interface Suspension {
+  kind: "quota" | "host" | "escalation" | "check";
+  reason: string;
+  resume: string;
+  since: number;
+  card?: string | null;
 }
 export interface Cred {
   id: string;
@@ -46,6 +55,7 @@ export interface IssueDetail {
   key: string;
   state: string;
   prev_state: string | null;
+  suspension?: Suspension | null;
   created_at: number;
   updated_at: number;
   ctx: any;

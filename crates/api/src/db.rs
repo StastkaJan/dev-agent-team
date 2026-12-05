@@ -3,6 +3,7 @@
 use crate::{now, Host};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use dat_core::model::{IssueState, Suspension};
 use serde_json::Value;
 
 #[derive(Serialize, Clone)]
@@ -32,6 +33,8 @@ pub struct Issue {
     /// Why it waits or stopped (`ctx.note`), for the Runs list.
     pub note: Option<String>,
     pub package_version: Option<i64>,
+    /// Why a suspended run waits and where it resumes (ADR 0004); derived for older rows.
+    pub suspension: Option<Suspension>,
     /// The run's route (ADR 0022); `None`: its package's path (the app shows which).
     pub route: Option<String>,
 }
@@ -61,6 +64,8 @@ pub struct IssueDetail {
     pub key: String,
     pub state: String,
     pub prev_state: Option<String>,
+    /// Why the run is suspended and where it resumes (ADR 0004); derived for older rows.
+    pub suspension: Option<Suspension>,
     pub created_at: i64,
     pub updated_at: i64,
     pub ctx: Value,
@@ -86,6 +91,13 @@ pub struct IssueDetail {
 const WHY_CHARS: usize = 500;
 
 /// A pending cancel's diagnostic: the file's text, trimmed and bounded; none when empty.
+/// The run's suspension from its stored state, `prev_state` and ctx (`Suspension::of`); `None`
+/// for a working run or a state this build doesn't know.
+fn suspension(state: &str, prev: Option<&str>, ctx: &Value) -> Option<Suspension> {
+    let parse = |s: &str| serde_json::from_value::<IssueState>(Value::from(s)).ok();
+    Suspension::of(parse(state)?, prev.and_then(parse), ctx)
+}
+
 fn pending_why(file: &std::path::Path) -> Option<String> {
     use std::io::Read;
     let mut bytes = vec![];
@@ -225,7 +237,10 @@ impl Host {
                         CASE WHEN json_type(i.ctx, '$.review') = 'object' THEN 'review' ELSE 'issue' END,
                         COALESCE(json_extract(i.ctx, '$.package.id'), 'team'),
                         json_extract(i.ctx, '$.worker'), json_extract(i.ctx, '$.note'), json_extract(i.ctx, '$.package.version'),
-                        json_extract(i.ctx, '$.route')
+                        json_extract(i.ctx, '$.route'),
+                        i.prev_state, json_object('suspension', json_extract(i.ctx, '$.suspension'), 'note', json_extract(i.ctx, '$.note'),
+                            'inbox', json_extract(i.ctx, '$.inbox'), 'host_wait', json_extract(i.ctx, '$.host_wait'),
+                            'review', CASE WHEN json_type(i.ctx, '$.review') = 'object' THEN json('{}') END)
                  FROM issues i LEFT JOIN events e ON e.team_id = i.key AND e.kind = 'job_finished'
                  GROUP BY i.key ORDER BY i.updated_at DESC",
             )
@@ -246,6 +261,8 @@ impl Host {
                     note: r.get(10)?,
                     package_version: r.get(11)?,
                     route: r.get(12)?,
+                    suspension: suspension(&r.get::<_, String>(1)?, r.get::<_, Option<String>>(13)?.as_deref(),
+                        &serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or(Value::Null)),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -344,6 +361,7 @@ impl Host {
         let cancel_pending_why = pending.as_ref().and_then(|(_, file)| pending_why(file));
         let cancel_pending = pending.map(|(w, _)| w.to_string());
         Ok(IssueDetail {
+            suspension: suspension(&state, prev_state.as_deref(), &ctx),
             key,
             state,
             prev_state,
@@ -592,6 +610,26 @@ mod tests {
         let d = t.host.issue_detail("T-1".into()).unwrap();
         assert_eq!((d.cost_usd, d.tokens["total"].as_i64(), d.events.len()), (0.75, Some(16), 2));
         assert!(t.host.issue_detail("NOPE".into()).unwrap_err().starts_with("NOPE: "));
+    }
+
+    /// ADR 0004: the Runs list and the run detail show why a run is suspended, for a stored
+    /// record and for a row written before it (from prev_state, note and host_wait).
+    #[test]
+    fn suspended_runs_say_why_and_where_they_resume() {
+        use dat_core::model::{IssueState, SuspensionKind};
+        let t = TestHost::new();
+        t.sql(r#"INSERT INTO issues (key, state, prev_state, created_at, updated_at, ctx) VALUES
+                   ('Q-1', 'WAITING_QUOTA', 'CHUNKS', 1, 4, '{"note":"waiting for quota"}'),
+                   ('H-1', 'WAITING_HOST', 'PLANNING', 1, 3, '{"suspension":{"kind":"host","reason":"draining","resume":"PLANNING","since":2}}'),
+                   ('E-1', 'ESCALATED', NULL, 1, 2, '{"note":"tests red","inbox":"c1","review":{"info":{"title":"PR"}}}'),
+                   ('W-1', 'CHUNKS', 'PLANNING', 1, 1, '{}');"#);
+        let i = t.host.issues().unwrap();
+        let s: Vec<_> = i.iter().map(|i| i.suspension.as_ref().map(|s| (s.kind, s.reason.as_str(), s.resume))).collect();
+        assert_eq!(s, [Some((SuspensionKind::Quota, "waiting for quota", IssueState::Chunks)),
+            Some((SuspensionKind::Host, "draining", IssueState::Planning)),
+            Some((SuspensionKind::Escalation, "tests red", IssueState::ReviewContext)), None]);
+        let d = t.host.issue_detail("E-1".into()).unwrap();
+        assert_eq!(d.suspension.and_then(|s| s.card).as_deref(), Some("c1"));
     }
 
     #[test]

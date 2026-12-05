@@ -78,7 +78,7 @@ export default function IssueDetail({ issueKey, onBack, initialView }: { issueKe
       <div className="detail-meta muted small">
         {ctx.package?.id ?? "team"}{ctx.package?.version ? `@${ctx.package.version}` : ""}{ctx.review ? "" : ` · ${routeOf(ctx.route, ctx.package?.id)} route`} · {d.worker ?? "this machine"}
         {ctx.repo ? ` · ${ctx.repo}` : ""} · ${d.cost_usd.toFixed(2)} so far
-        {["ESCALATED", "WAITING_QUOTA", "WAITING_HOST"].includes(d.state) && d.prev_state ? ` · suspended in ${d.prev_state.toLowerCase()}` : ""}
+        {d.suspension && d.suspension.kind !== "check" ? ` · suspended (${d.suspension.kind}), resumes ${d.suspension.resume.toLowerCase()}` : ""}
       </div>
       {stopError && <div role="alert" className="error">{stopError}</div>}
       {ctx.note && <div className="note">{ctx.note}</div>}
