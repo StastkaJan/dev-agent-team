@@ -294,13 +294,7 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .settings-used-by { width: 150px; }
 .settings-used-by summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings-used-by > div { max-height: 112px; overflow-y: auto; overflow-wrap: anywhere; margin-top: 8px; font-size: 12px; }
-.settings-workers td { vertical-align: top; padding-left: 6px; padding-right: 6px; }
 .settings-workers input { box-sizing: border-box; }
-.settings-workers input.name { width: 104px; }
-.settings-workers input.ssh { width: 184px; }
-.settings-workers input.root { width: 120px; }
-.settings-workers input.jobs { width: 60px; }
-.settings-worker-actions { display: flex; flex-wrap: wrap; gap: 4px; width: 216px; }
 .settings-workers td.nowrap .error { white-space: nowrap; padding: 0; }
 .settings-worker-status { font-size: 12.5px; display: flex; flex-direction: column; gap: 2px; }
 .settings-worker-status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
@@ -608,3 +602,59 @@ nav.tabs { background: none; padding: 0; }
 .sidebar-app .card header { align-items: flex-start; }
 .sidebar-app .card header .chip { flex: none; }
 .settings .card, .runs .card { border-left-color: var(--line); }
+/* Settings as docs/ui-mockups (#s-workspace … #s-remote): full width, cards in a 14 px column,
+   key/value tables without their own frame inside a card. */
+.sidebar-app .settings { max-width: none; margin: 0; display: flex; flex-direction: column; gap: 14px; }
+.settings fieldset { margin: 0; display: flex; flex-direction: column; gap: 14px; }
+.settings .section-col:not([hidden]), .settings-workers { display: flex; flex-direction: column; gap: 14px; }
+.settings section, .settings p { margin: 0; }
+.settings .card h2 { margin: 0 0 6px; }
+.settings .card header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 6px; }
+.settings .card header h2 { margin: 0; }
+.settings .card table { margin-top: 2px; }
+.sidebar-app .kv-table, .sidebar-app .card table { border: 0; border-radius: 0; }
+.settings .cards-2 > .card, .settings .stack > .card { margin: 0; }
+.settings .stack { display: flex; flex-direction: column; gap: 14px; }
+.settings .group-title { margin: 4px 0 -4px; font-size: 12px; }
+.feature-checks { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 8px; }
+.settings .feature-checks label { flex-direction: row; align-items: center; gap: 6px; margin: 0; }
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0 12px; align-items: end; }
+.settings .settings-grid label { margin: 6px 0; }
+.settings .kv-table .settings-row select { width: auto; padding: 4px 8px; }
+.settings .kv-table button, .settings td button { padding: 4px 10px; }
+.sidebar-app tr.edit-row > td { background: var(--bg); }
+tr.on > td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.save-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.secret-field { display: grid; grid-template-columns: minmax(150px, max-content) 70px minmax(180px, 1fr) auto auto; gap: 8px; align-items: center; padding: 4px 0; }
+.secret-field .chip { justify-self: start; }
+details.card summary { cursor: pointer; }
+details.card[open] summary { margin-bottom: 8px; }
+.add-machine { display: flex; gap: 8px; margin-top: 8px; }
+.settings .add-machine input:first-child { max-width: 220px; }
+.settings-worker-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.settings-workers .settings-grid { max-width: 900px; }
+.remote-pair { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.remote-pair .remote-qr { width: 170px; height: 170px; }
+.remote-code-text { overflow-wrap: anywhere; }
+.settings .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+/* Package state diagram: steps as boxes, amber where the run stops for you. */
+.diagram .tabs { margin-bottom: 10px; }
+.states { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 0; }
+.states.side { gap: 8px; margin: 10px 0 8px; }
+.state-hop { display: inline-flex; align-items: center; }
+.state-hop .arrow { padding: 0 6px; color: var(--muted); }
+.sidebar-app .state-box, .state-box { display: inline-block; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); font-size: 13px; }
+.state-box.stop { border-color: var(--wait); }
+.state-box.esc { border-color: var(--warn); }
+.state-box.on { box-shadow: 0 0 0 2px var(--accent); }
+.state-box.planned { border-style: dashed; opacity: .7; }
+.state-detail { padding: 8px 12px; margin-bottom: 8px; background: var(--bg); border-radius: 6px; font-size: 13px; }
+.kv-table td:first-child { white-space: nowrap; }
+.settings .cards-2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 900px) { .settings .cards-2 { grid-template-columns: minmax(0, 1fr); } }
+.kv-table code { overflow-wrap: anywhere; }
+.kv-table .settings-row { gap: 6px 8px; }
+.sidebar-app td .meter { width: 90px; } .sidebar-app td .meter-row b { min-width: 0; }
+span.nowrap { white-space: nowrap; }
+.settings-workers td { vertical-align: middle; }
+.settings-workers .card > .small + .settings-row, .settings-workers .card .settings-row { margin-top: 8px; }

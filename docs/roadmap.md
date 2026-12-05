@@ -227,6 +227,13 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   jobs read-only. No tmux: plain children, a warning and a worker check row. Not followed on: jobs
   with a box shell, glob guard, MCP, Codex or the browser check (failed as before). Gates stay
   direct. Not built: one daemon, one pairing (0007 step 2, after 0025's port).
+- **Settings to the mockup** (docs/ui-mockups `#s-*`, ui.md › Settings): Workspace (Member and
+  Team profile cards, instant-apply Features, Repos table with inline editing; Repositories tab
+  folded in; Setup check, MCP, Update dat under Maintenance), Connections table with per-row token
+  forms and Add connection, Subscriptions with meters and a 24 h quota chart, Packages with a
+  compact state diagram, Machines rows with Details and Add machine, Remote cards. `dat settings`
+  adds member, profile source, check floor, forbidden routes, repo overrides, remote and credential
+  limits. Not built: member-token expiry, jobs in use per credential, package upgrade, Variables.
 
 ## Done
 The refactor is done when these hold over 20 consecutive real runs after the last step

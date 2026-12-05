@@ -22,7 +22,7 @@ export interface Package {
 export type Route = "quick" | "standard" | "full";
 const ROUTES: Route[] = ["quick", "standard", "full"];
 
-function packageRoutes(p: Package): Route[] {
+export function packageRoutes(p: Package): Route[] {
   return p.routes?.length ? p.routes : p.engine === "team" ? ROUTES : ["quick"];
 }
 

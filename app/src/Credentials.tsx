@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Cred } from "./types";
 import { ago, time, until } from "./util";
+import QuotaChart, { type QuotaSample } from "./QuotaChart";
 
 const pct = (v: number | null) => (v == null ? "?" : `${Math.round(v * 100)}%`);
 /// A window whose reset time has passed is empty again.
@@ -24,6 +25,10 @@ type Kind = keyof typeof KINDS;
 export default function Credentials({ creds }: { creds: Cred[] }) {
   // .env keys of the configured tokens.
   const [tokens, setTokens] = useState<string[]>([]);
+  // config/credentials.yaml per credential: kind, job limit, reserve.
+  const [limits, setLimits] = useState<Record<string, { kind: string; max_concurrent: number; reserve_for_human: boolean }>>({});
+  const [adding, setAdding] = useState(false);
+  const [samples, setSamples] = useState<QuotaSample[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
@@ -36,10 +41,17 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
   const refreshingRef = useRef(false);
 
   const loadTokens = useCallback(() =>
-    invoke<{ secrets: { key: string; configured: boolean }[] }>("settings")
-      .then((d) => setTokens(d.secrets.filter((s) => isTokenKey(s.key) && s.configured).map((s) => s.key)))
+    invoke<{ secrets: { key: string; configured: boolean }[]; credentials?: { id: string; kind: string; max_concurrent: number; reserve_for_human: boolean }[] }>("settings")
+      .then((d) => {
+        setTokens(d.secrets.filter((s) => isTokenKey(s.key) && s.configured).map((s) => s.key));
+        setLimits(Object.fromEntries((d.credentials ?? []).map((c) => [c.id, c])));
+      })
       .catch((e) => setError(String(e))), []);
   useEffect(() => { loadTokens(); }, [loadTokens]);
+  // The last 24 h of quota readings (ui.md › Settings → Subscriptions: quota chart per credential).
+  useEffect(() => {
+    invoke<QuotaSample[]>("quota_series", { since: Math.floor(Date.now() / 1000) - 86400 }).then(setSamples).catch(() => setSamples([]));
+  }, [creds]);
 
   const refresh = useCallback(async () => {
     if (refreshingRef.current) return;
@@ -54,7 +66,7 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
     setBusy(true); setError(null); setNotice("");
     try {
       await invoke("settings_action", { action: "secret", input: { key: keyOf(id, kind), value: token } });
-      setEditing(null); setValue(""); setNewId(""); setNewToken(""); setNewKind("claude");
+      setEditing(null); setValue(""); setNewId(""); setNewToken(""); setNewKind("claude"); setAdding(false);
       setNotice(message);
       await loadTokens();
     } catch (e) { setError(String(e)); }
@@ -66,46 +78,45 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
   const kindOf = (id: string): Kind => (keyOf(id).startsWith(KINDS.codex.prefix) ? "codex" : "claude");
   const validId = /^[a-z0-9][a-z0-9-]*$/.test(newId);
   const ids = [...new Set([...creds.map((c) => c.id), ...tokens.map(idOf)])].sort();
+  const now = Math.floor(Date.now() / 1000);
   return (
     <>
-      <div className="toolbar">
-        <span className="muted">Claude and Codex (ChatGPT) subscriptions the team, agent terminals and chat run on. Quota is updated by every agent run; “Refresh now” re-reads it (one tiny Haiku call per Claude subscription, the ChatGPT usage endpoint for Codex).</span>
-        <button disabled={refreshing} onClick={refresh}>{refreshing ? "Refreshing…" : "Refresh now"}</button>
-      </div>
       {error && <div role="alert" className="error">{error}</div>}
       {notice && <p role="status" className="settings-notice">{notice}</p>}
       <table>
         <thead>
-          <tr><th>Subscription</th><th>State</th><th>5-hour window</th><th>Weekly window</th><th>Read</th><th>Token</th></tr>
+          <tr><th>Credential</th><th>Kind</th><th>5-hour window</th><th>7-day window</th><th>Jobs</th><th>Status</th><th></th></tr>
         </thead>
         <tbody>
-          {ids.length === 0 && <tr><td colSpan={6} className="muted">No subscriptions yet. Add one below.</td></tr>}
+          {ids.length === 0 && <tr><td colSpan={7} className="muted">No subscriptions yet. Add one below.</td></tr>}
           {ids.map((id) => {
             const c = creds.find((x) => x.id === id);
             const hasToken = tokens.some((k) => idOf(k) === id);
             const kind = KINDS[kindOf(id)];
+            const l = limits[id];
+            const state = c?.state ?? "new";
+            const tone = state === "available" ? "ok" : state === "saturating" ? "wt" : ["exhausted", "invalid"].includes(state) ? "er" : "";
             return (
               <tr key={id}>
-                <td>{id}<span className="muted"> ({kind.name})</span></td>
-                <td>
-                  {c ? <span className={`state s-${c.state}`}>{c.state}</span> : <span className="muted">new</span>}
-                  {c?.until && c.state !== "available" && <div className="muted">until {time(c.until)}</div>}
+                <td>{id}{l?.reserve_for_human && <div className="small muted">reserve_for_human</div>}</td>
+                <td><span className="nowrap">{kind.name} {l?.kind === "subscription" || !l ? "subscription" : l.kind}</span></td>
+                <td>{c ? <Window v={windowNow(c.five_hour, c.five_hour_reset)} reset={c.five_hour_reset} /> : <span className="muted">—</span>}</td>
+                <td>{c ? <Window v={windowNow(c.seven_day, c.seven_day_reset)} reset={c.seven_day_reset} /> : <span className="muted">—</span>}</td>
+                <td className="nowrap" title="Jobs at once (max_concurrent); jobs in use aren't recorded per credential">{l ? `max ${l.max_concurrent}` : <span className="muted">—</span>}</td>
+                <td className="nowrap" title={`Quota read ${c?.observed_at ? ago(c.observed_at) : "never"}`}>
+                  <span className={`chip ${tone}`}>{state}{c?.until && state !== "available" ? ` · until ${time(c.until)}` : ""}</span>
+                  {c?.observed_at && now - c.observed_at > 3600 && <span className="small muted"> read {ago(c.observed_at)}</span>}
                 </td>
-                <td>{c && <Window v={windowNow(c.five_hour, c.five_hour_reset)} reset={c.five_hour_reset} />}</td>
-                <td>{c && <Window v={windowNow(c.seven_day, c.seven_day_reset)} reset={c.seven_day_reset} />}</td>
-                <td className={c?.observed_at && Date.now() / 1000 - c.observed_at > 3600 ? "stale" : ""}>
-                  {c?.observed_at ? ago(c.observed_at) : "never"}
-                </td>
-                <td className="nowrap">
+                <td className="right nowrap">
                   {editing === id ? <>
                     <input type="password" autoComplete="new-password" autoFocus aria-label={`New token for ${id}`} placeholder={kind.placeholder}
                       value={value} onChange={(e) => setValue(e.target.value)} />{" "}
                     <button disabled={busy || !value} onClick={() => save(id, value, `Token for ${id} saved.`)}>Save</button>{" "}
+                    {hasToken && <button disabled={busy} onClick={() => save(id, "", `Subscription ${id} removed.`)}>Remove</button>}{" "}
                     <button disabled={busy} onClick={() => { setEditing(null); setValue(""); }}>Cancel</button>
                   </> : <>
-                    {!hasToken && <span className="muted">no token </span>}
-                    <button disabled={busy} onClick={() => { setEditing(id); setValue(""); }}>{hasToken ? "Replace" : "Set"}</button>{" "}
-                    {hasToken && <button disabled={busy} onClick={() => save(id, "", `Subscription ${id} removed.`)}>Remove</button>}
+                    <button disabled={refreshing} onClick={refresh}>{refreshing ? "Refreshing…" : "Refresh"}</button>{" "}
+                    <button className={state === "invalid" || !hasToken ? "primary" : ""} disabled={busy} onClick={() => { setEditing(id); setValue(""); }}>{state === "invalid" ? "Re-login" : hasToken ? "Edit" : "Set token"}</button>
                   </>}
                 </td>
               </tr>
@@ -113,8 +124,10 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
           })}
         </tbody>
       </table>
-      <section className="card">
-        <h3>Add subscription</h3>
+      <div className="small muted">Selection: the run’s sticky credential → the one with most free slots → reserve. None usable ⇒ the run waits for quota. Refresh re-reads every quota (one tiny Haiku call per Claude subscription, the ChatGPT usage endpoint for Codex); every agent run updates it too.</div>
+      <div><button className="primary" aria-expanded={adding} onClick={() => setAdding(!adding)}>Add credential</button></div>
+      {adding && <section className="card plain">
+        <h2>Add credential</h2>
         <div className="actions add-sub">
           <select aria-label="Kind" value={newKind} onChange={(e) => setNewKind(e.target.value as Kind)}>
             <option value="claude">Claude</option>
@@ -134,18 +147,16 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
           {newId && !validId && <span className="error"> Use lowercase letters, digits and dashes.</span>}
           {ids.includes(newId) && <span className="error"> {newId} exists; use Replace.</span>}
         </p>
+      </section>}
+      <section className="card plain"><h2>Quota over 24 h</h2>
+        <QuotaChart samples={samples} start={now - 86400} end={now} />
       </section>
     </>
   );
 }
 
 function Window({ v, reset }: { v: number | null; reset: number | null }) {
-  return (
-    <div>
-      <Meter v={v} />
-      <div className="muted small">{reset ? `resets in ${until(reset)}` : ""}</div>
-    </div>
-  );
+  return <span className="nowrap"><Meter v={v} />{reset ? <span className="muted small"> · resets in {until(reset)}</span> : ""}</span>;
 }
 
 function Meter({ v }: { v: number | null }) {

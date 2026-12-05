@@ -431,6 +431,19 @@ pub fn read(root: &Path) -> Result<Value> {
             })
         })
         .collect();
+    // Read-only facts per repo for Workspace › Repos, apart from `repos` (which round-trips into
+    // a save): its machine and the keys the member's repos.yaml changes.
+    let (team_repos, my_repos) = profile::layered(root, &name, "repos.yaml")?;
+    let repo_info: serde_json::Map<String, Value> = p.repos.iter().map(|(name, repo)| {
+        let overrides: Vec<String> = my_repos.get(name).and_then(|m| m.as_mapping()).map(|m| m.iter()
+            .filter(|(k, v)| team_repos.get(name).and_then(|t| t.get(*k)) != Some(*v))
+            .filter_map(|(k, _)| k.as_str().map(String::from)).collect()).unwrap_or_default();
+        (name.clone(), json!({"run_on": repo.run_on, "overrides": overrides}))
+    }).collect();
+    // Settings › Subscriptions: kind, job limit and reserve per credential (no token).
+    let credentials: Vec<Value> = config::load_credentials(root).unwrap_or_default().iter().map(|c| json!({
+        "id": c.id, "kind": c.kind, "max_concurrent": c.max_concurrent, "reserve_for_human": c.reserve_for_human, "codex": c.codex,
+    })).collect();
     let mut profiles = Vec::new();
     for entry in std::fs::read_dir(root.join("profiles"))? {
         let entry = entry?;
@@ -474,8 +487,36 @@ pub fn read(root: &Path) -> Result<Value> {
         json!({"profile": name, "profiles": profiles, "profile_from_env": std::env::var("DAT_PROFILE").is_ok(),
         "app_packages": p.app_packages, "tracker": {"kind": p.tracker.kind, "base_url": p.tracker.base_url,
             "backlog_jql": p.tracker.backlog_jql, "jql": p.tracker.jql, "trigger_keyword": p.tracker.trigger_keyword},
-        "review_auto": p.review.auto, "repos": repos, "overrides": has_overrides(&profile::overlay_dir(root, &name)), "secrets": secrets, "packages": installed, "package_errors": package_errors}),
+        "review_auto": p.review.auto, "repos": repos, "overrides": has_overrides(&profile::overlay_dir(root, &name)), "secrets": secrets, "packages": installed, "package_errors": package_errors,
+        "member": crate::org::files::linked(root).ok().flatten().map(|l| json!({"org": l.org_name, "handle": l.handle})),
+        "data_dir": root.join("data"), "profile_source": profile_source(root, &name),
+        "checks_floor": p.checks_floor, "forbid": p.routes.forbid, "run_on": p.run_on,
+        "remote": remote_info(&p.remote), "credentials": credentials, "repo_info": repo_info}),
     )
+}
+
+/// Where the team profile comes from: its folder, the checkout's `origin` and when it was last
+/// fetched (FETCH_HEAD's mtime), and the member's overlay folder. Git facts are null off a checkout.
+fn profile_source(root: &Path, name: &str) -> Value {
+    let git = |args: &[&str]| crate::git::git_cmd(root).ok()?.args(args).stderr(Stdio::null()).output().ok()
+        .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty());
+    let fetched = git(&["rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"])
+        .and_then(|f| std::fs::metadata(f).ok()?.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    json!({"dir": root.join("profiles").join(name), "remote": git(&["config", "--get", "remote.origin.url"]),
+        "fetched": fetched, "overlay": profile::overlay_dir(root, name)})
+}
+
+/// Settings › Remote: the listen addresses, the address a pairing code carries (the same rule as
+/// `remote_cli::pair_code`), and the relay with its room, never its secret.
+fn remote_info(r: &profile::Remote) -> Value {
+    let pairing = crate::tailscale::dialable(&r.listen).filter(|a| !crate::tailscale::wildcard(a));
+    let relay = match crate::remote_cli::relay_of(r) {
+        Ok(Some((url, _, room))) => json!({"url": url, "room": room}),
+        Ok(None) => Value::Null,
+        Err(e) => json!({"error": format!("{e:#}")}),
+    };
+    json!({"listen": r.listen, "pairing_addr": pairing, "relay": relay})
 }
 
 #[derive(Deserialize)]
@@ -1671,6 +1712,20 @@ mod tests {
         )
         .unwrap();
         tmp
+    }
+
+    /// Settings › Workspace shows each repo's member overrides and the team profile's source.
+    #[test]
+    fn read_lists_repo_overrides_and_the_profile_source() {
+        let tmp = fixture();
+        std::fs::write(tmp.path().join("profiles/default/repos.yaml"), "r:\n  vcs: local\n  source: src\n  base: main\n").unwrap();
+        std::fs::create_dir_all(tmp.path().join("config/local/default")).unwrap();
+        std::fs::write(tmp.path().join("config/local/default/repos.yaml"), "r:\n  run_on: local\n  base: main\n").unwrap();
+        let v = read(tmp.path()).unwrap();
+        assert_eq!(v["repo_info"]["r"]["overrides"], json!(["run_on"]), "base is the team's value, so not an override");
+        assert_eq!(v["repo_info"]["r"]["run_on"], "local");
+        assert!(v["profile_source"]["dir"].as_str().unwrap().ends_with("profiles/default"));
+        assert_eq!((v["member"].clone(), v["forbid"].clone()), (Value::Null, json!([])));
     }
 
     #[test]

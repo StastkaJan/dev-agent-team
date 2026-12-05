@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { usePackages } from "./Packages";
+import { usePackages, type Package } from "./Packages";
 import { MOBILE } from "./util";
 import type { Issue } from "./types";
 
@@ -77,6 +77,50 @@ const LIGHT_REVIEW: Step[] = [
 ];
 
 const ANY = ["ESCALATED", "WAITING_QUOTA", "WAITING_HOST"];
+
+/// A package's tracks and their steps, the same choice `Workflows` makes.
+const tracksOf = (p: Package) => [
+  ...(p.capabilities.includes("ticket") ? [{ kind: "issue" as const, name: "Ticket → PR", steps: p.engine === "team" ? ISSUE : LIGHT_ISSUE }] : []),
+  ...(p.capabilities.includes("review") ? [{ kind: "review" as const, name: "Review someone else's PR", steps: p.engine === "team" ? REVIEW : LIGHT_REVIEW }] : []),
+];
+
+/// Settings › Packages & workflows (ui.md): one package's state diagram with the runs in each
+/// state; amber steps stop for you. A step opens its description and runs.
+export function PackageDiagram({ pkg, issues, onOpenIssue }: { pkg: Package; issues: Issue[]; onOpenIssue: (key: string) => void }) {
+  const tracks = tracksOf(pkg);
+  const [kind, setKind] = useState(tracks[0]?.kind);
+  const [open, setOpen] = useState<string | null>(null);
+  const track = tracks.find((t) => t.kind === kind) ?? tracks[0];
+  if (!track) return null;
+  const mine = issues.filter((i) => (i.package ?? "team") === pkg.id && i.kind === track.kind);
+  const count = (states: string[]) => mine.filter((i) => states.includes(i.state)).length;
+  const step = track.steps.find((s) => s.title === open);
+  const here = step ? mine.filter((i) => step.states.includes(i.state)) : [];
+  return <section className="card plain diagram">
+    <header><h2>{pkg.name} v{pkg.version} · state diagram</h2><span className="small muted">runs now in each state</span></header>
+    {tracks.length > 1 && <div className="tabs">{tracks.map((t) =>
+      <button key={t.kind} className={t.kind === track.kind ? "on" : ""} onClick={() => { setKind(t.kind); setOpen(null); }}>{t.name}</button>)}</div>}
+    <div className="states">
+      {track.steps.map((s, i) => <span key={s.title} className="state-hop">
+        {i > 0 && <span className="arrow" aria-hidden>→</span>}
+        <button className={`state-box ${s.actor === "you" ? "stop" : ""} ${open === s.title ? "on" : ""} ${s.planned ? "planned" : ""}`}
+          aria-expanded={open === s.title} onClick={() => setOpen(open === s.title ? null : s.title)}>
+          {s.title} <b>{count(s.states)}</b></button>
+      </span>)}
+    </div>
+    <div className="states side">
+      <span className="state-box esc">escalated <b>{count(["ESCALATED"])}</b></span>
+      <span className="state-box">waiting for quota <b>{count(["WAITING_QUOTA"])}</b></span>
+      <span className="state-box">waiting for a machine <b>{count(["WAITING_HOST"])}</b></span>
+    </div>
+    {step && <div className="state-detail">
+      <span className={`actor a-${step.actor}`}>{step.actor}</span> {step.what}
+      {step.back?.map((b) => <div key={b} className="loop muted small">↺ {b}</div>)}
+      {here.map((x) => <div key={x.key}><a href="#" onClick={(e) => { e.preventDefault(); onOpenIssue(x.key); }}>{x.key}</a> <span className="muted">{x.summary}</span></div>)}
+    </div>}
+    <div className="small muted">Amber = a step that stops for you. Packages can’t drop checks below the team’s check floor. Any step can escalate or wait and resumes where it left off.</div>
+  </section>;
+}
 
 export default function Workflows({ issues, onOpenIssue }: { issues: Issue[]; onOpenIssue: (key: string) => void }) {
   const { packages, error } = usePackages();

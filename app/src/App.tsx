@@ -5,7 +5,6 @@ import type { Cred, InboxItem, Issue } from "./types";
 import IssueDetail from "./IssueDetail";
 import Tickets from "./Tickets";
 import Reviews from "./Reviews";
-import Workflows from "./Workflows";
 import Usage from "./Usage";
 import Settings from "./Settings";
 import Credentials from "./Credentials";
@@ -139,10 +138,11 @@ function Workspace({ features }: { features: AppFeatures }) {
     <a href={`#/${to}`} className={on ? "on" : ""} aria-current={on ? "page" : undefined}>{label}</a>
   );
   const startTab = sub === "reviews" && features.reviews ? "reviews" : "tickets";
-  const settingsTab = sub ?? "workspace";
+  // Repositories moved into Workspace › Repos (docs/ui-mockups); old links land there.
+  const settingsTab = !sub || sub === "repositories" ? "workspace" : sub;
   /// ui.md › Settings sections; the route name, the label, and Settings' own section id.
   const SETTINGS: [string, string, string | null][] = [["workspace", "Workspace", "workspace"], ["connections", "Connections", "secrets"],
-    ["repositories", "Repositories", "repositories"], ["subscriptions", "Subscriptions", null], ["packages", "Packages & workflows", "packages"],
+    ["subscriptions", "Subscriptions", null], ["packages", "Packages & workflows", "packages"],
     ["machines", "Machines", "workers"], ["remote", "Remote", "remote"]];
   const inner = SETTINGS.find(([r]) => r === settingsTab)?.[2];
 
@@ -189,9 +189,8 @@ function Workspace({ features }: { features: AppFeatures }) {
               {SETTINGS.map(([r, label]) => <Fragment key={r}>{link(`settings/${r}`, label, settingsTab === r)}</Fragment>)}
             </div>
             {/* One instance: unsaved edits survive a section switch. */}
-            <div hidden={!inner}><Settings section={inner ?? "workspace"} /></div>
+            <div hidden={!inner}><Settings section={inner ?? "workspace"} issues={issues} onOpenIssue={automation ? openRun : undefined} /></div>
             {settingsTab === "subscriptions" && <Credentials creds={creds} />}
-            {settingsTab === "packages" && automation && <Workflows issues={issues} onOpenIssue={openRun} />}
           </>}
         </main>
       </div>
