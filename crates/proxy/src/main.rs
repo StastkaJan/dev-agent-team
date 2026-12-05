@@ -4,6 +4,12 @@
 //! as deb.debian.org; apt verifies signatures). Clients authenticate with the per-job key as
 //! proxy username; `$ALLOW_DIR/<key>` lists allowed hosts, one per line (`*.example.com`
 //! matches subdomains). No file → everything denied.
+//!
+//! The registry mirror (ADR 0023) listens on its own port: plain-HTTP GET/HEAD of
+//! `/<key>/<registry>/<path>` is forwarded to that registry's upstream with its credential.
+//! `$ALLOW_DIR/<key>.registries` (written by dat per job, only for repos that declare the
+//! registry) holds `<name> <upstream URL> <Authorization value>` lines. The credential stays in
+//! this process: containers only see the unauthenticated mirror URL.
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
@@ -166,12 +172,147 @@ async fn handle_with(mut client: TcpStream, dir: PathBuf, head_timeout: std::tim
     Ok(())
 }
 
+/// One `<key>.registries` line.
+#[derive(Debug, PartialEq)]
+struct Upstream {
+    url: String,
+    auth: String,
+}
+
+/// The upstream `name` of job `key`; `Err(403)` for an unknown key, `Err(404)` for a registry
+/// the job's repo doesn't declare.
+fn upstream(dir: &Path, key: &str, name: &str) -> std::result::Result<Upstream, u16> {
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        return Err(403);
+    }
+    let list = std::fs::read_to_string(dir.join(format!("{key}.registries"))).map_err(|_| 403u16)?;
+    list.lines().find_map(|l| {
+        let mut f = l.splitn(3, ' ');
+        (f.next() == Some(name)).then(|| Some(Upstream { url: f.next()?.trim_end_matches('/').into(), auth: f.next()?.into() }))?
+    }).filter(|u| !u.auth.trim().is_empty()).ok_or(404)
+}
+
+/// `/<key>/<name>/<rest>` → (key, name, rest). `rest` keeps its query; dot segments (also
+/// percent-encoded, which URL parsers resolve too) are refused so a path can't leave the
+/// upstream's base path.
+fn mirror_target(path: &str) -> Option<(&str, &str, &str)> {
+    let mut parts = path.strip_prefix('/')?.splitn(3, '/');
+    let (key, name, rest) = (parts.next()?, parts.next()?, parts.next().unwrap_or(""));
+    let route = rest.split(['?', '#']).next().unwrap_or("").to_ascii_lowercase().replace("%2e", ".");
+    (!key.is_empty() && !name.is_empty() && !route.split('/').any(|seg| seg == "." || seg == "..")).then_some((key, name, rest))
+}
+
+/// Metadata (npm packuments, composer packages.json) names the upstream's URLs for tarballs and
+/// further metadata; point them at the mirror, else the client would fetch them from the
+/// upstream without the credential. Covers absolute URLs, PHP's escaped slashes and
+/// root-relative paths under the upstream's base path (composer's `metadata-url`).
+fn rewrite(body: &str, upstream: &str, mirror: &str) -> String {
+    let esc = |s: &str| s.replace('/', "\\/");
+    let mut out = body.replace(upstream, mirror).replace(&esc(upstream), &esc(mirror));
+    let (up_path, mirror_path) = (url_path(upstream), url_path(mirror));
+    if !up_path.is_empty() {
+        out = out.replace(&format!("\"{up_path}/"), &format!("\"{mirror_path}/"))
+            .replace(&format!("\"{}\\/", esc(up_path)), &format!("\"{}\\/", esc(mirror_path)));
+    }
+    out
+}
+
+/// The path of `scheme://host/path` without a trailing slash; "" for none.
+fn url_path(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    rest.find('/').map_or("", |i| rest[i..].trim_end_matches('/'))
+}
+
+fn status_line(code: u16) -> String {
+    let reason = match code { 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", 502 => "Bad Gateway", _ => "" };
+    format!("HTTP/1.1 {code} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+}
+
+/// Upstream calls: bounded, so a stuck registry fails the install instead of hanging it.
+fn mirror_client() -> reqwest::Client {
+    reqwest::Client::builder().connect_timeout(std::time::Duration::from_secs(10))
+        .timeout(std::time::Duration::from_secs(300)).build().expect("TLS backend")
+}
+
+async fn mirror(mut client: TcpStream, dir: PathBuf, http: reqwest::Client) -> Result<()> {
+    let mut buf = vec![0u8; 8192];
+    let Ok(head) = tokio::time::timeout(HEAD_TIMEOUT, read_head(&mut client, &mut buf, 0)).await else { return Ok(()) };
+    let Some((head_end, _)) = head? else { return Ok(()) };
+    let head = String::from_utf8_lossy(&buf[..head_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let mut first = lines.next().unwrap_or_default().split(' ');
+    let (method, path) = (first.next().unwrap_or_default(), first.next().unwrap_or_default());
+    let header = |name: &str| head.split("\r\n").skip(1).filter_map(|l| l.split_once(':'))
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string());
+    // Read-only: publish, unpublish, dist-tag and every other write is refused for every upstream.
+    if method != "GET" && method != "HEAD" {
+        println!("MIRROR DENY {method} (read-only)");
+        client.write_all(status_line(405).as_bytes()).await?;
+        return Ok(());
+    }
+    let Some((key, name, rest)) = mirror_target(path) else {
+        client.write_all(status_line(404).as_bytes()).await?;
+        return Ok(());
+    };
+    let up = match upstream(&dir, key, name) {
+        Ok(u) => u,
+        Err(code) => {
+            println!("MIRROR DENY {key} {name} ({code})");
+            client.write_all(status_line(code).as_bytes()).await?;
+            return Ok(());
+        }
+    };
+    let mut req = http.request(if method == "HEAD" { reqwest::Method::HEAD } else { reqwest::Method::GET }, format!("{}/{rest}", up.url))
+        .header("Authorization", &up.auth);
+    for h in ["accept", "user-agent"] {
+        if let Some(v) = header(h) { req = req.header(h, v); }
+    }
+    let resp = match req.send().await {
+        Ok(r) => r,
+        Err(e) => {
+            // reqwest errors name the URL, never request headers.
+            eprintln!("MIRROR {key} {name}: {e}");
+            client.write_all(status_line(502).as_bytes()).await?;
+            return Ok(());
+        }
+    };
+    let status = resp.status();
+    let ctype = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("application/octet-stream").to_string();
+    // ponytail: buffers each response (tarballs included); stream non-JSON bodies if memory matters.
+    let mut body = resp.bytes().await?.to_vec();
+    if let Ok(text) = std::str::from_utf8(&body) {
+        let host = header("host").unwrap_or_else(|| "dat-proxy:3129".into());
+        let text = if ctype.contains("json") { rewrite(text, &up.url, &format!("http://{host}/{key}/{name}")) } else { text.to_string() };
+        // A misbehaving upstream that echoes the request must not hand the credential out.
+        let secret = up.auth.split_once(' ').map_or(up.auth.as_str(), |(_, v)| v);
+        body = text.replace(&up.auth, "<redacted>").replace(secret, "<redacted>").into_bytes();
+    }
+    // Logs name the job, registry, path and status only; the credential is never formatted.
+    println!("MIRROR {key} {name} {method} /{} {}", rest.split('?').next().unwrap_or(""), status.as_u16());
+    client.write_all(format!("HTTP/1.1 {} {}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        status.as_u16(), status.canonical_reason().unwrap_or(""), body.len()).as_bytes()).await?;
+    if method == "GET" { client.write_all(&body).await?; }
+    Ok(())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let dir = PathBuf::from(std::env::var("ALLOW_DIR").unwrap_or_else(|_| "/allow".into()));
     let addr = std::env::var("LISTEN").unwrap_or_else(|_| "0.0.0.0:3128".into());
     let listener = TcpListener::bind(&addr).await?;
     println!("dat-proxy listening on {addr}, allowlists in {}", dir.display());
+    let mirror_addr = std::env::var("MIRROR_LISTEN").unwrap_or_else(|_| "0.0.0.0:3129".into());
+    let mirror_listener = TcpListener::bind(&mirror_addr).await?;
+    println!("registry mirror listening on {mirror_addr}");
+    let (mirror_dir, http) = (dir.clone(), mirror_client());
+    tokio::spawn(async move {
+        while let Ok((sock, _)) = mirror_listener.accept().await {
+            let (dir, http) = (mirror_dir.clone(), http.clone());
+            tokio::spawn(async move {
+                if let Err(e) = mirror(sock, dir, http).await { eprintln!("mirror error: {e:#}"); }
+            });
+        }
+    });
     loop {
         let (sock, _) = listener.accept().await?;
         let dir = dir.clone();
@@ -269,6 +410,106 @@ mod tests {
         c.read_to_string(&mut rest).await.unwrap();
         assert!(rest.starts_with("HTTP/1.1 403"), "{rest}");
         server.await.unwrap().unwrap();
+    }
+
+    /// A one-shot local upstream: answers each request with `respond(head)`; the heads it saw.
+    async fn upstream_server(respond: fn(&str) -> String) -> (String, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
+        let s = seen.clone();
+        tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 8192];
+                let Ok(Some((end, _))) = read_head(&mut sock, &mut buf, 0).await else { continue };
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let body = respond(&head);
+                s.lock().unwrap().push(head);
+                let _ = sock.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes()).await;
+            }
+        });
+        (url, seen)
+    }
+
+    /// One request through the mirror, the raw response.
+    async fn through_mirror(dir: &Path, request: &str) -> String {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let dir = dir.to_path_buf();
+        let server = tokio::spawn(async move { mirror(listener.accept().await.unwrap().0, dir, mirror_client()).await });
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        c.write_all(request.as_bytes()).await.unwrap();
+        let mut out = String::new();
+        c.read_to_string(&mut out).await.unwrap();
+        server.await.unwrap().unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn mirror_adds_the_credential_for_reads_of_a_declared_registry_only() {
+        let (url, seen) = upstream_server(|head| {
+            let path = head.split(' ').nth(1).unwrap_or("").trim_start_matches('/').to_string(); // unslashed: not a root-relative URL to rewrite
+            // Echoes the auth header too: the mirror must not hand it out.
+            let auth = head.lines().find(|l| l.to_ascii_lowercase().starts_with("authorization:")).unwrap_or("").to_string();
+            let host = head.lines().find_map(|l| l.split_once(':').filter(|(k, _)| k.eq_ignore_ascii_case("host")).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+            format!("{{\"path\":\"{path}\",\"echo\":\"{auth}\",\"tarball\":\"http://{host}/npm/@acme/ui/-/ui-1.0.0.tgz\"}}")
+        }).await;
+        let tmp = std::env::temp_dir().join(format!("dat-mirror-test-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("k1.registries"), format!("acme {url}/npm/ Bearer s3cr3t-token\n")).unwrap();
+        let get = |path: &str| format!("GET {path} HTTP/1.1\r\nHost: dat-proxy:3129\r\nAccept: application/json\r\n\r\n");
+
+        let out = through_mirror(&tmp, &get("/k1/acme/@acme%2fui")).await;
+        assert!(out.starts_with("HTTP/1.1 200"), "{out}");
+        assert!(out.contains("\"path\":\"npm/@acme%2fui\""), "forwarded under the upstream's base path: {out}");
+        assert!(!out.contains("s3cr3t-token"), "the credential never reaches the client: {out}");
+        assert!(out.contains("\"tarball\":\"http://dat-proxy:3129/k1/acme/@acme/ui/-/ui-1.0.0.tgz\""), "tarballs through the mirror: {out}");
+        let heads = seen.lock().unwrap().clone();
+        assert_eq!(heads.len(), 1);
+        assert!(heads[0].contains("authorization: Bearer s3cr3t-token") || heads[0].contains("Authorization: Bearer s3cr3t-token"), "{}", heads[0]);
+        assert!(heads[0].to_ascii_lowercase().contains("accept: application/json"));
+
+        for method in ["POST", "PUT", "DELETE", "PATCH"] {
+            let out = through_mirror(&tmp, &format!("{method} /k1/acme/@acme%2fui HTTP/1.1\r\nContent-Length: 0\r\n\r\n")).await;
+            assert!(out.starts_with("HTTP/1.1 405"), "{method}: {out}");
+        }
+        assert!(through_mirror(&tmp, &get("/k1/other/x")).await.starts_with("HTTP/1.1 404"), "a registry the repo doesn't declare");
+        assert!(through_mirror(&tmp, &get("/k2/acme/x")).await.starts_with("HTTP/1.1 403"), "a job without registries");
+        assert!(through_mirror(&tmp, &get("/k1/acme/../../admin")).await.starts_with("HTTP/1.1 404"));
+        assert!(through_mirror(&tmp, &get("/k1/acme/%2E%2e/admin")).await.starts_with("HTTP/1.1 404"));
+        let head = through_mirror(&tmp, "HEAD /k1/acme/x HTTP/1.1\r\n\r\n").await;
+        assert!(head.starts_with("HTTP/1.1 200") && head.ends_with("\r\n\r\n"), "HEAD has no body: {head}");
+        assert_eq!(seen.lock().unwrap().len(), 2, "refused requests never reach the upstream");
+        std::fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn metadata_points_at_the_mirror() {
+        let up = "https://repo.packagist.com/acme";
+        let mirror = "http://dat-proxy:3129/k1/acme";
+        let body = r#"{"metadata-url":"/acme/p2/%package%.json","dist":"https:\/\/repo.packagist.com\/acme\/dists\/a.zip","t":"https://repo.packagist.com/acme/x.tgz","o":"https://other.example/acme/y"}"#;
+        assert_eq!(rewrite(body, up, mirror), r#"{"metadata-url":"/k1/acme/p2/%package%.json","dist":"http:\/\/dat-proxy:3129\/k1\/acme\/dists\/a.zip","t":"http://dat-proxy:3129/k1/acme/x.tgz","o":"https://other.example/acme/y"}"#);
+        assert_eq!(rewrite(r#"{"t":"https://npm.example/@a/b/-/b.tgz"}"#, "https://npm.example", mirror), r#"{"t":"http://dat-proxy:3129/k1/acme/@a/b/-/b.tgz"}"#);
+        assert_eq!(url_path("https://h/a/b/"), "/a/b");
+        assert_eq!(url_path("https://h"), "");
+    }
+
+    #[test]
+    fn mirror_paths_and_registry_files() {
+        assert_eq!(mirror_target("/k1/acme/@a%2fb?write=true"), Some(("k1", "acme", "@a%2fb?write=true")));
+        assert_eq!(mirror_target("/k1/acme"), Some(("k1", "acme", "")));
+        assert_eq!(mirror_target("/k1"), None);
+        assert_eq!(mirror_target("/k1/acme/a/./b"), None);
+        let tmp = std::env::temp_dir().join(format!("dat-mirror-files-{}", std::process::id()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("k1.registries"), "a https://a.example/ Bearer t1\nb https://b.example Basic dTpw\nc https://c.example \n").unwrap();
+        assert_eq!(upstream(&tmp, "k1", "a"), Ok(Upstream { url: "https://a.example".into(), auth: "Bearer t1".into() }));
+        assert_eq!(upstream(&tmp, "k1", "b").unwrap().auth, "Basic dTpw");
+        assert_eq!(upstream(&tmp, "k1", "c"), Err(404), "no credential: not served");
+        assert_eq!(upstream(&tmp, "k1", "z"), Err(404));
+        assert_eq!(upstream(&tmp, "nope", "a"), Err(403));
+        assert_eq!(upstream(&tmp, "../k1", "a"), Err(403));
+        std::fs::remove_dir_all(&tmp).unwrap();
     }
 
     #[test]
