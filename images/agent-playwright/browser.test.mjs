@@ -15,14 +15,19 @@ const built = path.join(tmp, 'built');
 fs.mkdirSync(built);
 fs.writeFileSync(path.join(built, 'app.js'), 'window.built = true;');
 fs.writeFileSync(path.join(built, 'config.js'), 'window.rewritten = true;');
+fs.writeFileSync(path.join(built, 'mod-1.js'), 'window.mod = "built";');
+fs.writeFileSync(path.join(built, 'preload.js'), 'window.preload = "built";');
 fs.writeFileSync(path.join(tmp, 'secret.txt'), 'outside');
 
 const site = http.createServer((req, res) => {
   res.setHeader('content-type', req.url.endsWith('.js') ? 'application/javascript' : 'text/html');
   if (req.url.startsWith('/config.js')) return res.end('window.rewritten = false;');
+  if (req.url.startsWith('/mod-1.js')) return res.end('window.mod = "live";');
+  if (req.url.startsWith('/spliced.js')) return res.end('window.a = 1; /*S*/window.preload = "live";/*E*/ window.b = 2;');
   res.end(`<script>window.dbg = location.search.includes('dbg=1')</script>
     <script src="https://uat-local.invalid/app.js"></script><script src="/config.js"></script>
-    <script src="https://uat-local.invalid/..%2fsecret.txt"></script><p>hello</p>`);
+    <script src="https://uat-local.invalid/..%2fsecret.txt"></script><script src="/mod-1.js"></script>
+    <script src="/spliced.js"></script><p>hello</p>`);
 }).listen(0, '127.0.0.1');
 await new Promise(r => site.once('listening', r));
 const base = `http://127.0.0.1:${site.address().port}`;
@@ -32,7 +37,8 @@ const out = path.join(tmp, 'out');
 fs.writeFileSync(path.join(tmp, 'input.json'), JSON.stringify({ browser: {
   pages: [listed, `${base}/plain.html`], hosts: ['127.0.0.1'], block_hosts: ['data.example'],
   debug_check: 'window.dbg === true', serve_at: 'https://uat-local.invalid/',
-  rewrite: [{ match: '/config\\.js', body: 'config.js' }] } }));
+  rewrite: [{ match: '/config\\.js', body: 'config.js' }, { match: '/mod-[0-9]+\\.js', body: '{file}' },
+    { match: '/spliced\\.js', body: 'preload.js', between: ['/*S*/', '/*E*/'] }] } }));
 
 const client = new Client({ name: 'selftest', version: '1' });
 await client.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(here, 'browser.mjs')],
@@ -46,9 +52,10 @@ try {
   assert.ok(names.includes('browser_navigate') && names.includes('browser_evaluate'), names.join(','));
 
   await call('browser_navigate', { url: listed });
-  const ev = text(await call('browser_evaluate', { function: '() => [window.built, window.rewritten, document.title]' }));
-  assert.match(ev, /true,\s*true/, `served from the build and rewritten: ${ev}`);
+  const ev = text(await call('browser_evaluate', { function: '() => [window.built, window.rewritten, window.mod, window.preload, window.a, window.b]' }));
+  assert.match(ev, /true,\s*true,\s*"built",\s*"built",\s*1,\s*2/, `served from the build, rewritten, spliced: ${ev}`);
   assert.deepEqual(checks().at(-1), { page: listed, url: listed, debug_ok: true });
+  assert.ok(checks().some(c => c.rewrite === 'preload.js' && c.applied === true));
 
   await call('browser_navigate', { url: `${base}/plain.html` });
   assert.equal(checks().at(-1).debug_ok, false, 'no debug mode: not ok');

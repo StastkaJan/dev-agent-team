@@ -23,7 +23,7 @@ const BUILT = process.env.DAT_UAT_BUILT || '/built';
 const pages = new Set(cfg.pages || []);
 const hosts = new Set((cfg.hosts || []).map(h => h.toLowerCase()));
 const blocked = (cfg.block_hosts || []).map(h => h.toLowerCase());
-const rewrites = (cfg.rewrite || []).map(r => ({ re: new RegExp(r.match), body: r.body }));
+const rewrites = (cfg.rewrite || []).map(r => ({ re: new RegExp(r.match), body: r.body, between: r.between }));
 const serveAt = cfg.serve_at || null;
 if (serveAt) hosts.add(new URL(serveAt).hostname.toLowerCase());
 
@@ -49,6 +49,29 @@ function serve(route, file) {
   if (!file) return route.fulfill({ status: 404, body: 'not in the build output' });
   return route.fulfill({ status: 200, body: fs.readFileSync(file),
     headers: { 'content-type': TYPES[path.extname(file)] || 'application/octet-stream', 'access-control-allow-origin': '*' } });
+}
+
+/**
+ * A rewrite rule's answer. `body` names a file in /built; `{file}` is the request's last path
+ * segment. With `between: [start, end]` the live response is fetched and only the text between
+ * the two markers is replaced by the file (video-player's config inlines its preload there);
+ * markers not found: the live response, unchanged, so the page shows the live code, not a break.
+ */
+async function rewrite(route, rule, url) {
+  const name = rule.body.replace('{file}', new URL(url).pathname.split('/').pop());
+  const file = inBuilt(name);
+  if (!rule.between) return serve(route, file);
+  const live = await route.fetch();
+  const text = await live.text();
+  const [start, end] = rule.between;
+  const i = text.indexOf(start);
+  const j = i < 0 ? -1 : text.indexOf(end, i + start.length);
+  if (!file || j < 0) {
+    record({ rewrite: rule.body, url, applied: false });
+    return route.fulfill({ response: live, body: text });
+  }
+  record({ rewrite: rule.body, url, applied: true });
+  return route.fulfill({ response: live, body: text.slice(0, i + start.length) + fs.readFileSync(file, 'utf8') + text.slice(j) });
 }
 
 function record(line) {
@@ -80,7 +103,7 @@ async function context() {
       origin.set(req.frame().page(), from);
     }
     const rw = rewrites.find(r => r.re.test(req.url()));
-    if (rw) return serve(route, inBuilt(rw.body));
+    if (rw) return rewrite(route, rw, req.url());
     return route.continue();
   });
   ctx.on('page', page => page.on('load', async () => {

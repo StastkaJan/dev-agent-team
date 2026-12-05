@@ -123,6 +123,18 @@ integrations:
       pr_comment:
         marker: 'Use the following links for testing:'
         url_regex: https?://\S+carodaCustomParams\S*
+        # The account that posts the links on carodaio PRs (seen on integrations 2035-2040).
+        author: Secondary Automation Officer
+        requires_section: '## Sample URLs'
+    # Where a testing link may point. Empty until decided: the links point at each PR's publisher
+    # sites, so a fixed list refuses most PRs (the check reports "not on uat.hosts").
+    hosts: []
+    skill: caroda-debug
+    # The links already carry carodaDebug (debugCode + integrationStage); no debug_param here.
+    debug_check: 'window.carodaConsole?.debugMode === true'
+    block_hosts: [data.caroda.io]
+    allow_hosts: [publisher.caroda.io, ads.caroda.io]
+    tracks: [issue, review]
   workspace: carodaio
   project: ''
   api_url: ''
@@ -236,6 +248,18 @@ video-player:
       pr_comment:
         marker: 'Use the following links for testing:'
         url_regex: https?://\S+carodaCustomParams\S*
+        # The account that posts the links on carodaio PRs (seen on integrations 2035-2040).
+        author: Secondary Automation Officer
+        requires_section: '## Sample URLs'
+    # Where a testing link may point. Empty until decided: the links point at each PR's publisher
+    # sites, so a fixed list refuses most PRs (the check reports "not on uat.hosts").
+    hosts: []
+    skill: caroda-debug
+    # The links already carry carodaDebug (debugCode + integrationStage); no debug_param here.
+    debug_check: 'window.carodaConsole?.debugMode === true'
+    block_hosts: [data.caroda.io]
+    allow_hosts: [publisher.caroda.io, ads.caroda.io]
+    tracks: [issue, review]
   project: ''
   api_url: ''
 video-player-iframe-ads-ima:
