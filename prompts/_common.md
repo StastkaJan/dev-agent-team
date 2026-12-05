@@ -13,4 +13,6 @@
 - In a run with several repositories (input `repos`), each peer's checkout for
   this run is at /peers/<repo>, read-only; read its files there. In a chunk
   in a peer, that peer's checkout is /work, and the primary is read at /refs.
+- `repo_facts` in your input, when present, are facts about this repo the team confirmed
+  (which command works, what is slow): use them instead of rediscovering.
 - If you cannot do the job, return status `blocked` with the reason in summary.

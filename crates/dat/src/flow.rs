@@ -1184,6 +1184,11 @@ impl App {
                     round with the new packages installed. Code against the new API as far as you can read it (e.g. from /refs)."));
             }
         }
+        if let (false, Some(_), Some(obj)) = (finalize, &work_cfg, input.as_object_mut()) {
+            if let Some(facts) = crate::facts::text(&self.root, &self.profile.name, &work_repo(ctx)) {
+                obj.insert("repo_facts".into(), json!(facts));
+            }
+        }
         if let Some(repo) = &work_cfg {
             agent.workspace = repo.workspace(&agent.workspace).with_context(|| format!("role {role}: workspace"))?;
             // Every round of a glob role says which files are whose, not only the first.
@@ -4710,6 +4715,9 @@ impl App {
                 }
                 if let Err(e) = self.guardrail_answers() {
                     eprintln!("guardrail proposals: {e:#}");
+                }
+                if let Err(e) = self.fact_answers() {
+                    eprintln!("fact proposals: {e:#}");
                 }
                 if let Err(e) = self.cleanup_answers() {
                     eprintln!("cleanup proposals: {e:#}");

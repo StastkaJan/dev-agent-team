@@ -28,6 +28,7 @@ mod uat;
 mod tiers;
 mod trace;
 mod guardrails;
+mod facts;
 mod baseline;
 mod redact;
 mod boxshell;

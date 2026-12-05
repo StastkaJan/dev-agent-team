@@ -156,6 +156,13 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   a GUARD- PR adding `checks/baseline/*.txt` or `eslint-suppressions.json` raises one
   `cleanup_proposal` per repo and rule, `create run` enqueues a CLEANUP- run (≤ 30 occurrences),
   whose shrinking PR raises the next card. Not built: the size test in code (the agent decides).
+- **0009** native parts without the server: failure-loop guard (the same call or error failing 3
+  times in a job's stream → `failure_loop` event, `job_finished.loops`, a redirect line in the
+  lead's next feedback after out-of-turns; no model call), and repo facts as files (a `config`/`docs`
+  `rule_key` kept in 3 runs → `fact_proposal` card; `keep` appends to
+  `config/local/<profile>/facts/<repo>.md`; that and `profiles/<profile>/facts/<repo>.md` reach jobs
+  as `repo_facts`, cut at 8 KB). Not built: the judge, tool pruning (no per-tool stats recorded),
+  design-first (workflows.md gives only an outline).
 - **0028** waits for its condition (a repo needing a variable `files:` can't give).
 
 ## Done

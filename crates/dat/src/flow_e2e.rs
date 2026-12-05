@@ -823,3 +823,38 @@ async fn a_repeated_failing_call_is_recorded_and_hinted_after_running_out_of_tur
     assert_eq!(pattern, "the failing call `Bash: npm test`");
     assert_eq!(serde_json::from_str::<Value>(&loops).unwrap(), json!([{"pattern": pattern, "times": 3}]));
 }
+
+/// ADR 0009 / 0029 E: a `config` rule kept in 3 runs raises one fact card besides the guardrail
+/// card; `keep` writes the line to the member's facts file, and the next job on the repo gets it
+/// as `repo_facts`.
+#[tokio::test]
+async fn a_config_rule_kept_in_three_runs_becomes_a_repo_fact_jobs_get() {
+    let (tmp, mut app, _, _) = root();
+    let f = json!({"claim": "tests ran without the db", "suggestion": "start the db with `make db` before tests", "rule_key": "config/db-first"});
+    for (i, run) in ["R-1", "R-2", "R-3", "R-3"].iter().enumerate() {
+        app.db(|c| {
+            c.execute("INSERT OR IGNORE INTO issues (key, state, created_at, updated_at, ctx) VALUES (?1, 'DONE', 0, 0, '{}')", [run])?;
+            c.execute("INSERT INTO findings (id, team_id, repo, source_role, json, verdict_real, verdict_relevant, verdict_severity, status)
+                VALUES (?1, ?2, 'calc', 'lead', ?3, 1, 1, 'major', 'kept')", params![format!("f{i}"), run, f.to_string()])?;
+            Ok(())
+        }).unwrap();
+        app.guardrail_check(run, Some("calc"), &f).unwrap();
+    }
+    let cards: Vec<(String, String)> = app.db(|c| {
+        let mut s = c.prepare("SELECT id, json_extract(body_json, '$.line') FROM inbox WHERE kind='fact_proposal'")?;
+        let r = s.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?.collect::<rusqlite::Result<_>>()?;
+        Ok(r)
+    }).unwrap();
+    assert_eq!(cards.len(), 1, "once: {cards:?}");
+    assert_eq!(cards[0].1, "start the db with `make db` before tests (config/db-first)");
+    app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='\"keep\"' WHERE id=?1", [&cards[0].0])?; Ok(()) }).unwrap();
+    app.fact_answers().unwrap();
+    let file = std::fs::read_to_string(tmp.path().join("config/local/t/facts/calc.md")).unwrap();
+    assert_eq!(file, "- start the db with `make db` before tests (config/db-first)\n");
+    let exec = Scripted::new("issue", None);
+    app.local = Some(exec.clone());
+    let mut ctx = Ctx { repo: Some("calc".into()), ..Default::default() };
+    app.agent_job("CALC-1", &mut ctx, "scout", json!({}), false).await.unwrap();
+    let input = exec.inputs.lock().unwrap().last().unwrap().1.clone();
+    assert_eq!(input["repo_facts"], "- start the db with `make db` before tests (config/db-first)");
+}
