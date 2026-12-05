@@ -285,7 +285,14 @@ code if possible, else add a lint or dependency rule whose message names the fix
 existing occurrences in the same PR, and add a prose line only if no tool can check it. If the
 occurrences exceed the route's diff limit (or `guardrails.max_inline_fixes`, default 30) the rule
 lands with a baseline that may only shrink, plus a `cleanup_proposal` for one-rule cleanup runs
-(ADR 0036). The change touches lint config, so it lands in `must-read`. Dismissed proposals are evented and
+(ADR 0036). The baseline is the linter's suppressions file (ESLint) or `checks/baseline/<rule>.txt`,
+held by `dat baseline check <rule>` in the repo's check command (occurrences on stdin or `--cmd`
+as grep's `path:line:text`; an entry is `path:` + the whitespace-collapsed line text, so moved code
+isn't new; it fails on a new occurrence and on a file that grew against `--base`, default
+`origin/HEAD`); `dat baseline update <rule>` only removes entries (a missing file starts full).
+When a `GUARD-` run's PR adds a baseline, one `cleanup_proposal` per repo and rule (create run ·
+dismiss); `create run` enqueues a `CLEANUP-` run that fixes up to 30 occurrences of that rule and
+drops their entries, and its shrinking PR raises the next card. The change touches lint config, so it lands in `must-read`. Dismissed proposals are evented and
 stop that `rule_key` from proposing again in that repo.
 
 ## Packages
@@ -353,7 +360,7 @@ assets: [skills/repo-conventions@^1]
 
 Interruptions (unplanned): `needs_info`, `escalation`, `ci_failure`, `host_wait`; not tied to one
 run: `relogin` (a subscription turned invalid, [subscriptions.md](subscriptions.md)),
-`mcp_login` / `mcp_down` ([gateway.md](gateway.md)), `cleanup_proposal` (nit backlog),
+`mcp_login` / `mcp_down` ([gateway.md](gateway.md)), `cleanup_proposal` (nit backlog, baseline),
 `guardrail_proposal` (repeated finding). Each new
 item also raises a desktop notification ([ui.md](ui.md#tray-and-notifications)).
 
