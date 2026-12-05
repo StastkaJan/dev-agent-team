@@ -214,7 +214,10 @@ pub fn pair(root: &Path, remote: &crate::profile::Remote, addr: Option<String>, 
     let code = pair_code(root, remote, addr)?;
     let text = code.encode();
     if json {
-        println!("{}", pair_json(&text, code.exp));
+        // The host key's fingerprint, for the member to compare with the one the phone shows.
+        let mut j = pair_json(&text, code.exp);
+        if let Ok(key) = B64.decode(&code.host_pubkey) { j["fingerprint"] = fingerprint(&key).into(); }
+        println!("{j}");
     } else {
         println!("{}", qr_text(&text));
         println!();
