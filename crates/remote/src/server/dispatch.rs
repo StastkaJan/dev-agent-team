@@ -103,6 +103,7 @@ pub async fn dispatch(host: Arc<Host>, call: &str, args: Value) -> Result<Value,
             .await?;
             Ok(Value::Null)
         }
+        "connections" => json(host.connections(arg(&args, "fresh")?).await?),
         "hosts" => json(host.hosts(arg(&args, "repo")?, arg(&args, "review")?).await?),
         "move_run" => {
             host.move_run(arg(&args, "key")?, arg(&args, "host")?).await?;

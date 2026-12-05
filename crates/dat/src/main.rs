@@ -23,6 +23,7 @@ mod tracker;
 mod update;
 mod vcs;
 mod net;
+mod connections;
 mod workflow;
 mod uat;
 mod tiers;
@@ -207,6 +208,15 @@ enum Cmd {
     AppPackages,
     /// Check this machine's setup (Docker, images, logins) and print how to fix gaps.
     Doctor,
+    /// The tracker and VC connections the active profile uses: auth, whoami, status (ADR 0006).
+    Connections {
+        /// Print JSON: `[{name, kind, auth, via, status, identity, scopes, detail, checked_at}]`.
+        #[arg(long)]
+        json: bool,
+        /// Test again instead of using a test from the last 10 minutes.
+        #[arg(long)]
+        fresh: bool,
+    },
     /// Read settings, or apply a settings/secret/install operation from JSON on stdin.
     Settings {
         #[arg(long)]
@@ -962,11 +972,21 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string(&packages::check(&root)?)?);
             return Ok(());
         }
+        Cmd::Connections { json, fresh } => {
+            let p = profile::load(&root, &profile::active_name(&root))?;
+            let rows = connections::rows(&root, &p, *fresh).await?;
+            if *json { println!("{}", serde_json::to_string(&rows)?); }
+            for r in rows.iter().filter(|_| !*json) {
+                println!("{:<24} {:<10} {} {}", r.name, r.status, r.identity.as_deref().or(r.detail.as_deref()).unwrap_or_default(),
+                    if r.via.is_empty() { String::new() } else { format!("({})", r.via) });
+            }
+            return Ok(());
+        }
         _ => {}
     }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
-        Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::Org { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
+        Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::Org { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck | Cmd::Connections { .. } => unreachable!(),
         Cmd::Worker { action } => match action {
             WorkerCmd::List { json } => worker::cli::list(&root, json)?,
             WorkerCmd::Add { name, ssh, worker_root, pair, update_endpoints, jobs, json, replace_key } => match (ssh, pair, update_endpoints) {

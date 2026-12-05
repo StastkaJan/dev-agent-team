@@ -853,6 +853,7 @@ pub(crate) fn save_secret(root: &Path, key: &str, value: &str) -> Result<()> {
         lines.push(&entry);
     }
     atomic_write(&path, format!("{}\n", lines.join("\n")).as_bytes(), true)?;
+    crate::connections::forget(root);
     let pool_path = root.join("config/credentials.yaml");
     if let (Some((id, _)), true) = (config::token_id(key), pool_path.exists()) {
         let mut pool = document(&pool_path)?;
@@ -1094,7 +1095,7 @@ fn mcp_doctor_scope(cfg: Result<dat_core::mcp::GatewayConfig>) -> Option<Result<
 }
 
 /// Local setup check for a fresh machine: what is missing and the command that fixes it.
-/// Network logins (acli, bkt, gh, glab) are only checked for presence; "Test connections" calls them.
+/// Network logins (acli, bkt, gh, glab) are only checked for presence; `dat connections` calls them.
 pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     let ok = |name: &str, detail: String| json!({"name": name, "ok": true, "detail": detail});
     let fail = |name: &str, detail: String| json!({"name": name, "ok": false, "detail": detail});
@@ -1230,31 +1231,14 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     let usable = creds.iter().filter(|c| c.token(root).is_ok()).count();
     out.push(if usable > 0 { ok("Claude subscriptions", format!("{usable} of {} with a token", creds.len())) }
         else { fail("Claude subscriptions", "add one in the Subscriptions tab, or scripts/credentials-add.sh <name>".into()) });
-    let env = config::secrets(root)?;
-    let set = |k: &str| env.get(k).is_some_and(|v| !v.is_empty());
-    let cli = |tool: &str, login: &str, keys: &str| if runs(tool, &["--version"]) || runs(tool, &["version"]) {
-        ok("", format!("uses the `{tool}` login (`{login}`); Test connections verifies it"))
-    } else {
-        fail("", format!("set {keys} in Settings → Secrets, or install `{tool}` and run `{login}`"))
-    };
-    let mut named = |name: &str, mut v: Value| { v["name"] = name.into(); out.push(v); };
-    if p.tracker.kind == "jira" {
-        named("Jira", if set("JIRA_EMAIL") && set("JIRA_TOKEN") { ok("", "JIRA_EMAIL + JIRA_TOKEN".into()) }
-            else { cli("acli", "acli jira auth login --web", "JIRA_EMAIL and JIRA_TOKEN") });
-    }
-    let providers: BTreeSet<&str> = p.repos.values().map(|r| r.vcs.as_str()).collect();
-    for vcs in providers {
-        match vcs {
-            "github" | "gitlab" => {
-                let (label, host, key, tool) = if vcs == "github" { ("GitHub", "github.com", "GITHUB_TOKEN", "gh") } else { ("GitLab", "gitlab.com", "GITLAB_TOKEN", "glab") };
-                named(label, if set(key) { ok("", key.into()) }
-                    else if config::provider_token(root, vcs, host)?.is_some() { ok("", format!("uses the `{tool}` login")) }
-                    else { fail("", format!("set {key} in Settings → Secrets, or run `{tool} auth login`")) });
-            }
-            "bitbucket" => named("Bitbucket", if set("BITBUCKET_EMAIL") && set("BITBUCKET_TOKEN") { ok("", "BITBUCKET_EMAIL + BITBUCKET_TOKEN".into()) }
-                else { cli("bkt", "bkt auth login", "BITBUCKET_EMAIL and BITBUCKET_TOKEN") }),
-            _ => {}
-        }
+    for c in crate::connections::list(&p) {
+        use crate::connections::Auth;
+        let Some(auth) = c.auth(root) else { continue };
+        out.push(match auth {
+            Ok(Auth::Secret { key, .. }) => ok(&c.name, format!("{key} in Settings → Connections")),
+            Ok(Auth::CliToken { tool, .. } | Auth::Cli { tool }) => ok(&c.name, format!("uses the `{tool}` login; `dat connections` tests it")),
+            Err(e) => fail(&c.name, format!("{e:#}")),
+        });
     }
     let missing: Vec<&String> = p.repos.iter()
         .filter(|(_, r)| r.vcs == "local" && !r.source_path().is_some_and(|s| s.exists()))
