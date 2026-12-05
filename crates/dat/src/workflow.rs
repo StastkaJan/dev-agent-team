@@ -323,4 +323,87 @@ mod tests {
         assert_eq!(reviews_taken(PrMonitor, false, true), None);
     }
 
+
+    /// The handlers' own edges, each with the handler that produces it: the walk test's witnesses
+    /// for edges no pure decision here makes (E4b). A new table edge needs a line here.
+    const HANDLER_EDGES: &[(Track, IssueState, IssueState, &str)] = &[
+        (Track::Issue, Detected, Triage, "handle: Detected"),
+        (Track::Issue, Triage, NeedsInfo, "triage"),
+        (Track::Issue, Triage, Planning, "triage"),
+        (Track::Issue, NeedsInfo, Planning, "answer_peers"),
+        (Track::Issue, NeedsInfo, PlanReview, "answer_peers"),
+        (Track::Issue, Planning, PlanReview, "planning"),
+        (Track::Issue, Planning, Chunks, "planning"),
+        (Track::Issue, Planning, LocalReview, "light_work -> before_pr"),
+        (Track::Issue, Planning, PrDraft, "light_work -> before_pr"),
+        (Track::Issue, PlanReview, Triage, "answer_peers"),
+        (Track::Issue, Chunks, CodeReview, "chunks"),
+        (Track::Issue, Chunks, Planning, "chunks / green_everywhere"),
+        (Track::Issue, CodeReview, LocalReview, "self_review -> before_pr"),
+        (Track::Issue, CodeReview, PrDraft, "self_review -> before_pr"),
+        (Track::Issue, CodeReview, Planning, "after_self_review"),
+        (Track::Issue, Verify, LocalReview, "before_pr (a stored VERIFY row)"),
+        (Track::Issue, Verify, PrDraft, "before_pr (a stored VERIFY row)"),
+        (Track::Issue, Verify, Planning, "step: changes requested"),
+        (Track::Issue, PrDraft, CiWait, "pr_draft / publish_all"),
+        (Track::Issue, PrDraft, Planning, "rebase -> green_everywhere"),
+        (Track::Issue, CiWait, Uat, "ci_wait_all"),
+        (Track::Issue, CiWait, Planning, "ci_failure(s)"),
+        (Track::Issue, Uat, PrReady, "issue_uat"),
+        (Track::Issue, Uat, Planning, "issue_uat"),
+        (Track::Issue, PrReady, PrMonitor, "pr_ready"),
+        (Track::Issue, PrMonitor, Planning, "pr_monitor"),
+        (Track::Issue, PrMonitor, CiWait, "a member's MR consolidation (live fixture)"),
+        (Track::Issue, Done, Detected, "enqueue upsert"),
+        (Track::Review, Detected, ReviewContext, "handle: Detected"),
+        (Track::Review, ReviewContext, ReviewLoop, "review_context"),
+        (Track::Review, ReviewContext, MyReview, "refuse_stale -> draft_ready"),
+        (Track::Review, ReviewLoop, MyReview, "review_loop_rounds / light_review -> draft_ready"),
+        (Track::Review, MyReview, ReviewWatch, "post_reviews -> pass_done"),
+        (Track::Review, MyReview, ReviewContext, "refuse_stale"),
+        (Track::Review, ReviewWatch, ReviewContext, "review_watch"),
+        (Track::Review, ReviewWatch, MyReview, "review_watch -> post_reviews"),
+        (Track::Review, Done, Detected, "enqueue upsert"),
+    ];
+
+    /// Edges a pure decision in this module makes for some input: the outer step (waits,
+    /// escalation, resume), answers, and the reviews taken before the handler.
+    fn decided(track: Track, from: IssueState, to: IssueState) -> bool {
+        let f = Facts { now: 1, ..Default::default() };
+        let outcomes = [Outcome::NoQuota, Outcome::Failed("x".into()), Outcome::HostWait { host: "h".into(), why: "w".into() }];
+        let by_outer = outcomes.into_iter().any(|o| after(track, from, None, o, &f).next == to);
+        let answers = ["approve", "retry", "stop", "a direction", "more info"];
+        let by_answer = [true, false].into_iter().any(|untouched| answers.iter().any(|a|
+            answer(from, a, AnswerFacts { track, repo_known: true, untouched, prev: Some(to) }).next == to));
+        let by_reviews = [(true, false), (false, true), (true, true)].into_iter().any(|(c, a)| reviews_taken(from, c, a) == Some(to));
+        // A waiting state resumes the state its prev names (outer step, quota or host back).
+        let resumes = matches!(from, WaitingQuota | WaitingHost) && to != from;
+        by_outer || by_answer || by_reviews || resumes
+    }
+
+    /// E4b's walk test: every edge the table allows has a witness (a pure decision here, the live
+    /// fixture, or a named handler), and every handler witness is allowed.
+    #[test]
+    fn every_table_edge_is_produced_by_something() {
+        let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/edges.txt")).unwrap();
+        let seen: Vec<(IssueState, IssueState)> = text.lines().filter(|l| !l.starts_with('#') && !l.trim().is_empty())
+            .map(|l| { let (a, b) = l.split_once(' ').unwrap(); (parse(a), parse(b)) }).collect();
+        let mut orphans = vec![];
+        for (track, states) in [(Track::Issue, ISSUE), (Track::Review, REVIEW)] {
+            for &from in states {
+                for &to in states {
+                    if from == to || !allowed(track, from, to) { continue; }
+                    // A stop request ends any state (`step_cancellable` writes DONE).
+                    let witnessed = to == Done || decided(track, from, to) || seen.contains(&(from, to))
+                        || HANDLER_EDGES.iter().any(|(t, a, b, _)| *t == track && *a == from && *b == to);
+                    if !witnessed { orphans.push(format!("{track:?} {from:?} -> {to:?}")); }
+                }
+            }
+        }
+        assert!(orphans.is_empty(), "table edges nothing produces: {orphans:#?}");
+        for (t, a, b, h) in HANDLER_EDGES {
+            assert!(allowed(*t, *a, *b), "{h}: {a:?} -> {b:?} not in the table");
+        }
+    }
+
 }
