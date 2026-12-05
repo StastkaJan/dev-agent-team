@@ -14,13 +14,29 @@ export interface Package {
   model: string | null;
   subagents: boolean;
   codex_model: string | null;
+  /** Routes the package allows (ADR 0022); absent: what its engine runs. */
+  routes?: Route[];
+}
+
+/** ADR 0022's per-run path, lightest first. */
+export type Route = "quick" | "standard" | "full";
+const ROUTES: Route[] = ["quick", "standard", "full"];
+
+function packageRoutes(p: Package): Route[] {
+  return p.routes?.length ? p.routes : p.engine === "team" ? ROUTES : ["quick"];
+}
+
+/** The route a run takes: its own, else its package's path (`team` is full, a lead package quick), as `Ctx::route`. */
+export function routeOf(route: string | null | undefined, packageId: string | null | undefined): string {
+  return route ?? (packageId && packageId !== "team" ? "quick" : "full");
 }
 /** `claude` / `codex`: light review's reviewers. */
 export interface Selection { package: string; subagents: boolean; claude: boolean; codex: boolean; instructions?: string;
   /** `""` is Default: no host is sent, the profile default applies. */ host?: string;
   /** Ticket start only: comma-separated `repo[@branch][:rw]`; `""` = the refiner decides. */ peers?: string;
-  /** Ticket start only: run without peers. */ noPeers?: boolean }
-const EMPTY: Selection = { package: "", subagents: false, claude: true, codex: false, instructions: "", host: "", peers: "", noPeers: false };
+  /** Ticket start only: run without peers. */ noPeers?: boolean;
+  /** Ticket start only: `""` = the package's path; else the route the run starts on. */ route?: string }
+const EMPTY: Selection = { package: "", subagents: false, claude: true, codex: false, instructions: "", host: "", peers: "", noPeers: false, route: "" };
 
 export function usePackages() {
   const [packages, setPackages] = useState<Package[]>([]);
@@ -70,7 +86,7 @@ export function PackageSelect({ capability, value, onChange, disabled = false }:
   return <div className="package-select">
     <label>Workflow package {" "}
       <select disabled={disabled || !packages.length} value={value.package}
-        onChange={(e) => onChange({ ...value, package: e.target.value, subagents: false, claude: true, codex: false })}>
+        onChange={(e) => onChange({ ...value, package: e.target.value, subagents: false, claude: true, codex: false, route: "" })}>
         <option value="" disabled>Choose…</option>
         {packages.filter((p) => p.capabilities.includes(capability)).map((p) =>
           <option key={p.id} value={p.id}>{p.name} · v{p.version}</option>)}
@@ -86,6 +102,13 @@ export function PackageSelect({ capability, value, onChange, disabled = false }:
       {selected.codex_model && <label title="Skipped when no Codex credential is set up"><input type="checkbox" checked={value.codex} disabled={disabled}
         onChange={(e) => onChange({ ...value, codex: e.target.checked })} /> Codex ({selected.codex_model})</label>}
     </>}
+    {capability === "ticket" && selected && <label> {" "}Route {" "}
+      <select disabled={disabled} value={value.route ?? ""} onChange={(e) => onChange({ ...value, route: e.target.value })}
+        title="quick: one lead, gates, PR · standard: adds code review · full: the team with a plan. A run may still move to a heavier route.">
+        <option value="">Package's path ({routeOf(null, selected.id)})</option>
+        {ROUTES.map((r) => <option key={r} value={r} disabled={!packageRoutes(selected).includes(r)}>{r}</option>)}
+      </select>
+    </label>}
     {selected && <p className="muted small">{selected.description}</p>}
     {error && <div className="error">Packages: {error}</div>}
   </div>;

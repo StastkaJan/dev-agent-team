@@ -137,6 +137,13 @@ only in allowed states" are the same on every route; only agent-effort stages di
   `escalation`, as before. Planning rounds restart at 0 on the new route (at most two promotions
   per run bound it); the run budget does not restart.
 
+Built so far (refactor): `quick` runs the lead's light path (no code review pass yet), `standard`
+runs the lead, then the team's whole CodeReview; the bounds sit in the profile, not the package:
+`routes: { forbid: [..], quick: { max_diff_lines: 40, rounds: 2 }, standard: { max_diff_lines: 300,
+rounds: 3 } }` (`rounds`: lead attempts with failing gates). A run started with a package and no
+route keeps that package's path and never promotes. A member's `route: <r>` answer to an
+escalation or the review card promotes too.
+
 ### Engines
 The engine is derived from the route:
 - `team`: Triage → Planning (scout, manager, plan_reviewer) → Chunks (test_author, test_reviewer,

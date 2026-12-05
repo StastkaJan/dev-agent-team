@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Connection, Issue } from "./types";
 import { ago } from "./util";
+import { routeOf } from "./Packages";
 
 interface Hosts { default?: { host: string }; hosts?: { name: string; drain?: boolean; reviews?: boolean; unavailable?: string | null }[] }
 
@@ -64,7 +65,7 @@ export default function Runs({ issues, onOpen }: { issues: Issue[]; onOpen: (key
                 <span className="run-name"><b>{r.key}</b> {r.summary ?? ""}</span>
                 <span className={`chip s-${r.state.toLowerCase()}`}>{r.state.toLowerCase()}</span>
                 <span className="muted">{SUSPENDED.includes(r.state) && r.note ? r.note
-                  : `${r.package}${r.package_version ? `@${r.package_version}` : ""}${r.kind === "review" ? " · review" : ""}`}</span>
+                  : `${r.package}${r.package_version ? `@${r.package_version}` : ""}${r.kind === "review" ? " · review" : ` · ${routeOf(r.route, r.package)}`}`}</span>
                 <span className="muted">{r.machine ?? "this machine"}{r.repo ? ` · ${r.repo}` : ""}</span>
                 <span className="cost">${r.cost_usd.toFixed(2)}</span>
               </button>
