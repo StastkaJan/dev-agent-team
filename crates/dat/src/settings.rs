@@ -1328,20 +1328,14 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
         }
     }
     // A worker's identity comes from the host that sends it the run (spec §11a).
-    // One row when every checkout has one; a row per repo only where it is missing.
+    // Shown only where it is missing: run commits fail without it.
     if !dat_core::git::worker_mode() {
-        let (mut checked, mut missing) = (0, vec![]);
         for (name, r) in &p.repos {
             let Some(source) = r.source_path().filter(|s| s.join("HEAD").is_file() || s.join(".git").exists()) else { continue };
-            checked += 1;
             if let Err(e) = crate::git::commit_identity(&source) {
-                missing.push(fail(&format!("Commit identity ({name})"), format!("{e:#}")));
+                out.push(fail(&format!("Commit identity ({name})"), format!("{e:#}")));
             }
         }
-        if checked > 0 && missing.is_empty() {
-            out.push(ok("Commit identity", format!("user.name and user.email set for all {checked} checkouts")));
-        }
-        out.extend(missing);
     }
     for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()) {
         out.push(warn(&format!("setup_host ({name})"),
