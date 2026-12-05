@@ -7,6 +7,7 @@ edition = "2021"
 regex = "1"
 dat-core = { path = "../core" }
 dat-api = { path = "../api" }
+dat-knowledge = { path = "../knowledge" }
 dat-remote = { path = "../remote", features = ["server"] }
 anyhow = { workspace = true }
 semver = "1"

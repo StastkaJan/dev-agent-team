@@ -225,6 +225,10 @@ pub async fn run_call(state: &State, server: &str, tool: &str, args: Map<String,
             return unavailable(state, &up, server, &e);
         }
     };
+    // The knowledge server names the assets a result served; the run's records need them.
+    if let Some(a) = result.get("_meta").and_then(|m| m.get(dat_core::mcp::ASSETS_META)).filter(|a| a.is_array()) {
+        line["assets"] = a.clone();
+    }
     let (capped, info) = cap::cap(result, sc.max_result_bytes, &notes, &state.redactor());
     line["status"] = "ok".into();
     line["bytes"] = info.bytes.into();

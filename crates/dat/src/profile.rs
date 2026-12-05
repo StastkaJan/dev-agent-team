@@ -75,6 +75,9 @@ pub struct Profile {
     /// Minutes a run waits for its machine (`WAITING_HOST`) before it goes to the Inbox.
     #[serde(default = "fifteen")]
     pub host_wait: u64,
+    /// The knowledge catalogue and the executable assets every job applies (ADR 0016).
+    #[serde(default)]
+    pub knowledge: Option<crate::knowledge::Cfg>,
     #[serde(skip)]
     pub dir: PathBuf,
     #[serde(skip)]

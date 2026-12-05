@@ -125,6 +125,27 @@ asset traced.
 `kb/`. Pipeline jobs run with `--setting-sources user`, so a repo's `CLAUDE.md` and skills don't
 reach them (checked 2026-11-30).
 
+## Built (first slice, `refactor`)
+- `crates/knowledge`: the MCP server (`/mcp`, member bearer token) with `search_assets`,
+  `get_asset` (text kinds only; `version` reads tag `name@version`) and `search_code`
+  (`git grep` at each repo's default branch commit; only repos the token's member may read,
+  a requested other repo reads as "not indexed for you"). Results that serve an asset carry
+  `_meta["dat/assets"]`, which the gateway copies into the audit line as `assets`.
+- Profile `knowledge:` (`catalogue` path or clone URL, `allowed_signers` and `revoked` in the
+  team profile directory, `apply: [name@version]`, `listen`). `dat knowledge sync` clones or
+  fast-forwards the catalogue into `data/knowledge/catalogue`; `status` prints assets by kind
+  and each `apply` verdict; `serve` runs a member-run server over the profile's `/refs` git
+  dirs. Expose it with `dat mcp add knowledge <url> --auth bearer` (the token goes to
+  `MCP_KNOWLEDGE_TOKEN`, which `serve` also reads) and `dat mcp allow`.
+- Job start: every `apply` asset must be an annotated tag signed by a key in `allowed_signers`
+  (git `verify-tag`, `gpg.format=ssh`), key and tag not in `revoked` (key lines and tag names,
+  one per line). Its files come from the tag into `/job/input.json` as `executable_assets`;
+  a refused one records `knowledge_asset_refused` and stops the job. Job end records
+  `knowledge_assets_used` from the gateway audit.
+- Not yet: member access from the VC host (needs the team-hosted server and org's VC handles),
+  `get_facts`/`propose_fact`, installing hooks and MCP configs into the agent CLI's settings,
+  the 10-minute team profile refresh.
+
 ## Before the server (ADR 0029)
 Three file-based steps, each kept only if `eval_summary.py` shows fewer turns or escalations:
 1. **Repo instructions**, for the eight code roles. (`uat` gets only its `uat.skill` text, in the job input, ADR 0030.) `CLAUDE.md` / `AGENTS.md` and `.claude/skills` of the repo, read from the

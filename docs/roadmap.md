@@ -120,6 +120,14 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   with "Test again" in Settings › Connections. Not built: named `connections:` in the profile
   (rows are derived from the tracker and repos), MCP rows (Settings shows MCP status already),
   GitLab/Jira scope checks, the `relogin` card, the pre-run check.
+- **0008, 0014, 0016** (knowledge server, first slice): crate `knowledge` (MCP server with
+  `search_assets`, `get_asset`, `search_code` over a git catalogue and `git grep` of the profile
+  repos' default branches, filtered by the member token's repos); gateway audit lines carry
+  `assets`; `knowledge.apply` executable assets verified (SSH-signed tag, `allowed_signers`,
+  `revoked`) and put in the job input at start, else the job stops; `knowledge_assets_used`
+  event; `dat knowledge sync|status|serve`. Not built: team-hosted server with VC access checks,
+  facts tools, vector search, indexer on a compute unit, installing hooks/MCP configs into the
+  agent CLI, gateway container reaching a host-run server, 10-min profile refresh.
 - **0031** (posted once): `b28cac5`, `ada5a4b`, `3840a89`; the verifier's `duplicate_of: p…`
   path has its test. GitHub thread resolve is refused with a hint (GraphQL only).
 - **0032** item 3 (escape metrics): `6da260d` (`pushed`, `merged` events; `eval_summary.py`
