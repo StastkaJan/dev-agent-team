@@ -534,7 +534,7 @@ async fn a_local_approval_without_the_must_read_hunks_is_refused() {
     std::fs::write(wt.join("package.json"), "{\"scripts\":{\"test\":\"x\"}}\n").unwrap();
     std::fs::write(wt.join("calc.js"), "export const add = (a, b) => a + b;\n").unwrap();
     g(&["add", "."]);
-    g(&["commit", "-qm", "change"]);
+    g(&["-c", "user.name=t", "-c", "user.email=t@example.test", "commit", "-qm", "change"]);
     let mut ctx = Ctx { repo: Some("calc".into()), ..Default::default() };
     ctx.main.worktree = Some(wt.clone());
     ctx.main.base_sha = Some(base.trim().to_string());
