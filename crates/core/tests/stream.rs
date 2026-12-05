@@ -95,3 +95,53 @@ fn a_result_carries_its_turns() {
     let Signal::Result { turns, .. } = parse_line(r#"{"type":"result","subtype":"success","is_error":false}"#) else { panic!() };
     assert_eq!(turns, 0, "not reported: 0");
 }
+
+fn watch(lines: &[String]) -> Vec<dat_core::stream::Loop> {
+    let mut w = dat_core::stream::LoopWatch::default();
+    lines.iter().for_each(|l| w.line(l));
+    w.loops()
+}
+
+fn call(id: &str, cmd: &str) -> String {
+    serde_json::json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": id, "name": "Bash", "input": {"command": cmd}}]}}).to_string()
+}
+
+fn result(id: &str, err: bool, text: &str) -> String {
+    serde_json::json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": id, "is_error": err, "content": text}]}}).to_string()
+}
+
+#[test]
+fn the_same_call_failing_three_times_is_a_loop() {
+    let mut l = vec![];
+    for i in 0..3 {
+        l.push(call(&format!("t{i}"), "cargo test"));
+        l.push(result(&format!("t{i}"), true, &format!("Exit code 101\nfailed at {i}")));
+    }
+    l.push(call("ok", "ls"));
+    l.push(result("ok", false, "a"));
+    let loops = watch(&l);
+    assert_eq!(loops.len(), 1, "{loops:?}");
+    assert_eq!((loops[0].pattern.as_str(), loops[0].times), ("the failing call `Bash: cargo test`", 3));
+    assert!(watch(&l[..4]).is_empty(), "two failures are not a loop");
+}
+
+#[test]
+fn one_error_from_different_calls_is_a_loop_and_successes_do_not_count() {
+    let err = "Exit code 128\nfatal: not a git repository";
+    let mut l = vec![];
+    for (i, cmd) in ["git status", "git log", "git diff"].iter().enumerate() {
+        l.push(call(&format!("t{i}"), cmd));
+        l.push(result(&format!("t{i}"), true, err));
+    }
+    let loops = watch(&l);
+    assert_eq!(loops, vec![dat_core::stream::Loop { pattern: "the error `fatal: not a git repository`".into(), times: 3 }]);
+    let ok: Vec<String> = (0..3).flat_map(|i| [call(&format!("t{i}"), "cargo test"), result(&format!("t{i}"), false, "ok")]).collect();
+    assert!(watch(&ok).is_empty());
+}
+
+#[test]
+fn codex_commands_failing_three_times_are_a_loop() {
+    let line = |code: i64| serde_json::json!({"type": "item.completed", "item": {"type": "command_execution", "command": "npm test", "aggregated_output": "boom", "exit_code": code}}).to_string();
+    let l = vec![line(1), line(0), line(1), line(2)];
+    assert_eq!(watch(&l).first().map(|x| (x.pattern.clone(), x.times)), Some(("the failing call `Bash: npm test`".into(), 3)));
+}

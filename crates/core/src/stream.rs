@@ -261,3 +261,92 @@ pub fn classify(error: Option<&str>, status: Option<u16>, text: &str) -> ErrorKi
         _ => ErrorKind::Other,
     }
 }
+
+/// Failures of one kind in a job before it counts as a loop (ADR 0009, TokenEconomizer's
+/// failure-loop idea without its model call).
+pub const LOOP_AT: u32 = 3;
+
+/// A failure the agent repeated: `pattern` names it for a person and for the next attempt.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct Loop {
+    pub pattern: String,
+    pub times: u32,
+}
+
+/// Counts failed tool calls in a job's stream, fed one line at a time: the same call failing
+/// (Claude's `is_error` tool results, Codex's non-zero commands) and the same error text from
+/// any calls.
+#[derive(Debug, Default)]
+pub struct LoopWatch {
+    /// Tool-use id to its call, until its result arrives.
+    pending: std::collections::HashMap<String, String>,
+    /// Call to (failures, last error text), in first-failure order.
+    calls: Vec<(String, u32, String)>,
+    errors: Vec<(String, u32)>,
+}
+
+impl LoopWatch {
+    pub fn line(&mut self, line: &str) {
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
+        if v["type"] == "item.completed" && v["item"]["type"] == "command_execution" {
+            let item = &v["item"];
+            if item["exit_code"].as_i64().is_some_and(|c| c != 0) {
+                let out = item["aggregated_output"].as_str().unwrap_or_default();
+                self.failed(format!("Bash: {}", item["command"].as_str().unwrap_or_default()), out);
+            }
+            return;
+        }
+        for c in v["message"]["content"].as_array().into_iter().flatten() {
+            match c["type"].as_str() {
+                Some("tool_use") => {
+                    let call = match (c["name"].as_str().unwrap_or_default(), c["input"]["command"].as_str()) {
+                        ("Bash", Some(cmd)) => format!("Bash: {cmd}"),
+                        (name, _) => format!("{name} {}", c["input"]),
+                    };
+                    self.pending.insert(c["id"].as_str().unwrap_or_default().into(), call);
+                }
+                Some("tool_result") => {
+                    let call = self.pending.remove(c["tool_use_id"].as_str().unwrap_or_default());
+                    if let (Some(call), true) = (call, c["is_error"] == true) {
+                        let text = match &c["content"] {
+                            serde_json::Value::String(s) => s.clone(),
+                            other => message_text(&serde_json::json!({"content": other})),
+                        };
+                        self.failed(call, &text);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn failed(&mut self, call: String, error: &str) {
+        let (call, error) = (clip(&call, 200), clip(error.trim(), 300));
+        match self.calls.iter_mut().find(|c| c.0 == call) {
+            Some(c) => { c.1 += 1; c.2 = error.clone(); }
+            None => self.calls.push((call, 1, error.clone())),
+        }
+        if error.is_empty() { return }
+        match self.errors.iter_mut().find(|e| e.0 == error) {
+            Some(e) => e.1 += 1,
+            None => self.errors.push((error, 1)),
+        }
+    }
+
+    /// Calls that failed `LOOP_AT` times or more, then error texts that repeated across
+    /// different calls (an error a reported call already explains isn't named twice).
+    pub fn loops(&self) -> Vec<Loop> {
+        let calls: Vec<_> = self.calls.iter().filter(|c| c.1 >= LOOP_AT).collect();
+        let mut out: Vec<Loop> = calls.iter().map(|c| Loop { pattern: format!("the failing call `{}`", c.0), times: c.1 }).collect();
+        out.extend(self.errors.iter().filter(|e| e.1 >= LOOP_AT && !calls.iter().any(|c| c.2 == e.0))
+            .map(|e| Loop { pattern: format!("the error `{}`", e.0.lines().find(|l| !l.starts_with("Exit code")).unwrap_or(&e.0)), times: e.1 }));
+        out
+    }
+}
+
+/// `s` cut to at most `max` bytes on a char boundary.
+fn clip(s: &str, max: usize) -> String {
+    let mut end = s.len().min(max);
+    while !s.is_char_boundary(end) { end -= 1; }
+    s[..end].to_string()
+}

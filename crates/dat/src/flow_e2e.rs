@@ -53,7 +53,15 @@ impl Executor for Scripted {
                 std::fs::write(p, text.as_str().unwrap_or_default()).unwrap();
             }
         }
-        FakeExecutor.agent_job(s, o, l, k)
+        // `_lines`: the job's stream; `_out_of_turns`: it stops at its turn limit without an output.
+        if let Some(lines) = s.input["output"].as_object_mut().and_then(|o| o.remove("_lines")) { s.input["lines"] = lines; }
+        let out_of_turns = s.input["output"].as_object_mut().and_then(|o| o.remove("_out_of_turns")).is_some();
+        let job = FakeExecutor.agent_job(s, o, l, k);
+        Box::pin(async move {
+            let mut out = job.await?;
+            if out_of_turns { out.max_turns = true; out.output = None; }
+            Ok(out)
+        })
     }
     fn resume_job<'a>(&'a self, o: &'a str, j: &'a str, l: LineSink<'a>, k: crate::stack::Sink) -> BoxFut<'a, crate::runner::Outcome> { FakeExecutor.resume_job(o, j, l, k) }
     fn cancel<'a>(&'a self, o: &'a str) -> BoxFut<'a, ()> { FakeExecutor.cancel(o) }
@@ -790,4 +798,28 @@ fn a_plan_answer_with_comments_or_accepted_suggestions_asks_for_changes() {
     assert!(!p.approve);
     assert!(p.text.contains("- chunk 2: split it") && p.text.contains("on chunk 1: add a chunk for errors"), "{}", p.text);
     assert!(super::plan_answer("approve").is_none(), "a typed answer stays as it is");
+}
+
+/// ADR 0009: a job that fails the same call 3 times records a `failure_loop`, lists it in
+/// `job_finished.loops`, and when it ran out of turns its error names the loop and gives the next
+/// attempt a one-line hint.
+#[tokio::test]
+async fn a_repeated_failing_call_is_recorded_and_hinted_after_running_out_of_turns() {
+    let (_tmp, mut app, _, _) = root();
+    let call = |i: usize| [
+        json!({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": format!("t{i}"), "name": "Bash", "input": {"command": "npm test"}}]}}).to_string(),
+        json!({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": format!("t{i}"), "is_error": true, "content": "Exit code 1\nnpm: not found"}]}}).to_string(),
+    ];
+    let lines: Vec<String> = (0..3).flat_map(call).collect();
+    app.local = Some(Scripted::with("issue", None, json!({"scout": {"_lines": lines, "_out_of_turns": true}})));
+    let mut ctx = Ctx::default();
+    let e = app.agent_job("CALC-1", &mut ctx, "scout", json!({}), false).await.unwrap_err();
+    let oot = e.downcast_ref::<OutOfTurns>().expect("out of turns");
+    assert!(e.to_string().ends_with("it hit the failing call `Bash: npm test` 3 times"), "{e}");
+    assert_eq!(oot.hints().collect::<Vec<_>>(), ["Your previous run hit the failing call `Bash: npm test` 3 times; change approach instead of repeating it."]);
+    let (pattern, loops): (String, String) = app.db(|c| Ok(c.query_row(
+        "SELECT json_extract(l.json, '$.pattern'), json_extract(f.json, '$.loops') FROM events l JOIN events f ON f.job_id = l.job_id AND f.kind = 'job_finished'
+         WHERE l.kind = 'failure_loop'", [], |r| Ok((r.get(0)?, r.get(1)?)))?)).unwrap();
+    assert_eq!(pattern, "the failing call `Bash: npm test`");
+    assert_eq!(serde_json::from_str::<Value>(&loops).unwrap(), json!([{"pattern": pattern, "times": 3}]));
 }
