@@ -8,6 +8,7 @@ pub use db::*;
 mod job;
 pub use job::*;
 mod cli;
+pub use cli::Connection;
 mod review;
 pub use review::*;
 mod watch;

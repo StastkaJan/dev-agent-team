@@ -82,9 +82,7 @@ impl Tracker {
         match p.tracker.kind.as_str() {
             "local" => Ok(Tracker::Local { dir: root.join(&p.tracker.local_dir) }),
             "jira" => {
-                let env = crate::config::secrets(root)?;
-                let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).cloned();
-                let (Some(email), Some(token)) = (get("JIRA_EMAIL"), get("JIRA_TOKEN")) else {
+                let crate::connections::Auth::Secret { user: email, token, .. } = crate::connections::resolve(root, "jira", "")? else {
                     let base = p.tracker.base_url.trim_end_matches('/').to_string();
                     // accountId never changes; looking it up costs a ~2 s acli call.
                     let cache = root.join("data/cache/jira-me");

@@ -112,6 +112,14 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   sites are in `flow.rs`'s step, stop and poll paths.
 
 ### Accepted ADRs built on `refactor` (2026-12-05)
+- **0006** (connections): `connections::resolve`, one auth order per provider (Settings →
+  Connections token, else the `gh`/`glab`/`acli`/`bkt` login, else an error naming both fixes),
+  used by `tracker.rs`, `vcs.rs`, `hosted_vcs.rs`, `config::provider_token`/`git_auth` and
+  `dat doctor`; `dat connections --json` (whoami, GitHub `x-oauth-scopes` and the `repo` check,
+  10 min cache, `--fresh`); api/Tauri/remote `connections`; chips in the Runs strip and the list
+  with "Test again" in Settings › Connections. Not built: named `connections:` in the profile
+  (rows are derived from the tracker and repos), MCP rows (Settings shows MCP status already),
+  GitLab/Jira scope checks, the `relogin` card, the pre-run check.
 - **0031** (posted once): `b28cac5`, `ada5a4b`, `3840a89`; the verifier's `duplicate_of: p…`
   path has its test. GitHub thread resolve is refused with a hint (GraphQL only).
 - **0032** item 3 (escape metrics): `6da260d` (`pushed`, `merged` events; `eval_summary.py`

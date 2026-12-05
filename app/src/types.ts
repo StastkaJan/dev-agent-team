@@ -61,3 +61,9 @@ export interface IssueDetail {
   /** Why that cancel stays pending when the worker refused it (bounded plain text, with the owner's recovery). */
   cancel_pending_why?: string | null;
 }
+
+/// One row of `dat connections --json` (ADR 0006).
+export interface Connection {
+  name: string; kind: string; auth: "secret" | "cli" | "missing" | "local"; via: string;
+  status: string; identity: string | null; scopes: string[] | null; detail: string | null; checked_at: number;
+}

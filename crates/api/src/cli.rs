@@ -2,6 +2,23 @@
 
 use crate::Host;
 use serde_json::Value;
+
+/// One row of `dat connections --json`: how a connection authenticates and its last test.
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+pub struct Connection {
+    pub name: String,
+    pub kind: String,
+    /// `secret` · `cli` · `missing` · `local`.
+    pub auth: String,
+    /// The secret key or CLI the auth comes from.
+    pub via: String,
+    /// `ok` · `expired` · `missing` · `missing scope <x>` · `error: …`.
+    pub status: String,
+    pub identity: Option<String>,
+    pub scopes: Option<Vec<String>>,
+    pub detail: Option<String>,
+    pub checked_at: i64,
+}
 use std::path::{Path, PathBuf};
 
 impl Host {
@@ -426,6 +443,14 @@ impl Host {
         self.dat_input(args, Some(conversation)).await.map(|key| key.trim().to_string())
     }
 
+    /// The tracker and VC connections and their status (`dat connections --json`, ADR 0006);
+    /// a test from the last 10 minutes unless `fresh`.
+    pub async fn connections(&self, fresh: Option<bool>) -> Result<Vec<Connection>, String> {
+        let mut args = vec!["connections".into(), "--json".into()];
+        if fresh == Some(true) { args.push("--fresh".into()); }
+        serde_json::from_value(self.dat_json(args).await?).map_err(|e| format!("connections: {e}"))
+    }
+
     /// The machines a run can go to (`dat hosts --json`); `repo` and `review` narrow the answer.
     pub async fn hosts(&self, repo: Option<String>, review: Option<bool>) -> Result<Value, String> {
         let mut args = vec!["hosts".into(), "--json".into()];
@@ -762,6 +787,19 @@ mod tests {
         assert_eq!(t.argv(), ["remote", "pair", "--json"]);
         t.host.remote_revoke("--help".into()).await.unwrap();
         assert_eq!(t.argv(), ["remote", "devices", "rm", "--", "--help"]);
+    }
+
+    #[tokio::test]
+    async fn connections_parse_dat_rows() {
+        let t = TestHost::new();
+        t.fake_dat_recording(r#"echo '[{"name":"GitHub","kind":"github","auth":"cli","via":"gh","status":"ok","identity":"octo","scopes":["repo"],"detail":null,"checked_at":5}]'"#);
+        let rows = t.host.connections(None).await.unwrap();
+        assert_eq!(t.argv(), ["connections", "--json"]);
+        assert_eq!((rows[0].identity.as_deref(), rows[0].scopes.as_deref(), rows[0].checked_at), (Some("octo"), Some(&["repo".to_string()][..]), 5));
+        t.host.connections(Some(true)).await.unwrap();
+        assert_eq!(t.argv(), ["connections", "--json", "--fresh"]);
+        t.fake_dat_recording(r#"echo '[{"name":"Jira"}]'"#);
+        assert!(t.host.connections(None).await.unwrap_err().starts_with("connections: missing field"));
     }
 
     #[tokio::test]

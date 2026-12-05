@@ -38,12 +38,10 @@ impl Vcs {
             "github" | "gitlab" => Ok(Vcs::Hosted(crate::hosted_vcs::Hosted::new(root, repo)?)),
             "local" => Ok(Vcs::Local { dir: root.join("data/local/prs") }),
             "bitbucket" => {
-                let env = crate::config::secrets(root)?;
-                let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).cloned();
-                let auth = match (get("BITBUCKET_EMAIL"), get("BITBUCKET_TOKEN")) {
-                    (Some(e), Some(t)) => Some((e, t)),
-                    (None, None) => None,
-                    _ => bail!(".env needs both BITBUCKET_EMAIL and BITBUCKET_TOKEN (or neither: bkt is used)"),
+                use crate::connections::Auth;
+                let auth = match crate::connections::resolve(root, "bitbucket", "bitbucket.org")? {
+                    Auth::Secret { user, token, .. } => Some((user, token)),
+                    Auth::CliToken { .. } | Auth::Cli { .. } => None,
                 };
                 // The same timeout as hosted_vcs.rs: a stalled request is a lost connection, not a hang.
                 let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(45)).build()?;
@@ -495,7 +493,7 @@ fn local_info(repo: &Repo, rec: &Value) -> Result<PrInfo> {
 }
 
 /// Same request through `bkt api` (uses the CLI's own Bitbucket login).
-async fn bkt(method: reqwest::Method, url: &str, body: Option<Value>) -> Result<String> {
+pub(crate) async fn bkt(method: reqwest::Method, url: &str, body: Option<Value>) -> Result<String> {
     let u = reqwest::Url::parse(url)?;
     let mut cmd = tokio::process::Command::new("bkt");
     cmd.args(["api", u.path(), "-X", method.as_str()]);

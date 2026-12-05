@@ -1,6 +1,5 @@
 //! GitHub and GitLab implementations of the host's PR contract.
 use crate::{
-    config,
     profile::Repo,
     tracker::Comment,
     vcs::{Ci, Pr, PrInfo},
@@ -29,30 +28,27 @@ fn segment(s: &str) -> String {
     url.path().trim_start_matches('/').to_string()
 }
 
+/// The provider, API base URL and login host (github.com for api.github.com) of a hosted repo.
+pub fn api_host(repo: &Repo) -> Result<(Provider, Url, String)> {
+    let (provider, default) = match repo.vcs.as_str() {
+        "github" => (Provider::Github, "https://api.github.com"),
+        "gitlab" => (Provider::Gitlab, "https://gitlab.com/api/v4"),
+        _ => bail!("unknown hosted PR provider"),
+    };
+    let url = Url::parse(if repo.api_url.is_empty() { default } else { repo.api_url.trim_end_matches('/') })?;
+    let host = match url.host_str().unwrap_or_default() {
+        "api.github.com" => "github.com",
+        h => h,
+    }.to_string();
+    Ok((provider, url, host))
+}
+
 impl Hosted {
     pub fn new(root: &Path, repo: &Repo) -> Result<Self> {
-        let (provider, default, key) = match repo.vcs.as_str() {
-            "github" => (Provider::Github, "https://api.github.com", "GITHUB_TOKEN"),
-            "gitlab" => (
-                Provider::Gitlab,
-                "https://gitlab.com/api/v4",
-                "GITLAB_TOKEN",
-            ),
-            _ => bail!("unknown hosted PR provider"),
-        };
-        let api = if repo.api_url.is_empty() {
-            default
-        } else {
-            repo.api_url.trim_end_matches('/')
-        };
-        let url = Url::parse(api)?;
-        let host = match url.host_str().unwrap_or_default() {
-            "api.github.com" => "github.com",
-            h => h,
-        };
-        let token = config::provider_token(root, &repo.vcs, host)?.with_context(|| {
-            format!("Set {key} in Settings → Secrets, or log in with `{}`", if provider == Provider::Github { "gh auth login" } else { "glab auth login" })
-        })?;
+        let (provider, url, host) = api_host(repo)?;
+        let api = url.as_str().trim_end_matches('/').to_string();
+        let auth = crate::connections::resolve(root, &repo.vcs, &host)?;
+        let token = auth.token().context("hosted providers authenticate with a token")?.to_string();
         ensure!(
             url.scheme() == "https"
                 && url.username().is_empty()
