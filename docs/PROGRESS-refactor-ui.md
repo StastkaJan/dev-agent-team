@@ -24,15 +24,10 @@ Built: `aa89249` (backend), UI commit after it.
 - [ ] Start: Tickets / Reviews per mockup.
 - [ ] Usage per mockup; mobile shares routes.
 
-## 3. Remaining refactor features (accepted ADRs)
-- [x] 0015 manifest version, `x-*` (`268b8a4`).
-- [~] 0017 version range: deferred; versions are compared in ~12 places (handshake, updater
-      judge/compat) and only protocol 6 exists, so a range changes nothing until a second
-      release must share a machine (the ADR's own trigger). Revisit then.
-- [ ] 0006 connections: one auth resolution, whoami + scopes test, status chip (feeds the Runs strip).
-- [ ] 0036 code side: `cleanup_proposal` card, baseline check wrapper (`checks/baseline/<rule>.txt`).
-- [ ] 0018 rest: trace (criterion → test → hunk) from the test author's output; mutation evidence later.
-- [ ] 0022 routes quick/standard/full (triage picks, promotion only heavier).
-- [ ] 0004 one suspension mechanism; 0013 outbox; 0021 chunk lead; 0007 tmux jobs;
-      0008/0014/0016 knowledge server; 0023 registry mirror; 0009 TokenEconomizer ideas.
-- Also done on the way: Needs you local-review card counts must-read hunks (`49c2f76`).
+## 3. Remaining refactor features (accepted ADRs) — all merged 2026-12-05
+Each built by its own agent on a `feat/…` branch, merged into refactor with tests green:
+0015 manifest · 0018 trace and evidence · 0036 `dat baseline` + cleanup proposals · 0006 connections ·
+0009 failure-loop guard + repo facts proposals · 0017 protocol ranges · 0023 registry mirror (gates) ·
+0008/0014/0016 knowledge server slice · 0022 routes · 0007 tmux jobs (step 1) · 0021 chunk lead (on
+for team; the ADR says off until the eval set) · 0004 suspension + package checks · 0013 effects
+outbox (PR-ready tracker comment). What each leaves undone is in its docs/roadmap.md line.
