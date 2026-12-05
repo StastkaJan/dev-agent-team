@@ -138,6 +138,11 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   evidence, tool-verified `skip` beyond whitespace, the check floor. **0035** (`f7a3ba2`,
   `3a11a90`): structure signals in the tiers (Rust, TS/JS) and the `structure_reviewer` in
   `CODE_REVIEW` (shape required, 3 kept, outside the diff = nit, `rule_key structure/…`).
+  **0018** slice 2: trace (criterion → tests → hunks by blaming the branch's hunks to each
+  chunk's commits; a hunk no tested chunk wrote is must-read "not explained by any test"; runs
+  without chunks say "trace: not available"), the Trace and Evidence panels (latest gate result
+  per repo; logs, red → green, mutation, screenshots, sample requests shown as not available).
+  Not built: the `tracer` role, coverage confirmation, per-criterion test mapping, mutation testing.
   Descriptive, no code: 0002, 0005, 0010, 0012. Waiting for the evidence their rows in "Later"
   name: 0004, 0006, 0007, 0008, 0009, 0013, 0014, 0015, 0016, 0017, 0021 (lead), 0022, 0023.
   **0021** invariant 4 (`230b6b1`): tests edited after approval are reviewed again. **0024**
