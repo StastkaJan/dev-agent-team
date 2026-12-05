@@ -201,7 +201,6 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
 
   const verdict = review.pr_review ? <>
     {sent && <div className="ok">{sent}</div>}
-    {flags}
     {earlier}
     <p className="muted small">
       Inline comments only, no summary comment. Comments drafted by the team are prefixed when posted. Nothing is posted before you submit.
@@ -250,6 +249,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
   return (
     <div className="review" inert={busy}>
       {error && <div className="error" role="alert">{error}</div>}
+      {flags}
       {review.pr_review && review.provider === "gitlab" && <p className="muted">GitLab: “Request changes” removes your approval and posts a note; it does not set a blocking review verdict.</p>}
       <section>
         <div className="toolbar">
