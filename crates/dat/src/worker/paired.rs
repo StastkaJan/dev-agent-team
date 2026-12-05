@@ -1005,7 +1005,10 @@ mod tests {
     /// Spec §6.2: a daemon that stops reading fills the connector's 8 MiB queue, the pump stops
     /// reading the relay leg, and the relay's 10 s write timeout closes the pair; the laptop's
     /// reconnect follows the job on from its last seq (spec §12 "a stalled daemon reader").
-    #[tokio::test]
+    // Multi-threaded: encoding the 20 MiB line blocks its thread for seconds in a debug build on
+    // a busy CI runner; on one thread that froze the laptop's link pings too, and the worker's
+    // 2 s test silence limit closed the pair before the relay's 10 s write timeout could.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_full_daemon_queue_is_closed_by_the_relays_write_timeout_and_the_job_resumes() {
         let (laptop, w) = laptop_and_worker().await;
         let sock = StallingSock::start(w.root.path());
