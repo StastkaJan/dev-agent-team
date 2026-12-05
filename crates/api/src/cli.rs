@@ -176,7 +176,8 @@ impl Host {
     }
 
     pub async fn settings_action(&self, action: String, input: Value) -> Result<Value, String> {
-        if !matches!(action.as_str(), "save" | "profile" | "reset" | "doctor" | "secret" | "install" | "remove" | "workers" | "workers-save" | "overlay") {
+        if !matches!(action.as_str(), "save" | "profile" | "reset" | "doctor" | "secret" | "install" | "remove" | "workers" | "workers-save" | "overlay"
+            | "repo-token" | "connection-test" | "credential-remove") {
             return Err("Unknown settings action".into());
         }
         let value = serde_json::from_str(&self.dat_input(vec!["settings".into(), "--action".into(), action], Some(input.to_string())).await?)
@@ -710,6 +711,18 @@ mod tests {
         t.fake_dat(r#"cat >/dev/null; echo '{"done":true,"ok":false,"error":"the code expired"}'"#);
         let done = t.host.worker_pair("desk3".into(), "c1".into(), CODE.into(), 1, |_| {}).await.unwrap();
         assert_eq!(done, serde_json::json!({"done": true, "ok": false, "error": "the code expired"}));
+    }
+
+    #[tokio::test]
+    async fn settings_actions_are_allowlisted_and_their_input_goes_on_stdin() {
+        let t = TestHost::new();
+        t.fake_dat_recording(r#"cat > "$root/stdin"; echo '{}'"#);
+        for action in ["repo-token", "connection-test", "credential-remove"] {
+            t.host.settings_action(action.into(), serde_json::json!({"token": "tok-secret"})).await.unwrap();
+            assert_eq!(t.argv(), ["settings", "--action", action]);
+            assert!(std::fs::read_to_string(t.dir.path().join("stdin")).unwrap().contains("tok-secret"), "the token goes on stdin, not argv");
+        }
+        assert_eq!(t.host.settings_action("rm-rf".into(), serde_json::json!({})).await.unwrap_err(), "Unknown settings action");
     }
 
     #[tokio::test]

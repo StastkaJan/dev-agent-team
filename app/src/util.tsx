@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { Channel, invoke } from "@tauri-apps/api/core";
 
 /// The Android build (`VITE_MOBILE=1`). A build-time constant, so desktop bundles drop mobile-only code.
@@ -132,3 +132,31 @@ export function Runs({ runs, label, onOpen }: { runs: { key: string; state: stri
     </table>
   );
 }
+
+/// A modal `<dialog>`, open while mounted: the browser traps focus and Escape closes it; any close
+/// calls `onClose`. Mount it with the state it edits so closing without saving drops the edits.
+export function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: React.ReactNode }) {
+  const id = useId();
+  return <dialog className="start-dialog" aria-labelledby={id} onClose={onClose} onClick={(e) => e.stopPropagation()}
+    ref={(el) => { if (el && !el.open) el.showModal(); }}>
+    <h3 id={id}>{title}</h3>
+    {children}
+  </dialog>;
+}
+
+/// A secret entry: a password field with a Show toggle. Never prefilled: saved values stay in dat.
+export function SecretInput({ label, value, onChange, placeholder }: { label: string; value: string; onChange: (v: string) => void; placeholder?: string }) {
+  const [shown, setShown] = useState(false);
+  const id = useId();
+  return <div>
+    <label htmlFor={id}>{label}</label>
+    <span className="secret-input">
+      <input id={id} type={shown ? "text" : "password"} autoComplete="new-password" spellCheck={false} placeholder={placeholder}
+        value={value} onChange={(e) => onChange(e.target.value)} />
+      <button type="button" aria-pressed={shown} aria-label={`Show ${label.toLowerCase()}`} onClick={() => setShown(!shown)}>Show</button>
+    </span>
+  </div>;
+}
+
+/// A saved secret as Settings shows it: its last 4 characters at most.
+export const masked = (s?: { configured: boolean; hint?: string | null }) => !s?.configured ? "not set" : s.hint ? `••••${s.hint}` : "set";

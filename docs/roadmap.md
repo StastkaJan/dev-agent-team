@@ -127,6 +127,11 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   with "Test again" in Settings › Connections. Not built: named `connections:` in the profile
   (rows are derived from the tracker and repos), MCP rows (Settings shows MCP status already),
   GitLab/Jira scope checks, the `relogin` card, the pre-run check.
+- **0006** (repo tokens, Settings secrets): a repo's own token (`token_secret`/`user_secret` in
+  the personal repos.yaml, values as `REPO_<NAME>_TOKEN|EMAIL` in .env) goes first via
+  `connections::resolve_for_repo` for the APIs, gate tokens and Git (`git-credential --repo`);
+  Settings shows secrets masked (last 4 at most) and takes tokens only in a `<dialog>` with Test
+  (`connection-test`, unsaved token); Subscriptions › Delete (`credential-remove`, never the last).
 - **0008, 0014, 0016** (knowledge server, first slice): crate `knowledge` (MCP server with
   `search_assets`, `get_asset`, `search_code` over a git catalogue and `git grep` of the profile
   repos' default branches, filtered by the member token's repos); gateway audit lines carry

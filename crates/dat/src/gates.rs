@@ -199,7 +199,7 @@ fn provider_env(root: &Path, repo: &Repo) -> Option<(&'static str, String)> {
     let (key, default) = match repo.vcs.as_str() { "github" => ("GITHUB_TOKEN", "github.com"), "gitlab" => ("GITLAB_TOKEN", "gitlab.com"), _ => return None };
     let url = reqwest::Url::parse(&repo.api_url).ok();
     let host = match url.as_ref().and_then(|u| u.host_str()) { Some("api.github.com") | None => default, Some(h) => h };
-    crate::config::provider_token(root, &repo.vcs, host).ok().flatten().map(|t| (key, t))
+    crate::config::provider_token(root, repo, host).ok().flatten().map(|t| (key, t))
 }
 
 async fn run_host(root: &Path, repo: &Repo, wt: &Path, cmd: &str) -> Result<GateResult> {

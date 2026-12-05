@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { packageRoutes, type Package } from "./Packages";
 import Workers from "./Workers";
-import { LoginUrl, ago, mcpLogin as startMcpLogin } from "./util";
+import { LoginUrl, Modal, SecretInput, ago, masked, mcpLogin as startMcpLogin } from "./util";
 import type { Connection, Issue } from "./types";
 import RemoteSettings, { type RemoteInfo } from "./RemoteSettings";
 import { PackageDiagram } from "./Workflows";
@@ -18,7 +18,7 @@ export interface SettingsData {
   app_packages: ("coding" | "reviews" | "chat")[];
   tracker: { kind: string; base_url: string; backlog_jql: string; jql: string; trigger_keyword: string };
   review_auto: boolean; repos: Repository[]; overrides: boolean;
-  secrets: { key: string; configured: boolean }[];
+  secrets: Secret[];
   packages: (Package & { checks?: Checks; source?: { url: string; commit: string } })[];
   package_errors: { id: string; error: string }[];
   member?: { org: string; handle: string } | null;
@@ -27,8 +27,12 @@ export interface SettingsData {
   checks_floor?: Checks; forbid?: string[]; run_on?: string | null;
   remote?: RemoteInfo;
   credentials?: { id: string; kind: string; max_concurrent: number; reserve_for_human: boolean; codex: boolean }[];
-  repo_info?: Record<string, { run_on: string | null; overrides: string[] }>;
+  repo_info?: Record<string, { run_on: string | null; overrides: string[]; token_secret?: string | null; user_secret?: string | null }>;
 }
+/** A saved secret: never its value, at most its last 4 characters. */
+type Secret = { key: string; configured: boolean; hint?: string | null };
+/** What a token dialog edits: a connection (by kind, `conn` for an existing one), a repo's own token, or one key. */
+type TokenTarget = { kind: string; conn?: string; repo?: string; key?: string; adding?: boolean };
 const changed = () => window.dispatchEvent(new Event("settings-changed"));
 
 const FEATURES = { coding: "Coding (runs, Start → send to team)", reviews: "Reviews", chat: "Chat" } as const;
@@ -62,7 +66,6 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
   const [revision, setRevision] = useState("");
   const [subdir, setSubdir] = useState("");
   const [installing, setInstalling] = useState(false);
-  const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [doctor, setDoctor] = useState<{ name: string; ok: boolean; warn?: boolean; detail: string }[] | null>(null);
   const [mcp, setMcp] = useState<{ servers: Record<string, string>; restart_pending: boolean } | null>(null);
   const [loginUrl, setLoginUrl] = useState<string | null>(null);
@@ -70,7 +73,7 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
   const [testing, setTesting] = useState(false);
   const [editRepo, setEditRepo] = useState<number | null>(null);
   const [editConn, setEditConn] = useState<string | null>(null);
-  const [adding, setAdding] = useState<string | null>(null);
+  const [dialog, setDialog] = useState<TokenTarget | null>(null);
   const [diagram, setDiagram] = useState<string | null>(null);
 
   const load = useCallback(async () => {
@@ -110,12 +113,7 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
     setBusy(true); setError(null); setNotice("");
     try {
       const result = await invoke<SettingsData>("settings_action", { action, input });
-      if (action === "secret") {
-        const { key } = input as { key: string };
-        setDrafts(({ [key]: _, ...rest }) => rest);
-        const current = await invoke<SettingsData>("settings");
-        setData((d) => d && ({ ...d, secrets: current.secrets }));
-      } else if (replace) { await load(); }
+      if (replace) { await load(); }
       else { setData((d) => d && ({ ...d, packages: result.packages, package_errors: result.package_errors })); }
       setNotice(message); changed();
       return true;
@@ -148,24 +146,32 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
 
   if (!data) return <div>{error ? <div className="error">{error}<button onClick={load}>Retry</button></div> : "Loading settings…"}</div>;
 
-  const saveSecret = (key: string) => run("secret", { key, value: drafts[key] }, `${key} saved.`);
-  // A plain function, not a component: an inner component would remount the input on each keystroke.
-  const secretField = (k: string) => {
-    const configured = !!data.secrets.find((s) => s.key === k)?.configured;
-    return <div className="secret-field" key={k}>
-      <code>{k}</code>
-      <span className={configured ? "chip ok" : "chip"}>{configured ? "✓ set" : "not set"}</span>
-      <input type="password" autoComplete="new-password" aria-label={`New value for ${k}`} placeholder={configured ? "Replace…" : k.endsWith("_EMAIL") ? "Email" : "Token"}
-        value={drafts[k] ?? ""} onChange={(e) => setDrafts({ ...drafts, [k]: e.target.value })}
-        onKeyDown={(e) => e.key === "Enter" && drafts[k] && saveSecret(k)} />
-      <button disabled={!drafts[k]} onClick={() => saveSecret(k)}>Save</button>
-      {configured && <button onClick={() => run("secret", { key: k, value: "" }, `${k} removed.`)}>Remove</button>}
-    </div>;
+  const secret = (key?: string | null) => data.secrets.find((s) => s.key === key);
+  // A secret saved in a dialog: only the secrets and repo tokens reload, unsaved form edits stay.
+  const secretSaved = async (message: string) => {
+    setDialog(null); setNotice(message); setError(null);
+    const current = await invoke<SettingsData>("settings");
+    setData((d) => d && ({ ...d, secrets: current.secrets, repo_info: current.repo_info }));
+    setSaved((d) => d && ({ ...d, secrets: current.secrets, repo_info: current.repo_info }));
+    loadConns(false); changed();
   };
-  const tokenHelp = (kind: string) => <p className="small muted">
-    Use your existing <code>{CLI[kind]}</code> login (<code>{LOGIN[kind]}</code>) and leave these empty, or paste a token
-    {TOKEN_PAGE[kind] && <> from <a href={TOKEN_PAGE[kind]} target="_blank" rel="noreferrer">{PROVIDER[kind]}’s token page</a></>}.
-    Saved in the app’s private .env file (owner access only) and never shown again.</p>;
+  // The Jira URL from Add connection applies at once, like the feature switches.
+  const saveJiraUrl = async (base_url: string) => {
+    if (!saved || (saved.tracker.kind === "jira" && saved.tracker.base_url === base_url)) return;
+    const tracker = { ...saved.tracker, kind: "jira", base_url };
+    await invoke("settings_action", { action: "save", input: saveInput({ ...saved, tracker }) });
+    setSaved({ ...saved, tracker }); setData((d) => d && ({ ...d, tracker }));
+  };
+  /** The connection login a repo without its own token uses, as the Login column shows it. */
+  const connLogin = (c?: Connection) => !c ? <span className="muted">checking…</span>
+    : c.auth === "secret" ? <><code>{c.via}</code> {masked(secret(c.via))}</>
+    : c.auth === "cli" ? <><code>{c.via}</code> login</> : c.auth === "local" ? "local" : <span className="muted">not connected</span>;
+  const repoToken = (r: Repository) => {
+    const own = data.repo_info?.[r.name]?.token_secret;
+    if (r.vcs === "local") return <span className="muted">—</span>;
+    if (own) return <>own token <span className="nowrap">{masked(secret(own))}</span></>;
+    return <>{connLogin(conns?.find((c, i) => i > 0 && c.kind === r.vcs))} <span className="small muted nowrap">· from Connections</span></>;
+  };
   const trackerForm = <div className="settings-grid">
     <label>Tracker<select value={data.tracker.kind} onChange={(e) => patch({ tracker: { ...data.tracker, kind: e.target.value } })}><option value="jira">Jira</option><option value="local">Local sandbox</option></select></label>
     <label>Jira URL<input type="url" placeholder="https://your-team.atlassian.net" value={data.tracker.base_url} onChange={(e) => patch({ tracker: { ...data.tracker, base_url: e.target.value } })} /></label>
@@ -180,7 +186,7 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
   const floor = checksText(data.checks_floor);
   const kv = (rows: [string, React.ReactNode][]) => <table className="kv-table"><tbody>
     {rows.map(([k, v]) => <tr key={k}><td className="muted">{k}</td><td>{v}</td></tr>)}</tbody></table>;
-  const otherKeys = data.secrets.filter((s) => !s.key.startsWith("CLAUDE_TOKEN_") && !s.key.startsWith("CODEX_TOKEN_")
+  const otherKeys = data.secrets.filter((s) => !/^(CLAUDE_TOKEN_|CODEX_TOKEN_|REPO_)/.test(s.key)
     && !Object.values(NEEDS).flat().includes(s.key)).map((s) => s.key);
   const shownPackage = data.packages.find((p) => p.id === diagram) ?? data.packages[0];
 
@@ -233,17 +239,20 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
         <section className="card plain"><header><h2>Repos</h2>
           <button onClick={() => { patch({ repos: [...data.repos, { name: "", vcs: "github", workspace: "", project: "", api_url: "", source: null, base: "" }] }); setEditRepo(data.repos.length); }}>Add repository</button></header>
           <table>
-            <thead><tr><th>Repo</th><th>Connection</th><th>Default package</th><th>Default machine</th><th>Overrides</th><th></th></tr></thead>
+            <thead><tr><th>Repo</th><th>Connection</th><th>Token</th><th>Default machine</th><th>Overrides</th><th></th></tr></thead>
             <tbody>{data.repos.map((r, i) => {
               const info = data.repo_info?.[r.name];
               const open = editRepo === i || !r.name;
               return [<tr key={i}>
                 <td>{r.name || <span className="muted">new</span>}</td>
                 <td>{connOf(r.vcs)}</td>
-                <td className="muted" title="Chosen per run when you start it">—</td>
+                <td>{repoToken(r)}</td>
                 <td>{info?.run_on ?? data.run_on ?? "local"}</td>
                 <td className="muted">{info?.overrides.length ? info.overrides.join(", ") : "—"}</td>
-                <td className="right">{r.name && <button aria-expanded={open} onClick={() => setEditRepo(open ? null : i)}>{open ? "Close" : "Edit"}</button>}</td>
+                <td className="right nowrap">
+                  {r.vcs !== "local" && saved?.repos.some((s) => s.name === r.name && s.vcs === r.vcs) &&
+                    <button aria-label={`Set token for ${r.name}`} onClick={() => setDialog({ kind: r.vcs, repo: r.name })}>{info?.token_secret ? "Token" : "Set token"}</button>}{" "}
+                  {r.name && <button aria-expanded={open} onClick={() => setEditRepo(open ? null : i)}>{open ? "Close" : "Edit"}</button>}</td>
               </tr>, open && <tr key={`${i}-edit`} className="edit-row"><td colSpan={6}><div className="settings-grid">
                 <label>PR provider<select value={r.vcs} onChange={(e) => repoPatch(i, { vcs: e.target.value, api_url: "" })}>
                   <option value="github">GitHub</option><option value="gitlab">GitLab</option><option value="bitbucket">Bitbucket Cloud</option>{r.vcs === "local" && <option value="local">Local sandbox</option>}
@@ -254,7 +263,8 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
               </div></td></tr>];
             })}</tbody>
           </table>
-          <p className="small muted">The app manages each checkout and uses the repository’s default branch. For GitLab, paste the repository URL to fill in the project and API URL on save.
+          <p className="small muted">A repo uses its connection’s token unless you give it its own (Set token), kept in your private .env, never in the team profile.
+            The app manages each checkout and uses the repository’s default branch. For GitLab, paste the repository URL to fill in the project and API URL on save.
             {data.repos.some((r) => r.vcs === "gitlab") && " GitLab “Request changes” removes your approval and posts a note; it does not set a blocking verdict."}</p>
         </section>
         <h2 className="group-title">Maintenance</h2>
@@ -291,49 +301,34 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
             // ponytail: counts by provider; two hosts of one provider count each other's repos.
             const repos = data.repos.filter((r) => r.vcs === c.kind).length;
             const fixable = c.status !== "ok" && c.auth !== "local";
-            const open = editConn === c.name;
+            const open = tracker && editConn === c.name;
+            const own = data.repos.filter((r) => r.vcs === c.kind && data.repo_info?.[r.name]?.token_secret).map((r) => r.name);
             return [<tr key={c.name}>
               <td>{c.name}{c.identity && <div className="small muted">{c.identity}</div>}</td>
               <td>{tracker ? "tracker" : "VC"} · {PROVIDER[c.kind] ?? c.kind}</td>
-              <td>{c.auth === "secret" ? <><code>{c.via}</code> token</> : c.auth === "cli" ? <><code>{c.via}</code> login</> : c.auth === "local" ? "local" : <span className="muted">not connected</span>}</td>
-              <td>{tracker ? "—" : repos}</td>
+              <td>{connLogin(c)}</td>
+              <td>{tracker ? "—" : repos}{own.length > 0 && <div className="small muted">own token: {own.join(", ")}</div>}</td>
               <td><span className={`chip ${c.status === "ok" ? "ok" : "er"}`}>{c.status}</span>
                 {c.status !== "ok" && c.detail && <div className="small er">{c.detail}</div>}
                 {c.status === "ok" && c.scopes?.length ? <div className="small muted">scopes: {c.scopes.join(", ")}</div> : null}</td>
               <td className="right nowrap">
                 {!fixable && <button disabled={testing || dirty} onClick={() => loadConns(true)}>{testing ? "Testing…" : "Test"}</button>}{" "}
-                {(NEEDS[c.kind] || tracker) && <button className={fixable && !open ? "primary" : ""} aria-expanded={open} onClick={() => setEditConn(open ? null : c.name)}>
-                  {open ? "Close" : fixable ? (c.auth === "secret" ? "Re-enter token" : "Connect") : "Edit"}</button>}
+                {tracker && <button aria-expanded={open} onClick={() => setEditConn(open ? null : c.name)}>{open ? "Close" : "Tracker"}</button>}{" "}
+                {NEEDS[c.kind] && <button className={fixable ? "primary" : ""} aria-label={`${c.auth === "secret" ? "Edit token" : "Set token"} for ${c.name}`} onClick={() => setDialog({ kind: c.kind, conn: c.name })}>
+                  {fixable ? (c.auth === "secret" ? "Re-enter token" : "Connect") : c.auth === "secret" ? "Edit" : "Set token"}</button>}
               </td>
-            </tr>, open && <tr key={`${c.name}-edit`} className="edit-row"><td colSpan={6}>
-              {tracker && trackerForm}
-              {NEEDS[c.kind]?.map(secretField)}
-              {NEEDS[c.kind] && tokenHelp(c.kind)}
-            </td></tr>];
+            </tr>, open && <tr key={`${c.name}-edit`} className="edit-row"><td colSpan={6}>{trackerForm}</td></tr>];
           })}</tbody>
         </table>
         <div className="settings-row">
-          <button className="primary" aria-expanded={adding !== null} onClick={() => setAdding(adding === null ? "jira" : null)}>Add connection</button>
+          <button className="primary" onClick={() => setDialog({ kind: "jira", adding: true })}>Add connection</button>
           {conns?.[0] && <span className="small muted">Tested {ago(conns[0].checked_at)}; Test checks every connection again{dirty && " (save first to test new values)"}.</span>}
         </div>
-        {adding !== null && <section className="card plain"><header><h2>Add connection</h2></header>
-          <label>Kind<select value={adding} onChange={(e) => setAdding(e.target.value)}>
-            <option value="jira">Tracker · Jira</option><option value="github">VC · GitHub</option><option value="gitlab">VC · GitLab</option><option value="bitbucket">VC · Bitbucket</option>
-          </select></label>
-          {adding === "jira"
-            ? <label>Jira URL<input type="url" placeholder="https://your-team.atlassian.net" value={data.tracker.kind === "jira" ? data.tracker.base_url : ""}
-                onChange={(e) => patch({ tracker: { ...data.tracker, kind: "jira", base_url: e.target.value } })} /></label>
-            : <p className="small">A {PROVIDER[adding]} connection serves the repos that use it: add or edit them in <a href="#/settings/workspace">Workspace › Repos</a> with PR provider {PROVIDER[adding]}.</p>}
-          {NEEDS[adding].map(secretField)}
-          {tokenHelp(adding)}
-          <div className="settings-row">
-            {dirty && <button className="primary" disabled={busy} onClick={save}>Save</button>}
-            <button disabled={testing || dirty} onClick={() => loadConns(true)}>{testing ? "Testing…" : "Test"}</button>
-            <span className="small muted">Test checks each login (whoami and scopes).</span>
-          </div>
-        </section>}
         <details className="card plain"><summary><b>Chat provider keys</b> <span className="small muted">OpenAI-compatible providers for Chat; Claude and Codex live in Subscriptions</span></summary>
-          {otherKeys.map(secretField)}
+          <table><tbody>{otherKeys.map((k) => <tr key={k}>
+            <td><code>{k}</code></td><td>{masked(secret(k))}</td>
+            <td className="right"><button aria-label={`Set ${k}`} onClick={() => setDialog({ kind: "", key: k })}>{secret(k)?.configured ? "Edit" : "Set"}</button></td>
+          </tr>)}</tbody></table>
         </details>
         <div className="small muted">Packages and their state diagrams: <a href="#/settings/packages">Packages &amp; workflows</a>.</div>
       </>}
@@ -376,5 +371,87 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
       {/* Always mounted: unsaved worker edits and a running setup survive a tab switch. */}
       <div className="section-col" hidden={section !== "workers"}><Workers active={section === "workers"} /></div>
     </fieldset>
+    {dialog && <TokenDialog target={dialog} secrets={data.secrets} repoInfo={data.repo_info} jiraUrl={data.tracker.kind === "jira" ? data.tracker.base_url : ""}
+      onSaveJiraUrl={saveJiraUrl} onSaved={secretSaved} onClose={() => setDialog(null)} />}
   </div>;
+}
+
+const KIND_NAME: Record<string, string> = { jira: "Tracker · Jira", github: "VC · GitHub", gitlab: "VC · GitLab", bitbucket: "VC · Bitbucket" };
+
+/// The only place a token is typed (ui.md › Settings): add or replace a connection's token, a
+/// repo's own token, or one other key. Its edits live here, so closing without Save changes nothing.
+function TokenDialog({ target, secrets, repoInfo, jiraUrl, onSaveJiraUrl, onSaved, onClose }: {
+  target: TokenTarget; secrets: Secret[]; repoInfo: SettingsData["repo_info"]; jiraUrl: string;
+  onSaveJiraUrl: (url: string) => Promise<void>; onSaved: (message: string) => void; onClose: () => void;
+}) {
+  const [kind, setKind] = useState(target.kind);
+  const [url, setUrl] = useState(jiraUrl);
+  const [user, setUser] = useState("");
+  const [token, setToken] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<Connection | null>(null);
+  const secret = (key?: string | null) => secrets.find((s) => s.key === key);
+  const own = target.repo ? repoInfo?.[target.repo] : undefined;
+  // The keys this dialog writes and what is saved under them now.
+  const [userKey, tokenKey] = target.key ? [undefined, target.key]
+    : target.repo ? [kind === "bitbucket" ? own?.user_secret ?? "a repo email" : undefined, own?.token_secret ?? undefined]
+    : NEEDS[kind]?.length === 2 ? NEEDS[kind] : [undefined, NEEDS[kind]?.[0]];
+  const savedToken = secret(tokenKey);
+  const savedUser = secret(userKey);
+  const title = target.key ? `Set ${target.key}` : target.repo ? `Token for ${target.repo}` : target.adding ? "Add connection" : `${PROVIDER[kind]} connection`;
+  const urlChanged = kind === "jira" && !target.repo && url.trim().replace(/\/+$/, "") !== jiraUrl;
+  const canSave = target.repo ? !!token && (kind !== "bitbucket" || !!user || !!savedUser?.configured) : !!token || !!user || urlChanged;
+  const act = async (f: () => Promise<void>) => {
+    setBusy(true); setError(null);
+    try { await f(); } catch (e) { setError(String(e)); } finally { setBusy(false); }
+  };
+  const test = () => act(async () => {
+    setResult(await invoke<Connection>("settings_action", { action: "connection-test",
+      input: { kind, conn: target.conn, repo: target.repo, base_url: kind === "jira" ? url.trim() : "", user: user.trim(), token } }));
+  });
+  const secretAction = (key: string, value: string) => invoke("settings_action", { action: "secret", input: { key, value } });
+  const save = () => act(async () => {
+    if (target.repo) {
+      await invoke("settings_action", { action: "repo-token", input: { repo: target.repo, token, user: user.trim() } });
+      return onSaved(`${target.repo} uses its own token now.`);
+    }
+    if (urlChanged) await onSaveJiraUrl(url.trim().replace(/\/+$/, ""));
+    if (user && userKey) await secretAction(userKey, user.trim());
+    if (token && tokenKey) await secretAction(tokenKey, token);
+    onSaved(target.key ? `${target.key} saved.` : `${PROVIDER[kind]} connection saved.`);
+  });
+  const remove = () => act(async () => {
+    if (target.repo) {
+      await invoke("settings_action", { action: "repo-token", input: { repo: target.repo, token: "" } });
+      return onSaved(`${target.repo} uses its connection’s token again.`);
+    }
+    for (const k of [userKey, tokenKey]) if (k && secret(k)?.configured) await secretAction(k, "");
+    onSaved(target.key ? `${target.key} removed.` : `${PROVIDER[kind]} token removed; the ${CLI[kind]} login is used if there is one.`);
+  });
+  const keep = (s?: Secret) => s?.configured ? `Saved (${masked(s)}); leave empty to keep it` : undefined;
+  return <Modal title={title} onClose={onClose}>
+    {target.adding && <label>Kind<select value={kind} onChange={(e) => { setKind(e.target.value); setResult(null); }}>
+      {Object.entries(KIND_NAME).map(([k, name]) => <option key={k} value={k}>{name}</option>)}
+    </select></label>}
+    {target.repo && <p className="small muted">Used for {target.repo} only: its API calls, fetch and push. Without one it uses the {PROVIDER[kind]} connection.</p>}
+    {kind === "jira" && !target.repo && <label>Jira URL<input type="url" placeholder="https://your-team.atlassian.net" value={url} onChange={(e) => setUrl(e.target.value)} /></label>}
+    {target.adding && kind !== "jira" && <p className="small muted">A {PROVIDER[kind]} connection serves the repos that use it: add them in Workspace › Repos with PR provider {PROVIDER[kind]}.</p>}
+    {userKey && <label>Account email<input type="email" autoComplete="off" placeholder={keep(savedUser) ?? "you@example.com"} value={user} onChange={(e) => setUser(e.target.value)} /></label>}
+    <SecretInput label={target.key ? "Value" : "Token"} value={token} onChange={setToken} placeholder={keep(savedToken) ?? "Paste the token"} />
+    {!target.key && <p className="small muted">
+      {TOKEN_PAGE[kind] && <>Create one on <a href={TOKEN_PAGE[kind]} target="_blank" rel="noreferrer">{PROVIDER[kind]}’s token page</a>. </>}
+      {!target.repo && <>Or leave it empty and use your <code>{CLI[kind]}</code> login (<code>{LOGIN[kind]}</code>). </>}
+      Saved in the app’s private .env file and never shown again.</p>}
+    {result && <p className="dialog-result" role="status"><span className={`chip ${result.status === "ok" ? "ok" : "er"}`}>{result.status}</span>
+      {result.identity && <> as <b>{result.identity}</b></>}{result.detail && <span className="small er"> {result.detail}</span>}</p>}
+    {error && <div role="alert" className="error">{error}</div>}
+    <div className="dialog-actions">
+      {(target.repo ? !!own?.token_secret : !!savedToken?.configured) &&
+        <button disabled={busy} onClick={remove} style={{ marginRight: "auto" }}>{target.repo ? "Use the connection’s token" : "Remove"}</button>}
+      <button onClick={onClose}>Cancel</button>
+      {!target.key && <button disabled={busy || (kind === "jira" && !url.trim())} onClick={test}>{busy ? "Working…" : "Test"}</button>}
+      <button className="primary" disabled={busy || !canSave} onClick={save}>Save</button>
+    </div>
+  </Modal>;
 }

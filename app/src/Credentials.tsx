@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { Cred } from "./types";
-import { ago, time, until } from "./util";
+import { Modal, SecretInput, ago, time, until } from "./util";
 import QuotaChart, { type QuotaSample } from "./QuotaChart";
 
 const pct = (v: number | null) => (v == null ? "?" : `${Math.round(v * 100)}%`);
@@ -27,12 +27,12 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
   const [tokens, setTokens] = useState<string[]>([]);
   // config/credentials.yaml per credential: kind, job limit, reserve.
   const [limits, setLimits] = useState<Record<string, { kind: string; max_concurrent: number; reserve_for_human: boolean }>>({});
-  const [adding, setAdding] = useState(false);
+  // The open dialog: add a credential, replace one's token, or confirm deleting it.
+  const [dialog, setDialog] = useState<{ type: "add" } | { type: "token" | "delete"; id: string } | null>(null);
   const [samples, setSamples] = useState<QuotaSample[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState("");
   const [busy, setBusy] = useState(false);
-  const [editing, setEditing] = useState<string | null>(null);
   const [value, setValue] = useState("");
   const [newId, setNewId] = useState("");
   const [newToken, setNewToken] = useState("");
@@ -66,13 +66,25 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
     setBusy(true); setError(null); setNotice("");
     try {
       await invoke("settings_action", { action: "secret", input: { key: keyOf(id, kind), value: token } });
-      setEditing(null); setValue(""); setNewId(""); setNewToken(""); setNewKind("claude"); setAdding(false);
+      close();
       setNotice(message);
       await loadTokens();
     } catch (e) { setError(String(e)); }
     finally { setBusy(false); }
   };
 
+  const close = () => { setDialog(null); setValue(""); setNewId(""); setNewToken(""); setNewKind("claude"); setError(null); };
+  const open = (d: NonNullable<typeof dialog>) => { close(); setDialog(d); };
+  // Settings › Subscriptions › Delete (credential-remove): pool entry and token both go.
+  const remove = async (id: string) => {
+    setBusy(true); setError(null); setNotice("");
+    try {
+      await invoke("settings_action", { action: "credential-remove", input: { id } });
+      close(); setNotice(`Subscription ${id} deleted.`);
+      await loadTokens();
+    } catch (e) { setError(String(e)); }
+    finally { setBusy(false); }
+  };
   const keyOf = (id: string, kind: Kind = "claude") =>
     tokens.find((k) => idOf(k) === id) ?? `${KINDS[kind].prefix}${id.toUpperCase().replace(/-/g, "_")}`;
   const kindOf = (id: string): Kind => (keyOf(id).startsWith(KINDS.codex.prefix) ? "codex" : "claude");
@@ -81,7 +93,7 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
   const now = Math.floor(Date.now() / 1000);
   return (
     <>
-      {error && <div role="alert" className="error">{error}</div>}
+      {error && !dialog && <div role="alert" className="error">{error}</div>}
       {notice && <p role="status" className="settings-notice">{notice}</p>}
       <table>
         <thead>
@@ -108,16 +120,9 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
                   {c?.observed_at && now - c.observed_at > 3600 && <span className="small muted"> read {ago(c.observed_at)}</span>}
                 </td>
                 <td className="right nowrap">
-                  {editing === id ? <>
-                    <input type="password" autoComplete="new-password" autoFocus aria-label={`New token for ${id}`} placeholder={kind.placeholder}
-                      value={value} onChange={(e) => setValue(e.target.value)} />{" "}
-                    <button disabled={busy || !value} onClick={() => save(id, value, `Token for ${id} saved.`)}>Save</button>{" "}
-                    {hasToken && <button disabled={busy} onClick={() => save(id, "", `Subscription ${id} removed.`)}>Remove</button>}{" "}
-                    <button disabled={busy} onClick={() => { setEditing(null); setValue(""); }}>Cancel</button>
-                  </> : <>
-                    <button disabled={refreshing} onClick={refresh}>{refreshing ? "Refreshing…" : "Refresh"}</button>{" "}
-                    <button className={state === "invalid" || !hasToken ? "primary" : ""} disabled={busy} onClick={() => { setEditing(id); setValue(""); }}>{state === "invalid" ? "Re-login" : hasToken ? "Edit" : "Set token"}</button>
-                  </>}
+                  <button className={state === "invalid" || !hasToken ? "primary" : ""} disabled={busy} aria-label={`${hasToken ? "Replace token of" : "Set token for"} ${id}`}
+                    onClick={() => open({ type: "token", id })}>{state === "invalid" ? "Re-login" : hasToken ? "Edit" : "Set token"}</button>{" "}
+                  {(hasToken || l) && <button disabled={busy} aria-label={`Delete ${id}`} onClick={() => open({ type: "delete", id })}>Delete</button>}
                 </td>
               </tr>
             );
@@ -125,19 +130,15 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
         </tbody>
       </table>
       <div className="small muted">Selection: the run’s sticky credential → the one with most free slots → reserve. None usable ⇒ the run waits for quota. Refresh re-reads every quota (one tiny Haiku call per Claude subscription, the ChatGPT usage endpoint for Codex); every agent run updates it too.</div>
-      <div><button className="primary" aria-expanded={adding} onClick={() => setAdding(!adding)}>Add credential</button></div>
-      {adding && <section className="card plain">
-        <h2>Add credential</h2>
-        <div className="actions add-sub">
-          <select aria-label="Kind" value={newKind} onChange={(e) => setNewKind(e.target.value as Kind)}>
-            <option value="claude">Claude</option>
-            <option value="codex">Codex (ChatGPT)</option>
-          </select>
-          <input placeholder="Name, e.g. work" value={newId} onChange={(e) => setNewId(e.target.value.toLowerCase())} />
-          <input type="password" autoComplete="new-password" placeholder={`Token (${KINDS[newKind].placeholder})`} value={newToken} onChange={(e) => setNewToken(e.target.value)} />
-          <button className="primary" disabled={busy || !validId || !newToken || ids.includes(newId)}
-            onClick={() => save(newId, newToken, `Subscription ${newId} added.`, newKind)}>Add</button>
-        </div>
+      <div className="settings-row"><button className="primary" onClick={() => open({ type: "add" })}>Add credential</button>
+        <button disabled={refreshing} onClick={refresh}>{refreshing ? "Refreshing…" : "Refresh quotas"}</button></div>
+      {dialog?.type === "add" && <Modal title="Add credential" onClose={close}>
+        <label>Kind<select value={newKind} onChange={(e) => setNewKind(e.target.value as Kind)}>
+          <option value="claude">Claude</option>
+          <option value="codex">Codex (ChatGPT)</option>
+        </select></label>
+        <label>Name<input placeholder="e.g. work" value={newId} onChange={(e) => setNewId(e.target.value.toLowerCase())} /></label>
+        <SecretInput label="Token" value={newToken} onChange={setNewToken} placeholder={KINDS[newKind].placeholder} />
         <p className="muted small">
           {newKind === "claude"
             ? <>Get a Claude subscription token with <code>claude setup-token</code> (or <code>scripts/credentials-add.sh {newId || "<name>"}</code>).
@@ -145,9 +146,43 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
             : <>Log a ChatGPT plan in with <code>scripts/credentials-add.sh --codex {newId || "<name>"}</code>: a login made just for the team,
               not the one your own <code>codex</code> uses (each refreshes it and logs the other out). OpenAI API keys work too.</>} Tokens are saved in the app’s private .env file and are never shown again.
           {newId && !validId && <span className="error"> Use lowercase letters, digits and dashes.</span>}
-          {ids.includes(newId) && <span className="error"> {newId} exists; use Replace.</span>}
+          {ids.includes(newId) && <span className="error"> {newId} exists; use its Edit.</span>}
         </p>
-      </section>}
+        {error && <div role="alert" className="error">{error}</div>}
+        <div className="dialog-actions">
+          <button onClick={close}>Cancel</button>
+          <button className="primary" disabled={busy || !validId || !newToken || ids.includes(newId)}
+            onClick={() => save(newId, newToken, `Subscription ${newId} added.`, newKind)}>Add</button>
+        </div>
+      </Modal>}
+      {dialog?.type === "token" && <Modal title={`Token for ${dialog.id}`} onClose={close}>
+        <SecretInput label="New token" value={value} onChange={setValue} placeholder={KINDS[kindOf(dialog.id)].placeholder} />
+        <p className="muted small">Replaces the saved token; jobs started after this use the new one.</p>
+        {error && <div role="alert" className="error">{error}</div>}
+        <div className="dialog-actions">
+          <button onClick={close}>Cancel</button>
+          <button className="primary" disabled={busy || !value} onClick={() => save(dialog.id, value, `Token for ${dialog.id} saved.`)}>Save</button>
+        </div>
+      </Modal>}
+      {dialog?.type === "delete" && (() => {
+        const id = dialog.id;
+        // credential-remove refuses the last enabled credential; say so before asking.
+        const last = Object.keys(limits).length === 1 && !!limits[id];
+        return <Modal title={`Delete ${id}?`} onClose={close}>
+          {last
+            ? <p>{id} is the last enabled credential. Add another one before deleting it, or new jobs have nothing to run on.</p>
+            : <ul className="small">
+              <li>{id} leaves the credential pool.</li>
+              <li>Its token is deleted from dat’s secrets (.env); to use it again, add it anew.</li>
+              <li>Runs in progress on it keep their current job; new jobs use the other credentials.</li>
+            </ul>}
+          {error && <div role="alert" className="error">{error}</div>}
+          <div className="dialog-actions">
+            <button onClick={close}>{last ? "Close" : "Cancel"}</button>
+            {!last && <button className="primary" disabled={busy} onClick={() => remove(id)}>Delete {id}</button>}
+          </div>
+        </Modal>;
+      })()}
       <section className="card plain"><h2>Quota over 24 h</h2>
         <QuotaChart samples={samples} start={now - 86400} end={now} />
       </section>

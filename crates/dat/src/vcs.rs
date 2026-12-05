@@ -39,7 +39,7 @@ impl Vcs {
             "local" => Ok(Vcs::Local { dir: root.join("data/local/prs") }),
             "bitbucket" => {
                 use crate::connections::Auth;
-                let auth = match crate::connections::resolve(root, "bitbucket", "bitbucket.org")? {
+                let auth = match crate::connections::resolve_for_repo(root, repo, "bitbucket.org")? {
                     Auth::Secret { user, token, .. } => Some((user, token)),
                     Auth::CliToken { .. } | Auth::Cli { .. } => None,
                 };

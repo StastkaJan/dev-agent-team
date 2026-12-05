@@ -574,21 +574,27 @@ mod secrets_tests {
     }
 }
 
-/// GitHub / GitLab token for `host` (e.g. github.com, gitlab.example.com): Settings → Connections,
-/// else the `gh` / `glab` login (`connections::resolve`). None for other providers or no login.
-pub fn provider_token(root: &Path, provider: &str, host: &str) -> Result<Option<String>> {
-    if !matches!(provider, "github" | "gitlab") { return Ok(None); }
-    let env = secrets(root)?;
-    Ok(crate::connections::resolve_with(&env, provider, host, &crate::connections::run_cli).ok().and_then(|a| a.token().map(String::from)))
+/// GitHub / GitLab token of `repo` on `host` (e.g. github.com, gitlab.example.com): the repo's own,
+/// else Settings → Connections, else the `gh` / `glab` login (`connections::resolve_for_repo`).
+/// None for other providers or no login.
+pub fn provider_token(root: &Path, repo: &crate::profile::Repo, host: &str) -> Result<Option<String>> {
+    if !matches!(repo.vcs.as_str(), "github" | "gitlab") { return Ok(None); }
+    Ok(crate::connections::resolve_for_repo(root, repo, host).ok().and_then(|a| a.token().map(String::from)))
 }
 
 /// Git asks for credentials over stdin; no token is persisted in Git config or argv.
 /// A Bitbucket `bkt` login has no token for Git: None, and Git uses its own helpers.
-pub fn git_auth(root: &Path, provider: &str, host: &str) -> Result<Option<(String, String)>> {
+/// `repo`: the repo the helper serves, whose own token goes first.
+pub fn git_auth(root: &Path, provider: &str, host: &str, repo: Option<&crate::profile::Repo>) -> Result<Option<(String, String)>> {
     use crate::connections::Auth;
     let username = match provider { "github" => "x-access-token", "gitlab" => "oauth2", "bitbucket" => "", _ => anyhow::bail!("unknown Git provider") };
     let env = secrets(root)?;
-    let Ok(auth) = crate::connections::resolve_with(&env, provider, host, &crate::connections::run_cli) else { return Ok(None) };
+    let cli = &crate::connections::run_cli;
+    let auth = match repo.filter(|r| r.vcs == provider) {
+        Some(r) => crate::connections::resolve_repo_with(&env, r, host, cli),
+        None => crate::connections::resolve_with(&env, provider, host, cli),
+    };
+    let Ok(auth) = auth else { return Ok(None) };
     Ok(match (provider, auth) {
         ("bitbucket", Auth::Secret { user, token, .. }) => Some((user, token)),
         ("bitbucket", Auth::CliToken { .. } | Auth::Cli { .. }) | (_, Auth::Cli { .. }) => None,
@@ -596,12 +602,14 @@ pub fn git_auth(root: &Path, provider: &str, host: &str) -> Result<Option<(Strin
     })
 }
 
-pub fn git_credential(root: &Path, provider: &str, host: &str, action: &str) -> Result<()> {
+pub fn git_credential(root: &Path, provider: &str, host: &str, repo: Option<&str>, action: &str) -> Result<()> {
     if action != "get" { return Ok(()); }
     let input = std::io::read_to_string(std::io::stdin())?;
     let fields: HashMap<&str, &str> = input.lines().filter_map(|line| line.split_once('=')).collect();
     if fields.get("protocol") != Some(&"https") || fields.get("host") != Some(&host) { return Ok(()); }
-    if let Some((username, password)) = git_auth(root, provider, host)? {
+    let profile = repo.map(|_| crate::profile::load(root, &crate::profile::active_name(root))).transpose()?;
+    let repo = repo.and_then(|r| profile.as_ref()?.repos.get(r));
+    if let Some((username, password)) = git_auth(root, provider, host, repo)? {
         println!("username={username}\npassword={password}\n");
     }
     Ok(())

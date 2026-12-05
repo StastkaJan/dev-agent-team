@@ -57,14 +57,22 @@ the Tailscale IP on a wildcard listener's port.
 Member (handle, org and member-token expiry, identity used on PRs and tracker comments, data
 dir) · team profile (source repo, last fetch, cached for offline, check floor and forbidden routes,
 locked values marked) · Features (`coding`, `reviews`, `chat` switches) · Repos (connection,
-default package, default machine, overrides, link to the repo's Variables).
+the token it uses, masked: the connection's or its own, "Set token" for its own; default machine,
+overrides, link to the repo's Variables).
+
+Secrets in Settings are never shown in clear: "set"/"not set" or the last 4 characters at most.
+A token is typed only in a modal `<dialog>` (Add connection, Edit / Set token on a connection,
+repo or key): kind, account email where needed, password field with Show, the vendor's token
+page, Test (whoami with the unsaved token) and Save; closing without Save changes nothing.
 
 ## Settings → Subscriptions
 One row per credential ([subscriptions.md](subscriptions.md)): kind, 5-hour and 7-day window
 utilization with reset time, jobs in use / `max_concurrent`, status (`available`, `saturating`,
-`exhausted`, `invalid`, `reserve`) and its action (refresh, re-login, edit). A line states the
-selection order. Quota chart per credential from `quota_samples`. Add credential (secret by
-stdin/file through `api`, never shown again).
+`exhausted`, `invalid`, `reserve`) and its action (re-login, edit, delete). A line states the
+selection order; one Refresh re-reads every quota. Quota chart per credential from `quota_samples`.
+Add credential (secret by stdin/file through `api`, never shown again). Delete confirms what
+happens (out of the pool, token deleted, running jobs keep theirs) and is refused for the last
+enabled credential.
 
 ## Settings → Machines
 One row per machine ([compute-units.md](compute-units.md#status-shown-to-the-member)): link

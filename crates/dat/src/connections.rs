@@ -1,7 +1,7 @@
 //! Connections (ADR 0006, connectors.md › Connections): how the tracker and each VC provider
 //! authenticate (a token in Settings → Connections first, else the vendor CLI's own login) and
 //! the whoami test behind `dat connections`, the Runs status chips and Settings › Connections.
-use crate::profile::Profile;
+use crate::profile::{Profile, Repo};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,8 +12,9 @@ use std::time::Duration;
 /// How one connection authenticates. A token is never printed or stored by dat beyond `.env`.
 #[derive(Debug, PartialEq)]
 pub enum Auth {
-    /// Settings → Connections (`.env`). `user`: the email for Basic-auth APIs (Jira, Bitbucket), else empty.
-    Secret { key: &'static str, user: String, token: String },
+    /// Settings → Connections or a repo's own token (`.env`). `key`: the token's key. `user`: the
+    /// email for Basic-auth APIs (Jira, Bitbucket), else empty.
+    Secret { key: String, user: String, token: String },
     /// The token the vendor CLI prints for its login (`gh`, `glab`); read each time, never stored.
     CliToken { tool: &'static str, token: String },
     /// Calls go through the vendor CLI itself (`acli`, `bkt`), which holds the login.
@@ -55,8 +56,8 @@ pub fn resolve_with(env: &HashMap<String, String>, kind: &str, host: &str, cli: 
     let (label, user_key, key, tool, token_args, login) = provider(kind).with_context(|| format!("no connection kind {kind}"))?;
     let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).cloned();
     match (user_key.map(get), get(key)) {
-        (None, Some(token)) => return Ok(Auth::Secret { key, user: String::new(), token }),
-        (Some(Some(user)), Some(token)) => return Ok(Auth::Secret { key, user, token }),
+        (None, Some(token)) => return Ok(Auth::Secret { key: key.into(), user: String::new(), token }),
+        (Some(Some(user)), Some(token)) => return Ok(Auth::Secret { key: key.into(), user, token }),
         // Half a secret pair falls back to the CLI login, as before connections existed (a member
         // with JIRA_EMAIL for the REST search and `acli` for the rest keeps working).
         (Some(Some(_)), None) | (Some(None), Some(_)) | (None | Some(None), None) => {}
@@ -76,6 +77,22 @@ pub fn resolve_with(env: &HashMap<String, String>, kind: &str, host: &str, cli: 
 
 pub fn resolve(root: &Path, kind: &str, host: &str) -> Result<Auth> {
     resolve_with(&crate::config::secrets(root)?, kind, host, &run_cli)
+}
+
+/// `resolve_with` for one repo: its own token (Settings › Repos, `token_secret` and for
+/// Bitbucket `user_secret`) when both halves are set, else its provider's connection.
+pub fn resolve_repo_with(env: &HashMap<String, String>, repo: &Repo, host: &str, cli: &dyn Fn(&[&str]) -> Option<String>) -> Result<Auth> {
+    let get = |k: &Option<String>| k.as_ref().and_then(|k| env.get(k)).filter(|v| !v.is_empty()).cloned();
+    if let (Some(key), Some(token), Some((_, user_key, ..))) = (&repo.token_secret, get(&repo.token_secret), provider(&repo.vcs)) {
+        let user = if user_key.is_some() { get(&repo.user_secret) } else { Some(String::new()) };
+        if let Some(user) = user { return Ok(Auth::Secret { key: key.clone(), user, token }); }
+    }
+    resolve_with(env, &repo.vcs, host, cli)
+}
+
+/// Every call that authenticates to a repo's VC host for that repo goes through here.
+pub fn resolve_for_repo(root: &Path, repo: &Repo, host: &str) -> Result<Auth> {
+    resolve_repo_with(&crate::config::secrets(root)?, repo, host, &run_cli)
 }
 
 /// One row of `dat connections --json`.
@@ -111,25 +128,46 @@ pub fn list(p: &Profile) -> Vec<Conn> {
         "jira" => out.push(Conn { name: "Jira".into(), kind: "jira".into(), api: p.tracker.base_url.trim_end_matches('/').into(), host: String::new() }),
         k => out.push(Conn { name: "Local tracker".into(), kind: k.into(), api: String::new(), host: String::new() }),
     }
-    let mut vcs: BTreeMap<(String, String), String> = BTreeMap::new();
-    for r in p.repos.values() {
-        let (api, host) = match r.vcs.as_str() {
-            "github" | "gitlab" => match crate::hosted_vcs::api_host(r) { Ok((_, api, host)) => (api.to_string(), host), Err(_) => continue },
-            "bitbucket" => (String::new(), "bitbucket.org".into()),
-            _ => (String::new(), String::new()),
-        };
-        vcs.entry((r.vcs.clone(), host)).or_insert(api);
-    }
-    for ((kind, host), api) in vcs {
-        let label = provider(&kind).map(|p| p.0.to_string()).unwrap_or_else(|| "Local repositories".into());
-        let default = matches!(host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org" | "");
-        let name = if default { label } else { format!("{label} ({host})") };
-        out.push(Conn { name, kind, api: api.trim_end_matches('/').into(), host });
-    }
+    let vcs: BTreeMap<(String, String), String> = p.repos.values().filter_map(endpoint)
+        .map(|c| ((c.kind, c.host), c.api)).rev().collect();
+    out.extend(vcs.into_iter().map(|((kind, host), api)| conn(kind, host, api)));
     out
 }
 
+/// The connection a repo's calls go to (its provider and host); None for a bad API URL.
+pub fn endpoint(r: &Repo) -> Option<Conn> {
+    let (api, host) = match r.vcs.as_str() {
+        "github" | "gitlab" => crate::hosted_vcs::api_host(r).ok().map(|(_, api, host)| (api.to_string(), host))?,
+        "bitbucket" => (String::new(), "bitbucket.org".into()),
+        _ => (String::new(), String::new()),
+    };
+    Some(conn(r.vcs.clone(), host, api))
+}
+
+fn conn(kind: String, host: String, api: String) -> Conn {
+    let label = provider(&kind).map(|p| p.0.to_string()).unwrap_or_else(|| "Local repositories".into());
+    let default = matches!(host.as_str(), "github.com" | "gitlab.com" | "bitbucket.org" | "");
+    let name = if default { label } else { format!("{label} ({host})") };
+    Conn { name, kind, api: api.trim_end_matches('/').into(), host }
+}
+
+/// The profile's connection of `kind`, else the vendor's public one: Settings' Add connection
+/// tests a token before any repo uses the provider. Jira needs its site URL (`jira_url` or the tracker's).
+pub fn for_kind(p: &Profile, kind: &str, jira_url: &str) -> Option<Conn> {
+    if kind == "jira" && !jira_url.is_empty() { return Some(conn(kind.into(), String::new(), jira_url.into())); }
+    if let Some(c) = list(p).into_iter().find(|c| c.kind == kind) { return Some(c); }
+    let (host, api) = match kind {
+        "github" => ("github.com", "https://api.github.com"),
+        "gitlab" => ("gitlab.com", "https://gitlab.com/api/v4"),
+        "bitbucket" => ("bitbucket.org", ""),
+        _ => return None,
+    };
+    Some(conn(kind.into(), host.into(), api.into()))
+}
+
 impl Conn {
+    pub fn host(&self) -> &str { &self.host }
+
     pub fn auth(&self, root: &Path) -> Option<Result<Auth>> {
         provider(&self.kind).map(|_| resolve(root, &self.kind, &self.host))
     }
@@ -190,9 +228,13 @@ async fn whoami(http: &reqwest::Client, c: &Conn, auth: &Auth) -> Result<(String
 }
 
 /// Each connection's row; local ones without network, the others in parallel with a short timeout.
+fn client() -> reqwest::Client {
+    reqwest::Client::builder().user_agent("dev-agent-team").timeout(Duration::from_secs(10))
+        .redirect(reqwest::redirect::Policy::none()).build().unwrap_or_default()
+}
+
 pub async fn check(root: &Path, p: &Profile) -> Vec<Row> {
-    let http = reqwest::Client::builder().user_agent("dev-agent-team").timeout(Duration::from_secs(10))
-        .redirect(reqwest::redirect::Policy::none()).build().unwrap_or_default();
+    let http = client();
     let tasks: Vec<_> = list(p).into_iter().map(|c| {
         let (root, http) = (root.to_path_buf(), http.clone());
         tokio::spawn(async move { probe(&root, &http, c).await })
@@ -202,19 +244,32 @@ pub async fn check(root: &Path, p: &Profile) -> Vec<Row> {
     rows
 }
 
+fn blank(c: &Conn) -> Row {
+    Row { name: c.name.clone(), kind: c.kind.clone(), auth: "local".into(), via: String::new(), status: "ok".into(),
+        identity: None, scopes: None, detail: None, checked_at: crate::db::now() }
+}
+
 async fn probe(root: &Path, http: &reqwest::Client, c: Conn) -> Row {
-    let mut row = Row { name: c.name.clone(), kind: c.kind.clone(), auth: "local".into(), via: String::new(), status: "ok".into(),
-        identity: None, scopes: None, detail: None, checked_at: crate::db::now() };
-    let auth = match c.auth(root) {
-        None => return row,
-        Some(Err(e)) => { (row.auth, row.status, row.detail) = ("missing".into(), "missing".into(), Some(format!("{e:#}"))); return row }
-        Some(Ok(a)) => a,
+    match c.auth(root) { None => blank(&c), Some(auth) => verify(http, &c, auth).await }
+}
+
+/// Settings' connection dialog: one connection tested now, uncached, with the token typed in the
+/// dialog (not saved yet) or the login a save would use.
+pub async fn test_one(c: &Conn, auth: Result<Auth>) -> Row {
+    verify(&client(), c, auth).await
+}
+
+async fn verify(http: &reqwest::Client, c: &Conn, auth: Result<Auth>) -> Row {
+    let mut row = blank(c);
+    let auth = match auth {
+        Err(e) => { (row.auth, row.status, row.detail) = ("missing".into(), "missing".into(), Some(format!("{e:#}"))); return row }
+        Ok(a) => a,
     };
     (row.auth, row.via) = match &auth {
-        Auth::Secret { key, .. } => ("secret".into(), key.to_string()),
+        Auth::Secret { key, .. } => ("secret".into(), key.clone()),
         Auth::CliToken { tool, .. } | Auth::Cli { tool } => ("cli".into(), tool.to_string()),
     };
-    match tokio::time::timeout(Duration::from_secs(12), whoami(http, &c, &auth)).await.map_err(anyhow::Error::from).and_then(|r| r) {
+    match tokio::time::timeout(Duration::from_secs(12), whoami(http, c, &auth)).await.map_err(anyhow::Error::from).and_then(|r| r) {
         Ok((id, scopes)) => {
             if let Some(s) = missing_scope(&c.kind, scopes.as_deref()) {
                 row.status = format!("missing scope {s}");
@@ -279,7 +334,7 @@ mod tests {
         let gh = |args: &[&str]| (args == ["gh", "auth", "token", "--hostname", "github.com"]).then(|| "gho_cli".to_string());
         let none = |_: &[&str]| None;
         let e = env(&[("GITHUB_TOKEN", "ghp_secret")]);
-        assert_eq!(resolve_with(&e, "github", "github.com", &gh).unwrap(), Auth::Secret { key: "GITHUB_TOKEN", user: "".into(), token: "ghp_secret".into() });
+        assert_eq!(resolve_with(&e, "github", "github.com", &gh).unwrap(), Auth::Secret { key: "GITHUB_TOKEN".into(), user: "".into(), token: "ghp_secret".into() });
         assert_eq!(resolve_with(&env(&[("GITHUB_TOKEN", "")]), "github", "github.com", &gh).unwrap(), Auth::CliToken { tool: "gh", token: "gho_cli".into() });
         assert!(resolve_with(&HashMap::new(), "github", "ghe.example.com", &gh).is_err(), "the login is per host");
         let err = format!("{:#}", resolve_with(&HashMap::new(), "gitlab", "gitlab.com", &none).unwrap_err());
@@ -287,7 +342,7 @@ mod tests {
         // Jira / Bitbucket: email + token, or the CLI when it is installed.
         let acli = |args: &[&str]| (args == ["acli", "--version"]).then(String::new);
         let e = env(&[("JIRA_EMAIL", "me@x"), ("JIRA_TOKEN", "t")]);
-        assert_eq!(resolve_with(&e, "jira", "", &none).unwrap(), Auth::Secret { key: "JIRA_TOKEN", user: "me@x".into(), token: "t".into() });
+        assert_eq!(resolve_with(&e, "jira", "", &none).unwrap(), Auth::Secret { key: "JIRA_TOKEN".into(), user: "me@x".into(), token: "t".into() });
         assert_eq!(resolve_with(&HashMap::new(), "jira", "", &acli).unwrap(), Auth::Cli { tool: "acli" });
         assert_eq!(resolve_with(&env(&[("JIRA_EMAIL", "me@x")]), "jira", "", &acli).unwrap(), Auth::Cli { tool: "acli" },
             "half a pair falls back to the CLI login");
@@ -298,6 +353,24 @@ mod tests {
         // A CLI that prints something odd is not a token.
         let odd = |_: &[&str]| Some("not logged in".to_string());
         assert!(resolve_with(&HashMap::new(), "github", "github.com", &odd).is_err());
+    }
+
+    #[test]
+    fn a_repos_own_token_goes_before_its_connection_and_the_cli_login() {
+        let gh = |args: &[&str]| (args.first() == Some(&"gh")).then(|| "gho_cli".to_string());
+        let repo = |yaml: &str| serde_yaml::from_str::<Repo>(yaml).unwrap();
+        let own = repo("{vcs: github, token_secret: REPO_WEB_TOKEN}");
+        let all = env(&[("REPO_WEB_TOKEN", "own"), ("GITHUB_TOKEN", "conn")]);
+        assert_eq!(resolve_repo_with(&all, &own, "github.com", &gh).unwrap(), Auth::Secret { key: "REPO_WEB_TOKEN".into(), user: "".into(), token: "own".into() });
+        assert_eq!(resolve_repo_with(&env(&[("GITHUB_TOKEN", "conn")]), &own, "github.com", &gh).unwrap().token(), Some("conn"), "unset value: the connection");
+        assert_eq!(resolve_repo_with(&HashMap::new(), &own, "github.com", &gh).unwrap(), Auth::CliToken { tool: "gh", token: "gho_cli".into() });
+        assert_eq!(resolve_repo_with(&all, &repo("{vcs: github}"), "github.com", &gh).unwrap().token(), Some("conn"), "no own token");
+        // Bitbucket: the repo's token needs its email too, else the connection's pair.
+        let bb = repo("{vcs: bitbucket, token_secret: REPO_BB_TOKEN, user_secret: REPO_BB_EMAIL}");
+        let e = env(&[("REPO_BB_TOKEN", "t"), ("REPO_BB_EMAIL", "me@x"), ("BITBUCKET_EMAIL", "team@x"), ("BITBUCKET_TOKEN", "c")]);
+        assert_eq!(resolve_repo_with(&e, &bb, "bitbucket.org", &gh).unwrap(), Auth::Secret { key: "REPO_BB_TOKEN".into(), user: "me@x".into(), token: "t".into() });
+        let half = env(&[("REPO_BB_TOKEN", "t"), ("BITBUCKET_EMAIL", "team@x"), ("BITBUCKET_TOKEN", "c")]);
+        assert_eq!(resolve_repo_with(&half, &bb, "bitbucket.org", &gh).unwrap().token(), Some("c"));
     }
 
     #[test]

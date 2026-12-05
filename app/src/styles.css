@@ -287,6 +287,10 @@ nav { flex-wrap: wrap; }
 .help-dialog { max-width: 680px; max-height: 85vh; overflow-y: auto; }
 .help-dialog h4 { margin: 14px 0 4px; }
 .help-dialog pre { white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
+.secret-input { display: flex; gap: 6px; margin-top: 4px; }
+.secret-input input { flex: 1; min-width: 0; }
+.start-dialog label > input, .start-dialog label > select { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; }
+.dialog-result { margin-top: 10px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .add-sub { justify-content: flex-start; } .add-sub input, .add-sub select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; } .add-sub input { min-width: 220px; }
 table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .flow-row .flow { border: 0; background: none; padding: 4px 0; }
