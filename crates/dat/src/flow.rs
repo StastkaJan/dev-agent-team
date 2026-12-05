@@ -1913,7 +1913,7 @@ impl App {
     /// trigger as feedback (ADR 0022). Nothing heavier allowed escalates, as before routes.
     pub(crate) fn promote(&self, ctx: &mut Ctx, trigger: workflow::Trigger) -> Result<IssueState> {
         let from = ctx.route();
-        let pick = match trigger { workflow::Trigger::Member(r) => Some(r), _ => None };
+        let pick = if let workflow::Trigger::Member(r) = trigger { Some(r) } else { None };
         let Some(to) = workflow::promote(from, &self.routes(ctx)?, pick) else {
             bail!("{trigger} on the {from} route, and no heavier route is allowed for this run");
         };
