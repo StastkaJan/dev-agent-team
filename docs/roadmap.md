@@ -144,7 +144,7 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   per repo; logs, red → green, mutation, screenshots, sample requests shown as not available).
   Not built: the `tracer` role, coverage confirmation, per-criterion test mapping, mutation testing.
   Descriptive, no code: 0002, 0005, 0010, 0012. Waiting for the evidence their rows in "Later"
-  name: 0004, 0006, 0007, 0008, 0009, 0013, 0014, 0015, 0016, 0017, 0021 (lead), 0022, 0023.
+  name: 0004, 0006, 0007, 0008, 0009, 0013, 0014, 0015, 0016, 0021 (lead), 0022, 0023.
   **0021** invariant 4 (`230b6b1`): tests edited after approval are reviewed again. **0024**
   (`f6846e8`): its condition was met (a read of the 237 kept findings: stale docs in 11 sales-agent
   runs, duplicated logic in 6 sales-agent and 6 video-player runs, all from reviews of others'
@@ -157,6 +157,11 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   `cleanup_proposal` per repo and rule, `create run` enqueues a CLEANUP- run (≤ 30 occurrences),
   whose shrinking PR raises the next card. Not built: the size test in code (the agent decides).
 - **0028** waits for its condition (a repo needing a variable `files:` can't give).
+- **0017**: the worker hello carries `protocol {min, max}` and `caps` (beside the old `version`, read
+  as a one-version range); both sides agree on the highest common version (`proto::Range::agree`,
+  `MIN_VERSION` 6), stored on the connection; no overlap is the existing "update dat on …" mismatch.
+  The paired hello, the updater's fit and `release.json`/the manifest (`proto_min`) use ranges too.
+  Nothing branches on the agreed version yet: one version (6) is supported.
 
 ## Done
 The refactor is done when these hold over 20 consecutive real runs after the last step

@@ -1384,7 +1384,7 @@ There is no grace period: an update waits for running jobs however long they tak
   key.
 
 **Worker protocol registry (both specs).** `worker/proto.rs` holds the protocol `VERSION`
-(6 since peer repos, PR #37; 4 since R1a; 3 went to MCP on LAN workers, PR #29, released first), and the handshake demands an exact match (`check_hello_reply`). `JobSpec` isn't
+(6 since peer repos, PR #37; 4 since R1a; 3 went to MCP on LAN workers, PR #29, released first), and since ADR 0017 the handshake agrees on the highest version in both sides' ranges (`MIN_VERSION`..`VERSION`, `check_hello_reply`); a peer from before ranges sends `version` only and speaks exactly that one. `JobSpec` isn't
 `deny_unknown_fields` (`executor.rs:34-63`), so two builds that claim the same number but
 differ in fields would silently drop data. Each version is therefore allocated here, once:
 
