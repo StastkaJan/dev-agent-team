@@ -56,13 +56,25 @@
        "repo"
       ]
      }
+    },
+    "route": {
+     "enum": [
+      "quick",
+      "standard",
+      "full"
+     ]
+    },
+    "route_reason": {
+     "type": "string"
     }
    },
    "required": [
     "ready",
     "repo",
     "acceptance_criteria",
-    "questions"
+    "questions",
+    "route",
+    "route_reason"
    ]
   }
  },

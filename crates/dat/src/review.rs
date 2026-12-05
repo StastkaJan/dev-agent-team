@@ -521,6 +521,10 @@ impl App {
             }
             sr.auto_fixes += 1;
             ctx.feedback.push(text);
+            // ADR 0022: on `standard` a confirmed blocking finding means the route was too light.
+            if ctx.route == Some(crate::workflow::Route::Standard) {
+                return self.promote(ctx, crate::workflow::Trigger::BlockingFinding);
+            }
             return Ok(IssueState::Planning);
         }
         self.before_pr(key, ctx)

@@ -45,6 +45,16 @@ agents:
     tools: [Read]
     workspace: { mode: none }
   pr_writer:      { model: haiku, max_turns: 15 }
+  # ADR 0022's quick and standard routes of the team package: one lead implements and writes the PR text.
+  lead:
+    model: opus
+    prompt: packages/opus-light/work.md
+    output_schema: schemas/pr_writer.json
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    workspace: { mode: rw }
+    egress: [+registry.npmjs.org, +repo.packagist.org]
+    timeout_secs: 2400
+    max_turns: 120
   curator:        { model: opus }
   log_checker:
     model: opus

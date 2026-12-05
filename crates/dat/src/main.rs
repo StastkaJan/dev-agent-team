@@ -168,6 +168,10 @@ enum Cmd {
         /// No peers, whatever the refiner says.
         #[arg(long, conflicts_with = "peer")]
         no_peers: bool,
+        /// `quick`, `standard` or `full` instead of the package's path (ADR 0022); the run may still
+        /// be promoted to a heavier route.
+        #[arg(long)]
+        route: Option<workflow::Route>,
     },
     /// Hand a chat thread to the dev team as a ticket-less run; the conversation comes on stdin.
     StartChat {
@@ -1225,18 +1229,24 @@ async fn main() -> Result<()> {
             flow::move_run(&root, &profile::active_name(&root), &conn, &key, &on)?;
             println!("Move of {key} to {on} requested; `dat serve` applies it between steps");
         }
-        Cmd::Start { key, package, subagents, instructions, on, peer, no_peers } => {
+        Cmd::Start { key, package, subagents, instructions, on, peer, no_peers, route } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
             let choice = host::HostChoice::from_on(on.as_deref());
             let light = selection.package(&root)?.engine == packages::Engine::SingleAgent;
+            if let Some(r) = route {
+                let allowed = selection.package(&root)?.allowed_routes(&profile.routes.forbid);
+                anyhow::ensure!(allowed.contains(&r), "route {r} is not allowed for package {package} here (allowed: {})",
+                    allowed.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", "));
+            }
             let peers = start_peers(&profile, &peer, no_peers, light)?;
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
             let instructions = instructions.filter(|s| !s.trim().is_empty());
             flow::start_run(&root, &profile.name, &conn, &choice, |c| {
                 flow::enqueue_with_package(c, &issue, "manual", Some(selection), instructions, &choice, peers)?;
+                if let Some(r) = route { flow::force_route(c, &issue.key, r)?; }
                 Ok(issue.key.clone())
             })?;
             println!("{key} handed to the team{}; `dat serve` picks it up within seconds", placement(&choice));

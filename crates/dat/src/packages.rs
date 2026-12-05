@@ -1,5 +1,6 @@
 //! Local workflow bundles. Engines are host code; package files are configuration.
 use crate::config::{Agent, Workspace};
+use crate::workflow::Route;
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -33,6 +34,9 @@ pub struct Package {
     /// Codex model a review run can add as a second reviewer.
     #[serde(default)]
     pub codex_model: Option<String>,
+    /// Routes a run of this package may take (ADR 0022); empty: what its engine can run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub routes: Vec<Route>,
     /// Author fields under `x-*` (ADR 0015); any other unknown field is refused at load.
     #[serde(flatten, default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub extra: std::collections::BTreeMap<String, serde_json::Value>,
@@ -70,6 +74,8 @@ pub fn load(root: &Path, id: &str) -> Result<Package> {
         bail!("package {id}: unknown field `{k}` (author fields go under `x-…`)");
     }
     ensure!(!p.capabilities.is_empty(), "package {id} has no workflows");
+    // `standard` reviews with the team's code_reviewer and verifier; `full` is the team itself.
+    ensure!(p.engine == Engine::Team || p.routes.iter().all(|r| *r == Route::Quick), "package {id}: a single-agent package runs only the quick route");
     if p.engine == Engine::Team {
         ensure!(id == "team" && !p.subagents && p.codex_model.is_none(), "team engine is reserved for the existing workflows");
     } else {
@@ -99,7 +105,7 @@ pub fn create(root: &Path, id: &str, model: &str) -> Result<Package> {
         description: "Single lead for ticket implementation and PR review.".into(),
         engine: Engine::SingleAgent,
         capabilities: vec![Capability::Ticket, Capability::Review],
-        model: Some(model.into()), subagents: false, codex_model: None, manifest: MANIFEST, extra: Default::default(),
+        model: Some(model.into()), subagents: false, codex_model: None, routes: vec![], manifest: MANIFEST, extra: Default::default(),
     };
     std::fs::write(dir.join("package.json"), serde_json::to_vec_pretty(&package)?)?;
     for (name, prompt) in [
@@ -168,6 +174,16 @@ impl Selection {
 }
 
 impl Package {
+    /// The routes this package allows, minus those the team profile forbids (its check floor).
+    pub fn allowed_routes(&self, forbid: &[Route]) -> Vec<Route> {
+        let own: &[Route] = match (self.routes.is_empty(), self.engine) {
+            (false, _) => &self.routes,
+            (true, Engine::Team) => &Route::ALL,
+            (true, Engine::SingleAgent) => &[Route::Quick],
+        };
+        own.iter().copied().filter(|r| !forbid.contains(r)).collect()
+    }
+
     pub fn agent(&self, root: &Path, role: &str, helpers: bool) -> Result<Agent> {
         let (stage, schema, mode, tools): (&str, &str, &str, &[&str]) = match role {
             "refiner" => ("triage", "refiner", "none", &["Read", "Grep", "Glob"]),
@@ -303,5 +319,24 @@ mod manifest_tests {
         assert!(load(d.path(), "p").unwrap_err().to_string().contains("unknown field `modle`"));
         write(d.path(), "p", base(serde_json::json!({"manifest": MANIFEST + 1})));
         assert!(load(d.path(), "p").unwrap_err().to_string().contains("update dat"));
+    }
+
+    /// ADR 0022: a package's routes default to what its engine runs, the profile may forbid some,
+    /// and a single-agent package can't list the team's routes.
+    #[test]
+    fn routes_come_from_the_engine_or_the_manifest_minus_the_forbidden() {
+        let d = tempfile::tempdir().unwrap();
+        let p = |extra: serde_json::Value| { let mut v = serde_json::json!({"manifest": 1, "id": "p", "version": 1, "name": "P",
+            "description": "d", "engine": "single_agent", "capabilities": ["ticket"], "model": "m"});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone()); v };
+        write(d.path(), "p", p(serde_json::json!({})));
+        assert_eq!(load(d.path(), "p").unwrap().allowed_routes(&[]), [Route::Quick]);
+        assert!(load(d.path(), "p").unwrap().allowed_routes(&[Route::Quick]).is_empty());
+        write(d.path(), "p", p(serde_json::json!({"routes": ["quick", "standard"]})));
+        assert!(load(d.path(), "p").unwrap_err().to_string().contains("only the quick route"));
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let team = load(&root, "team").unwrap();
+        assert_eq!(team.allowed_routes(&[]), Route::ALL);
+        assert_eq!(team.allowed_routes(&[Route::Quick]), [Route::Standard, Route::Full]);
     }
 }
