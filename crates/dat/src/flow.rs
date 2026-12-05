@@ -5730,7 +5730,7 @@ mod tests {
         let issue = Issue {
             key: "P-1".into(), summary: "s".into(), description: String::new(), labels: vec![], comments: vec![],
             url: String::new(), status: String::new(), priority: String::new(), priority_rank: None,
-            created: String::new(), updated: String::new(), due: String::new(),
+            created: String::new(), updated: String::new(), due: String::new(), issue_type: String::new(),
         };
         enqueue_with_package(&conn, &issue, "manual", None, None, &HostChoice::Default, Some(vec![crate::peers::parse_arg("pr@x").unwrap()])).unwrap();
         let ctx = ctx_of(&conn, "P-1");

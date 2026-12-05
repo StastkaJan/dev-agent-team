@@ -485,3 +485,30 @@ async fn the_local_browser_check_serves_the_build_on_the_tickets_sample_urls() {
     ctx.uat_local = None;
     assert_eq!(app.uat_local("L-1", &mut ctx).await.unwrap(), IssueState::CodeReview, "no build output: not run");
 }
+
+/// ADR 0031: a candidate the verifier names a duplicate of an earlier posted comment (`p…`) is
+/// rejected with that reason, and the earlier comment counts as still open.
+#[tokio::test]
+async fn a_candidate_the_verifier_names_a_duplicate_of_an_earlier_comment_is_rejected() {
+    let (tmp, mut app, _, _src) = root();
+    let exec = Scripted::with("review", None, json!({"verifier": {"status": "done", "summary": "s", "payload": {
+        "real": true, "relevant": true, "severity": "major", "reason": "same point", "duplicate_of": "p1", "comment": "c"}}}));
+    app.local = Some(exec.clone());
+    let prs = tmp.path().join("data/local/prs/calc");
+    std::fs::create_dir_all(&prs).unwrap();
+    std::fs::write(prs.join("1.json"), json!({"pr": {"id": 1, "url": "local://calc/pr/1"}, "title": "t", "body": "b",
+        "branch": "feature", "author": "colleague", "reviewers": ["me"], "state": "OPEN"}).to_string()).unwrap();
+    app.db(|c| { c.execute("INSERT INTO issues (key, state, created_at, updated_at) VALUES ('R-1', 'REVIEW_LOOP', 0, 0)", [])?; Ok(()) }).unwrap();
+    let posted = vec![json!({"file": "a.rs", "line": 10, "text": "x can overflow", "vcs_id": "41", "thread_id": "41"})];
+    let mut review = crate::review::Review { previous: crate::review::carry_previous(&[], &Default::default(), posted), ..Default::default() };
+    review.info.id = 1;
+    review.candidates = vec![json!({"claim": "the sum wraps on large inputs", "file": "a.rs", "line": 11, "severity": "major", "source": "lead"})];
+    let mut ctx = Ctx { repo: Some("calc".into()), review: Some(review), ..Default::default() };
+    assert!(!app.verify_round("R-1", &mut ctx, "").await.unwrap());
+    let r = ctx.review.unwrap();
+    assert!(r.findings.is_empty(), "{:?}", r.findings);
+    assert_eq!(r.rejected[0]["reason"], "already posted as p1, still open");
+    assert_eq!(r.previous_status["p1"]["status"], "open");
+    let input = exec.inputs.lock().unwrap().iter().find(|(role, _)| role == "verifier").unwrap().1.clone();
+    assert!(input["known"].as_array().unwrap().iter().any(|k| k.to_string().contains("p1")), "the verifier sees p1: {input}");
+}

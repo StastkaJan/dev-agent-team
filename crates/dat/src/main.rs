@@ -1189,7 +1189,7 @@ async fn main() -> Result<()> {
                 summary,
                 description: format!("Agreed in a chat between the developer and an assistant; implement what the conversation settles on.\n\n{conversation}"),
                 labels: vec![], comments: vec![], url: String::new(), status: String::new(), priority: String::new(),
-                priority_rank: None, created: String::new(), updated: String::new(), due: String::new(),
+                priority_rank: None, created: String::new(), updated: String::new(), due: String::new(), issue_type: String::new(),
             };
             let choice = host::HostChoice::from_on(on.as_deref());
             let instructions = instructions.filter(|s| !s.trim().is_empty());

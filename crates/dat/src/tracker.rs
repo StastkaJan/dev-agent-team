@@ -46,6 +46,9 @@ pub struct Issue {
     pub updated: String,
     #[serde(default)]
     pub due: String,
+    /// The tracker's issue type (Jira `issuetype`: Bug, Story, Task); ADR 0032's escape report.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub issue_type: String,
 }
 
 impl Issue {
@@ -246,8 +249,8 @@ async fn acli_me() -> Result<String> {
     bail!("could not find my Jira accountId (no issue assigned to or reported by me)")
 }
 
-const FIELDS: [&str; 9] =
-    ["summary", "description", "labels", "comment", "status", "priority", "created", "updated", "duedate"];
+const FIELDS: [&str; 10] =
+    ["summary", "description", "labels", "comment", "status", "priority", "created", "updated", "duedate", "issuetype"];
 
 fn jira_issue(i: &Value, base: &str, me: &str) -> Issue {
     let f = &i["fields"];
@@ -261,6 +264,7 @@ fn jira_issue(i: &Value, base: &str, me: &str) -> Issue {
         created: f["created"].as_str().unwrap_or_default().to_string(),
         updated: f["updated"].as_str().unwrap_or_default().to_string(),
         due: f["duedate"].as_str().unwrap_or_default().to_string(),
+        issue_type: f["issuetype"]["name"].as_str().unwrap_or_default().to_string(),
         description: adf_text(&f["description"]),
         labels: f["labels"]
             .as_array()
@@ -349,6 +353,7 @@ mod tests {
             created: String::new(),
             updated: String::new(),
             due: String::new(),
+            issue_type: String::new(),
             comments: comments
                 .into_iter()
                 .map(|(by_me, b)| Comment { id: String::new(), by_me, body: b.into(), author: String::new(), created: String::new() })
@@ -376,5 +381,18 @@ mod tests {
         assert_eq!(doc["content"].as_array().unwrap().len(), 2);
         assert_eq!(doc["content"][0]["content"][1]["marks"][0]["attrs"]["href"], "https://bb.org/pr/1");
         assert_eq!(adf_text(&doc), "PR: https://bb.org/pr/1 done\nsecond");
+    }
+}
+
+#[cfg(test)]
+mod issue_type_tests {
+    #[test]
+    fn a_jira_issue_keeps_its_type_and_an_old_record_reads_without_one() {
+        let v = serde_json::json!({"key": "PL-2", "fields": {"summary": "s", "issuetype": {"name": "Bug"}, "priority": {"id": "3", "name": "Medium"}}});
+        let i = super::jira_issue(&v, "https://x.atlassian.net", "me");
+        assert_eq!((i.issue_type.as_str(), i.priority_rank), ("Bug", Some(3)));
+        assert_eq!(serde_json::to_value(&i).unwrap()["issue_type"], "Bug");
+        let old: super::Issue = serde_json::from_value(serde_json::json!({"key": "PL-1", "summary": "s"})).unwrap();
+        assert!(old.issue_type.is_empty() && serde_json::to_value(&old).unwrap().get("issue_type").is_none());
     }
 }

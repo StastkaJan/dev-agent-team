@@ -250,7 +250,7 @@ fn previous_as_finding(p: &Value) -> Value {
 
 /// `previous` for the next pass: the earlier comments not reported `addressed` or `outdated`, then
 /// this pass's posted ones; ids renumbered p1…pN.
-fn carry_previous(previous: &[Value], status: &BTreeMap<String, Value>, posted: Vec<Value>) -> Vec<Value> {
+pub(crate) fn carry_previous(previous: &[Value], status: &BTreeMap<String, Value>, posted: Vec<Value>) -> Vec<Value> {
     let gone = |p: &Value| p["id"].as_str().and_then(|id| status.get(id)).is_some_and(|s| s["status"] == "addressed" || s["status"] == "outdated");
     previous.iter().filter(|p| !gone(p)).cloned().chain(posted).enumerate()
         .map(|(i, mut c)| { c["id"] = json!(format!("p{}", i + 1)); c }).collect()
@@ -805,7 +805,7 @@ impl App {
     }
 
     /// Each candidate in a fresh verifier context (real / relevant / important).
-    async fn verify_round(&self, key: &str, ctx: &mut Ctx, diff: &str) -> Result<bool> {
+    pub(crate) async fn verify_round(&self, key: &str, ctx: &mut Ctx, diff: &str) -> Result<bool> {
         let anchors = new_side_lines(diff);
         let max_nits = self.profile.review.max_nits;
         {
