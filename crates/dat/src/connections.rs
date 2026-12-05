@@ -57,16 +57,20 @@ pub fn resolve_with(env: &HashMap<String, String>, kind: &str, host: &str, cli: 
     match (user_key.map(get), get(key)) {
         (None, Some(token)) => return Ok(Auth::Secret { key, user: String::new(), token }),
         (Some(Some(user)), Some(token)) => return Ok(Auth::Secret { key, user, token }),
-        (Some(Some(_)), None) | (Some(None), Some(_)) => bail!(
-            "{label}: set both {} and {key} in Settings → Connections, or neither to use the `{tool}` login", user_key.unwrap_or_default()),
-        (None | Some(None), None) => {}
+        // Half a secret pair falls back to the CLI login, as before connections existed (a member
+        // with JIRA_EMAIL for the REST search and `acli` for the rest keeps working).
+        (Some(Some(_)), None) | (Some(None), Some(_)) | (None | Some(None), None) => {}
     }
+    let half = user_key.is_some_and(|u| get(u).is_some() != get(key).is_some());
     if token_args.is_empty() {
         if cli(&[tool, "--version"]).or_else(|| cli(&[tool, "version"])).is_some() { return Ok(Auth::Cli { tool }); }
     } else if let Some(token) = cli(&[&[tool], token_args, &[host]].concat()).filter(|t| !t.is_empty() && !t.contains(char::is_whitespace)) {
         return Ok(Auth::CliToken { tool, token });
     }
     let both = user_key.map(|u| format!("{u} and {key}")).unwrap_or_else(|| key.to_string());
+    if half {
+        bail!("{label}: set both {both} in Settings → Connections (only one is set), or install `{tool}` and run `{login}`");
+    }
     bail!("{label} not connected: set {both} in Settings → Connections, or install `{tool}` and run `{login}`")
 }
 
@@ -285,8 +289,10 @@ mod tests {
         let e = env(&[("JIRA_EMAIL", "me@x"), ("JIRA_TOKEN", "t")]);
         assert_eq!(resolve_with(&e, "jira", "", &none).unwrap(), Auth::Secret { key: "JIRA_TOKEN", user: "me@x".into(), token: "t".into() });
         assert_eq!(resolve_with(&HashMap::new(), "jira", "", &acli).unwrap(), Auth::Cli { tool: "acli" });
-        let half = format!("{:#}", resolve_with(&env(&[("JIRA_EMAIL", "me@x")]), "jira", "", &acli).unwrap_err());
-        assert!(half.contains("set both JIRA_EMAIL and JIRA_TOKEN"), "{half}");
+        assert_eq!(resolve_with(&env(&[("JIRA_EMAIL", "me@x")]), "jira", "", &acli).unwrap(), Auth::Cli { tool: "acli" },
+            "half a pair falls back to the CLI login");
+        let half = format!("{:#}", resolve_with(&env(&[("JIRA_EMAIL", "me@x")]), "jira", "", &none).unwrap_err());
+        assert!(half.contains("set both JIRA_EMAIL and JIRA_TOKEN") && half.contains("only one is set"), "{half}");
         let err = format!("{:#}", resolve_with(&HashMap::new(), "bitbucket", "", &none).unwrap_err());
         assert!(err.contains("BITBUCKET_EMAIL and BITBUCKET_TOKEN") && err.contains("bkt auth login"), "{err}");
         // A CLI that prints something odd is not a token.
