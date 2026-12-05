@@ -1361,16 +1361,14 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     }
     let creds = config::load_credentials(root)?;
     let usable = creds.iter().filter(|c| c.token(root).is_ok()).count();
-    out.push(if usable > 0 { ok("Claude subscriptions", format!("{usable} of {} with a token", creds.len())) }
-        else { fail("Claude subscriptions", "add one in the Subscriptions tab, or scripts/credentials-add.sh <name>".into()) });
+    // Subscriptions and connections have their own tabs: here only when something is wrong.
+    if usable == 0 {
+        out.push(fail("Claude subscriptions", "add one in the Subscriptions tab, or scripts/credentials-add.sh <name>".into()));
+    }
     for c in crate::connections::list(&p) {
-        use crate::connections::Auth;
-        let Some(auth) = c.auth(root) else { continue };
-        out.push(match auth {
-            Ok(Auth::Secret { key, .. }) => ok(&c.name, format!("{key} in Settings → Connections")),
-            Ok(Auth::CliToken { tool, .. } | Auth::Cli { tool }) => ok(&c.name, format!("uses the `{tool}` login; `dat connections` tests it")),
-            Err(e) => fail(&c.name, format!("{e:#}")),
-        });
+        if let Some(Err(e)) = c.auth(root) {
+            out.push(fail(&c.name, format!("{e:#}")));
+        }
     }
     let missing: Vec<&String> = p.repos.iter()
         .filter(|(_, r)| r.vcs == "local" && !r.source_path().is_some_and(|s| s.exists()))
