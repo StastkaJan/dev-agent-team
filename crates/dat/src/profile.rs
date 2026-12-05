@@ -681,6 +681,34 @@ pub struct Repo {
     /// `server:tool` (or `server:*`) entries from mcp.yaml every agent of a run on this repo gets.
     #[serde(default)]
     pub mcp: Vec<String>,
+    /// Private package registries this repo's gates install from, through dat-proxy's mirror
+    /// (ADR 0023). Only the profile declares them, never the worktree.
+    #[serde(default)]
+    pub registries: Vec<Registry>,
+}
+
+/// A `registries:` entry. `secret` names the credential in dat's secrets (`.env`): a token
+/// (sent as `Bearer`) or `user:password` (sent as HTTP Basic, e.g. Private Packagist's
+/// `token:<token>`). Only dat-proxy gets it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registry {
+    pub name: String,
+    pub kind: RegistryKind,
+    /// The upstream, `https://`: a private npm registry, `https://registry.npmjs.org` for
+    /// private scoped packages, or a Private Packagist / Satis URL.
+    pub url: String,
+    pub secret: String,
+    /// npm only: the `@scope` served from this registry; without it, it is the default registry.
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryKind {
+    Npm,
+    Composer,
 }
 
 impl Repo {
@@ -711,6 +739,28 @@ impl Repo {
         anyhow::ensure!(!s.agent_shell || s.compose.is_some(), "agent_shell needs `compose`");
         let absolute = |p: &str| p.starts_with('/') && p != "/" && !p.split('/').any(|c| c == "..") && !p.contains([':', '"', '\\']);
         anyhow::ensure!(s.cache.values().flatten().all(|p| absolute(p)), "`cache` paths must be absolute container paths");
+        Ok(())
+    }
+
+    pub fn check_registries(&self) -> Result<()> {
+        for (i, r) in self.registries.iter().enumerate() {
+            let n = &r.name;
+            anyhow::ensure!(!n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "registry name {n:?}: lowercase letters, digits and `-` only (it is a path segment of the mirror URL)");
+            anyhow::ensure!(!self.registries[..i].iter().any(|o| &o.name == n), "registry {n:?} is listed twice");
+            let host = r.url.strip_prefix("https://").map(|rest| rest.split('/').next().unwrap_or(""));
+            anyhow::ensure!(host.is_some_and(|h| !h.is_empty() && !h.contains('@')) && !r.url.contains([' ', '?', '#']),
+                "registry {n}: `url` must be an https:// URL without credentials, query or spaces; the token goes in `secret`");
+            anyhow::ensure!(!r.secret.is_empty() && !r.secret.contains(['=', ' ']), "registry {n}: `secret` names a key in dat's secrets");
+            match (r.kind, &r.scope) {
+                (RegistryKind::Npm, Some(s)) => anyhow::ensure!(s.len() > 1 && s.starts_with('@') && !s.contains(['/', ':', '=', ' ']),
+                    "registry {n}: `scope` is an npm scope like `@acme`"),
+                (RegistryKind::Composer, Some(_)) => anyhow::bail!("registry {n}: `scope` is for npm registries"),
+                (RegistryKind::Npm | RegistryKind::Composer, None) => {}
+            }
+        }
+        anyhow::ensure!(self.registries.is_empty() || self.stack.is_none(),
+            "`registries` serve the gate container; repositories with `stack` (boxes) don't get the mirror");
         Ok(())
     }
 
@@ -983,6 +1033,7 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
             check_run_on(&p.workers, v).with_context(|| format!("repository {name}"))?;
         }
         r.check_stack().with_context(|| format!("repository {name}: stack"))?;
+        r.check_registries().with_context(|| format!("repository {name}: registries"))?;
         crate::uat::parse(&serde_json::to_value(&r.uat)?).with_context(|| format!("repository {name}"))?;
         r.layout.check().with_context(|| format!("repository {name}: layout"))?;
         if r.workspace.is_empty() {
@@ -1549,6 +1600,7 @@ stack:
         assert!(serde_yaml::from_str::<Repo>("vcs: local\nstack: {dockerfile: D, typo: 1}").is_err());
         let plain: Repo = serde_yaml::from_str("vcs: local").unwrap();
         plain.check_stack().unwrap();
+        assert!(plain.registries.is_empty());
         let mode = |m: &str| serde_yaml::from_str::<Repo>(&format!("vcs: local\nstack: {{dockerfile: D, network: {m}}}")).map(|r| r.stack.unwrap().network);
         assert_eq!(mode("proxy").unwrap(), NetworkMode::Proxy);
         assert_eq!(mode("open").unwrap(), NetworkMode::Open);
@@ -1591,5 +1643,26 @@ stack:
         assert_eq!(back.stack.unwrap().history_depth, Some(50));
         let plain: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: D}").unwrap();
         assert_eq!(plain.stack.unwrap().history_depth, None);
+    }
+
+    #[test]
+    fn registries_parse_and_are_checked() {
+        let repo: Repo = serde_yaml::from_str("vcs: local\nregistries:\n  - {name: gh, kind: npm, url: 'https://npm.pkg.github.com', secret: NPM_GH, scope: '@acme'}\n  - {name: packagist, kind: composer, url: 'https://repo.packagist.com/acme/', secret: PACKAGIST}\n").unwrap();
+        repo.check_registries().unwrap();
+        assert_eq!(repo.registries[0], Registry { name: "gh".into(), kind: RegistryKind::Npm, url: "https://npm.pkg.github.com".into(),
+            secret: "NPM_GH".into(), scope: Some("@acme".into()) });
+        assert_eq!((repo.registries[1].kind, repo.registries[1].scope.as_deref()), (RegistryKind::Composer, None));
+        let bad = |entry: &str| serde_yaml::from_str::<Repo>(&format!("vcs: local\nregistries: [{entry}]")).unwrap().check_registries().unwrap_err().to_string();
+        assert!(bad("{name: Gh, kind: npm, url: 'https://a.example', secret: S}").contains("lowercase"));
+        assert!(bad("{name: a, kind: npm, url: 'http://a.example', secret: S}").contains("https://"));
+        assert!(bad("{name: a, kind: npm, url: 'https://u:p@a.example', secret: S}").contains("without credentials"));
+        assert!(bad("{name: a, kind: npm, url: 'https://a.example', secret: ''}").contains("secret"));
+        assert!(bad("{name: a, kind: npm, url: 'https://a.example', secret: S, scope: acme}").contains("scope"));
+        assert!(bad("{name: a, kind: composer, url: 'https://a.example', secret: S, scope: '@a'}").contains("scope"));
+        assert!(bad("{name: a, kind: npm, url: 'https://a.example', secret: S}, {name: a, kind: npm, url: 'https://b.example', secret: T}").contains("twice"));
+        assert!(serde_yaml::from_str::<Repo>("vcs: local\nregistries: [{name: a, kind: cargo, url: 'https://a.example', secret: S}]").is_err());
+        assert!(serde_yaml::from_str::<Repo>("vcs: local\nregistries: [{name: a, kind: npm, url: 'https://a.example', secret: S, token: x}]").is_err());
+        let boxed: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: D}\nregistries: [{name: a, kind: npm, url: 'https://a.example', secret: S}]").unwrap();
+        assert!(boxed.check_registries().unwrap_err().to_string().contains("stack"));
     }
 }

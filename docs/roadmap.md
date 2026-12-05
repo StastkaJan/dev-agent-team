@@ -171,6 +171,10 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   `config/local/<profile>/facts/<repo>.md`; that and `profiles/<profile>/facts/<repo>.md` reach jobs
   as `repo_facts`, cut at 8 KB). Not built: the judge, tool pruning (no per-tool stats recorded),
   design-first (workflows.md gives only an outline).
+- **0023**: its context corrected (no caching mirror on `main`; `setup_host` with the app's
+  login). dat-proxy serves a read-only credentialed mirror on 3129; repo `registries:` (npm,
+  composer) give gate containers mirror URLs, the token stays in the proxy. Not built: boxes,
+  caching, scoped-npm and composer lockfile URLs, cargo/PyPI.
 - **0028** waits for its condition (a repo needing a variable `files:` can't give).
 - **0017**: the worker hello carries `protocol {min, max}` and `caps` (beside the old `version`, read
   as a one-version range); both sides agree on the highest common version (`proto::Range::agree`,

@@ -6,4 +6,5 @@ edition = "2021"
 [dependencies]
 anyhow = { workspace = true }
 base64 = { workspace = true }
+reqwest = { workspace = true }
 tokio = { workspace = true }

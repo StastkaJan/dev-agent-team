@@ -70,6 +70,8 @@ impl Drop for ContainerCleanup {
     fn drop(&mut self) {
         docker_call_sync("docker", &["rm", "-f", &self.name], FREEZE.call);
         let _ = std::fs::remove_file(&self.allow);
+        // The job's registry credentials for dat-proxy's mirror (gates::write_registry_file).
+        let _ = std::fs::remove_file(self.allow.with_extension("registries"));
         if let Some(g) = &self.grant { let _ = std::fs::remove_file(g); }
     }
 }
