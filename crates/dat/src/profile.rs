@@ -979,6 +979,7 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
             check_run_on(&p.workers, v).with_context(|| format!("repository {name}"))?;
         }
         r.check_stack().with_context(|| format!("repository {name}: stack"))?;
+        crate::uat::parse(&serde_json::to_value(&r.uat)?).with_context(|| format!("repository {name}"))?;
         r.layout.check().with_context(|| format!("repository {name}: layout"))?;
         if r.workspace.is_empty() {
             r.workspace = p.vcs_defaults.workspace.clone();

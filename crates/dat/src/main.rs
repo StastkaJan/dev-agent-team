@@ -24,6 +24,7 @@ mod update;
 mod vcs;
 mod net;
 mod workflow;
+mod uat;
 mod redact;
 mod boxshell;
 mod runner;

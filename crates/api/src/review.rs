@@ -36,6 +36,13 @@ pub struct Review {
     /// note (ADR 0031): `{id, file, line, text, note}`.
     #[serde(default)]
     pub still_open: Vec<Value>,
+    /// Review track: the PR's CI as the pass read it (`green`, `running`, `no status`,
+    /// `failed: <url>`), shown as a flag when not green (ADR 0030).
+    #[serde(default)]
+    pub ci: Option<String>,
+    /// Review track: why the browser check didn't run, when it didn't (ADR 0030).
+    #[serde(default)]
+    pub uat_not_run: Option<String>,
     /// Review track: the PR head this diff is of; sent back with the submission.
     pub head: Option<String>,
     /// What the diff is: `worktree` (a local issue run's worktree), `pr` (the full PR diff at
@@ -103,6 +110,8 @@ impl Host {
             head: r["head"].as_str().map(String::from),
             drafts: r["findings"].as_array().or(ctx["self_review"]["findings"].as_array()).cloned().unwrap_or_default(),
             still_open: still_open(r),
+            ci: r["ci"].as_str().filter(|s| !s.is_empty()).map(String::from),
+            uat_not_run: r["uat"]["not_run"].as_str().map(String::from),
             scope: scope.into(),
             since: r["since"].as_str().map(String::from),
             checkpoint: (scope == "checkpoint").then(|| ctx["synced_sha"].as_str().map(String::from)).flatten(),

@@ -17,6 +17,10 @@ interface Review {
   drafts: any[];
   /// Review track: comments posted on an earlier pass and still open (ADR 0031).
   still_open?: StillOpen[];
+  /// Review track: CI as the pass read it ("green", "running", "no status", "failed: <url>").
+  ci?: string | null;
+  /// Review track: why the browser check didn't run.
+  uat_not_run?: string | null;
   /// Review track: the PR head this diff is of.
   head?: string | null;
   /// "worktree": a local issue run; "pr": the full PR diff at the current pass;
@@ -185,8 +189,19 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
     </details>
   );
 
+  const ciFailed = review.ci?.startsWith("failed: ") ? review.ci.slice("failed: ".length) : null;
+  const flags = review.pr_review && (<>
+    {review.ci && review.ci !== "green" && (
+      <div className="error" role="status">
+        {ciFailed ? <>CI failed: <Link url={ciFailed} label="failing job" /></> : `CI ${review.ci} on this head.`}
+      </div>
+    )}
+    {review.uat_not_run && <div className="muted small">Browser check not run: {review.uat_not_run}</div>}
+  </>);
+
   const verdict = review.pr_review ? <>
     {sent && <div className="ok">{sent}</div>}
+    {flags}
     {earlier}
     <p className="muted small">
       Inline comments only, no summary comment. Comments drafted by the team are prefixed when posted. Nothing is posted before you submit.
