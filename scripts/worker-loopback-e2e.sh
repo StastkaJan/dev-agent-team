@@ -162,7 +162,7 @@ calcshell:
   source: data/sandbox/calcstack
   base: master
   commands: { test: "node --test" }
-  stack: { compose: docker-compose.yml, service: app, agent_shell: true }
+  stack: { compose: docker-compose.yml, service: app, agent_shell: true, memory: 2g }
 EOF
 ln -s "$ROOT/.env" "$L/.env"
 mkdir -p "$L/config/local/e2e" "$L/data/local/issues" "$L/data/sandbox"
