@@ -546,16 +546,6 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .chip.s-escalated { color: var(--bad, #c0392b); }
 .chip.s-done { color: var(--ok, #1e8e3e); }
 
-/* Plan review (workflows.md › Plan review). */
-.plan-review { display: flex; flex-direction: column; gap: 12px; }
-.plan-review h3 { font-size: 0.95rem; margin: 4px 0 8px; }
-.chunk-card, .question, .plan-head { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 10px 14px; margin-bottom: 8px; }
-.chunk-card header { display: flex; justify-content: space-between; gap: 8px; }
-.chunk-card p { margin: 6px 0; }
-.suggestion { border-left: 3px solid var(--accent); background: var(--bg); padding: 6px 10px; margin: 8px 0; border-radius: 4px; }
-.suggestion.sev-blocking { border-left-color: var(--warn); }
-.question .options { display: flex; gap: 6px; margin: 6px 0; flex-wrap: wrap; }
-.question textarea, .chunk-card textarea { width: 100%; margin-top: 6px; }
 .status-strip { display: flex; flex-wrap: wrap; gap: 14px; padding: 8px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 0.85rem; }
 .status-strip .ok { color: var(--ok, #1e8e3e); }
 .status-strip .warn { color: var(--warn); }
@@ -658,3 +648,18 @@ details.card[open] summary { margin-bottom: 8px; }
 span.nowrap { white-space: nowrap; }
 .settings-workers td { vertical-align: middle; }
 .settings-workers .card > .small + .settings-row, .settings-workers .card .settings-row { margin-top: 8px; }
+
+/* Plan review page */
+.dl.dl-plan { grid-template-columns: 44px 72px 1fr; }
+.dl.dl-plan.dl-narrow { grid-template-columns: 26px 62px 1fr; }
+.dl-narrow .plan-kind { font-size: 10px; }
+.dl-plan code { white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; }
+.plan-kind { color: var(--muted); font-size: 11px; padding-right: 8px; user-select: none; }
+.dl-plan.plan-accept { background: rgba(22,163,74,0.08); }
+.dl-plan.plan-risk { background: rgba(220,38,38,0.08); }
+.plan-head-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; cursor: default; }
+.plan-doc .file > .line-comment { margin-left: 12px; }
+.plan-comment-text { white-space: pre-wrap; }
+.plan-question { padding: 6px 0; border-top: 1px solid var(--line); }
+.plan-question textarea { width: 100%; margin-top: 6px; }
+.plan-options { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }

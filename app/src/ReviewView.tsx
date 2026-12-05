@@ -432,7 +432,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
 }
 
 /// Phone: a panel over the bottom of the screen; tapping above it closes it.
-function Sheet({ title, onClose, children }: { title: React.ReactNode; onClose: () => void; children: React.ReactNode }) {
+export function Sheet({ title, onClose, children }: { title: React.ReactNode; onClose: () => void; children: React.ReactNode }) {
   return (
     <div className="sheet-backdrop" onClick={onClose}>
       <div className="sheet" role="dialog" aria-modal onClick={(e) => e.stopPropagation()}>
