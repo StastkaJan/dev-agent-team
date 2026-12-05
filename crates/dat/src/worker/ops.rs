@@ -62,6 +62,10 @@ pub struct Meta {
     /// session; absent for an SSH session, and so for every op a v2 daemon wrote.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Agent jobs on a worker with tmux (ADR 0007): the job's session, `dat-job-<job>`, which
+    /// the Terminals screen lists and a restarted daemon follows on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
 }
 
 pub struct OpStore {
@@ -258,7 +262,7 @@ impl OpStore {
         }
     }
 
-    fn ids(&self) -> Result<Vec<String>> {
+    pub(crate) fn ids(&self) -> Result<Vec<String>> {
         let mut ids: Vec<String> = std::fs::read_dir(&self.dir)?
             .flatten()
             .filter(|e| e.path().is_dir())
@@ -269,12 +273,13 @@ impl OpStore {
         Ok(ids)
     }
 
-    /// Daemon startup: ops still marked running died with the old process (spec §4.3).
+    /// Daemon startup: ops still marked running died with the old process (spec §4.3), but
+    /// those in `keep` (jobs whose tmux session the new daemon follows on, ADR 0007).
     /// An op dir without a readable meta is failed too, but not reported (no job to clean).
-    pub fn fail_running(&self) -> Result<Vec<(String, Meta)>> {
+    pub fn fail_running(&self, keep: &[String]) -> Result<Vec<(String, Meta)>> {
         let mut failed = vec![];
         for id in self.ids()? {
-            if self.status(&id)? == Some(Status::Running) {
+            if self.status(&id)? == Some(Status::Running) && !keep.contains(&id) {
                 self.finish(&id, &Err(crate::worker::RESTARTED.into()), Status::Failed)?;
                 if let Ok(meta) = self.meta(&id) {
                     failed.push((id, meta));
@@ -350,7 +355,7 @@ mod tests {
     }
 
     fn meta(created: i64) -> Meta {
-        Meta { op: "agent_job".into(), created, job: Some("K-1-lead-ab".into()), proxy_key: None, owner: None }
+        Meta { op: "agent_job".into(), created, job: Some("K-1-lead-ab".into()), proxy_key: None, owner: None, session: None }
     }
 
     #[test]
@@ -402,7 +407,7 @@ mod tests {
         s.create("run", &meta(0)).unwrap();
         s.create("done", &meta(0)).unwrap();
         s.finish("done", &Ok(json!(null)), Status::Done).unwrap();
-        let failed = s.fail_running().unwrap();
+        let failed = s.fail_running(&[]).unwrap();
         assert_eq!(failed, vec![("run".to_string(), meta(0))]);
         assert_eq!(s.status("run").unwrap(), Some(Status::Failed));
         assert_eq!(s.result("run").unwrap(), Some(Err(crate::worker::RESTARTED.to_string())));
@@ -472,7 +477,7 @@ mod tests {
         let ops = tmp.path().join("data/worker/ops");
         std::fs::create_dir_all(ops.join("broken")).unwrap();
         std::fs::create_dir_all(ops.join(".tmp-x")).unwrap();
-        assert!(s.fail_running().unwrap().is_empty());
+        assert!(s.fail_running(&[]).unwrap().is_empty());
         assert_eq!(s.status("broken").unwrap(), Some(Status::Failed));
         assert!(s.cleanup(4_000_000_000).unwrap().is_empty());
         assert!(!ops.join("broken").exists());

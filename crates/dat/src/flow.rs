@@ -1362,7 +1362,7 @@ impl App {
                             (Some((_, tools)), false) => Some(crate::mcp::grant_for(&self.root, &job_id, &agent, tools)?),
                             (None, _) => None,
                         },
-                        peers: Some(ctx.peers.iter().map(|p| p.repo.clone()).collect()),
+                        peers: Some(ctx.peers.iter().map(|p| p.repo.clone()).collect()), tmux: None,
                     };
                     let op = runner::random_key()?;
                     if remote {

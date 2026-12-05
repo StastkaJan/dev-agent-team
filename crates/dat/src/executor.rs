@@ -66,6 +66,10 @@ pub struct JobSpec {
     /// one a dropped peer left on disk. `None`: a job outside a run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peers: Option<Vec<String>>,
+    /// A worker daemon's tmux (ADR 0007): the container runs in session `dat-job-<id>`. Set by
+    /// the daemon, never sent.
+    #[serde(skip)]
+    pub tmux: Option<std::sync::Arc<dat_remote::server::term::Tmux>>,
 }
 
 /// A worker job's MCP access (run host spec §6.2): its key and the servers it may name. No grant
@@ -706,7 +710,13 @@ impl LocalExecutor {
             mcp: spec.mcp.as_ref(),
             peers: spec.peers.as_deref(),
         };
-        let out = runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await;
+        let out = match &spec.tmux {
+            Some(tmux) => {
+                let host = crate::worker::tmux::Host { tmux: tmux.clone(), adoptable: shell.is_none() && glob_guard.is_none() };
+                runner::run_in(&job, &spec.schema, &spec.prompt, &host, |line, signal| on_line(line, signal)).await
+            }
+            None => runner::run_with(&job, &spec.schema, &spec.prompt, |line, signal| on_line(line, signal)).await,
+        };
         let out = match shell {
             Some(shell) => close_shell(shell, out, spec.agent.workspace.has_glob()).await,
             None => out,

@@ -8,8 +8,13 @@ reliably. The orchestrator decides what goes where; a compute unit only executes
 
 ## Model
 - One **compute daemon** per machine (including the member's own machine).
-- Every task is a named **tmux session**: `dat/<run>/<job>` for jobs and gates, `dat/term/<id>`
-  for shells the member opens.
+- Every task is a named **tmux session** on the `dat` tmux server: `dat-job-<job>` for jobs (gates
+  later), `dat-<n>` for shells the member opens. The Terminals screen lists job sessions
+  read-only (attach `-r`, no close: cancel the job).
+- Built (step 1): worker agent jobs run in sessions; without tmux they run as the daemon's
+  children (worker check row "tmux: missing → jobs not attachable"). The session writes the
+  container's stdout/stderr and exit code to `data/jobs/<job>/session/`; the login reaches it in
+  a 0600 file the session removes at start.
 - The daemon keeps a session's result until the orchestrator acknowledges it.
 - A machine declares capabilities: cpu, memory, docker, images present, accepts
   `ticket | review | chat | shell`, owner (member) or shared (org).
@@ -101,7 +106,9 @@ current op, sync the worktree to the new machine, resume.
 ## Failure
 - Link lost: sessions keep running; the orchestrator suspends the run (`host`) only when it needs
   the machine and can't reach it; reconnect resumes, results are fetched by op id.
-- Daemon restart: sessions survive (tmux server keeps them); the daemon re-adopts them by name.
+- Daemon restart: sessions survive (tmux server keeps them); the daemon re-adopts them by name,
+  reading the login back from the running container to redact the rest. Jobs whose state lives
+  only in the old daemon (box shell, glob guard, MCP route, Codex, browser check) fail as before.
 - Machine gone for good: member moves the run; the worktree is re-created from the branch.
 
 ## Security

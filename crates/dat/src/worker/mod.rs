@@ -25,6 +25,7 @@ pub mod remote;
 pub mod setup;
 pub mod stale;
 pub mod status;
+pub mod tmux;
 pub mod tunnel;
 
 /// Tests: the paired scaling rate both sides read (the laptop's `PAIRED_RATE`, the daemon's

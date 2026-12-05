@@ -33,7 +33,7 @@ pub(crate) fn fake_job(lines: &[&str], gap_ms: u64) -> JobSpec {
         id: "job-1".into(), agent: agent(), prompt: "p".into(), schema: "{}".into(),
         input: json!({"lines": lines, "gap_ms": gap_ms, "output": {"status": "done"}}), input_blob: None, worktree: None,
         token: ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sekrit-token".into()), proxy_key: "k".into(), refs: vec![], ref_names: vec![], shell: None, worker_mcp: None,
-        mcp: None, peers: None,
+        mcp: None, peers: None, tmux: None,
     }
 }
 

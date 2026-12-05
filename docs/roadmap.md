@@ -196,6 +196,14 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   `MIN_VERSION` 6), stored on the connection; no overlap is the existing "update dat on …" mismatch.
   The paired hello, the updater's fit and `release.json`/the manifest (`proto_min`) use ranges too.
   Nothing branches on the agreed version yet: one version (6) is supported.
+- **0007** step 1 (worker jobs in tmux): with tmux on the worker, an agent job's `docker run` runs
+  in session `dat-job-<job>` on the `dat` tmux server (`worker/tmux.rs`), its output in
+  `data/jobs/<job>/session/`; a restarted daemon follows on a job whose session lives (seq goes on,
+  login read back from the container to redact, cancel = kill session + `docker rm -f`); the op's
+  meta and the `status` reply (`jobs.sessions`) name the session; `dat remote serve`'s Terminals list
+  jobs read-only. No tmux: plain children, a warning and a worker check row. Not followed on: jobs
+  with a box shell, glob guard, MCP, Codex or the browser check (failed as before). Gates stay
+  direct. Not built: one daemon, one pairing (0007 step 2, after 0025's port).
 
 ## Done
 The refactor is done when these hold over 20 consecutive real runs after the last step

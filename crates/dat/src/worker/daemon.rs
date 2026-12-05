@@ -342,6 +342,9 @@ pub struct Daemon {
     pub(crate) mcp: Arc<super::mcp_fwd::Routes>,
     /// The forwarder socket's accept task.
     mcp_listener: Mutex<Option<AbortHandle>>,
+    /// This worker's tmux (ADR 0007): agent jobs run in sessions. `None`: as children, and a
+    /// restart fails them.
+    tmux: Option<Arc<dat_remote::server::term::Tmux>>,
 }
 
 pub struct Handle {
@@ -350,6 +353,8 @@ pub struct Handle {
     accept: Vec<JoinHandle<()>>,
     /// Ops the previous daemon left running, now failed with `WorkerRestarted`.
     pub restarted: Vec<(String, Meta)>,
+    /// Agent jobs the previous daemon left running in tmux sessions, followed on (ADR 0007).
+    pub adopted: Vec<String>,
 }
 
 #[cfg(test)]
@@ -379,39 +384,47 @@ impl Handle {
 /// In-process daemons are for tests; `run` is the real one.
 #[cfg(test)]
 pub async fn spawn(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf) -> Result<Handle> {
-    serve(root, name, exec, pipe_exe, None, None, crate::worker::link::release()).await
+    serve(root, name, exec, pipe_exe, None, None, crate::worker::link::release(), None).await
 }
 
 /// `spawn` whose `start`s pass `gate` over `state_json` (decision 3: tests pass a temp file, never the real home).
 #[cfg(test)]
 pub async fn spawn_gated(root: &Path, state_json: PathBuf) -> Result<Handle> {
     let exec = Arc::new(crate::worker::testing::FakeExecutor);
-    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), None, Some(state_json), crate::worker::link::release()).await
+    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), None, Some(state_json), crate::worker::link::release(), None).await
 }
 
 /// `spawn_gated` whose hello and gate use `release` instead of `link::release()` (tests never depend on `DAT_RELEASE`).
 #[cfg(test)]
 pub async fn spawn_gated_with_release(root: &Path, state_json: PathBuf, release: &str) -> Result<Handle> {
     let exec = Arc::new(crate::worker::testing::FakeExecutor);
-    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), None, Some(state_json), Some(release.into())).await
+    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), None, Some(state_json), Some(release.into()), None).await
 }
 
 /// `spawn` whose status reports `docker`'s (a `testing::labelled_docker`) images.
 #[cfg(test)]
 pub async fn spawn_reporting(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf, docker: &Path) -> Result<Handle> {
-    serve(root, name, exec, pipe_exe, Some(docker.display().to_string()), None, crate::worker::link::release()).await
+    serve(root, name, exec, pipe_exe, Some(docker.display().to_string()), None, crate::worker::link::release(), None).await
 }
 
 /// `spawn` with a (fake) host docker: stale cleanup, thaws.
 #[cfg(test)]
 async fn spawn_with_docker(root: &Path, exec: Arc<dyn Executor>, docker: &str) -> Result<Handle> {
-    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), Some(docker.into()), None, crate::worker::link::release()).await
+    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), Some(docker.into()), None, crate::worker::link::release(), None).await
+}
+
+/// `spawn_with_docker` with the (fake) tmux `tmux`: jobs run in sessions and are followed on.
+#[cfg(test)]
+async fn spawn_with_tmux(root: &Path, exec: Arc<dyn Executor>, docker: &str, tmux: &Path) -> Result<Handle> {
+    let tmux = super::tmux::probe(root, tmux);
+    serve(root, "test-worker", exec, PathBuf::from("/nonexistent/dat"), Some(docker.into()), None, crate::worker::link::release(), tmux).await
 }
 
 /// `spawn`; with `host_docker`, what the previous daemon left behind goes too (`remove_stale`),
 /// before the socket binds, so no new op can race those leftovers.
+#[allow(clippy::too_many_arguments, reason = "each is a test seam of the real daemon's")]
 async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathBuf, host_docker: Option<String>,
-               update_state: Option<PathBuf>, dat_release: Option<String>) -> Result<Handle> {
+               update_state: Option<PathBuf>, dat_release: Option<String>, tmux: Option<Arc<dat_remote::server::term::Tmux>>) -> Result<Handle> {
     use std::os::unix::fs::PermissionsExt;
     let dir = root.join("data/worker");
     std::fs::create_dir_all(&dir)?;
@@ -420,12 +433,28 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
     let given = root.join("data/worktrees");
     std::fs::create_dir_all(&given)?;
     let worktrees = vec![given.clone(), std::fs::canonicalize(&given)?];
-    let restarted = ops.fail_running()?;
+    // Jobs whose session runs on (or ended while no daemon read it) are followed on, not failed;
+    // only with a host docker, which reads their login back and removes their container.
+    let adopting = match (&tmux, &host_docker) {
+        (Some(t), Some(_)) => adoptable(root, &ops, t),
+        _ => vec![],
+    };
+    let restarted = ops.fail_running(&adopting.iter().map(|(id, _)| id.clone()).collect::<Vec<_>>())?;
+    for (_, meta) in &restarted {
+        // A lost job's session and its raw output go with it.
+        if let (Some(t), Some(name)) = (&tmux, &meta.session) {
+            t.kill_job(name);
+        }
+        if let Some(job) = meta.job.as_ref().filter(|j| super::ops::valid_id(j)) {
+            let _ = std::fs::remove_dir_all(super::tmux::Spool::of(&root.join("data/jobs").join(job)).dir());
+        }
+    }
     if let Some(docker) = host_docker.clone() {
         // A box the old daemon froze when it died; first, so the cleanup sees it running.
         thaw(&host_docker, root).await;
+        let keep: Vec<String> = adopting.iter().filter_map(|(_, m)| m.job.as_ref().map(|j| format!("dat-{j}"))).collect();
         let (r, lost) = (root.to_path_buf(), restarted.clone());
-        tokio::task::spawn_blocking(move || remove_stale_with(&docker, &r, &lost)).await?;
+        tokio::task::spawn_blocking(move || remove_stale_with(&docker, &r, &lost, &keep)).await?;
         stop_crashed_shells(root).await;
     }
     // Box shells' socket dirs and guard stores: no job runs yet.
@@ -459,7 +488,7 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
         first_lines: tokio::sync::RwLock::new(()),
         #[cfg(test)]
         refuse_drains: std::sync::atomic::AtomicU32::new(0),
-        mcp: Default::default(), mcp_listener: Mutex::new(None),
+        mcp: Default::default(), mcp_listener: Mutex::new(None), tmux,
     });
     *daemon.mcp_listener.lock().unwrap() = Some(super::mcp_fwd::listen(daemon.clone())?);
     let mut accept = vec![tokio::spawn(accept_loop(daemon.clone(), listener, Door::Daemon))];
@@ -468,7 +497,11 @@ async fn serve(root: &Path, name: &str, exec: Arc<dyn Executor>, pipe_exe: PathB
     }
     #[cfg(not(test))]
     drop(accept); // the tasks run on, detached
-    Ok(Handle { daemon, #[cfg(test)] accept, restarted })
+    let adopted = adopting.into_iter().map(|(id, meta)| {
+        daemon.adopt(&id, meta);
+        id
+    }).collect();
+    Ok(Handle { daemon, #[cfg(test)] accept, restarted, adopted })
 }
 
 /// `connector.sock`, 0600. `None`, logged and with no socket file left, when it can't be set up
@@ -564,7 +597,8 @@ pub async fn run(root: &Path) -> Result<()> {
     // Decision 3: the asset home of this binary, else the environment's (`Layout::from_env`, by default
     // `~/.local/share/dat-worker`), so a checkout's daemon is gated too; no findable home, or a relative `DAT_WORKER_HOME`, means no gate.
     let update_state = crate::update::layout::Layout::for_process().ok().map(|l| l.state_json());
-    let handle = match serve(root, &crate::worker::hostname(), exec, pipe_exe, Some("docker".into()), update_state, crate::worker::link::release()).await {
+    let tmux = super::tmux::probe(root, Path::new("tmux"));
+    let handle = match serve(root, &crate::worker::hostname(), exec, pipe_exe, Some("docker".into()), update_state, crate::worker::link::release(), tmux).await {
         Ok(h) => h,
         Err(e) => {
             let _ = std::fs::remove_file(&pid_file);
@@ -573,6 +607,9 @@ pub async fn run(root: &Path) -> Result<()> {
     };
     for (id, meta) in &handle.restarted {
         eprintln!("op {id} ({}) failed: the daemon restarted", meta.op);
+    }
+    for id in &handle.adopted {
+        eprintln!("op {id} (agent_job) runs on in its tmux session: followed on");
     }
     eprintln!("dat worker daemon: {} on {}", crate::worker::hostname(), socket_path(root).display());
     loop {
@@ -610,14 +647,27 @@ async fn thaw(docker: &Option<String>, root: &Path) {
     }
 }
 
+/// Running agent ops of a previous daemon whose job can be followed on: a session that runs (or
+/// ended, its exit code written) and an `adopt.json` (`runner::start_session`).
+fn adoptable(root: &Path, ops: &OpStore, tmux: &dat_remote::server::term::Tmux) -> Vec<(String, Meta)> {
+    let Ok(ids) = ops.ids() else { return vec![] };
+    ids.into_iter().filter(|id| ops.status(id).ok().flatten() == Some(Status::Running)).filter_map(|id| {
+        let meta = ops.meta(&id).ok()?;
+        let (name, job) = (meta.session.as_ref()?, meta.job.as_ref().filter(|j| super::ops::valid_id(j))?);
+        let spool = super::tmux::Spool::of(&root.join("data/jobs").join(job));
+        (meta.op == "agent_job" && spool.adopt().is_file() && (spool.exit().exists() || tmux.has_session(name))).then_some((id, meta))
+    }).collect()
+}
+
 /// What a killed daemon leaves behind (its `ContainerCleanup`s never ran): this root's agent and
 /// gate containers, all stale since no op runs yet, and the allowlists of the agent jobs it lost.
 /// Only this root's: a loopback laptop shares the Docker and the allowlist dir.
-fn remove_stale_with(docker: &str, root: &Path, restarted: &[(String, Meta)]) {
+/// Containers named in `keep` (followed-on jobs') stay.
+fn remove_stale_with(docker: &str, root: &Path, restarted: &[(String, Meta)], keep: &[String]) {
     let limit = crate::runner::FREEZE.call;
     // By root id, else by the canonical absolute path (`runner::root_match`). A container
     // without either label is never this cleanup's to remove.
-    let format = format!("{{{{.ID}}}}\t{}", crate::runner::PS_ROOT_COLUMNS);
+    let format = format!("{{{{.Names}}}}\t{}", crate::runner::PS_ROOT_COLUMNS);
     let ps = ["ps", "-a", "--filter", "label=dat.job", "--format", &format];
     let listed = match crate::runner::docker_output_sync(docker, &ps, limit) {
         Some((st, out)) if st.success() => Some(out),
@@ -633,7 +683,7 @@ fn remove_stale_with(docker: &str, root: &Path, restarted: &[(String, Meta)]) {
     if let Some(out) = listed {
         for line in out.lines() {
             let (id, cols) = line.split_once('\t').unwrap_or((line, ""));
-            if id.is_empty() || crate::runner::root_match_columns(root, cols) != crate::runner::RootMatch::Ours {
+            if id.is_empty() || keep.iter().any(|k| k == id) || crate::runner::root_match_columns(root, cols) != crate::runner::RootMatch::Ours {
                 continue;
             }
             match crate::runner::docker_output_sync(docker, &["rm", "-f", id], limit) {
@@ -1338,7 +1388,8 @@ impl Daemon {
             }
             _ => (None, None),
         };
-        let meta = Meta { op: op.clone(), created: crate::db::now(), job, proxy_key, owner: me.paired.then(|| me.client.clone()) };
+        let session = job.as_deref().filter(|_| self.tmux.is_some()).and_then(dat_remote::server::term::job_session);
+        let meta = Meta { op: op.clone(), created: crate::db::now(), job, proxy_key, owner: me.paired.then(|| me.client.clone()), session };
         match self.ops.create(&id, &meta) {
             Err(e) => return Msg::Started { id, status: format!("error: {e:#}"), seq: 0 },
             // A racing create of the same id: whose it is decides the answer, as above.
@@ -1353,31 +1404,58 @@ impl Daemon {
         let (this, owner, task_id) = (self.clone(), me.clone(), id.clone());
         let task = tokio::spawn(async move {
             let _follower = follower;
-            let run = CatchPanic(Box::pin(this.clone().run_op(task_id.clone(), op, args, owner)));
-            let result: OpResult = match run.await {
-                Ok(r) => r.map_err(|e| format!("{e:#}")),
-                // Without the payload: it could quote anything, the job's token among it.
-                Err(()) => Err("the op panicked on the worker; its daemon log says where".into()),
-            };
-            let result = match result {
-                Ok(v) => this.spill(&task_id, v).await,
-                e => e,
-            };
-            let status = if result.is_ok() { Status::Done } else { Status::Failed };
-            if let Err(e) = this.ops.finish(&task_id, &result, status) {
-                eprintln!("worker daemon: op {task_id}: {e:#}");
-            }
-            let mut live = this.live.lock().unwrap();
-            if let Some(l) = live.remove(&task_id) {
-                l.notify.send_replace(u64::MAX);
-            }
-            this.running.send_replace(live.len());
+            let run = this.clone().run_op(task_id.clone(), op, args, owner);
+            this.op_task(task_id, run).await;
         });
         live.insert(id.clone(), Live { notify, task: task.abort_handle() });
         self.running.send_replace(live.len());
         drop(live);
         drop(gate);
         self.started(&id)
+    }
+
+    /// Runs op `id` to its verdict: stored (spilled when large), its followers woken, out of `live`.
+    async fn op_task(self: Arc<Self>, id: String, run: impl std::future::Future<Output = Result<Value>>) {
+        let result: OpResult = match CatchPanic(Box::pin(run)).await {
+            Ok(r) => r.map_err(|e| format!("{e:#}")),
+            // Without the payload: it could quote anything, the job's token among it.
+            Err(()) => Err("the op panicked on the worker; its daemon log says where".into()),
+        };
+        let result = match result {
+            Ok(v) => self.spill(&id, v).await,
+            e => e,
+        };
+        let status = if result.is_ok() { Status::Done } else { Status::Failed };
+        if let Err(e) = self.ops.finish(&id, &result, status) {
+            eprintln!("worker daemon: op {id}: {e:#}");
+        }
+        let mut live = self.live.lock().unwrap();
+        if let Some(l) = live.remove(&id) {
+            l.notify.send_replace(u64::MAX);
+        }
+        self.running.send_replace(live.len());
+    }
+
+    /// Follows on agent op `id`, whose job a previous daemon started in a tmux session (ADR 0007):
+    /// its stdout past the lines the op already holds becomes the op's next events, its end the
+    /// op's verdict. Follow, cancel and status treat it as any running op. What the old daemon
+    /// held in memory is gone: the job's worktree turn (a gate on its worktree no longer waits).
+    fn adopt(self: &Arc<Self>, id: &str, meta: Meta) {
+        let (Some(tmux), Some(docker), Some(job)) = (self.tmux.clone(), self.host_docker.clone(), meta.job.clone()) else { return };
+        let seen = self.ops.reader(id).and_then(|mut r| r.read_new()).map_or(0, |ev| ev.iter().filter(|(_, d)| d.get("line").is_some()).count());
+        let allow = self.root.join("data/proxy/allow").join(meta.proxy_key.as_deref().filter(|k| crate::stack::valid_key(k)).unwrap_or("-"));
+        let job_dir = self.root.join("data/jobs").join(&job);
+        let emit = self.emitter(id);
+        let run = async move {
+            let out = crate::runner::adopt(&docker, tmux, &job_dir, &job, seen, allow, |line, _| emit(json!({"line": line}))).await
+                .with_context(|| crate::worker::RESTARTED)?;
+            Ok(serde_json::to_value(out)?)
+        };
+        let mut live = self.live.lock().unwrap();
+        let (notify, _) = watch::channel(0u64);
+        let task = tokio::spawn(self.clone().op_task(id.to_string(), run));
+        live.insert(id.to_string(), Live { notify, task: task.abort_handle() });
+        self.running.send_replace(live.len());
     }
 
     /// A result over `BLOB_INLINE_MAX` goes to the op's `result.blob`; the op's result names it.
@@ -1611,9 +1689,10 @@ impl Daemon {
     }
 
     /// Agent jobs running here, every laptop's, and those of `client`'s.
-    fn job_counts(&self, client: &str) -> (usize, usize) {
+    /// Agent jobs running, `client`'s among them, and the tmux sessions of `client`'s.
+    fn job_counts(&self, client: &str) -> (usize, usize, Vec<String>) {
         let ids: Vec<String> = self.live.lock().unwrap().keys().cloned().collect();
-        let (mut all, mut mine) = (0, 0);
+        let (mut all, mut mine, mut sessions) = (0, 0, vec![]);
         for id in ids {
             let Ok(meta) = self.ops.meta(&id) else { continue };
             if meta.op != "agent_job" {
@@ -1623,9 +1702,11 @@ impl Daemon {
             let owner = |j: &String| std::fs::read_to_string(self.root.join("data/jobs").join(j).join(".owner")).ok();
             if meta.job.as_ref().and_then(owner).is_some_and(|o| o == client) {
                 mine += 1;
+                sessions.extend(meta.session);
             }
         }
-        (all, mine)
+        sessions.sort();
+        (all, mine, sessions)
     }
 
     /// Answers `status` off the reader (proto `Msg::Status`): every reply is a `capacity`
@@ -1663,8 +1744,8 @@ impl Daemon {
             .and_then(|l| Ok((l, worker_jobs_max(&self.root)?)))
             .map_err(|_| anyhow!("the worker's config/local/worker/profile.yaml has an invalid `boxes:` or `jobs_max`; fix it on the worker"))?;
         let facts = super::status::gather(self.host_docker.as_deref(), &self.root).await;
-        let (running, mine) = self.job_counts(client);
-        let jobs = super::status::Jobs { running, mine, max };
+        let (running, mine, sessions) = self.job_counts(client);
+        let jobs = super::status::Jobs { running, mine, max, sessions };
         let ops = self.live.lock().unwrap().len();
         Ok(super::status::capacity(&facts, &args, &limits, jobs, ops, &self.owners(), client, &self.root.join("data/worktrees")))
     }
@@ -1974,6 +2055,7 @@ impl Daemon {
         ensure!(spec.refs.is_empty(), "/refs mounts can't come from the laptop: its paths mean nothing here");
         let mut spec = spec;
         spec.refs = self.ref_mounts(&spec.ref_names)?;
+        spec.tmux = self.tmux.clone();
         let lost: Vec<String> = spec.ref_names.iter().filter(|n| !spec.refs.iter().any(|(m, _)| m == *n)).cloned().collect();
         let mut _turn = None;
         if let Some(wt) = &spec.worktree {
@@ -3006,6 +3088,73 @@ mod tests {
         assert_eq!(d.daemon.ops.status("a2").unwrap(), Some(Status::Cancelled));
     }
 
+    /// What a daemon killed mid-job leaves (ADR 0007): op `id` running, its first line sent,
+    /// and job `job`'s session running `agent` (no Drop ran, so the session lives on).
+    fn leave_session_job(root: &Path, tmux_bin: &Path, id: &str, job: &str, agent: &Path) {
+        use crate::worker::tmux::{Job, Spool};
+        let ops = OpStore::new(root).unwrap();
+        let session = dat_remote::server::term::job_session(job);
+        let meta = Meta { op: "agent_job".into(), created: crate::db::now(), job: Some(job.into()), proxy_key: Some("p".repeat(32)), owner: None, session: session.clone() };
+        ops.create(id, &meta).unwrap();
+        ops.append(id, &json!({"line": "first"})).unwrap();
+        let job_dir = root.join("data/jobs").join(job);
+        std::fs::create_dir_all(&job_dir).unwrap();
+        let tmux = crate::worker::tmux::probe(root, tmux_bin).unwrap();
+        let spool = Spool::of(&job_dir);
+        let text = crate::worker::tmux::script(&spool, &job_dir.join("stream.jsonl"), &agent.display().to_string(), &[]);
+        std::mem::forget(Job::start(tmux, &session.unwrap(), &job_dir, spool, &text, &[]).unwrap());
+        std::fs::write(Spool::of(&job_dir).adopt(), r#"{"token_var":"CLAUDE_CODE_OAUTH_TOKEN","deadline":9999999999}"#).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_restarted_daemon_follows_on_the_jobs_left_in_tmux_sessions() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (root, bin) = (tmp.path().join("w"), tmp.path().join("bin"));
+        std::fs::create_dir_all(&bin).unwrap();
+        let tmux_bin = crate::worker::tmux::fake_tmux(&bin);
+        let docker = bin.join("docker");
+        // Its container's env holds the login, which the new daemon reads back to redact.
+        crate::worker::testing::write_script(&docker, "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/docker.log\"\n\
+            [ \"$1\" = inspect ] && printf 'HOME=/tmp\\nCLAUDE_CODE_OAUTH_TOKEN=sekrit\\n'\nexit 0\n");
+        let go = bin.join("go");
+        let done = bin.join("done-agent");
+        crate::worker::testing::write_script(&done, &format!("#!/bin/sh\n[ \"$1\" = noop ] && exit 0\nprintf 'first\\n'\n\
+            while [ ! -e '{}' ]; do sleep 0.05; done\n\
+            printf '%s\\n' '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"done with sekrit\",\"structured_output\":{{\"status\":\"done\"}}}}'\n", go.display()));
+        let hang = bin.join("hang-agent");
+        crate::worker::testing::write_script(&hang, "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\nprintf 'first\\n'\nexec sleep 60\n");
+        leave_session_job(&root, &tmux_bin, "a1", "job-1", &done);
+        leave_session_job(&root, &tmux_bin, "a2", "job-2", &hang);
+        // A third one without its session (the machine rebooted) fails as before.
+        leave_session_job(&root, &tmux_bin, "a3", "job-3", &hang);
+        crate::worker::tmux::probe(&root, &tmux_bin).unwrap().kill_job("dat-job-job-3");
+
+        let d = spawn_with_tmux(&root, Arc::new(FakeExecutor), &docker.display().to_string(), &tmux_bin).await.unwrap();
+        assert_eq!(d.adopted, ["a1", "a2"]);
+        assert_eq!(d.restarted.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["a3"]);
+        assert!(!root.join("data/jobs/job-3/session").exists(), "a lost job's raw output goes");
+
+        std::fs::write(&go, "").unwrap();
+        let mut c = Client::hello(&socket_path(&root)).await;
+        c.send(&Msg::Follow { id: "a1".into(), from_seq: 0 }).await;
+        let (events, result) = c.follow_to_end("a1").await;
+        assert_eq!(events.iter().map(|(s, _)| *s).collect::<Vec<_>>(), [0, 1], "the seq goes on: {events:?}");
+        assert_eq!(events[0].1["line"], "first", "the line the old daemon sent is not sent again");
+        assert!(events[1].1["line"].as_str().unwrap().contains("done with <redacted>"), "{events:?}");
+        let out = result.unwrap();
+        assert_eq!(out["output"]["status"], "done");
+        assert!(!out.to_string().contains("sekrit"), "{out}");
+        assert!(!root.join("data/jobs/job-1/session").exists(), "the spool goes with the job");
+
+        // Cancel ends the session and removes the container.
+        c.send(&Msg::Cancel { id: "a2".into() }).await;
+        c.send(&Msg::Follow { id: "a2".into(), from_seq: 0 }).await;
+        assert_eq!(c.follow_to_end("a2").await.1, Err("cancelled".into()));
+        assert!(std::fs::read_to_string(bin.join("tmux.log")).unwrap().contains("kill-session -t =dat-job-job-2"));
+        assert!(std::fs::read_to_string(bin.join("docker.log")).unwrap().lines().any(|l| l == "rm -f dat-job-2"));
+        assert!(!crate::worker::tmux::probe(&root, &tmux_bin).unwrap().has_session("dat-job-job-2"));
+    }
+
     #[tokio::test]
     async fn a_restarted_daemon_fails_the_ops_it_lost() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3839,7 +3988,7 @@ exit 0
     async fn a_second_daemon_leaves_the_op_store_alone() {
         let tmp = tempfile::tempdir().unwrap();
         let ops = OpStore::new(tmp.path()).unwrap();
-        ops.create("r1", &Meta { op: "gate".into(), created: crate::db::now(), job: None, proxy_key: None, owner: None }).unwrap();
+        ops.create("r1", &Meta { op: "gate".into(), created: crate::db::now(), job: None, proxy_key: None, owner: None, session: None }).unwrap();
         let held = lock_root(tmp.path()).unwrap().expect("the first lock");
         assert!(lock_root(tmp.path()).unwrap().is_none(), "one daemon per root");
         // The lock is checked before any store opens: the running op stays the first daemon's.
@@ -3883,11 +4032,11 @@ exit 0
         std::fs::write(bin.join("ps_out"), ps.join("\n") + "\n").unwrap();
         std::fs::write(root.join("data/proxy/allow/pk1"), "x").unwrap();
         std::fs::write(root.join("data/proxy/allow/pk2"), "x").unwrap();
-        let lost = Meta { op: "agent_job".into(), created: 0, job: Some("job-1".into()), proxy_key: Some("pk1".into()), owner: None };
-        remove_stale_with(&bin.join("docker").display().to_string(), &root, &[("a1".into(), lost)]);
+        let lost = Meta { op: "agent_job".into(), created: 0, job: Some("job-1".into()), proxy_key: Some("pk1".into()), owner: None, session: None };
+        remove_stale_with(&bin.join("docker").display().to_string(), &root, &[("a1".into(), lost)], &["c2".into()]);
         let log = std::fs::read_to_string(bin.join("docker.log")).unwrap();
         let removed: Vec<&str> = log.lines().filter_map(|l| l.strip_prefix("rm -f ")).collect();
-        assert_eq!(removed, ["c1", "c2", "c3", "c7", "c8"], "{log}");
+        assert_eq!(removed, ["c1", "c3", "c7", "c8"], "{log}");
         assert!(!root.join("data/proxy/allow/pk1").exists(), "the lost job's allowlist");
         assert!(root.join("data/proxy/allow/pk2").exists());
     }
@@ -3897,7 +4046,7 @@ exit 0
         let tmp = tempfile::tempdir().unwrap();
         let fail = tmp.path().join("docker");
         crate::worker::testing::write_script(&fail, "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/docker.log\"\nexit 1\n");
-        remove_stale_with(&fail.display().to_string(), tmp.path(), &[]);
+        remove_stale_with(&fail.display().to_string(), tmp.path(), &[], &[]);
         let log = std::fs::read_to_string(tmp.path().join("docker.log")).unwrap();
         assert!(log.lines().count() == 2 && log.lines().all(|l| l.starts_with("ps ")), "only the two ps: {log}");
     }
