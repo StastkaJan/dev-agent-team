@@ -26,6 +26,7 @@ mod net;
 mod workflow;
 mod uat;
 mod tiers;
+mod trace;
 mod guardrails;
 mod redact;
 mod boxshell;

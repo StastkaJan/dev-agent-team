@@ -49,12 +49,14 @@ struct Raw {
     new_start: u64,
     added: Vec<String>,
     removed: Vec<String>,
+    /// New-side line numbers of `added`.
+    added_at: Vec<u64>,
     deleted_file: bool,
 }
 
 fn parse(diff: &str) -> Vec<Raw> {
     let mut out: Vec<Raw> = vec![];
-    let (mut file, mut deleted) = (String::new(), false);
+    let (mut file, mut deleted, mut n) = (String::new(), false, 0u64);
     for line in diff.lines() {
         if let Some(rest) = line.strip_prefix("diff --git ") {
             file = rest.rsplit_once(" b/").map(|(_, f)| f.to_string()).unwrap_or_default();
@@ -64,10 +66,12 @@ fn parse(diff: &str) -> Vec<Raw> {
         } else if line.starts_with("+++") || line.starts_with("---") {
         } else if let Some(h) = line.strip_prefix("@@ ") {
             let new_start = h.split(' ').nth(1).and_then(|p| p.trim_start_matches('+').split(',').next()?.parse().ok()).unwrap_or(0);
-            out.push(Raw { file: file.clone(), new_start, added: vec![], removed: vec![], deleted_file: deleted });
+            n = new_start;
+            out.push(Raw { file: file.clone(), new_start, added: vec![], removed: vec![], added_at: vec![], deleted_file: deleted });
         } else if let Some(r) = out.last_mut() {
-            if let Some(a) = line.strip_prefix('+') { r.added.push(a.to_string()) }
+            if let Some(a) = line.strip_prefix('+') { r.added.push(a.to_string()); r.added_at.push(n); n += 1; }
             else if let Some(d) = line.strip_prefix('-') { r.removed.push(d.to_string()) }
+            else if line.starts_with(' ') { n += 1; }
         }
     }
     out
@@ -243,6 +247,11 @@ pub fn signals_unavailable(diff: &str) -> Vec<String> {
     let mut files: Vec<String> = parse(diff).into_iter().map(|r| r.file).filter(|f| lang(f).is_none() && !f.is_empty()).collect();
     files.dedup();
     files
+}
+
+/// Each hunk of `diff` as (id, file, new-side numbers of its added lines): what the trace blames.
+pub fn added_lines(diff: &str) -> Vec<(String, String, Vec<u64>)> {
+    parse(diff).into_iter().map(|r| (format!("{}:{}", r.file, r.new_start), r.file, r.added_at)).collect()
 }
 
 /// The `must-read` hunk ids an approval didn't open; empty = the approval may stand.
