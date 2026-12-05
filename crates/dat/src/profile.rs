@@ -49,6 +49,39 @@ pub struct PlanReview {
     pub label: String,
 }
 
+/// `routes:` (ADR 0022): routes the team forbids (its check floor) and the light routes' bounds.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Routes {
+    pub forbid: Vec<crate::workflow::Route>,
+    pub quick: RouteBounds,
+    pub standard: RouteBounds,
+}
+
+/// A light route's bounds; unset: the defaults of `Routes::bounds`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RouteBounds {
+    /// Over this many changed lines the run promotes.
+    pub max_diff_lines: Option<usize>,
+    /// Lead attempts with failing gates before the run promotes.
+    pub rounds: Option<u32>,
+}
+
+impl Routes {
+    /// `(max_diff_lines, rounds)` of `route`; `None` for `full`, which has no heavier route.
+    /// The defaults are guesses until the eval set tunes them (workflows.md).
+    pub fn bounds(&self, route: crate::workflow::Route) -> Option<(usize, u32)> {
+        use crate::workflow::Route;
+        let (b, lines, rounds) = match route {
+            Route::Quick => (&self.quick, 40, 2),
+            Route::Standard => (&self.standard, 300, 3),
+            Route::Full => return None,
+        };
+        Some((b.max_diff_lines.unwrap_or(lines), b.rounds.unwrap_or(rounds)))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Profile {
     pub name: String,
@@ -57,6 +90,8 @@ pub struct Profile {
     pub tracker: Tracker,
     pub vcs_defaults: VcsDefaults,
     pub plan_review: PlanReview,
+    #[serde(default)]
+    pub routes: Routes,
     #[serde(default)]
     pub pr: PrRules,
     #[serde(default)]
@@ -1134,6 +1169,16 @@ mod tests {
     fn a_repo_without_layout_gets_the_default_dirs() {
         let r: super::Repo = serde_yaml::from_str("vcs: local").unwrap();
         assert_eq!(r.expand("{src}|{tests}"), "src|tests");
+    }
+
+    /// ADR 0022: the light routes' bounds default, one may be set alone, `full` has none.
+    #[test]
+    fn route_bounds_default_and_override_one_field() {
+        use crate::workflow::Route;
+        assert_eq!(super::Routes::default().bounds(Route::Quick), Some((40, 2)));
+        let r: super::Routes = serde_yaml::from_str("forbid: [full]\nstandard: {max_diff_lines: 500}\n").unwrap();
+        assert_eq!((r.bounds(Route::Standard), r.bounds(Route::Full), r.forbid), (Some((500, 3)), None, vec![Route::Full]));
+        assert!(serde_yaml::from_str::<super::Routes>("quick: {max_lines: 5}\n").is_err(), "a typo is refused");
     }
 
     /// Glob layouts spec §3: a value is a glob when it holds `*`, `?` or `[`; only `tests` may

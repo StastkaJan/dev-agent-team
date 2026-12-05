@@ -9,7 +9,7 @@ use crate::executor::{Executor, FetchSpec, GateKind, GateSpec, JobSpec, LocalExe
 use crate::gates::GateResult;
 use crate::{db, git, peers, pool, profile, runner};
 use crate::workflow;
-pub(crate) use crate::workflow::{worker_free, Track};
+pub(crate) use crate::workflow::{worker_free, Route, Track};
 use crate::boxshell::ShellSpec;
 use crate::host::{Host, HostChoice};
 use anyhow::{bail, Context, Result};
@@ -148,6 +148,11 @@ impl std::error::Error for OutOfTurns {}
 #[serde(default)]
 pub struct Ctx {
     pub package: Option<crate::packages::Selection>,
+    /// The run's route (ADR 0022), set by triage, `dat start --route` or a promotion. `None`:
+    /// a run from before routes, or one whose package was chosen without a route: it keeps its
+    /// package's path (`Ctx::route`) and is never promoted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<Route>,
     /// Free-text guidance from whoever started the run; passed to every agent.
     pub instructions: Option<String>,
     pub lead_output: Option<Value>,
@@ -315,6 +320,15 @@ pub struct RepoState {
 impl Ctx {
     pub(crate) fn track(&self) -> Track {
         if self.review.is_some() { Track::Review } else { Track::Issue }
+    }
+
+    /// The route the run takes: its own, else its package's path before routes (the team
+    /// engine, reserved for `team`, is `full`; a single-agent package's lead is `quick`).
+    pub(crate) fn route(&self) -> Route {
+        self.route.unwrap_or(match &self.package {
+            Some(p) if p.id != "team" => Route::Quick,
+            _ => Route::Full,
+        })
     }
 
     /// Primary first (its name is `ctx.repo`), then each writable peer in `peers` order.
@@ -622,6 +636,16 @@ pub fn enqueue_with_package(c: &Connection, issue: &Issue, via: &str, package: O
     }
 }
 
+/// `dat start --route`: the new run `key` takes `route` instead of its package's path (ADR 0022).
+/// Called in `start_run`'s transaction, right after the enqueue; the caller checked it is allowed.
+pub fn force_route(c: &Connection, key: &str, route: Route) -> Result<()> {
+    let raw: String = c.query_row("SELECT ctx FROM issues WHERE key = ?1", [key], |r| r.get(0))?;
+    let mut ctx: Ctx = serde_json::from_str(&raw)?;
+    ctx.route = Some(route);
+    c.execute("UPDATE issues SET ctx = ?2 WHERE key = ?1", params![key, serde_json::to_string(&ctx)?])?;
+    db::event(c, Some(key), None, "route", &json!({"route": route, "by": "member"}))
+}
+
 /// Every new run goes into the queue through here (spec §3.3 step 1), under the settings lock
 /// (the one `dat worker rm` saves under) and in one IMMEDIATE transaction, so `dat serve` never
 /// sees a run without its host choice, and a concurrent writer makes us wait (busy_timeout)
@@ -816,8 +840,8 @@ impl App {
     fn save(&self, key: &str, from: IssueState, to: IssueState, prev: Option<IssueState>, ctx: &Ctx) -> Result<()> {
         // E4b: every state change is in the table. Tests fail on an illegal one; a release run
         // records it and escalates (with a card, through the step's error path).
-        if !crate::workflow::allowed(ctx.track(), from, to) {
-            if cfg!(test) { panic!("illegal transition {from:?} -> {to:?} ({:?} track)", ctx.track()); }
+        if !crate::workflow::allowed_on(ctx.track(), ctx.route(), from, to) {
+            if cfg!(test) { panic!("illegal transition {from:?} -> {to:?} ({:?} track, {} route)", ctx.track(), ctx.route()); }
             return self.escalate_illegal(key, from, to, prev, ctx);
         }
         self.save_unchecked(key, from, to, prev, ctx)
@@ -1775,7 +1799,7 @@ impl App {
                 }
                 next
             }
-            Planning if self.is_light(ctx)? => self.light_work(key, ctx).await?,
+            Planning if ctx.route() != Route::Full => self.light_work(key, ctx).await?,
             Planning => self.planning(key, ctx).await?,
             Chunks => self.chunks(key, ctx).await?,
             UatLocal => self.uat_local(key, ctx).await?,
@@ -1849,9 +1873,58 @@ impl App {
             if !r.ok { ctx.feedback.push(format!("{} failed:\n{}", r.name, r.output)); }
         }
         if !ctx.feedback.is_empty() {
+            let rounds = self.profile.routes.bounds(ctx.route()).map_or(u32::MAX, |(_, r)| r);
+            if ctx.route.is_some() && ctx.planning_rounds >= rounds {
+                return self.promote(ctx, workflow::Trigger::GatesExhausted { rounds });
+            }
             return Ok(IssueState::Planning);
         }
-        self.before_pr(key, ctx)
+        if let Some(t) = self.work_trigger(ctx).await? {
+            return self.promote(ctx, t);
+        }
+        match ctx.route() {
+            Route::Quick => self.before_pr(key, ctx),
+            Route::Standard | Route::Full => self.after_gates(ctx),
+        }
+    }
+
+    /// The routes this run may take: its package's, minus the profile's forbidden ones. A run
+    /// without a package is the team's, which allows every route.
+    pub(crate) fn routes(&self, ctx: &Ctx) -> Result<Vec<Route>> {
+        let forbid = &self.profile.routes.forbid;
+        Ok(match &ctx.package {
+            Some(s) => s.package(&self.root)?.allowed_routes(forbid),
+            None => Route::ALL.into_iter().filter(|r| !forbid.contains(r)).collect(),
+        })
+    }
+
+    /// ADR 0022: green work on a light route too big for it (over `max_diff_lines`), or on `quick`
+    /// touching a must-read hunk (review.md's tier rules, from the diff alone so a worker's run
+    /// is checked too). Runs without a route of their own are never promoted.
+    async fn work_trigger(&self, ctx: &Ctx) -> Result<Option<workflow::Trigger>> {
+        let (Some(route), Some(base)) = (ctx.route, ctx.main.base_sha.as_ref()) else { return Ok(None) };
+        let Some((max, _)) = self.profile.routes.bounds(route) else { return Ok(None) };
+        let diff = self.executor(ctx)?.diff(&Self::wt(ctx)?, base, false).await?;
+        let rules = self.repo(ctx).map(|r| r.review_tiers.clone()).unwrap_or_default();
+        let hunks = crate::tiers::classify(&diff, &rules, &BTreeMap::new());
+        let must_read = hunks.iter().find(|h| h.tier == crate::tiers::Tier::MustRead).map(|h| h.id.as_str());
+        Ok(workflow::work_trigger(route, workflow::changed_lines(&diff), max, must_read))
+    }
+
+    /// Move the run to a heavier route and plan again on it, keeping its committed work, with the
+    /// trigger as feedback (ADR 0022). Nothing heavier allowed escalates, as before routes.
+    pub(crate) fn promote(&self, ctx: &mut Ctx, trigger: workflow::Trigger) -> Result<IssueState> {
+        let from = ctx.route();
+        let pick = if let workflow::Trigger::Member(r) = trigger { Some(r) } else { None };
+        let Some(to) = workflow::promote(from, &self.routes(ctx)?, pick) else {
+            bail!("{trigger} on the {from} route, and no heavier route is allowed for this run");
+        };
+        ctx.save_events.push(("route_promoted", json!({"from": from, "to": to, "trigger": trigger.to_string()})));
+        ctx.route = Some(to);
+        ctx.planning_rounds = 0;
+        ctx.feedback.push(format!("This run moved from the {from} route to {to} because {trigger}. \
+            The work so far is committed in /work: keep what is right and finish the rest."));
+        Ok(IssueState::Planning)
     }
 
     /// PR_DRAFT, or LOCAL_REVIEW first when the profile wants the branch looked at before a push.
@@ -1956,7 +2029,7 @@ impl App {
             // An explicit retry/direction (or `peers:`) grants another bounded attempt: a fresh
             // budget for a lead, one more replan for the team (its rounds also catch replan loops).
             // A run escalated by the cap holds MAX + 1 (planning() counts before it checks).
-            ctx.planning_rounds = if ctx.package.as_ref().is_some_and(|p| p.id != "team") {
+            ctx.planning_rounds = if ctx.route() != Route::Full {
                 0
             } else { ctx.planning_rounds.min(MAX_PLANNING_ROUNDS).saturating_sub(1) };
         }
@@ -1969,6 +2042,13 @@ impl App {
         if matches!(state, PlanReview | Escalated) && ctx.review.is_none() && ctx.repo.is_some() && !ctx.peers.is_empty() {
             if let Some(repo) = peers::parse_readonly(a) {
                 return self.answer_readonly(key, ctx, &repo?);
+            }
+        }
+        // ADR 0022: a member's `route: <r>` moves the run to a heavier route and plans again.
+        if matches!(state, LocalReview | Escalated) && ctx.review.is_none() && ctx.repo.is_some() {
+            if let Some(r) = a.strip_prefix("route:") {
+                let pick = r.parse::<Route>().map_err(anyhow::Error::msg)?;
+                return self.promote(ctx, workflow::Trigger::Member(pick));
             }
         }
         // The stored prev only matters to a retry or a review's answer.
@@ -2289,6 +2369,7 @@ impl App {
         let peers_question = self.refiner_peers(key, ctx, &p["peers"]).await?;
         ctx.acceptance = serde_json::from_value(p["acceptance_criteria"].clone()).unwrap_or_default();
         ctx.fields.extend(serde_json::from_value::<BTreeMap<String, String>>(p["fields"].clone()).unwrap_or_default());
+        self.triage_route(ctx, p)?;
         if let (Some(id), Some(name), None, true) = (p["existing_pr"].as_u64(), ctx.repo.clone(), &ctx.existing_pr, Self::untouched(ctx)) {
             self.adopt_pr(key, ctx, &name, id).await?;
         }
@@ -2310,6 +2391,27 @@ impl App {
         ctx.inbox = Some(self.inbox_add(key, "needs_info", &format!("{key}: questions before starting"),
             json!({"questions": questions, "summary": out["summary"]}))?);
         Ok(IssueState::NeedsInfo)
+    }
+
+    /// ADR 0022: the refiner's route (or the forced one, or `full` for the plan-check label),
+    /// checked against the allowed routes; an unknown or disallowed one escalates. A run whose
+    /// package was chosen without a route keeps that package's path.
+    fn triage_route(&self, ctx: &mut Ctx, p: &Value) -> Result<()> {
+        if ctx.package.is_some() && ctx.route.is_none() {
+            return Ok(());
+        }
+        let picked = match &p["route"] {
+            Value::Null => None,
+            v => Some(serde_json::from_value::<Route>(v.clone()).map_err(|_| anyhow::anyhow!("refiner returned an unknown route {v}"))?),
+        };
+        let label = &self.profile.plan_review.label;
+        let labelled = !label.is_empty() && ctx.issue.as_ref().is_some_and(|i| i.labels.contains(label));
+        let route = workflow::triage_route(ctx.route, picked, labelled, &self.routes(ctx)?).map_err(anyhow::Error::msg)?;
+        if route != ctx.route {
+            ctx.save_events.push(("route", json!({"route": route, "reason": p["route_reason"], "by": if labelled { "label" } else { "triage" }})));
+            ctx.route = route;
+        }
+        Ok(())
     }
 
     /// Run preflight (ADR 0032): code checks, no model, before the run's first checkout or when an
@@ -3980,7 +4082,7 @@ impl App {
         let wt = Self::wt(ctx)?;
         let base = ctx.main.base_sha.clone().context("base_sha")?;
         let exec = self.executor(ctx)?;
-        let out = if self.is_light(ctx)? {
+        let out = if ctx.route() != Route::Full {
             ctx.lead_output.clone().context("lead has not prepared a PR")?
         } else { self.agent(key, ctx, "pr_writer", json!({"issue": ctx.issue, "plan": ctx.plan, "done_chunks": ctx.done_chunks,
             "diff_stat": exec.diff(&wt, &base, true).await?, "diff": exec.diff(&wt, &base, false).await?,
@@ -5244,10 +5346,11 @@ mod tests {
         let own = ["package", "instructions", "lead_output", "issue", "repo", "acceptance", "fields", "answers", "brief", "plan",
             "feedback", "chunk_idx", "chunk_step", "chunk_repo", "existing_pr", "planning_rounds", "next_check", "inbox", "sticky", "note",
             "review", "self_review", "worker", "host", "host_choice", "host_wait", "worktree_intent", "remote_op", "stopped_op",
-            "put_back", "put_back_paths", "offline_since", "peers", "peers_fixed", "peers_green", "peers_stale", "done_chunks"];
+            "put_back", "put_back_paths", "offline_since", "peers", "peers_fixed", "peers_green", "peers_stale", "done_chunks", "route"];
         let repo = ["worktree", "source", "branch", "base_sha", "baseline_ok", "chunk_base", "synced_sha", "pushed_sha", "remote_tip",
             "publishing", "pr", "pr_body", "pr_title", "pr_commented", "pr_seen", "ci_since", "ci_seen", "ci_waived", "ci_fix", "linked", "merged", "closed"];
         let ctx = Ctx {
+            route: Some(Route::Quick),
             chunk_repo: Some("pr".into()),
             stopped_op: Some(StoppedOp::default()),
             put_back: BTreeMap::from([("r".to_string(), 1)]),

@@ -141,8 +141,8 @@ async fn tickets() -> Result<Value, String> { host().tickets().await }
 async fn ticket(key: String) -> Result<Value, String> { host().ticket(key).await }
 
 #[tauri::command]
-async fn start_ticket(key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>, peers: Option<String>, no_peers: Option<bool>) -> Result<(), String> {
-    self::host().start_ticket(key, package, subagents, instructions, host, peers, no_peers).await
+async fn start_ticket(key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>, peers: Option<String>, no_peers: Option<bool>, route: Option<String>) -> Result<(), String> {
+    self::host().start_ticket(key, package, subagents, instructions, host, peers, no_peers, route).await
 }
 
 #[tauri::command]

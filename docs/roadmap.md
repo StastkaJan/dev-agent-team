@@ -128,6 +128,13 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   event; `dat knowledge sync|status|serve`. Not built: team-hosted server with VC access checks,
   facts tools, vector search, indexer on a compute unit, installing hooks/MCP configs into the
   agent CLI, gateway container reaching a host-run server, 10-min profile refresh.
+- **0022** (routes): `route` (+ reason) in the refiner's output, `ctx.route`, `allowed_on(track,
+  route, from, to)` in `App::save`; quick = the lead's light path, standard = lead + the team's
+  code review, full = the team engine; promotion on diff over `max_diff_lines`, a must-read hunk
+  (quick), gate rounds, a blocking finding (standard) or a member's `route: <r>` answer, never
+  lower; `dat start --route`, start dialog, Runs list and run header; profile `routes:` (forbid,
+  per-route `max_diff_lines`/`rounds`). Not built: chat `start_run.route`, `plan_approve: always`
+  ⇒ full-only in `package check`, quick's single `code_reviewer` pass, standard's one-role review.
 - **0031** (posted once): `b28cac5`, `ada5a4b`, `3840a89`; the verifier's `duplicate_of: p…`
   path has its test. GitHub thread resolve is refused with a hint (GraphQL only).
 - **0032** item 3 (escape metrics): `6da260d` (`pushed`, `merged` events; `eval_summary.py`

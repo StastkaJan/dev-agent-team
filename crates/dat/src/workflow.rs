@@ -2,6 +2,7 @@
 //! changes are allowed, which `prev` a run stores, which states wait. No tokio, rusqlite,
 //! reqwest, std::fs, std::process or clock here (`tests::no_io`).
 use dat_core::model::IssueState;
+use serde::{Deserialize, Serialize};
 use IssueState::*;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -55,7 +56,8 @@ pub fn allowed(track: Track, from: IssueState, to: IssueState) -> bool {
         (Track::Issue, Triage) => &[NeedsInfo, Planning],
         (Track::Issue, NeedsInfo) => &[Triage, Planning, PlanReview],
         // A light package's lead goes straight to the local review or the PR.
-        (Track::Issue, Planning) => &[PlanReview, Chunks, LocalReview, PrDraft],
+        // `standard` goes on to the local browser check or code review (ADR 0022).
+        (Track::Issue, Planning) => &[PlanReview, Chunks, LocalReview, PrDraft, UatLocal, CodeReview],
         (Track::Issue, PlanReview) => &[Chunks, Planning, Triage],
         (Track::Issue, Chunks) => &[UatLocal, CodeReview, Planning],
         // The local browser check (ADR 0030): serious findings plan again, else code review.
@@ -83,6 +85,96 @@ pub fn allowed(track: Track, from: IssueState, to: IssueState) -> bool {
         _ => &[],
     };
     next.contains(&to)
+}
+
+/// The run's path (ADR 0022), lightest first: `quick` is one lead then gates then the PR,
+/// `standard` adds code review, `full` is the team (scout, manager, plan check, chunks).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Route { Quick, Standard, Full }
+
+impl Route {
+    pub const ALL: [Route; 3] = [Route::Quick, Route::Standard, Route::Full];
+
+    pub fn as_str(self) -> &'static str {
+        match self { Route::Quick => "quick", Route::Standard => "standard", Route::Full => "full" }
+    }
+}
+
+impl std::fmt::Display for Route {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { f.write_str(self.as_str()) }
+}
+
+impl std::str::FromStr for Route {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        Route::ALL.into_iter().find(|r| r.as_str() == s.trim()).ok_or_else(|| format!("unknown route `{s}` (quick, standard or full)"))
+    }
+}
+
+/// `allowed` on the run's route: only Planning's exits differ. `quick` goes from the lead to the
+/// PR, `standard` from the lead to code review, `full` through the plan check and chunks.
+pub fn allowed_on(track: Track, route: Route, from: IssueState, to: IssueState) -> bool {
+    let refused: &[IssueState] = match route {
+        Route::Quick => &[PlanReview, Chunks, UatLocal, CodeReview],
+        Route::Standard => &[PlanReview, Chunks, LocalReview, PrDraft],
+        Route::Full => &[LocalReview, PrDraft, UatLocal, CodeReview],
+    };
+    allowed(track, from, to) && !(track == Track::Issue && from == Planning && refused.contains(&to))
+}
+
+/// The route triage stores: one already on the run (forced at start, or promoted) stays, else
+/// the refiner's pick; the plan-check label forces `full`. A route outside `allowed` is refused,
+/// never replaced. `None`: no pick, the package's path as before routes.
+pub fn triage_route(current: Option<Route>, picked: Option<Route>, labelled: bool, allowed: &[Route]) -> Result<Option<Route>, String> {
+    let route = if labelled { Some(Route::Full) } else { current.or(picked) };
+    match route {
+        Some(r) if !allowed.contains(&r) => Err(format!("route {r} is not allowed for this run (allowed: {})",
+            allowed.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", "))),
+        r => Ok(r),
+    }
+}
+
+/// Why a run moves to a heavier route: facts code measured, or a member's pick.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Trigger {
+    Diff { lines: usize, max: usize },
+    MustRead { hunk: String },
+    GatesExhausted { rounds: u32 },
+    BlockingFinding,
+    Member(Route),
+}
+
+impl std::fmt::Display for Trigger {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Trigger::Diff { lines, max } => write!(f, "the diff has {lines} changed lines, over the route's {max}"),
+            Trigger::MustRead { hunk } => write!(f, "{hunk} is a must-read change"),
+            Trigger::GatesExhausted { rounds } => write!(f, "gates still fail after {rounds} rounds"),
+            Trigger::BlockingFinding => write!(f, "code review confirmed a blocking finding"),
+            Trigger::Member(r) => write!(f, "the member asked for the {r} route"),
+        }
+    }
+}
+
+/// The trigger finished, green work shows on `route` with bound `max_diff_lines`: the diff size,
+/// then on `quick` only a must-read hunk (`standard` would promote on nearly every lockfile).
+pub fn work_trigger(route: Route, lines: usize, max_diff_lines: usize, must_read: Option<&str>) -> Option<Trigger> {
+    if lines > max_diff_lines {
+        return Some(Trigger::Diff { lines, max: max_diff_lines });
+    }
+    must_read.filter(|_| route == Route::Quick).map(|h| Trigger::MustRead { hunk: h.into() })
+}
+
+/// Changed lines of a unified diff (added plus removed, headers not counted).
+pub fn changed_lines(diff: &str) -> usize {
+    diff.lines().filter(|l| (l.starts_with('+') && !l.starts_with("+++")) || (l.starts_with('-') && !l.starts_with("---"))).count()
+}
+
+/// Where a promotion goes: the lightest allowed route heavier than `route`, or the member's pick
+/// when it is that. `None`: nothing heavier is allowed (the run escalates). Never lighter.
+pub fn promote(route: Route, allowed: &[Route], pick: Option<Route>) -> Option<Route> {
+    allowed.iter().copied().filter(|r| *r > route && pick.is_none_or(|p| p == *r)).min()
 }
 
 /// How long a lost connection is retried before a working state escalates.
@@ -338,6 +430,8 @@ mod tests {
         (Track::Issue, Planning, Chunks, "planning"),
         (Track::Issue, Planning, LocalReview, "light_work -> before_pr"),
         (Track::Issue, Planning, PrDraft, "light_work -> before_pr"),
+        (Track::Issue, Planning, UatLocal, "light_work -> after_gates (standard)"),
+        (Track::Issue, Planning, CodeReview, "light_work -> after_gates (standard)"),
         (Track::Issue, PlanReview, Triage, "answer_peers"),
         (Track::Issue, Chunks, CodeReview, "chunks"),
         (Track::Issue, Chunks, Planning, "chunks / green_everywhere"),
@@ -411,4 +505,80 @@ mod tests {
         }
     }
 
+
+    /// ADR 0022: every `(route, from)` pair walked. Each route only narrows the table, reaches the
+    /// PR, and leaves Planning its own way; no route skips gates (they run inside the handlers).
+    #[test]
+    fn each_route_takes_its_own_exit_from_planning_and_reaches_the_pr() {
+        for route in Route::ALL {
+            for &from in ISSUE {
+                for &to in ISSUE {
+                    assert!(!allowed_on(Track::Issue, route, from, to) || allowed(Track::Issue, from, to), "{route}: {from:?} -> {to:?}");
+                }
+            }
+            let mut seen = vec![Triage];
+            let mut todo = vec![Triage];
+            while let Some(s) = todo.pop() {
+                for &to in ISSUE {
+                    if !matches!(to, Escalated | WaitingQuota | WaitingHost | Done) && !seen.contains(&to) && allowed_on(Track::Issue, route, s, to) {
+                        seen.push(to);
+                        todo.push(to);
+                    }
+                }
+            }
+            assert!(seen.contains(&PrDraft) && seen.contains(&LocalReview), "{route}: {seen:?}");
+        }
+        let exits = |r| ISSUE.iter().copied().filter(|&to| to != Planning && allowed_on(Track::Issue, r, Planning, to)
+            && !matches!(to, Escalated | WaitingQuota | WaitingHost | Done)).collect::<Vec<_>>();
+        assert_eq!(exits(Route::Quick), [LocalReview, PrDraft]);
+        assert_eq!(exits(Route::Standard), [UatLocal, CodeReview]);
+        assert_eq!(exits(Route::Full), [PlanReview, Chunks], "the plan check exists only on full");
+        // The other states don't depend on the route; staying (a promotion re-entering Planning) is allowed.
+        assert!(Route::ALL.into_iter().all(|r| allowed_on(Track::Issue, r, CodeReview, Planning) && allowed_on(Track::Issue, r, Planning, Planning)));
+        assert!(allowed_on(Track::Review, Route::Quick, ReviewContext, ReviewLoop));
+    }
+
+    #[test]
+    fn the_refiners_route_is_parsed_and_checked_and_a_missing_one_falls_back() {
+        assert_eq!("standard".parse::<Route>(), Ok(Route::Standard));
+        assert!("medium".parse::<Route>().is_err());
+        assert_eq!(serde_json::from_value::<Route>(serde_json::json!("quick")).unwrap(), Route::Quick);
+        let all = &Route::ALL;
+        assert_eq!(triage_route(None, Some(Route::Quick), false, all), Ok(Some(Route::Quick)));
+        assert_eq!(triage_route(None, None, false, all), Ok(None), "no pick: the package's path");
+        assert_eq!(triage_route(Some(Route::Standard), Some(Route::Quick), false, all), Ok(Some(Route::Standard)), "forced or promoted stays");
+        assert_eq!(triage_route(None, Some(Route::Quick), true, all), Ok(Some(Route::Full)), "the plan-check label forces full");
+        let e = triage_route(None, Some(Route::Quick), false, &[Route::Standard, Route::Full]).unwrap_err();
+        assert_eq!(e, "route quick is not allowed for this run (allowed: standard, full)", "refused, not replaced");
+        assert!(triage_route(None, None, true, &[Route::Quick]).is_err());
+    }
+
+    #[test]
+    fn work_triggers_are_facts_and_must_read_counts_only_on_quick() {
+        assert_eq!(work_trigger(Route::Quick, 41, 40, None), Some(Trigger::Diff { lines: 41, max: 40 }));
+        assert_eq!(work_trigger(Route::Quick, 40, 40, None), None);
+        assert_eq!(work_trigger(Route::Quick, 3, 40, Some("Cargo.lock:1")), Some(Trigger::MustRead { hunk: "Cargo.lock:1".into() }));
+        assert_eq!(work_trigger(Route::Standard, 3, 300, Some("Cargo.lock:1")), None);
+        assert_eq!(work_trigger(Route::Standard, 301, 300, None), Some(Trigger::Diff { lines: 301, max: 300 }));
+        let diff = "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n-old\n+new\n+more\n same\n";
+        assert_eq!(changed_lines(diff), 3);
+    }
+
+    #[test]
+    fn promotion_goes_one_step_heavier_and_never_lower() {
+        let all = &Route::ALL;
+        assert_eq!(promote(Route::Quick, all, None), Some(Route::Standard));
+        assert_eq!(promote(Route::Standard, all, None), Some(Route::Full));
+        assert_eq!(promote(Route::Full, all, None), None, "full is the heaviest: escalate");
+        assert_eq!(promote(Route::Quick, &[Route::Quick, Route::Full], None), Some(Route::Full), "a forbidden route is skipped");
+        assert_eq!(promote(Route::Quick, &[Route::Quick], None), None, "nothing heavier allowed: escalate");
+        assert_eq!(promote(Route::Quick, all, Some(Route::Full)), Some(Route::Full), "a member may jump");
+        assert_eq!(promote(Route::Full, all, Some(Route::Quick)), None, "never demoted");
+        assert_eq!(promote(Route::Standard, all, Some(Route::Standard)), None);
+        for from in Route::ALL {
+            for pick in [None, Some(Route::Quick), Some(Route::Standard), Some(Route::Full)] {
+                assert!(promote(from, all, pick).is_none_or(|to| to > from));
+            }
+        }
+    }
 }

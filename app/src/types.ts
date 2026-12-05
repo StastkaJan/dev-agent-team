@@ -23,6 +23,8 @@ export interface Issue {
   /// Why it waits or stopped.
   note?: string | null;
   package_version?: number | null;
+  /// ADR 0022's route; null: the package's path.
+  route?: string | null;
 }
 export interface Cred {
   id: string;
