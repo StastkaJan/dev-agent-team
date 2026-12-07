@@ -137,6 +137,10 @@ video-player:
 The skill moves into each repo that uses it: `integrations/.claude/skills/caroda-debug/SKILL.md`
 and the same in `video-player` (changes in those repos, not in dat), rewritten for the tool
 contract above.
+Until a repo has it committed, dat reads the member's own copy from the local profile:
+`config/local/<profile>/skills/<repo>/<skill>/SKILL.md`, else `config/local/<profile>/skills/<skill>/SKILL.md`
+(user, 2026-12-07). The local profile is outside any PR's reach, so the guarantee holds; teammates
+need their own copy until the repo has it.
 
 ## Options considered
 1. **Run all gates in the review track.** Repeats CI; costs boxes (`boxes.max` 2, issue runs would

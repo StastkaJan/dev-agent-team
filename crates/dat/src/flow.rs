@@ -5603,6 +5603,12 @@ fn jobs_to_recover(root: &std::path::Path, ps: &str) -> Vec<String> {
 /// Tests: runs once in the next `step_cancellable` on the root it names, after the run's op
 /// cancel is durable and before DONE is saved; an error there stands for a crash at that point.
 
+
+/// ADR 0030 fallback: `<local>/<repo>/<skill>/SKILL.md`, else `<local>/<skill>/SKILL.md`.
+fn local_skill(local: &std::path::Path, repo: &str, skill: &str) -> Option<String> {
+    if [repo, skill].iter().any(|p| p.contains("..") || p.contains('/')) { return None; }
+    [local.join(repo).join(skill), local.join(skill)].iter().find_map(|d| std::fs::read_to_string(d.join("SKILL.md")).ok())
+}
 /// Each file of a unified diff with the path its old version had (renames differ).
 fn diff_paths(diff: &str) -> Vec<(String, String)> {
     let mut out: Vec<(String, String)> = vec![];
@@ -5648,7 +5654,13 @@ impl App {
             git::show_file(&src, &format!("origin/{base}"), &format!(".claude/skills/{skill}/SKILL.md"))
                 .or_else(|| git::show_file(&src, &base, &format!(".claude/skills/{skill}/SKILL.md")))
         });
-        let Some(text) = text else { return Ok((vec![], Some(format!("skill {skill} isn't in .claude/skills on {base}")))) };
+        // Not committed to the repo yet: the member's own copy in the local profile (out of a PR's reach).
+        let local = self.root.join("config/local").join(&self.profile.name).join("skills");
+        let repo_name = ctx.repo.clone().unwrap_or_default();
+        let text = text.or_else(|| local_skill(&local, &repo_name, skill));
+        let Some(text) = text else {
+            return Ok((vec![], Some(format!("skill {skill} isn't in .claude/skills on {base} nor in config/local/{}/skills/{}/{skill}", self.profile.name, repo_name))))
+        };
         let shown: Vec<String> = pages.iter().map(|p| cfg.with_debug(p)).collect();
         let out = self.agent(key, ctx, "uat", json!({"pages": shown, "skill": text, "context": context,
             "browser": cfg.browser(&shown, pages, built), "_egress": cfg.egress(pages)})).await?;
@@ -5856,6 +5868,18 @@ pub(crate) mod tests {
         }
         let a: LeadAction = serde_json::from_value(json!({"action": "request_replan", "kind": "merge_next", "reason": "r", "note": ""})).unwrap();
         assert_eq!(a, LeadAction::RequestReplan { kind: ReplanKind::MergeNext, reason: "r".into() });
+    }
+
+    #[test]
+    fn a_uat_skill_falls_back_to_the_local_profile_per_repo_first() {
+        let tmp = tempfile::tempdir().unwrap();
+        let w = |p: &str, t: &str| { let f = tmp.path().join(p); std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(f, t).unwrap(); };
+        assert_eq!(local_skill(tmp.path(), "vp", "dbg"), None);
+        w("dbg/SKILL.md", "shared");
+        assert_eq!(local_skill(tmp.path(), "vp", "dbg").as_deref(), Some("shared"));
+        w("vp/dbg/SKILL.md", "vp only");
+        assert_eq!(local_skill(tmp.path(), "vp", "dbg").as_deref(), Some("vp only"));
+        assert_eq!(local_skill(tmp.path(), "vp", "../dbg"), None);
     }
 
     #[test]
