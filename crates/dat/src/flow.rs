@@ -619,6 +619,9 @@ pub fn state_str(s: IssueState) -> String {
 /// key) before the cleanup loop removes it.
 const KEEP_DONE_SECS: i64 = 7 * 24 * 3600;
 
+/// How long job transcripts (data/jobs/<id>) outlive their run's DONE, so data/ stops growing.
+const KEEP_JOBS_SECS: i64 = 14 * 24 * 3600;
+
 /// A transaction holding the write lock from its start. Other connections (event sinks, the
 /// API) write too: a deferred one that reads first fails with a stale snapshot instead of
 /// waiting for them.
@@ -1118,6 +1121,30 @@ impl App {
         })
     }
 
+    /// Drops job dirs (input.json + transcript) older than `KEEP_JOBS_SECS` unless their run
+    /// (the `<key>-` prefix) is still going or DONE more recently than that. The app shows a
+    /// pruned job's outcome (from events) with an empty transcript.
+    fn prune_job_dirs(&self) -> Result<()> {
+        let cutoff = db::now() - KEEP_JOBS_SECS;
+        let live: Vec<String> = self.db(|c| Ok(c
+            .prepare("SELECT key FROM issues WHERE state != 'DONE' OR updated_at > ?1")?
+            .query_map([cutoff], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?))?;
+        let Ok(dir) = std::fs::read_dir(self.root.join("data/jobs")) else { return Ok(()) };
+        let max_age = std::time::Duration::from_secs(KEEP_JOBS_SECS as u64);
+        for e in dir.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if live.iter().any(|k| name.strip_prefix(k.as_str()).is_some_and(|r| r.starts_with('-'))) {
+                continue;
+            }
+            if e.metadata().and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|a| a > max_age)) {
+                if let Err(err) = std::fs::remove_dir_all(e.path()) {
+                    eprintln!("cleanup: job dir {name}: {err}");
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Runs the cleanups of `key` (on `host` only, when given): its op cancelled, its checkout
     /// forgotten, its pinned refs dropped, then the row. Under the key's cleanup turn, so the
     /// loop and a new run of the key never interleave. A failure counts toward the row's backoff.
@@ -1213,6 +1240,9 @@ impl App {
         if self.cleaning.swap(true, Ordering::SeqCst) { return; }
         let _pass = ClearOnDrop(&self.cleaning);
         if let Err(e) = self.queue_stale_cleanups() {
+            eprintln!("cleanup: {e:#}");
+        }
+        if let Err(e) = self.prune_job_dirs() {
             eprintln!("cleanup: {e:#}");
         }
         let keys: Vec<String> = match self.db(|c| db::due_cleanups(c, db::now())) {
@@ -11404,6 +11434,32 @@ pub(crate) mod tests {
         assert!(app.load("T-1").unwrap().2.main.worktree.is_none(), "forgotten in the ctx, so queued once");
         assert!(app.db(|c| db::due_cleanups(c, i64::MAX)).unwrap().is_empty());
         fn wt_exists(tmp: &tempfile::TempDir, k: &str) -> bool { tmp.path().join("data/worktrees").join(k).exists() }
+    }
+
+    #[tokio::test]
+    async fn old_job_dirs_of_finished_runs_are_pruned() {
+        let (tmp, _src, _head) = review_root();
+        let app = Arc::new(test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), db::open(&tmp.path().join("data/state.db")).unwrap()));
+        let old = db::now() - KEEP_JOBS_SECS - 1;
+        app.db(|c| {
+            for (k, state, at) in [("T-1", "DONE", old), ("T-2", "DONE", db::now()), ("T-3", "IMPLEMENT", old)] {
+                c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES (?1,?2,'{}',?3,?3)", params![k, state, at])?;
+            }
+            Ok(())
+        }).unwrap();
+        let jobs = tmp.path().join("data/jobs");
+        let aged = std::time::SystemTime::now() - std::time::Duration::from_secs(KEEP_JOBS_SECS as u64 + 60);
+        for (j, age) in [("T-1-implementer-aa", aged), ("T-1-scout-new", std::time::SystemTime::now()), ("T-2-implementer-bb", aged),
+                         ("T-3-implementer-cc", aged), ("T-12-scout-dd", aged), ("gone-scout-ee", aged)] {
+            std::fs::create_dir_all(jobs.join(j)).unwrap();
+            std::fs::File::open(jobs.join(j)).unwrap().set_modified(age).unwrap();
+        }
+        app.clone().run_cleanups().await;
+        let mut left: Vec<String> = std::fs::read_dir(&jobs).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        // T-1 DONE long ago and T-12 / gone without a live run: pruned once old. T-2 DONE
+        // recently and T-3 still going keep theirs, however old.
+        assert_eq!(left, ["T-1-scout-new", "T-2-implementer-bb", "T-3-implementer-cc"]);
     }
 
     #[tokio::test]
