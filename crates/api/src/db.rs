@@ -3,6 +3,7 @@
 use crate::{now, Host};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::Serialize;
+use dat_core::model::{IssueState, Suspension};
 use serde_json::Value;
 
 #[derive(Serialize, Clone)]
@@ -27,6 +28,15 @@ pub struct Issue {
     /// `issue` (my ticket) or `review` (someone else's PR, §3.5).
     pub kind: String,
     pub package: String,
+    /// The worker the run is on; `None`: this machine.
+    pub machine: Option<String>,
+    /// Why it waits or stopped (`ctx.note`), for the Runs list.
+    pub note: Option<String>,
+    pub package_version: Option<i64>,
+    /// Why a suspended run waits and where it resumes (ADR 0004); derived for older rows.
+    pub suspension: Option<Suspension>,
+    /// The run's route (ADR 0022); `None`: its package's path (the app shows which).
+    pub route: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -54,6 +64,8 @@ pub struct IssueDetail {
     pub key: String,
     pub state: String,
     pub prev_state: Option<String>,
+    /// Why the run is suspended and where it resumes (ADR 0004); derived for older rows.
+    pub suspension: Option<Suspension>,
     pub created_at: i64,
     pub updated_at: i64,
     pub ctx: Value,
@@ -79,6 +91,13 @@ pub struct IssueDetail {
 const WHY_CHARS: usize = 500;
 
 /// A pending cancel's diagnostic: the file's text, trimmed and bounded; none when empty.
+/// The run's suspension from its stored state, `prev_state` and ctx (`Suspension::of`); `None`
+/// for a working run or a state this build doesn't know.
+fn suspension(state: &str, prev: Option<&str>, ctx: &Value) -> Option<Suspension> {
+    let parse = |s: &str| serde_json::from_value::<IssueState>(Value::from(s)).ok();
+    Suspension::of(parse(state)?, prev.and_then(parse), ctx)
+}
+
 fn pending_why(file: &std::path::Path) -> Option<String> {
     use std::io::Read;
     let mut bytes = vec![];
@@ -216,7 +235,12 @@ impl Host {
                                    + COALESCE(json_extract(e.json, '$.tokens.cache_read'), 0)
                                    + COALESCE(json_extract(e.json, '$.tokens.cache_write'), 0)), 0),
                         CASE WHEN json_type(i.ctx, '$.review') = 'object' THEN 'review' ELSE 'issue' END,
-                        COALESCE(json_extract(i.ctx, '$.package.id'), 'team')
+                        COALESCE(json_extract(i.ctx, '$.package.id'), 'team'),
+                        json_extract(i.ctx, '$.worker'), json_extract(i.ctx, '$.note'), json_extract(i.ctx, '$.package.version'),
+                        json_extract(i.ctx, '$.route'),
+                        i.prev_state, json_object('suspension', json_extract(i.ctx, '$.suspension'), 'note', json_extract(i.ctx, '$.note'),
+                            'inbox', json_extract(i.ctx, '$.inbox'), 'host_wait', json_extract(i.ctx, '$.host_wait'),
+                            'review', CASE WHEN json_type(i.ctx, '$.review') = 'object' THEN json('{}') END)
                  FROM issues i LEFT JOIN events e ON e.team_id = i.key AND e.kind = 'job_finished'
                  GROUP BY i.key ORDER BY i.updated_at DESC",
             )
@@ -233,6 +257,12 @@ impl Host {
                     tokens: r.get(6)?,
                     kind: r.get(7)?,
                     package: r.get(8)?,
+                    machine: r.get(9)?,
+                    note: r.get(10)?,
+                    package_version: r.get(11)?,
+                    route: r.get(12)?,
+                    suspension: suspension(&r.get::<_, String>(1)?, r.get::<_, Option<String>>(13)?.as_deref(),
+                        &serde_json::from_str(&r.get::<_, String>(14)?).unwrap_or(Value::Null)),
                 })
             })
             .map_err(|e| e.to_string())?;
@@ -331,6 +361,7 @@ impl Host {
         let cancel_pending_why = pending.as_ref().and_then(|(_, file)| pending_why(file));
         let cancel_pending = pending.map(|(w, _)| w.to_string());
         Ok(IssueDetail {
+            suspension: suspension(&state, prev_state.as_deref(), &ctx),
             key,
             state,
             prev_state,
@@ -352,15 +383,32 @@ impl Host {
     /// Picked up by `dat serve` before the issue's next step (§ in-app review).
     /// `head`: the PR head the app showed. A PR review needs it: a PR that moved since refuses
     /// the post instead of misplacing it. Issue-track reviews have no head.
-    pub fn submit_review(&self, key: String, verdict: String, summary: String, comments: Value, head: Option<String>) -> Result<(), String> {
+    /// `previous_actions`: the member's `{id, action: leave | reply | resolve, text?}` per earlier
+    /// comment still open (ADR 0031).
+    pub fn submit_review(&self, key: String, verdict: String, summary: String, comments: Value, head: Option<String>,
+        previous_actions: Option<Value>, opened: Option<Value>) -> Result<(), String> {
         if !["approve", "request_changes", "comment", "skip"].contains(&verdict.as_str()) {
             return Err(format!("unknown verdict {verdict}"));
         }
         let c = self.open()?;
+        if verdict == "approve" {
+            // ADR 0018: approving the branch before the PR needs every must-read hunk opened.
+            let row: Option<(String, String)> = c.query_row("SELECT state, ctx FROM issues WHERE key=?1", [&key], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional().map_err(|e| e.to_string())?;
+            if let Some((_, ctx)) = row.filter(|(s, _)| s == "LOCAL_REVIEW") {
+                let ctx: Value = serde_json::from_str(&ctx).unwrap_or_default();
+                let seen: Vec<&str> = opened.as_ref().and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+                let missing: Vec<&str> = ctx["tiers"].as_array().into_iter().flatten()
+                    .filter(|h| h["tier"] == "must-read").filter_map(|h| h["id"].as_str()).filter(|id| !seen.contains(id)).collect();
+                if !missing.is_empty() {
+                    return Err(format!("open every must-read hunk before approving; not opened: {}", missing.join(", ")));
+                }
+            }
+        }
         if head.is_none() {
             // An older app sends none, and the stored head may be a pass it never showed.
             let pr_review: bool = c
-                .query_row("SELECT json_type(ctx, '$.review') = 'object' FROM issues WHERE key=?1", [&key], |r| r.get(0))
+                .query_row("SELECT COALESCE(json_type(ctx, '$.review') = 'object', 0) FROM issues WHERE key=?1", [&key], |r| r.get(0))
                 .optional()
                 .map_err(|e| e.to_string())?
                 .unwrap_or(false);
@@ -370,7 +418,13 @@ impl Host {
                     .into());
             }
         }
-        let answer = serde_json::json!({"verdict": verdict, "summary": summary, "head": head, "comments": comments});
+        let mut answer = serde_json::json!({"verdict": verdict, "summary": summary, "head": head, "comments": comments});
+        if let Some(a) = previous_actions.filter(|a| a.as_array().is_some_and(|a| !a.is_empty())) {
+            answer["previous_actions"] = a;
+        }
+        if let Some(o) = opened.filter(|o| o.as_array().is_some_and(|o| !o.is_empty())) {
+            answer["opened"] = o;
+        }
         let now = now();
         // Ids are per second: a second review within it gets a suffix.
         dat_core::schema::insert_inbox_id(&format!("{key}-review-{now}"), |id| c.execute(
@@ -558,6 +612,26 @@ mod tests {
         assert!(t.host.issue_detail("NOPE".into()).unwrap_err().starts_with("NOPE: "));
     }
 
+    /// ADR 0004: the Runs list and the run detail show why a run is suspended, for a stored
+    /// record and for a row written before it (from prev_state, note and host_wait).
+    #[test]
+    fn suspended_runs_say_why_and_where_they_resume() {
+        use dat_core::model::{IssueState, SuspensionKind};
+        let t = TestHost::new();
+        t.sql(r#"INSERT INTO issues (key, state, prev_state, created_at, updated_at, ctx) VALUES
+                   ('Q-1', 'WAITING_QUOTA', 'CHUNKS', 1, 4, '{"note":"waiting for quota"}'),
+                   ('H-1', 'WAITING_HOST', 'PLANNING', 1, 3, '{"suspension":{"kind":"host","reason":"draining","resume":"PLANNING","since":2}}'),
+                   ('E-1', 'ESCALATED', NULL, 1, 2, '{"note":"tests red","inbox":"c1","review":{"info":{"title":"PR"}}}'),
+                   ('W-1', 'CHUNKS', 'PLANNING', 1, 1, '{}');"#);
+        let i = t.host.issues().unwrap();
+        let s: Vec<_> = i.iter().map(|i| i.suspension.as_ref().map(|s| (s.kind, s.reason.as_str(), s.resume))).collect();
+        assert_eq!(s, [Some((SuspensionKind::Quota, "waiting for quota", IssueState::Chunks)),
+            Some((SuspensionKind::Host, "draining", IssueState::Planning)),
+            Some((SuspensionKind::Escalation, "tests red", IssueState::ReviewContext)), None]);
+        let d = t.host.issue_detail("E-1".into()).unwrap();
+        assert_eq!(d.suspension.and_then(|s| s.card).as_deref(), Some("c1"));
+    }
+
     #[test]
     fn the_run_detail_knows_its_workers_path_and_a_pending_cancel() {
         let t = crate::testing::TestHost::new();
@@ -592,11 +666,26 @@ mod tests {
         assert_eq!(t.host.issue_detail("L-1".into()).unwrap().worker, None, "this laptop");
     }
 
+    /// ADR 0018: approving a branch in LOCAL_REVIEW needs every must-read hunk opened.
+    #[test]
+    fn a_local_approval_must_open_every_must_read_hunk() {
+        let t = TestHost::new();
+        t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('LR-1', 'LOCAL_REVIEW', 1, 1,
+            '{"tiers":[{"id":"yarn.lock:1","tier":"must-read"},{"id":"src/a.ts:4","tier":"skim"}]}')"#);
+        let err = t.host.submit_review("LR-1".into(), "approve".into(), "".into(), json!([]), None, None, None).unwrap_err();
+        assert!(err.contains("not opened: yarn.lock:1"), "{err}");
+        t.host.submit_review("LR-1".into(), "request_changes".into(), "no".into(), json!([]), None, None, None).unwrap();
+        t.host.submit_review("LR-1".into(), "approve".into(), "".into(), json!([]), None, None, Some(json!(["yarn.lock:1"]))).unwrap();
+        let answer: String = t.host.open().unwrap()
+            .query_row("SELECT answer_json FROM inbox WHERE team_id='LR-1' ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0)).unwrap();
+        assert!(answer.contains("\"opened\":[\"yarn.lock:1\"]"), "{answer}");
+    }
+
     #[test]
     fn a_review_needs_a_known_verdict() {
         let t = TestHost::new();
-        assert_eq!(t.host.submit_review("T-1".into(), "lgtm".into(), "".into(), json!([]), None).unwrap_err(), "unknown verdict lgtm");
-        t.host.submit_review("T-1".into(), "approve".into(), "ok".into(), json!([{"line": 3}]), None).unwrap();
+        assert_eq!(t.host.submit_review("T-1".into(), "lgtm".into(), "".into(), json!([]), None, None, None).unwrap_err(), "unknown verdict lgtm");
+        t.host.submit_review("T-1".into(), "approve".into(), "ok".into(), json!([{"line": 3}]), None, None, None).unwrap();
         let (kind, state, answer): (String, String, String) = t.host.open().unwrap()
             .query_row("SELECT kind, state, answer_json FROM inbox", [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).unwrap();
         let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
@@ -605,32 +694,35 @@ mod tests {
 
         t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('calc-pr7', 'MY_REVIEW', 1, 1, '{"review":{"head":"h1"}}')"#);
         // An old app sends no head: it may show an earlier pass than the stored one.
-        let err = t.host.submit_review("calc-pr7".into(), "comment".into(), "".into(), json!([]), None).unwrap_err();
+        let err = t.host.submit_review("calc-pr7".into(), "comment".into(), "".into(), json!([]), None, None, None).unwrap_err();
         assert!(err.contains("reload"), "{err}");
         let n: i64 = t.host.open().unwrap()
             .query_row("SELECT count(*) FROM inbox WHERE team_id='calc-pr7'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 0, "nothing is stamped with a head the app never showed");
         // The issue track has no head to bind to.
         t.sql(r#"INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-2', 'LOCAL_REVIEW', 1, 1, '{"review":null}')"#);
-        t.host.submit_review("T-2".into(), "approve".into(), "".into(), json!([]), None).unwrap();
+        t.host.submit_review("T-2".into(), "approve".into(), "".into(), json!([]), None, None, None).unwrap();
 
         // The head the app showed wins over the one a newer pass saved since.
-        t.host.submit_review("calc-pr7".into(), "approve".into(), "".into(), json!([]), Some("h0".into())).unwrap();
+        t.host.submit_review("calc-pr7".into(), "approve".into(), "".into(), json!([]), Some("h0".into()),
+            Some(json!([{"id": "p1", "action": "reply", "text": "still open"}])), None).unwrap();
         let answer: String = t.host.open().unwrap()
             .query_row("SELECT answer_json FROM inbox WHERE team_id='calc-pr7'", [], |r| r.get(0)).unwrap();
-        assert_eq!(serde_json::from_str::<serde_json::Value>(&answer).unwrap()["head"], "h0");
+        let answer: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        assert_eq!(answer["head"], "h0");
+        assert_eq!(answer["previous_actions"], json!([{"id": "p1", "action": "reply", "text": "still open"}]));
     }
 
     #[test]
     fn two_reviews_within_one_second_both_land() {
         let t = TestHost::new();
-        t.host.submit_review("T-1".into(), "comment".into(), "a".into(), json!([]), None).unwrap();
-        t.host.submit_review("T-1".into(), "approve".into(), "b".into(), json!([]), None).unwrap();
+        t.host.submit_review("T-1".into(), "comment".into(), "a".into(), json!([]), None, None, None).unwrap();
+        t.host.submit_review("T-1".into(), "approve".into(), "b".into(), json!([]), None, None, None).unwrap();
         // And under an id of this second (or the next) already taken.
         let now = crate::now();
         t.sql(&format!("INSERT OR IGNORE INTO inbox (id, team_id, kind, state, created_at) VALUES ('T-1-review-{now}', 'T-1', 'review', 'closed', {now}),
                         ('T-1-review-{}', 'T-1', 'review', 'closed', {now})", now + 1));
-        t.host.submit_review("T-1".into(), "skip".into(), "c".into(), json!([]), None).unwrap();
+        t.host.submit_review("T-1".into(), "skip".into(), "c".into(), json!([]), None, None, None).unwrap();
         let n: i64 = t.host.open().unwrap().query_row("SELECT COUNT(*) FROM inbox WHERE state='answered'", [], |r| r.get(0)).unwrap();
         assert_eq!(n, 3);
     }

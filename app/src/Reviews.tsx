@@ -13,7 +13,8 @@ interface Request {
 }
 
 /// PRs by others where I'm a reviewer (§3.5): hand one to the team, follow its passes.
-export default function Reviews({ issues, onOpenIssue }: { issues: Issue[]; onOpenIssue: (key: string) => void }) {
+/// `compact`: the desktop Start screen, where running and finished reviews live on Runs instead.
+export default function Reviews({ issues, onOpenIssue, compact }: { issues: Issue[]; onOpenIssue: (key: string) => void; compact?: boolean }) {
   const [requests, setRequests] = useState<Request[] | null>(null);
   const [errors, setErrors] = useState<{ repo: string; error: string }[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -80,7 +81,7 @@ export default function Reviews({ issues, onOpenIssue }: { issues: Issue[]; onOp
   const sorted = requests && [...requests].sort((a, b) => +isActive(b) - +isActive(a));
   return (
     <>
-      {running.length > 0 && <>
+      {!compact && running.length > 0 && <>
         <h3>Running</h3>
         <Runs runs={running} label="Review" onOpen={onOpenIssue} />
       </>}
@@ -110,8 +111,10 @@ export default function Reviews({ issues, onOpenIssue }: { issues: Issue[]; onOp
         </table>
       )}
 
-      <h3>Finished reviews</h3>
-      {finished.length === 0 ? <p className="muted">None yet.</p> : <Runs runs={finished} label="Review" onOpen={onOpenIssue} />}
+      {!compact && <>
+        <h3>Finished reviews</h3>
+        {finished.length === 0 ? <p className="muted">None yet.</p> : <Runs runs={finished} label="Review" onOpen={onOpenIssue} />}
+      </>}
     </>
   );
 }

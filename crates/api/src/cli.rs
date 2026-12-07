@@ -2,6 +2,23 @@
 
 use crate::Host;
 use serde_json::Value;
+
+/// One row of `dat connections --json`: how a connection authenticates and its last test.
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+pub struct Connection {
+    pub name: String,
+    pub kind: String,
+    /// `secret` · `cli` · `missing` · `local`.
+    pub auth: String,
+    /// The secret key or CLI the auth comes from.
+    pub via: String,
+    /// `ok` · `expired` · `missing` · `missing scope <x>` · `error: …`.
+    pub status: String,
+    pub identity: Option<String>,
+    pub scopes: Option<Vec<String>>,
+    pub detail: Option<String>,
+    pub checked_at: i64,
+}
 use std::path::{Path, PathBuf};
 
 impl Host {
@@ -159,7 +176,8 @@ impl Host {
     }
 
     pub async fn settings_action(&self, action: String, input: Value) -> Result<Value, String> {
-        if !matches!(action.as_str(), "save" | "profile" | "reset" | "doctor" | "secret" | "install" | "remove" | "workers" | "workers-save" | "overlay") {
+        if !matches!(action.as_str(), "save" | "profile" | "reset" | "doctor" | "secret" | "install" | "remove" | "workers" | "workers-save" | "overlay"
+            | "repo-token" | "connection-test" | "credential-remove") {
             return Err("Unknown settings action".into());
         }
         let value = serde_json::from_str(&self.dat_input(vec!["settings".into(), "--action".into(), action], Some(input.to_string())).await?)
@@ -408,9 +426,11 @@ impl Host {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub async fn start_ticket(&self, key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>, peers: Option<String>, no_peers: Option<bool>) -> Result<(), String> {
+    pub async fn start_ticket(&self, key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>, peers: Option<String>, no_peers: Option<bool>, route: Option<String>) -> Result<(), String> {
         let mut args = vec!["start".into(), package_arg(package)];
         if subagents == Some(true) { args.push("--subagents".into()); }
+        // `""`: the package's own path (ADR 0022).
+        args.extend(route.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()).map(|r| format!("--route={r}")));
         args.extend(instructions_arg(instructions));
         args.extend(on_arg(host));
         args.extend(peers_args(peers, no_peers));
@@ -424,6 +444,14 @@ impl Host {
         args.extend(instructions_arg(instructions));
         args.extend(on_arg(host));
         self.dat_input(args, Some(conversation)).await.map(|key| key.trim().to_string())
+    }
+
+    /// The tracker and VC connections and their status (`dat connections --json`, ADR 0006);
+    /// a test from the last 10 minutes unless `fresh`.
+    pub async fn connections(&self, fresh: Option<bool>) -> Result<Vec<Connection>, String> {
+        let mut args = vec!["connections".into(), "--json".into()];
+        if fresh == Some(true) { args.push("--fresh".into()); }
+        serde_json::from_value(self.dat_json(args).await?).map_err(|e| format!("connections: {e}"))
     }
 
     /// The machines a run can go to (`dat hosts --json`); `repo` and `review` narrow the answer.
@@ -686,6 +714,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn settings_actions_are_allowlisted_and_their_input_goes_on_stdin() {
+        let t = TestHost::new();
+        t.fake_dat_recording(r#"cat > "$root/stdin"; echo '{}'"#);
+        for action in ["repo-token", "connection-test", "credential-remove"] {
+            t.host.settings_action(action.into(), serde_json::json!({"token": "tok-secret"})).await.unwrap();
+            assert_eq!(t.argv(), ["settings", "--action", action]);
+            assert!(std::fs::read_to_string(t.dir.path().join("stdin")).unwrap().contains("tok-secret"), "the token goes on stdin, not argv");
+        }
+        assert_eq!(t.host.settings_action("rm-rf".into(), serde_json::json!({})).await.unwrap_err(), "Unknown settings action");
+    }
+
+    #[tokio::test]
     async fn review_preview_passes_repo_as_a_positional_argument() {
         let t = TestHost::new();
         t.fake_dat_recording(r#"printf '%s' '{"diff":"code"}'"#);
@@ -710,10 +750,10 @@ mod tests {
         let t = TestHost::new();
         t.fake_dat_recording("");
         // Blank instructions are dropped.
-        t.host.start_ticket("T-1".into(), None, Some(true), Some("  ".into()), Some(" ".into()), None, None).await.unwrap();
+        t.host.start_ticket("T-1".into(), None, Some(true), Some("  ".into()), Some(" ".into()), None, None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--subagents", "--", "T-1"]);
-        t.host.start_ticket("T-1".into(), Some("qa".into()), Some(true), Some("be brief\nplease".into()), None, None, None).await.unwrap();
-        assert_eq!(t.argv(), ["start", "--package=qa", "--subagents", "--instructions=be brief\nplease", "--", "T-1"]);
+        t.host.start_ticket("T-1".into(), Some("qa".into()), Some(true), Some("be brief\nplease".into()), None, None, None, Some(" quick ".into())).await.unwrap();
+        assert_eq!(t.argv(), ["start", "--package=qa", "--subagents", "--route=quick", "--instructions=be brief\nplease", "--", "T-1"]);
         t.host.start_review("app".into(), 7, None, None, Some(false), Some(true), Some("look at x y".into()), None).await.unwrap();
         assert_eq!(t.argv(), ["review", "--package=team", "--codex", "--no-claude", "--instructions=look at x y", "--", "app", "7"]);
         t.host.stop_action("T-1".into()).await.unwrap();
@@ -722,7 +762,7 @@ mod tests {
         assert_eq!(t.argv(), ["ticket", "--", "T-1"]);
         t.host.start_chat("- fix it".into(), "conv".into(), None, None, Some("-v".into()), None).await.unwrap();
         assert_eq!(t.argv(), ["start-chat", "--summary=- fix it", "--package=team", "--instructions=-v"]);
-        t.host.start_ticket("T-1".into(), None, None, None, Some("desk".into()), None, None).await.unwrap();
+        t.host.start_ticket("T-1".into(), None, None, None, Some("desk".into()), None, None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--on=desk", "--", "T-1"]);
         t.host.start_review("app".into(), 7, None, None, None, None, None, Some("local".into())).await.unwrap();
         assert_eq!(t.argv(), ["review", "--package=team", "--on=local", "--", "app", "7"]);
@@ -735,16 +775,16 @@ mod tests {
         // Blank values are no choice: no `--repo=`, a trimmed `--on`, no move to nowhere.
         t.host.hosts(Some(" ".into()), None).await.unwrap_err();
         assert_eq!(t.argv(), ["hosts", "--json"]);
-        t.host.start_ticket("T-1".into(), None, None, None, Some(" desk ".into()), None, None).await.unwrap();
+        t.host.start_ticket("T-1".into(), None, None, None, Some(" desk ".into()), None, None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--on=desk", "--", "T-1"]);
         // Peers: comma-separated, trimmed, empties dropped; one `--peer=` each.
-        t.host.start_ticket("T-1".into(), None, None, None, None, Some(" pr@feat/x , aym ,, ".into()), None).await.unwrap();
+        t.host.start_ticket("T-1".into(), None, None, None, None, Some(" pr@feat/x , aym ,, ".into()), None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--peer=pr@feat/x", "--peer=aym", "--", "T-1"]);
-        t.host.start_ticket("T-1".into(), None, None, None, None, Some(" , ".into()), Some(false)).await.unwrap();
+        t.host.start_ticket("T-1".into(), None, None, None, None, Some(" , ".into()), Some(false), None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--", "T-1"]);
-        t.host.start_ticket("T-1".into(), None, None, None, None, Some("pr".into()), Some(true)).await.unwrap();
+        t.host.start_ticket("T-1".into(), None, None, None, None, Some("pr".into()), Some(true), None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--no-peers", "--", "T-1"]);
-        t.host.start_ticket("T-1".into(), None, None, None, None, Some("--help".into()), None).await.unwrap();
+        t.host.start_ticket("T-1".into(), None, None, None, None, Some("--help".into()), None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--peer=--help", "--", "T-1"]);
         t.host.move_run("T-1".into(), "local".into()).await.unwrap();
         let e = t.host.move_run("T-2".into(), " ".into()).await.unwrap_err();
@@ -765,6 +805,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn connections_parse_dat_rows() {
+        let t = TestHost::new();
+        t.fake_dat_recording(r#"echo '[{"name":"GitHub","kind":"github","auth":"cli","via":"gh","status":"ok","identity":"octo","scopes":["repo"],"detail":null,"checked_at":5}]'"#);
+        let rows = t.host.connections(None).await.unwrap();
+        assert_eq!(t.argv(), ["connections", "--json"]);
+        assert_eq!((rows[0].identity.as_deref(), rows[0].scopes.as_deref(), rows[0].checked_at), (Some("octo"), Some(&["repo".to_string()][..]), 5));
+        t.host.connections(Some(true)).await.unwrap();
+        assert_eq!(t.argv(), ["connections", "--json", "--fresh"]);
+        t.fake_dat_recording(r#"echo '[{"name":"Jira"}]'"#);
+        assert!(t.host.connections(None).await.unwrap_err().starts_with("connections: missing field"));
+    }
+
+    #[tokio::test]
     async fn mcp_commands_reach_dat_as_data() {
         let t = TestHost::new();
         t.fake_dat_recording(r#"echo '["https://a.example"]'"#);
@@ -780,7 +833,7 @@ mod tests {
     async fn option_like_values_stay_data() {
         let t = TestHost::new();
         t.fake_dat_recording("");
-        t.host.start_ticket("--help".into(), Some("--help".into()), None, Some("--help".into()), Some("--help".into()), None, None).await.unwrap();
+        t.host.start_ticket("--help".into(), Some("--help".into()), None, Some("--help".into()), Some("--help".into()), None, None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=--help", "--instructions=--help", "--on=--help", "--", "--help"]);
         t.host.start_review("--help".into(), 7, None, None, None, None, Some("- a\n-b".into()), None).await.unwrap();
         assert_eq!(t.argv(), ["review", "--package=team", "--instructions=- a\n-b", "--", "--help", "7"]);

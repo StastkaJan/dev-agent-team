@@ -352,7 +352,7 @@ Types shared by dat and the gateway (serialized to `gateway.json` and grant file
 
 ### profiles/, config/, .env.example, scripts
 
-- `profiles/default/profile.yaml`: commented base for every profile. `profiles/r2b2` (Jira + Bitbucket team profile, 28 repos), `profiles/r2b2-preview` (local tracker snapshot, every repo `vcs: local`), `profiles/account-manager` (`app_packages: []`), `profiles/e2e` (local tracker, sandbox repos `calc`, `calcstack`, `mcp.yaml` with a Loki fixture and `log_snapshot` prefetch set).
+- `profiles/default/profile.yaml`: commented base for every profile. Team profiles are not tracked (`.gitignore`, ADR 0029); tracked: `profiles/e2e` (local tracker, sandbox repos `calc`, `calcstack`, `mcp.yaml` with a Loki fixture and `log_snapshot` prefetch set).
 - `config/agents.yaml`: roles; `log_checker` uses `mcp: ["loki:*"]`, `prefetch: log_snapshot`, `mcp_max_calls: 30`.
 - `config/active_profile`, `config/local/<profile>/`, optional `config/credentials.yaml`.
 - `.env.example`: `CLAUDE_TOKEN_SUB_A`, `JIRA_EMAIL`/`JIRA_TOKEN`, `BITBUCKET_EMAIL`/`BITBUCKET_TOKEN`, `GITHUB_TOKEN`, `GITLAB_TOKEN`.

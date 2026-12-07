@@ -1505,7 +1505,7 @@ mod tests {
         let at = l.asset_root(&v(r));
         tree(&at);
         std::fs::write(at.join("release/policy.json"), policy).unwrap();
-        let info = ReleaseInfo { version: r.into(), proto: crate::worker::proto::VERSION, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true };
+        let info = ReleaseInfo { version: r.into(), proto: crate::worker::proto::VERSION, proto_min: None, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true };
         std::fs::write(l.release(&v(r)).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
         for c in stage::contexts(&Install::Layout { layout: l.clone(), version: v(r) }).unwrap() {
             d.put(&format!("{}:dat-{r}", c.image), &c.digest);
@@ -1587,8 +1587,12 @@ mod tests {
             self.until(&format!("{step:?}"), |s| s.attempt.as_ref().is_some_and(|a| a.step == step)).await.attempt.unwrap()
         }
 
+        /// Ended, and the clean-up that follows the ending under state.lock done too: the lock is
+        /// taken once before the state is read again.
         async fn until_ended(&self) -> State {
-            self.until("ended", |s| s.attempt.is_none()).await
+            self.until("ended", |s| s.attempt.is_none()).await;
+            drop(state::lock(&self.layout, Duration::from_secs(10)).unwrap());
+            self.state()
         }
 
         async fn until_asked(&self, url: &str) {
@@ -2074,7 +2078,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_newer_retained_previous_goes_through_its_policy() {
         let fx = fixture_with(Some("0.2.0"));
-        let mut info = ReleaseInfo { version: "0.2.0".into(), proto: crate::worker::proto::VERSION, min_updater: "0.1.0".into(), auto: false,
+        let mut info = ReleaseInfo { version: "0.2.0".into(), proto: crate::worker::proto::VERSION, proto_min: None, min_updater: "0.1.0".into(), auto: false,
             rollback_to_previous: true };
         std::fs::write(fx.layout.release(&v("0.2.0")).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
         let a = fx.start(req("0.2.0", By::Controller)).await;
@@ -2124,19 +2128,23 @@ mod tests {
         let fx = fixture();
         let a = fx.start(req("0.2.0", By::Owner)).await;
         fx.up.stop_driver(&a.id);
-        std::fs::write(fx.root.join("config/local/worker/profile.yaml"), "update:\n  source: http://mirror.lan/dat\n").unwrap();
+        // Replaced in one rename: a step reading it mid-write would see an empty file (the default source).
+        let profile = fx.root.join("config/local/worker/profile.yaml");
+        std::fs::write(profile.with_extension("tmp"), "update:\n  source: http://mirror.lan/dat\n").unwrap();
+        std::fs::rename(profile.with_extension("tmp"), &profile).unwrap();
         let e = fx.up.request(req("0.3.0", By::Owner)).await.unwrap_err();
         assert!(e.contains("update.source \"http://mirror.lan/dat\"") && e.contains("profile.yaml"), "{e}");
         assert_eq!(fx.state().attempt.unwrap().id, a.id, "nothing changed");
         assert!(matches!(fx.up.request(req("0.1.0", By::Owner)).await, Ok(Outcome::Cancelled(c)) if c.id == a.id));
-        assert!(fx.fetch.asked.lock().unwrap().iter().all(|u| u.starts_with(SRC)), "never the default source");
+        let asked = fx.fetch.asked.lock().unwrap().clone();
+        assert!(asked.iter().all(|u| u.starts_with(SRC)), "never the default source: {asked:?}");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_reused_release_marked_not_auto_is_manual_for_a_controller() {
         let fx = fixture();
         install(&fx.layout, &FakeDocker::new(), "0.2.0", NOT_AUTO);
-        let info = ReleaseInfo { version: "0.2.0".into(), proto: crate::worker::proto::VERSION, min_updater: "0.1.0".into(), auto: false, rollback_to_previous: true };
+        let info = ReleaseInfo { version: "0.2.0".into(), proto: crate::worker::proto::VERSION, proto_min: None, min_updater: "0.1.0".into(), auto: false, rollback_to_previous: true };
         std::fs::write(fx.layout.release(&v("0.2.0")).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
         fx.start(req("0.2.0", By::Controller)).await;
         let s = fx.until_ended().await;

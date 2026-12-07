@@ -44,6 +44,10 @@ pub struct Review {
     pub last_reviewed: Option<String>,
     pub ticket: Option<Issue>,
     pub ci: String,
+    /// The repo's checks on this pass (ADR 0037): `{name, ok, tail}` per check that ran, or one
+    /// `{name: "checks", ok: null, tail: <why not>}`; empty when the repo has no checks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Value>,
     pub round: u32,
     /// "" = reviewers running, "verify" = verifier on this round's candidates.
     pub stage: String,
@@ -52,8 +56,20 @@ pub struct Review {
     /// Verified, kept for my review (this pass).
     pub findings: Vec<Value>,
     pub rejected: Vec<Value>,
-    /// Comments posted in the previous pass; re-checked for fixes.
+    /// Comments posted in earlier passes and not known to be addressed (ADR 0031):
+    /// `{id: "p1"…, vcs_id, thread_id, file, line, text}`. Reviewers report their status; they're
+    /// never findings again.
     pub previous: Vec<Value>,
+    /// This pass's status of each `previous` comment: id → `{status, note}` (`addressed` | `open` |
+    /// `outdated`), the latest reviewer's word, or `open` when the verifier matched a candidate to it.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub previous_status: BTreeMap<String, Value>,
+    /// The browser check on this pass (ADR 0030): `{since, done, not_run}`; empty when the repo has none.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub uat: Value,
+    /// `<id>:<action>` of the member's replies and resolves already done this pass.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub previous_done: Vec<String>,
     /// Changed files some reviewer actually opened (from transcripts).
     pub read: BTreeSet<String>,
     pub new_per_round: Vec<usize>,
@@ -231,6 +247,43 @@ fn same_claim(a: &Value, b: &Value) -> bool {
     a["file"] == b["file"] && a["repo"] == b["repo"] && norm(a) == norm(b)
 }
 
+/// An earlier posted comment seen as a finding, for `same_claim` and the verifier's `known`.
+fn previous_as_finding(p: &Value) -> Value {
+    json!({"id": p["id"], "file": p["file"], "repo": p["repo"], "line": p["line"], "claim": p["text"], "severity": "previous"})
+}
+
+/// `previous` for the next pass: the earlier comments not reported `addressed` or `outdated`, then
+/// this pass's posted ones; ids renumbered p1…pN.
+pub(crate) fn carry_previous(previous: &[Value], status: &BTreeMap<String, Value>, posted: Vec<Value>) -> Vec<Value> {
+    let gone = |p: &Value| p["id"].as_str().and_then(|id| status.get(id)).is_some_and(|s| s["status"] == "addressed" || s["status"] == "outdated");
+    previous.iter().filter(|p| !gone(p)).cloned().chain(posted).enumerate()
+        .map(|(i, mut c)| { c["id"] = json!(format!("p{}", i + 1)); c }).collect()
+}
+
+/// Earlier comments still open this pass (a reviewer said `open`, or none said otherwise), with
+/// the reviewer's note: MyReview's "Still open from last review" group.
+fn open_previous(r: &Review) -> Vec<Value> {
+    r.previous.iter().filter_map(|p| {
+        let st = p["id"].as_str().and_then(|id| r.previous_status.get(id));
+        let status = st.and_then(|s| s["status"].as_str()).unwrap_or("open");
+        (status == "open").then(|| { let mut p = p.clone(); p["note"] = st.map(|s| s["note"].clone()).unwrap_or(Value::Null); p })
+    }).collect()
+}
+
+/// The open earlier comment a submitted comment repeats: same file, line within ±3, and a team
+/// draft the member didn't edit (its text is the kept finding's comment). Member text always posts.
+fn duplicate_of_open(r: &Review, c: &Value, line: Option<u64>) -> Option<String> {
+    if c["source"] != "team" { return None; }
+    let file = c["file"].as_str()?;
+    let unedited = r.findings.iter().any(|f| f["file"] == file && f["comment"].as_str().map(str::trim) == c["text"].as_str().map(str::trim));
+    if !unedited { return None; }
+    open_previous(r).into_iter().find(|p| p["file"] == file && match (p["line"].as_u64(), line) {
+        (Some(a), Some(b)) => a.abs_diff(b) <= 3,
+        (None, None) => true,
+        _ => false,
+    }).and_then(|p| p["id"].as_str().map(String::from))
+}
+
 /// A candidate's `file` is `<repo>/<path>` in a multi-repo run (the diff's paths): the repo
 /// goes to `repo`, the path stays. The longest matching repo name wins.
 fn split_repo(repos: &[String], primary: &str, f: &mut Value) {
@@ -255,6 +308,26 @@ fn brief(f: &Value) -> Value {
            "claim": f["claim"], "reason": f["reason"]})
 }
 
+/// ADR 0035: structure findings kept per round, at most.
+const MAX_STRUCTURE: usize = 3;
+
+/// The structure_reviewer's findings as candidates, the ones that delete the most first. The
+/// shape is the suggestion; `rule_key` is `structure/<kind>` (ADR 0024 counts repeats by it).
+pub(crate) fn structure_candidates(out: &Value) -> Vec<Value> {
+    let mut found: Vec<Value> = out["payload"]["findings"].as_array().cloned().unwrap_or_default().into_iter()
+        .filter(|f| f["shape"].as_str().is_some_and(|s| !s.trim().is_empty()))
+        .map(|f| {
+            let outside = f["outside_diff"] == true;
+            json!({"id": f["id"], "file": f["file"], "line": f["line"], "claim": f["claim"],
+                "evidence": format!("simpler shape: {}; deletes: {}", f["shape"].as_str().unwrap_or_default(), f["deletes"].as_str().unwrap_or_default()),
+                "suggestion": f["shape"], "severity": if outside { "nit" } else { f["severity"].as_str().unwrap_or("nit") },
+                "source": "structure", "kind": "structure", "outside_diff": outside, "deleted_lines": f["deleted_lines"],
+                "rule_key": format!("structure/{}", f["sub_key"].as_str().filter(|s| !s.is_empty()).unwrap_or("shape"))})
+        }).collect();
+    found.sort_by_key(|f| std::cmp::Reverse(f["deleted_lines"].as_u64().unwrap_or(0)));
+    found
+}
+
 fn blocks(f: &Value) -> bool {
     f["severity"] != "nit"
 }
@@ -272,6 +345,8 @@ pub struct SelfReview {
     pub rejected: Vec<Value>,
     /// Times blockers went back to planning without me asking.
     pub auto_fixes: u32,
+    /// ADR 0035's structure_reviewer ran for this head.
+    pub structure_done: bool,
     pub done: bool,
 }
 
@@ -349,6 +424,22 @@ impl App {
             ctx.self_review = Some(sr.clone());
             self.save_ctx(key, ctx)?;
         }
+        if !sr.structure_done && self.agents.contains_key("structure_reviewer") {
+            // The signals code measured (ADR 0035), from this machine's worktree when it has one.
+            self.compute_tiers(ctx);
+            let signals: Vec<Value> = ctx.tiers.iter().flat_map(|h| h.reasons.iter().filter(|r| r.starts_with("structure:"))
+                .map(move |r| json!({"at": h.id, "signal": r.trim_start_matches("structure: ")}))).collect();
+            let input = json!({"diff": diff, "changed_files": changed, "ticket": ticket, "signals": signals,
+                "signals_missing": ctx.tiers_missing});
+            ctx.self_review = Some(sr.clone());
+            let out = self.agent(key, ctx, "structure_reviewer", input).await?;
+            let mut found = structure_candidates(&out);
+            if multi { for f in &mut found { split_repo(&repos, &primary, f); } }
+            sr.candidates.extend(found);
+            sr.structure_done = true;
+            ctx.self_review = Some(sr.clone());
+            self.save_ctx(key, ctx)?;
+        }
 
         let anchors = new_side_lines(&diff);
         let max_nits = self.profile.review.max_nits;
@@ -364,7 +455,7 @@ impl App {
             };
             let input = json!({
                 "finding": {"claim": c["claim"], "file": prefixed(&c), "line": c["line"], "evidence": c["evidence"],
-                            "suggestion": c["suggestion"], "severity": c["severity"]},
+                            "suggestion": c["suggestion"], "severity": c["severity"], "kind": c["kind"]},
                 "pr": pr, "ticket": ticket, "diff": diff,
                 "known": sr.findings.iter().map(brief).collect::<Vec<_>>(),
             });
@@ -387,9 +478,25 @@ impl App {
                 Some(_) => "file",
             });
             let dup = v["duplicate_of"].as_str().is_some_and(|d| !d.is_empty());
+            let structure = c["kind"] == "structure";
+            // ADR 0035: a shape that reaches outside the diff never blocks; 3 kept per round at most.
+            if structure && c["outside_diff"] == true { f["severity"] = json!("nit"); }
+            let over_cap = structure && sr.findings.iter().filter(|x| x["kind"] == "structure").count() >= MAX_STRUCTURE;
+            if over_cap { f["reason"] = json!(format!("over the cap of {MAX_STRUCTURE} structure findings")); }
             let nits = sr.findings.iter().filter(|x| !blocks(x)).count();
-            if v["real"] == true && v["relevant"] == true && !dup && (blocks(&f) || nits < max_nits) {
-                f["comment"] = v["comment"].clone();
+            let keep = v["real"] == true && v["relevant"] == true && !dup && !over_cap && (blocks(&f) || nits < max_nits);
+            if keep { f["comment"] = v["comment"].clone(); }
+            // Stored like the review track's, so ADR 0024 counts the team's own runs too.
+            let repo = f["repo"].as_str().map(String::from).or(ctx.repo.clone());
+            self.db(|c| {
+                c.execute("INSERT OR REPLACE INTO findings (id, team_id, repo, source_role, json, verdict_real, verdict_relevant,
+                    verdict_severity, status) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                    params![format!("{key}-{fid}"), key, repo, f["source"].as_str(), f.to_string(), v["real"] == true,
+                        v["relevant"] == true, f["severity"].as_str(), if keep { "kept" } else { "rejected" }])?;
+                Ok(())
+            })?;
+            if keep {
+                self.guardrail_check(key, repo.as_deref(), &f)?;
                 sr.findings.push(f);
             } else {
                 sr.rejected.push(f);
@@ -418,6 +525,10 @@ impl App {
             }
             sr.auto_fixes += 1;
             ctx.feedback.push(text);
+            // ADR 0022: on `standard` a confirmed blocking finding means the route was too light.
+            if ctx.route == Some(crate::workflow::Route::Standard) {
+                return self.promote(ctx, crate::workflow::Trigger::BlockingFinding);
+            }
             return Ok(IssueState::Planning);
         }
         self.before_pr(key, ctx)
@@ -516,6 +627,13 @@ impl App {
         // reuse), so its forget can't remove the new checkout; then detached at the pinned head.
         self.finish_cleanups(key, Some(&self.run_host(ctx))).await?;
         self.prepare_review_checkout(key, ctx, &*exec, &name, &source, &pass.head).await?;
+        // 0037: the repo's checks, once per pass, before it is activated. A failed check is a
+        // result; an error from the gate call itself (Docker down, a lost worker) is retried.
+        let checks = match review_checks_skip(&repo, exec.worker().is_some()) {
+            Some(skip) => skip,
+            None => self.run_gate(key, ctx, crate::executor::GateKind::Green).await?.iter()
+                .map(|g| json!({"name": g.name, "ok": g.ok, "tail": crate::gates::tail(&g.output)})).collect(),
+        };
         // 6: the remaining network reads, then the pass becomes the current one.
         let mut ticket = Self::rv(ctx)?.ticket.clone();
         if ticket.is_none() {
@@ -533,9 +651,11 @@ impl App {
         r.info = info;
         r.ticket = ticket;
         r.ci = ci;
-        if !r.posted.is_empty() {
-            r.previous = std::mem::take(&mut r.posted);
-        }
+        r.checks = checks;
+        r.previous = carry_previous(&r.previous, &r.previous_status, std::mem::take(&mut r.posted));
+        r.previous_status.clear();
+        r.previous_done.clear();
+        r.uat = Value::Null;
         // `carried` and `verdict_set` (#24) are left alone: they belong to my submissions.
         r.head = pass.head.clone();
         r.merge_base = pass.merge_base.clone();
@@ -556,6 +676,8 @@ impl App {
         ctx.main.base_sha = Some(pass.merge_base.clone());
         ctx.main.pr = Some(Pr { id: r.info.id, url: r.info.url.clone() });
         ctx.main.pr_body = Some(r.info.description.clone());
+        // ADR 0018's risk tiers for the Guided view, from the pinned commits.
+        self.compute_tiers(ctx);
         // Logged with the save of the activated pass: a retry before it doesn't log it twice.
         ctx.save_events.push(("review_pass", json!({"head": r.head, "gen": pass.gen, "incremental": r.since.is_some(), "ci": r.ci})));
         // Older generations are no longer read: `since` is pinned under this one.
@@ -596,6 +718,9 @@ impl App {
                 continue;
             }
 
+            // The browser check joins the first round it can run in (CI green, a testing URL).
+            self.review_uat(key, ctx).await?;
+            let r = Self::rv(ctx)?.clone();
             let mut jobs: Vec<(&str, &str, &str)> = vec![];
             if r.round == 0 {
                 jobs.extend(LENSES.iter().map(|(l, f)| ("code_reviewer", *l, *f)));
@@ -614,7 +739,7 @@ impl App {
                 let later = r.round > 0;
                 let input = json!({
                     "lens": lens, "focus": focus, "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r),
-                    "ci": r.ci, "diff": diff, "changed_files": changed, "incremental": r.since.is_some(),
+                    "ci": r.ci, "checks": r.checks, "diff": diff, "changed_files": changed, "incremental": r.since.is_some(),
                     "revisions": Self::revisions(&r), "previous": r.previous,
                     "known": if later { r.findings.iter().map(brief).collect() } else { vec![] },
                     "rejected": if later { r.rejected.iter().map(brief).collect() } else { vec![] },
@@ -630,12 +755,61 @@ impl App {
                     rv.candidates.push(f);
                 }
                 rv.read.extend(read);
+                for st in out["payload"]["previous_status"].as_array().cloned().unwrap_or_default() {
+                    if let Some(id) = st["id"].as_str().filter(|id| rv.previous.iter().any(|p| p["id"] == *id)) {
+                        rv.previous_status.insert(id.to_string(), json!({"status": st["status"], "note": st["note"]}));
+                    }
+                }
                 rv.job_idx = i + 1;
                 self.save_ctx(key, ctx)?;
             }
             Self::rv(ctx)?.stage = "verify".into();
             self.save_ctx(key, ctx)?;
         }
+    }
+
+    /// The review track's browser check (ADR 0030), for repos whose `uat.tracks` has `review`.
+    /// Runs once per pass, in the first round where CI is green on the head and the CI bot's
+    /// testing URL is there; gives up after `uat.wait`. Its findings join this round's candidates.
+    async fn review_uat(&self, key: &str, ctx: &mut Ctx) -> Result<()> {
+        let repo = self.repo(ctx)?.clone();
+        let Some(cfg) = crate::uat::parse(&serde_json::to_value(&repo.uat)?)? else { return Ok(()) };
+        if !cfg.on_track("review") || Self::rv(ctx)?.uat["done"] == true { return Ok(()) }
+        let now = db::now();
+        let name = ctx.repo.clone().unwrap_or_default();
+        let r = Self::rv(ctx)?.clone();
+        let since = r.uat["since"].as_i64().unwrap_or(now);
+        let give_up = now - since >= cfg.wait_secs() as i64;
+        let not_run = |why: String| json!({"since": since, "done": true, "not_run": why});
+        let decided: Option<Value> = 'check: {
+            let Some(t) = &cfg.testing_url else { break 'check Some(not_run("no uat.testing_url (local mode runs on the issue track)".into())) };
+            if let Some(sec) = t.pr_comment.requires_section.as_deref().filter(|s| !r.info.description.contains(*s)) {
+                break 'check Some(not_run(format!("the PR body has no `{sec}`")));
+            }
+            let vcs = Vcs::for_repo(&self.root, &repo)?;
+            if r.ci != "green" {
+                let ci = vcs.ci(&repo, &name, &r.head).await?;
+                if ci != Ci::Success {
+                    break 'check give_up.then(|| not_run(format!("CI not green on the head within {} min", cfg.wait_secs() / 60)));
+                }
+            }
+            match cfg.testing_urls(&vcs.pr_comments(&repo, &name, r.info.id).await?) {
+                Err(why) if give_up || why.contains("not set") || why.contains("not on uat.hosts") => Some(not_run(why)),
+                Err(_) => None,
+                Ok(pages) => {
+                    let context = json!({"title": r.info.title, "description": r.info.description});
+                    let (findings, why) = self.run_uat(key, ctx, &cfg, &pages, context, None).await?;
+                    let rv = Self::rv(ctx)?;
+                    for mut f in findings {
+                        f["round"] = json!(rv.round);
+                        rv.candidates.push(f);
+                    }
+                    Some(json!({"since": since, "done": true, "not_run": why}))
+                }
+            }
+        };
+        Self::rv(ctx)?.uat = decided.unwrap_or_else(|| json!({"since": since, "done": false}));
+        self.save_ctx(key, ctx)
     }
 
     pub(crate) async fn light_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
@@ -645,7 +819,7 @@ impl App {
         let diff = snap.pass().diff.clone();
         let changed = snap.pass().changed.clone();
         let input = json!({
-            "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "ci": r.ci,
+            "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "ci": r.ci, "checks": r.checks,
             "diff": diff, "changed_files": changed, "previous": r.previous,
             "incremental": r.since.is_some(), "revisions": Self::revisions(&r),
         });
@@ -703,7 +877,7 @@ impl App {
     }
 
     /// Each candidate in a fresh verifier context (real / relevant / important).
-    async fn verify_round(&self, key: &str, ctx: &mut Ctx, diff: &str) -> Result<bool> {
+    pub(crate) async fn verify_round(&self, key: &str, ctx: &mut Ctx, diff: &str) -> Result<bool> {
         let anchors = new_side_lines(diff);
         let max_nits = self.profile.review.max_nits;
         {
@@ -715,7 +889,7 @@ impl App {
         loop {
             let r = Self::rv(ctx)?.clone();
             let Some(c) = r.candidates.first().cloned() else { return Ok(false) };
-            if r.findings.iter().chain(&r.rejected).any(|k| same_claim(k, &c)) {
+            if r.findings.iter().chain(&r.rejected).chain(&r.previous.iter().map(previous_as_finding).collect::<Vec<_>>()).any(|k| same_claim(k, &c)) {
                 Self::rv(ctx)?.candidates.remove(0);
                 self.save_ctx(key, ctx)?;
                 continue;
@@ -725,8 +899,9 @@ impl App {
                 "finding": {"claim": c["claim"], "file": c["file"], "line": c["line"], "evidence": c["evidence"],
                             "suggestion": c["suggestion"], "severity": c["severity"]},
                 "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "diff": diff,
-                "revisions": Self::revisions(&r),
-                "known": r.findings.iter().map(brief).collect::<Vec<_>>(),
+                "revisions": Self::revisions(&r), "checks": r.checks,
+                // Earlier posted comments, as `p…` ids: a candidate making one of their points is a duplicate.
+                "known": r.findings.iter().map(brief).chain(r.previous.iter().map(|p| brief(&previous_as_finding(p)))).collect::<Vec<_>>(),
             });
             if self.review_closed(ctx).await? { return Ok(true); }
             let out = self.agent(key, ctx, "verifier", input).await?;
@@ -744,6 +919,11 @@ impl App {
             let nits = r.findings.iter().filter(|x| !blocks(x)).count();
             let dup = v["duplicate_of"].as_str().is_some_and(|d| !d.is_empty());
             let mut keep = v["real"] == true && v["relevant"] == true && !dup;
+            if let Some(p) = v["duplicate_of"].as_str().filter(|d| r.previous.iter().any(|p| p["id"] == *d)) {
+                f["reason"] = json!(format!("already posted as {p}, still open"));
+                let note = r.previous_status.get(p).and_then(|s| s["note"].as_str()).unwrap_or_default().to_string();
+                r.previous_status.insert(p.to_string(), json!({"status": "open", "note": note}));
+            }
             if keep && !blocks(&f) && nits >= max_nits {
                 keep = false;
                 f["reason"] = json!(format!("nit over the cap of {max_nits}"));
@@ -774,6 +954,7 @@ impl App {
                 )?;
                 Ok(())
             })?;
+            if keep { self.guardrail_check(key, ctx.repo.as_deref(), &f)?; }
             self.save_ctx(key, ctx)?;
         }
     }
@@ -820,14 +1001,53 @@ impl App {
         if kept > 0 {
             summary.push_str(&format!(" {kept} of my comment(s) carried over from the earlier review, which wasn't posted because the PR changed."));
         }
+        if let Some(why) = r.uat["not_run"].as_str() {
+            summary.push_str(&format!(" Browser check not run: {why}."));
+        }
+        let still_open = open_previous(&r).len();
+        if still_open > 0 {
+            summary.push_str(&format!(" {still_open} earlier comment(s) still open."));
+        }
         ctx.inbox = Some(self.inbox_add(key, "pr_review", &format!("{key}: review drafted — {}", r.info.title),
-            json!({"url": r.info.url, "summary": summary, "findings": r.findings, "models": self.models_used(key)?, "quota": self.quota_used(key)?,
+            json!({"url": r.info.url, "summary": summary, "findings": r.findings, "still_open": open_previous(&r), "models": self.models_used(key)?, "quota": self.quota_used(key)?,
                    "how": "open the issue's Code review tab to edit and submit; `skip` = don't post"}))?);
         Ok(IssueState::MyReview)
     }
 
     /// Waits for my review from the app; `post` / `skip` also work on the inbox card.
     pub(crate) async fn my_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        self.backfill_tiers(ctx);
+        // Browser-check findings left unverified (e.g. the hand-off back to the loop failed): verify them.
+        let r = Self::rv(ctx)?;
+        if r.stage == "verify" && !r.candidates.is_empty() {
+            ctx.inbox = None;
+            self.db(|c| {
+                c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='pr_review' AND state='open'", [key])?;
+                Ok(())
+            })?;
+            return Ok(IssueState::ReviewLoop);
+        }
+        if self.uat_now_possible(ctx)? {
+            // The browser check was skipped for a missing skill that is there now: run it, and
+            // let the verifier see what it found before the review comes back to me.
+            if Self::rv(ctx)?.uat["done"] == true { Self::rv(ctx)?.uat = Value::Null; }
+            // The review is already mine: a check that can't run is said in it, not escalated.
+            if let Err(e) = self.review_uat(key, ctx).await {
+                let Some(b) = e.downcast_ref::<crate::flow::Blocked>() else { return Err(e) };
+                Self::rv(ctx)?.uat = json!({"since": db::now(), "done": true, "not_run": format!("blocked: {}", b.summary)});
+                self.save_ctx(key, ctx)?;
+            }
+            let r = Self::rv(ctx)?;
+            if !r.candidates.is_empty() {
+                r.stage = "verify".into();
+                ctx.inbox = None;
+                self.db(|c| {
+                    c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='pr_review' AND state='open'", [key])?;
+                    Ok(())
+                })?;
+                return Ok(IssueState::ReviewLoop);
+            }
+        }
         if let Some(a) = ctx.inbox.as_deref().map(|id| self.inbox_answer(id)).transpose()?.flatten() {
             match a.trim() {
                 v @ ("skip" | "post") => self.submit_drafts(key, ctx, if v == "post" { "comment" } else { "skip" })?,
@@ -884,7 +1104,8 @@ impl App {
                 "skip" => self.pass_done(key, ctx, "skipped")?,
                 v => {
                     let comments = review["comments"].as_array().cloned().unwrap_or_default();
-                    self.post_review(key, ctx, &id, v, review["head"].as_str(), &comments).await?
+                    let actions = review["previous_actions"].as_array().cloned().unwrap_or_default();
+                    self.post_review(key, ctx, &id, v, review["head"].as_str(), &comments, &actions).await?
                 }
             };
             self.finish_review(key, ctx, &id, from, state)?;
@@ -898,7 +1119,8 @@ impl App {
     /// Inline comments only (no summary comment); team-drafted ones carry the prefix.
     /// `head` is the PR head the submission was made on; none (saved by an older version) may
     /// be any earlier pass's, so it's refused like a stale one.
-    async fn post_review(&self, key: &str, ctx: &mut Ctx, id: &str, verdict: &str, head: Option<&str>, comments: &[Value]) -> Result<IssueState> {
+    #[allow(clippy::too_many_arguments)]
+    async fn post_review(&self, key: &str, ctx: &mut Ctx, id: &str, verdict: &str, head: Option<&str>, comments: &[Value], actions: &[Value]) -> Result<IssueState> {
         if self.review_closed(ctx).await? { return Ok(IssueState::Done); }
         let r = Self::rv(ctx)?;
         let live = r.info.head.clone();
@@ -922,12 +1144,39 @@ impl App {
             };
             let line = c["line"].as_u64().filter(|l| lines.contains(l));
             let text = if c["source"] == "team" { format!("{prefix}{body}") } else { body.to_string() };
-            let rec = json!({"file": file, "line": line, "text": text});
-            if Self::rv(ctx)?.posted.contains(&rec) {
+            let mut rec = json!({"file": file, "line": line, "text": text});
+            let same = |p: &Value| p["file"] == rec["file"] && p["line"] == rec["line"] && p["text"] == rec["text"];
+            if Self::rv(ctx)?.posted.iter().any(same) {
                 continue; // resumed after a crash mid-posting
             }
-            vcs.post_comment(&repo, &name, r.info.id, &r.head, file, line, &text).await?;
+            // A team draft the member didn't edit that repeats an open earlier comment: not posted.
+            if let Some(p) = duplicate_of_open(&r, c, line) {
+                self.event(key, "comment_deduped", json!({"file": file, "line": line, "previous": p}))?;
+                continue;
+            }
+            let posted = vcs.post_comment(&repo, &name, r.info.id, &r.head, file, line, &text).await?;
+            rec["vcs_id"] = json!(posted.id);
+            rec["thread_id"] = json!(posted.thread);
             Self::rv(ctx)?.posted.push(rec);
+            self.save_ctx(key, ctx)?;
+        }
+        // The member's choice per open earlier comment (ADR 0031): `reply` on its thread, or
+        // `resolve` it; `leave` (or nothing) posts nothing. Done ones are remembered across a crash.
+        for a in actions {
+            let (Some(pid), Some(action)) = (a["id"].as_str(), a["action"].as_str()) else { continue };
+            let Some(p) = r.previous.iter().find(|p| p["id"] == pid) else { continue };
+            let thread = p["thread_id"].as_str().unwrap_or_default();
+            let done = format!("{pid}:{action}");
+            if thread.is_empty() || action == "leave" || Self::rv(ctx)?.previous_done.contains(&done) { continue; }
+            match action {
+                "reply" => {
+                    let text = a["text"].as_str().map(str::trim).filter(|t| !t.is_empty()).unwrap_or("Still not addressed.");
+                    vcs.reply(&repo, &name, r.info.id, thread, text).await?;
+                }
+                "resolve" => vcs.resolve(&repo, &name, r.info.id, thread).await?,
+                _ => continue,
+            }
+            Self::rv(ctx)?.previous_done.push(done);
             self.save_ctx(key, ctx)?;
         }
         if matches!(verdict, "approve" | "request_changes") && r.verdict_set.as_deref() != Some(id) {
@@ -974,6 +1223,12 @@ impl App {
     }
 
     fn pass_done(&self, key: &str, ctx: &mut Ctx, how: &str) -> Result<IssueState> {
+        // ADR 0039 §4: the parts this pass showed are omitted from later passes while unchanged.
+        // A skipped pass was not read, so it doesn't count.
+        if how != "skipped" {
+            let seen: Vec<String> = crate::tiers::fingerprints(&ctx.tiers).collect();
+            ctx.reviewed.extend(seen);
+        }
         let r = Self::rv(ctx)?;
         r.last_reviewed = Some(r.head.clone());
         ctx.inbox = None; // the pr_review card closes with the state change
@@ -987,7 +1242,36 @@ impl App {
     }
 
     /// New commits → another pass (incremental); merged/declined → done.
+    /// The pass's browser check didn't run because its skill was missing, and the skill resolves
+    /// now (committed, or the local profile's copy, ADR 0030); not after a light review.
+    fn uat_now_possible(&self, ctx: &mut Ctx) -> Result<bool> {
+        let r = Self::rv(ctx)?.clone();
+        if r.stage == "light_done" { return Ok(false) }
+        // Re-run, still waiting for CI or the testing URL: try again every PR_CHECK_SECS until `uat.wait`.
+        if r.uat["done"] == false {
+            if db::now() < ctx.next_check { return Ok(false) }
+            ctx.next_check = db::now() + PR_CHECK_SECS;
+            return Ok(true);
+        }
+        let repo = self.repo(ctx)?.clone();
+        let Some(cfg) = crate::uat::parse(&serde_json::to_value(&repo.uat)?)? else { return Ok(false) };
+        // Reset by an interrupted re-run (e.g. it escalated): try again.
+        if r.uat.is_null() && cfg.on_track("review") { return Ok(true) }
+        if !r.uat["not_run"].as_str().is_some_and(|w| w.starts_with("skill ")) { return Ok(false) }
+        let Some(skill) = cfg.skill.as_deref() else { return Ok(false) };
+        Ok(self.uat_skill(ctx, skill)?.is_some())
+    }
+
+    /// Reviews whose pass activated before tiers (or ADR 0039's parts) existed get them once,
+    /// here (saved with the step).
+    fn backfill_tiers(&self, ctx: &mut Ctx) {
+        let never = ctx.tiers.is_empty() && ctx.tiers_missing.is_empty();
+        let old = !ctx.tiers.is_empty() && ctx.tiers_version < crate::tiers::VERSION;
+        if never || old { self.compute_tiers(ctx); }
+    }
+
     pub(crate) async fn review_watch(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        self.backfill_tiers(ctx);
         // A review submitted while watching (e.g. Approve after the first pass) still gets posted.
         let reviews = self.pending_reviews(key)?;
         if !reviews.is_empty() {
@@ -1191,6 +1475,49 @@ pub async fn list_requests(root: &Path, profile: &crate::profile::Profile, conn:
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn review_checks_run_only_where_they_can() {
+        use super::review_checks_skip;
+        let repo = |y: &str| serde_yaml::from_str::<crate::profile::Repo>(&format!("vcs: local\n{y}")).unwrap();
+        assert_eq!(review_checks_skip(&repo(""), false), Some(vec![]), "no checks: nothing shown");
+        assert_eq!(review_checks_skip(&repo("commands: {test: t}"), false), None);
+        assert_eq!(review_checks_skip(&repo("commands: {test: t}"), true), None, "a worker runs plain checks");
+        let host = repo("commands: {test: t, setup_host: npm ci}");
+        assert_eq!(review_checks_skip(&host, false), None);
+        let skipped = review_checks_skip(&host, true).unwrap();
+        assert!(skipped[0]["ok"].is_null() && skipped[0]["tail"].as_str().unwrap().contains("setup_host"), "{skipped:?}");
+    }
+
+    #[test]
+    fn earlier_comments_carry_until_addressed_and_never_post_twice() {
+        use super::*;
+        // Pass 1 posted one comment; pass 2 starts with it as p1.
+        let posted = vec![json!({"file": "a.rs", "line": 10, "text": "x can overflow", "vcs_id": "41", "thread_id": "41"})];
+        let prev = carry_previous(&[], &BTreeMap::new(), posted);
+        assert_eq!(prev[0]["id"], "p1");
+        // A reviewer says it's still open; nothing else posted: it stays p1 and shows as open.
+        let mut r = Review { previous: prev.clone(), ..Default::default() };
+        r.previous_status.insert("p1".into(), json!({"status": "open", "note": "still unchecked"}));
+        let open = open_previous(&r);
+        assert_eq!((open.len(), open[0]["note"].as_str()), (1, Some("still unchecked")));
+        // An unedited team draft at a nearby line repeats it: dropped. Member text, or an edit, posts.
+        r.findings = vec![json!({"file": "a.rs", "line": 12, "comment": "x can overflow here"})];
+        let draft = json!({"file": "a.rs", "line": 12, "text": "x can overflow here", "source": "team"});
+        assert_eq!(duplicate_of_open(&r, &draft, Some(12)).as_deref(), Some("p1"));
+        let edited = json!({"file": "a.rs", "line": 12, "text": "x can overflow here, see #12", "source": "team"});
+        assert_eq!(duplicate_of_open(&r, &edited, Some(12)), None);
+        let mine = json!({"file": "a.rs", "line": 12, "text": "x can overflow here"});
+        assert_eq!(duplicate_of_open(&r, &mine, Some(12)), None);
+        assert_eq!(duplicate_of_open(&r, &draft, Some(20)), None, "more than 3 lines away");
+        // Addressed: gone next pass; a new posted comment is renumbered after the open ones.
+        r.previous_status.insert("p1".into(), json!({"status": "addressed"}));
+        let next = carry_previous(&r.previous, &r.previous_status, vec![json!({"file": "b.rs", "line": 1, "text": "new"})]);
+        assert_eq!(next.len(), 1);
+        assert_eq!((next[0]["id"].as_str(), next[0]["file"].as_str()), (Some("p1"), Some("b.rs")));
+    }
+
     use super::*;
 
     #[test]
@@ -1278,7 +1605,13 @@ mod tests {
         let lock_path = std::fs::read_dir(root.join("data/reviews/manual")).unwrap()
             .map(|entry| entry.unwrap().path()).find(|path| path.extension().is_some_and(|ext| ext == "lock")).unwrap();
         let lock = std::fs::File::open(lock_path).unwrap();
-        lock.try_lock().unwrap();
+        // Another test's fork can hold a copy of the submit's lock fd until it execs: retry briefly.
+        let mut tries = 0;
+        while let Err(e) = lock.try_lock() {
+            tries += 1;
+            assert!(tries < 200, "{e:?}");
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
         assert!(submit_manual(root, &profile, "demo", 7, submission("approve", json!([]))).await.unwrap_err().to_string().contains("already being submitted"));
         drop(lock);
         run(&["checkout", "-q", "feature"]);
@@ -1332,5 +1665,21 @@ mod tests {
         assert!(ignored("app/package-lock.json") && ignored("dist/caroda.min.js") && !ignored("src/dist.ts"));
         assert!(security_relevant("+++ b/x\n+window.addEventListener('message', e => el.innerHTML = e.data)"));
         assert!(!security_relevant("-el.innerHTML = x\n+const y = 1"));
+    }
+}
+
+/// What `ReviewContext` stores instead of running the repo's checks (ADR 0037 decision 4), or
+/// `None` when they run: no checks → nothing; `stack:` → not run (a review is no box state);
+/// a worker with `setup_host` → not run (workers refuse it).
+fn review_checks_skip(repo: &crate::profile::Repo, worker: bool) -> Option<Vec<Value>> {
+    let not_run = |why: &str| Some(vec![json!({"name": "checks", "ok": null, "tail": why})]);
+    if crate::gates::check_commands(repo).next().is_none() {
+        Some(vec![])
+    } else if repo.stack.is_some() {
+        not_run("the repository has a stack box, and reviews don't start one yet")
+    } else if worker && repo.commands.setup_host.is_some() {
+        not_run("the review runs on a worker, and this repository's setup_host runs only on the local host")
+    } else {
+        None
     }
 }

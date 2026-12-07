@@ -472,7 +472,7 @@ mod tests {
     fn build_docker(dir: &Path, fail: bool) -> String {
         let docker = dir.join("docker");
         crate::worker::testing::write_script(&docker, &format!(
-            "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/docker.log\"\ncat > \"$d/ctx.tar\"\necho '#1 step one'\necho '#2 done' >&2\nexit {}\n",
+            "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\nd=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$d/docker.log\"\ncat > \"$d/ctx.tar\"\necho '#1 step one'\necho '#2 done' >&2\nexit {}\n",
             u8::from(fail)));
         docker.to_string_lossy().into_owned()
     }

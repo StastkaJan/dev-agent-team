@@ -111,6 +111,9 @@ pub struct ToolConn {
     pub worker: String,
     /// One ping's round trip, right after the handshake.
     pub rtt: Duration,
+    /// The protocol version the hello agreed (ADR 0017).
+    #[allow(dead_code)] // one version is supported today
+    pub version: u32,
     /// A paired worker's path for this connection; `None` for ssh and `command:`.
     pub via: Option<dat_remote::endpoint::Via>,
     /// A paired worker's release and update state from its welcome; `None` for ssh and `command:`.
@@ -219,13 +222,13 @@ impl ToolConn {
         stderr: Arc<Mutex<Vec<u8>>>) -> Result<ToolConn> {
         let mut r = BufReader::new(r);
         let closed = || format!("worker {name}: the connection closed during the handshake");
-        proto::write_msg(&mut w, &Msg::Hello { version: proto::VERSION, client: client.into() }).await.with_context(closed)?;
+        proto::write_msg(&mut w, &Msg::hello(client)).await.with_context(closed)?;
         let reply = match proto::read_line_capped(&mut r, LINE_MAX).await.with_context(closed)? {
             Line::Text(l) => l,
             Line::TooLong => bail!("worker {name}: its handshake reply is longer than {LINE_MAX} bytes"),
             Line::Eof => bail!(closed()),
         };
-        let worker = proto::check_hello_reply(name, &proto::decode(&reply)?)?;
+        let proto::Agreed { worker, version, .. } = proto::check_hello_reply(name, &proto::decode(&reply)?)?;
         let (tx, mut out) = mpsc::channel::<Msg>(64);
         let (inbox, rx) = mpsc::channel::<Msg>(256);
         let writer = tokio::spawn(async move {
@@ -244,7 +247,7 @@ impl ToolConn {
                 }
             }
         });
-        let mut c = ToolConn { worker, rtt: Duration::ZERO, via: None, release: None, update: None, relay_token: None, tx, rx, stderr, secrets: vec![], tail_cap: STDERR_TAIL, asked: 0,
+        let mut c = ToolConn { worker, rtt: Duration::ZERO, version, via: None, release: None, update: None, relay_token: None, tx, rx, stderr, secrets: vec![], tail_cap: STDERR_TAIL, asked: 0,
             _child: child, tasks: vec![writer.abort_handle(), reader.abort_handle()] };
         let sent = Instant::now();
         c.send(Msg::Ping(1)).await?;

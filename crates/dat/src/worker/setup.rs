@@ -124,7 +124,8 @@ pub fn context_for(root: &Path, image: &str, bin: &Path) -> Result<Context> {
             ("Dockerfile", 0o644, &read("images/agent-base/Dockerfile")?),
             ("dat-box", 0o755, &read("images/agent-base/dat-box")?),
         ]),
-        "dat/agent-playwright" => ustar(&[("Dockerfile", 0o644, &read("images/agent-playwright/Dockerfile")?)]),
+        "dat/agent-playwright" => ustar(&[("Dockerfile", 0o644, &read("images/agent-playwright/Dockerfile")?),
+            ("browser.mjs", 0o644, &read("images/agent-playwright/browser.mjs")?), ("browser.test.mjs", 0o644, &read("images/agent-playwright/browser.test.mjs")?)]),
         "dat/proxy" => {
             let bin = std::fs::read(bin).with_context(|| bin.display().to_string())?;
             ustar(&[("Dockerfile", 0o644, &read("images/proxy/prebuilt.Dockerfile")?), ("dat-proxy", 0o755, &bin)])
@@ -968,7 +969,7 @@ mod tests {
         let bin = tmp.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         crate::worker::testing::write_script(&bin.join("docker"),
-            "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\nd=$(dirname \"$0\")\necho \"$*\" >> \"$d/docker.log\"\ncat > \"$d/ctx.tar\"\necho '#1 step one'\nexit ${FAIL:-0}\n");
+            "#!/bin/sh\n[ \"$1\" = noop ] && exit 0\nd=$(dirname \"$0\")\nprintf '%s\\n' \"$*\" >> \"$d/docker.log\"\ncat > \"$d/ctx.tar\"\necho '#1 step one'\nexit ${FAIL:-0}\n");
         let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap_or_default());
         let root = tmp.path().join("worker");
         let dat = crate::worker::testing::test_dat_exe();

@@ -49,15 +49,17 @@ pub async fn dispatch(host: Arc<Host>, call: &str, args: Value) -> Result<Value,
             blocking(host, move |h| h.findings(key)).await
         }
         "submit_review" => {
-            let (key, verdict, summary, comments, head): (String, String, String, Value, Option<String>) = (
+            let (key, verdict, summary, comments, head, previous): (String, String, String, Value, Option<String>, Option<Value>) = (
                 arg(&args, "key")?,
                 arg(&args, "verdict")?,
                 arg(&args, "summary")?,
                 arg(&args, "comments")?,
                 arg(&args, "head")?,
+                arg(&args, "previous_actions")?,
             );
+            let opened: Option<Value> = arg(&args, "opened")?;
             blocking(host, move |h| {
-                h.submit_review(key, verdict, summary, comments, head)
+                h.submit_review(key, verdict, summary, comments, head, previous, opened)
             })
             .await
         }
@@ -101,6 +103,7 @@ pub async fn dispatch(host: Arc<Host>, call: &str, args: Value) -> Result<Value,
             .await?;
             Ok(Value::Null)
         }
+        "connections" => json(host.connections(arg(&args, "fresh")?).await?),
         "hosts" => json(host.hosts(arg(&args, "repo")?, arg(&args, "review")?).await?),
         "move_run" => {
             host.move_run(arg(&args, "key")?, arg(&args, "host")?).await?;

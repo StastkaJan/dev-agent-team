@@ -934,7 +934,12 @@ async fn a_second_bind_replaces_the_stale_socket() {
     first.abort();
     let _ = first.await;
     assert!(sock.exists(), "the stale socket is left behind");
-    assert!(Client::connect_local(&sock).await.is_err());
+    // The aborted server's listener goes when its tasks unwind, not at once on a busy runner.
+    let t0 = std::time::Instant::now();
+    while Client::connect_local(&sock).await.is_ok() {
+        assert!(t0.elapsed() < std::time::Duration::from_secs(5), "the aborted server still accepts");
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     tokio::spawn(
         Server::bind(host, &[])
             .await

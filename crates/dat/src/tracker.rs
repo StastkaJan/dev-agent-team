@@ -46,6 +46,9 @@ pub struct Issue {
     pub updated: String,
     #[serde(default)]
     pub due: String,
+    /// The tracker's issue type (Jira `issuetype`: Bug, Story, Task); ADR 0032's escape report.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub issue_type: String,
 }
 
 impl Issue {
@@ -79,9 +82,7 @@ impl Tracker {
         match p.tracker.kind.as_str() {
             "local" => Ok(Tracker::Local { dir: root.join(&p.tracker.local_dir) }),
             "jira" => {
-                let env = crate::config::secrets(root)?;
-                let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).cloned();
-                let (Some(email), Some(token)) = (get("JIRA_EMAIL"), get("JIRA_TOKEN")) else {
+                let crate::connections::Auth::Secret { user: email, token, .. } = crate::connections::resolve(root, "jira", "")? else {
                     let base = p.tracker.base_url.trim_end_matches('/').to_string();
                     // accountId never changes; looking it up costs a ~2 s acli call.
                     let cache = root.join("data/cache/jira-me");
@@ -193,6 +194,19 @@ impl Tracker {
         }
     }
 
+    /// Whether a comment on `key` contains `marker`: the effect runner's check before it writes
+    /// a comment again (ADR 0013).
+    pub async fn has_comment(&self, key: &str, marker: &str) -> Result<bool> {
+        match self {
+            Tracker::Local { dir } => match std::fs::read_to_string(dir.join(format!("{key}.comments.log"))) {
+                Ok(log) => Ok(log.contains(marker)),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e.into()),
+            },
+            Tracker::Jira { .. } | Tracker::Acli { .. } => Ok(self.get(key).await?.comments.iter().any(|c| c.body.contains(marker))),
+        }
+    }
+
     pub async fn comment(&self, key: &str, text: &str) -> Result<()> {
         match self {
             Tracker::Local { dir } => {
@@ -227,7 +241,7 @@ async fn acli(args: &[&str]) -> Result<Value> {
         .context("running acli (https://developer.atlassian.com/cloud/acli/)")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
-        bail!("acli {}: {}", args[..3.min(args.len())].join(" "), err.trim().chars().take(300).collect::<String>());
+        return Err(crate::net::cli_error(format!("acli {}: {}", args[..3.min(args.len())].join(" "), err.trim().chars().take(300).collect::<String>()), &err));
     }
     let text = String::from_utf8(out.stdout)?;
     Ok(if text.trim().is_empty() { Value::Null } else { serde_json::from_str(&text)? })
@@ -246,8 +260,8 @@ async fn acli_me() -> Result<String> {
     bail!("could not find my Jira accountId (no issue assigned to or reported by me)")
 }
 
-const FIELDS: [&str; 9] =
-    ["summary", "description", "labels", "comment", "status", "priority", "created", "updated", "duedate"];
+const FIELDS: [&str; 10] =
+    ["summary", "description", "labels", "comment", "status", "priority", "created", "updated", "duedate", "issuetype"];
 
 fn jira_issue(i: &Value, base: &str, me: &str) -> Issue {
     let f = &i["fields"];
@@ -261,6 +275,7 @@ fn jira_issue(i: &Value, base: &str, me: &str) -> Issue {
         created: f["created"].as_str().unwrap_or_default().to_string(),
         updated: f["updated"].as_str().unwrap_or_default().to_string(),
         due: f["duedate"].as_str().unwrap_or_default().to_string(),
+        issue_type: f["issuetype"]["name"].as_str().unwrap_or_default().to_string(),
         description: adf_text(&f["description"]),
         labels: f["labels"]
             .as_array()
@@ -349,6 +364,7 @@ mod tests {
             created: String::new(),
             updated: String::new(),
             due: String::new(),
+            issue_type: String::new(),
             comments: comments
                 .into_iter()
                 .map(|(by_me, b)| Comment { id: String::new(), by_me, body: b.into(), author: String::new(), created: String::new() })
@@ -376,5 +392,18 @@ mod tests {
         assert_eq!(doc["content"].as_array().unwrap().len(), 2);
         assert_eq!(doc["content"][0]["content"][1]["marks"][0]["attrs"]["href"], "https://bb.org/pr/1");
         assert_eq!(adf_text(&doc), "PR: https://bb.org/pr/1 done\nsecond");
+    }
+}
+
+#[cfg(test)]
+mod issue_type_tests {
+    #[test]
+    fn a_jira_issue_keeps_its_type_and_an_old_record_reads_without_one() {
+        let v = serde_json::json!({"key": "PL-2", "fields": {"summary": "s", "issuetype": {"name": "Bug"}, "priority": {"id": "3", "name": "Medium"}}});
+        let i = super::jira_issue(&v, "https://x.atlassian.net", "me");
+        assert_eq!((i.issue_type.as_str(), i.priority_rank), ("Bug", Some(3)));
+        assert_eq!(serde_json::to_value(&i).unwrap()["issue_type"], "Bug");
+        let old: super::Issue = serde_json::from_value(serde_json::json!({"key": "PL-1", "summary": "s"})).unwrap();
+        assert!(old.issue_type.is_empty() && serde_json::to_value(&old).unwrap().get("issue_type").is_none());
     }
 }

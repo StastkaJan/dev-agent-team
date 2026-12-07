@@ -7,8 +7,9 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import "@xterm/xterm/css/xterm.css";
 import { ago, MOBILE } from "./util";
 
-/// A host terminal (`term_list`): a tmux session that outlives the app.
-interface Term { id: string; title: string; cwd: string; created: number; attached: number }
+/// A host terminal (`term_list`): a tmux session that outlives the app. `job`: a worker's agent
+/// job (ADR 0007), attached read-only and stopped by cancelling the job, not here.
+interface Term { id: string; title: string; cwd: string; created: number; attached: number; job?: boolean }
 type TermMsg = { data?: string; closed?: string };
 
 /// A credential a claude/codex terminal can run on (`term_creds`, from `dat agent-term --list`).
@@ -72,7 +73,7 @@ export default function Terminals({ compact }: { compact?: boolean }) {
       {list?.map((t) => <div key={t.id} className={`terms-tab${t.id === active && !creating ? " on" : ""}`}>
         <button role="tab" aria-selected={t.id === active && !creating} title={`${t.cwd} · opened ${ago(t.created)}`}
           onClick={() => { setActive(t.id); setCreating(false); }}>{label(t)}</button>
-        <button className="terms-close" aria-label={`Close ${label(t)}`} title="Close" onClick={() => close(t)}>×</button>
+        {!t.job && <button className="terms-close" aria-label={`Close ${label(t)}`} title="Close" onClick={() => close(t)}>×</button>}
       </div>)}
       {list && <button className={`terms-new${creating || empty ? " on" : ""}`} onClick={() => setCreating(true)}>+ New terminal</button>}
     </div>

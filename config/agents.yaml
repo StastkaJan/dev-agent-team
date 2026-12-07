@@ -13,6 +13,8 @@ agents:
   scout:          { model: opus, max_turns: 30 }
   manager:        { model: opus }
   manager_tiebreak: { model: opus, max_turns: 20 }
+  # ADR 0021: called only where the chunk loop would escalate; reads its input, returns one action.
+  chunk_lead:     { model: sonnet, max_turns: 10, tools: [Read], workspace: { mode: none } }
   test_author:
     model: opus
     tools: [Read, Grep, Glob, Edit, Write, Bash]
@@ -27,7 +29,11 @@ agents:
   chunk_reviewer: { model: opus }
   code_reviewer:  { model: opus, max_turns: 120 }
   gap_hunter:     { model: opus, output_schema: schemas/code_reviewer.json }
-  verifier:       { model: opus, max_turns: 20 }
+  verifier:       { model: opus, max_turns: 40 }
+  # Plan review (workflows.md › Plan review): the manager's plan before plan approval.
+  plan_reviewer:  { model: opus, max_turns: 40 }
+  # ADR 0035: structure only, with the simpler shape; CODE_REVIEW of the team's own branch.
+  structure_reviewer: { model: opus, max_turns: 80 }
   qa:
     model: opus
     tools: [Read, Grep, Glob, Edit, Write, Bash]
@@ -37,9 +43,20 @@ agents:
   uat:
     model: opus
     image: dat/agent-playwright
-    tools: [Bash]
+    # The browser is the `browser` MCP server the runner adds (browser.mjs); Read is for /job/input.json.
+    tools: [Read]
     workspace: { mode: none }
   pr_writer:      { model: haiku, max_turns: 15 }
+  # ADR 0022's quick and standard routes of the team package: one lead implements and writes the PR text.
+  lead:
+    model: opus
+    prompt: packages/opus-light/work.md
+    output_schema: schemas/pr_writer.json
+    tools: [Read, Grep, Glob, Edit, Write, Bash]
+    workspace: { mode: rw }
+    egress: [+registry.npmjs.org, +repo.packagist.org]
+    timeout_secs: 2400
+    max_turns: 120
   curator:        { model: opus }
   log_checker:
     model: opus

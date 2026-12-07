@@ -70,6 +70,8 @@ impl Drop for ContainerCleanup {
     fn drop(&mut self) {
         docker_call_sync("docker", &["rm", "-f", &self.name], FREEZE.call);
         let _ = std::fs::remove_file(&self.allow);
+        // The job's registry credentials for dat-proxy's mirror (gates::write_registry_file).
+        let _ = std::fs::remove_file(self.allow.with_extension("registries"));
         if let Some(g) = &self.grant { let _ = std::fs::remove_file(g); }
     }
 }
@@ -81,7 +83,11 @@ pub(crate) const CODEX_START: &str = r#"if [ -n "$CODEX_AUTH_JSON" ]; then mkdir
 
 const TASK: &str = "Your job input is in /job/input.json. Read it, do the job described by \
 your role, and finish by returning the structured output. If the input has \
-`requester_instructions`, follow them where they fit your role.";
+`requester_instructions`, follow them where they fit your role. If `diff` is a \
+path, the diff is in that file: Grep `^diff --git` there for the file index, then Read the parts you need.";
+
+/// Where `job_dir` puts the input's `diff`.
+const DIFF_FILE: &str = "/job/diff.patch";
 
 fn mount(host: &Path, target: &str, mode: &str) -> [String; 2] {
     ["-v".into(), format!("{}:{target}:{mode}", host.display())]
@@ -169,6 +175,44 @@ pub(crate) fn base_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &
     args
 }
 
+/// The role whose job gets the browser MCP (`images/agent-playwright/browser.mjs`).
+pub const BROWSER_ROLE: &str = "uat";
+
+/// The browser job's two directories in its job dir: `uat-out` (empty; the browser writes its
+/// `checks.jsonl` there) and `built`, a link to the build output named by `browser.built` in
+/// the input (relative to the worktree, kept inside it), else an empty directory.
+fn prepare_browser(job: &Job) -> Result<()> {
+    let (out, built) = (job.job_dir.join("uat-out"), job.job_dir.join("built"));
+    let _ = std::fs::remove_dir_all(&out);
+    std::fs::create_dir_all(&out)?;
+    match std::fs::symlink_metadata(&built) {
+        Ok(m) if m.is_dir() => std::fs::remove_dir_all(&built)?,
+        Ok(_) => std::fs::remove_file(&built)?,
+        Err(_) => {}
+    }
+    let input: serde_json::Value = serde_json::from_slice(&std::fs::read(job.job_dir.join("input.json"))?)?;
+    match (input["browser"]["built"].as_str(), job.worktree) {
+        (Some(rel), Some(wt)) => {
+            let root = wt.canonicalize()?;
+            let dir = root.join(rel).canonicalize().with_context(|| format!("build output {rel}"))?;
+            anyhow::ensure!(dir.starts_with(&root) && dir.is_dir(), "build output {rel} is not a directory inside the worktree");
+            std::os::unix::fs::symlink(&dir, &built)?;
+        }
+        _ => std::fs::create_dir_all(&built)?,
+    }
+    Ok(())
+}
+
+/// The browser's own record of each page load (`page`, `url`, `debug_ok`) as `_checks` in the
+/// output, always set: an agent can't put its own there.
+fn attach_checks(out: &mut Outcome, job_dir: &Path) {
+    let lines = std::fs::read_to_string(job_dir.join("uat-out/checks.jsonl")).unwrap_or_default();
+    let checks: Vec<serde_json::Value> = lines.lines().filter_map(|l| serde_json::from_str(l).ok()).collect();
+    if let Some(serde_json::Value::Object(o)) = out.output.as_mut() {
+        o.insert("_checks".into(), checks.into());
+    }
+}
+
 /// `docker run` arguments for a job. Pure, so the access rules are testable.
 pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) -> Vec<String> {
     let a = job.agent;
@@ -179,6 +223,11 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     }
 
     args.extend(mount(job.job_dir, "/job", "ro"));
+    if a.role == BROWSER_ROLE {
+        // `prepare_browser` made both: the browser's checks out, the build output in (ADR 0030).
+        args.extend(mount(&job.job_dir.join("uat-out"), "/uat-out", "rw"));
+        args.extend(mount(&job.job_dir.join("built"), "/built", "ro"));
+    }
     if let (Some(wt), mode) = (job.worktree, a.workspace.mode.as_str()) {
         match mode {
             // A glob path can't be mounted (glob layouts spec §5.1): its files are put back
@@ -256,10 +305,13 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
         ]
         .map(String::from),
     );
-    if let Some(m) = job.mcp {
-        let servers: serde_json::Map<String, serde_json::Value> = m.servers.iter().map(|s| (s.clone(), serde_json::json!({
-            "type": "http", "url": format!("{}/{s}", m.base()),
-            "headers": {"Authorization": "Bearer ${DAT_MCP_KEY}"}}))).collect();
+    let mut servers: serde_json::Map<String, serde_json::Value> = job.mcp.iter().flat_map(|m| m.servers.iter().map(|s| (s.clone(), serde_json::json!({
+        "type": "http", "url": format!("{}/{s}", m.base()),
+        "headers": {"Authorization": "Bearer ${DAT_MCP_KEY}"}})))).collect();
+    if a.role == BROWSER_ROLE {
+        servers.insert("browser".into(), serde_json::json!({"type": "stdio", "command": "node", "args": ["/opt/dat-uat/browser.mjs"]}));
+    }
+    if !servers.is_empty() {
         args.extend(["--mcp-config".into(), serde_json::json!({"mcpServers": servers}).to_string(), "--strict-mcp-config".into()]);
     }
     if a.subagents {
@@ -291,6 +343,9 @@ pub struct Outcome {
     pub timed_out: bool,
     /// Stopped at --max-turns, usually mid-work.
     pub max_turns: bool,
+    /// Turns the job took (ADR 0029: turns used against `max_turns`); absent when 0.
+    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    pub turns: u32,
     /// A glob role's read-only files the executor put back after the job (Grill round 1):
     /// absent on the wire when none, so other jobs' outcomes are as before.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -299,6 +354,8 @@ pub struct Outcome {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub restored_paths: Vec<String>,
 }
+
+fn is_zero_u32(n: &u32) -> bool { *n == 0 }
 
 fn is_zero(n: &usize) -> bool {
     *n == 0
@@ -376,11 +433,80 @@ pub fn redact(line: &str, secret: &str) -> String {
     if secret.is_empty() { line.to_string() } else { line.replace(secret, "<redacted>") }
 }
 
-/// `text` without the job's MCP key: on a worker it is a laptop grant's (run host spec §6.2).
-fn redact_mcp_key(text: &str, job: &Job<'_>) -> String {
-    match job.mcp {
-        Some(m) => redact(text, &m.key),
-        None => text.to_string(),
+/// What `read` needs of a job: a fresh one's, or (`adopt`) one a previous daemon started.
+struct Reading<'a> {
+    id: &'a str,
+    job_dir: &'a Path,
+    timeout: std::time::Duration,
+    /// The login's value.
+    token: &'a str,
+    /// On a worker, a laptop grant's (run host spec §6.2).
+    mcp_key: Option<&'a str>,
+}
+
+impl Reading<'_> {
+    fn of<'a>(job: &'a Job<'_>) -> Reading<'a> {
+        Reading { id: job.id, job_dir: job.job_dir, timeout: std::time::Duration::from_secs(job.agent.timeout_secs),
+            token: &job.token.1, mcp_key: job.mcp.map(|m| m.key.as_str()) }
+    }
+
+    /// `text` without the job's MCP key.
+    fn redact_mcp_key(&self, text: &str) -> String {
+        match self.mcp_key {
+            Some(k) => redact(text, k),
+            None => text.to_string(),
+        }
+    }
+}
+
+/// The agent's `docker run`: this process's child, or (a worker with tmux, ADR 0007) a tmux
+/// session with the lines `read` should skip (an adopted job's, already sent).
+enum Proc {
+    Child(tokio::process::Child, StderrTail),
+    Session(crate::worker::tmux::Job, usize),
+}
+
+impl Proc {
+    fn exited(&mut self) -> bool {
+        match self {
+            Proc::Child(c, _) => c.try_wait().is_ok_and(|s| s.is_some()),
+            Proc::Session(j, _) => j.ended(),
+        }
+    }
+
+    /// Kills it without waiting (a session: ends it).
+    fn kill_now(self) {
+        match self {
+            Proc::Child(mut c, _) => drop(c.start_kill()),
+            Proc::Session(j, _) => drop(j),
+        }
+    }
+
+    /// Waits up to `limit` for it to end, then kills it.
+    async fn stop(mut self, limit: std::time::Duration) {
+        let until = std::time::Instant::now() + limit;
+        while !self.exited() && std::time::Instant::now() < until {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        match self {
+            Proc::Child(mut c, _) => drop(c.kill().await),
+            Proc::Session(j, _) => drop(j),
+        }
+    }
+}
+
+/// The agent's stdout lines: from its pipe, or from a session's `out` file.
+enum Lines {
+    Pipe(tokio::io::Lines<BufReader<tokio::process::ChildStdout>>),
+    Tail(crate::worker::tmux::Tail),
+}
+
+impl Lines {
+    async fn next_line(&mut self) -> std::io::Result<Option<String>> {
+        match self {
+            Lines::Pipe(l) => l.next_line().await,
+            Lines::Tail(t) => t.next_line().await,
+        }
     }
 }
 
@@ -620,13 +746,21 @@ async fn box_state(docker: &str, name: &str, root: &str, limit: std::time::Durat
     Ok(Some(BoxState { running, paused, ours }))
 }
 
+/// Whether `image` is on this machine (run preflight, ADR 0032).
+pub(crate) async fn image_present(image: &str) -> Result<bool> {
+    Ok(docker_call("docker", &["image", "inspect", image], FREEZE.call).await?.status.success())
+}
+
 /// Pulls `image` unless it is here, so a slow pull never happens while a box is frozen.
 async fn ensure_image(docker: &str, image: &str, limits: FreezeLimits) -> Result<()> {
     anyhow::ensure!(!image.starts_with('-') && !image.chars().any(char::is_whitespace), "agent image {image:?} is not an image name");
     if docker_call(docker, &["image", "inspect", image], limits.call).await?.status.success() {
         return Ok(());
     }
-    anyhow::ensure!(docker_call(docker, &["pull", image], limits.pull).await?.status.success(), "docker pull {image} failed");
+    // A failed pull is the registry's or the network's fault (ADR 0029): retried, not escalated.
+    if !docker_call(docker, &["pull", image], limits.pull).await?.status.success() {
+        return Err(crate::net::Offline(format!("docker pull {image} failed")).into());
+    }
     Ok(())
 }
 
@@ -696,26 +830,26 @@ impl Drop for BoxFreeze {
 struct Starting<'a> {
     docker: &'a str,
     name: &'a str,
-    child: Option<tokio::process::Child>,
+    proc: Option<Proc>,
     limit: std::time::Duration,
 }
 
 impl Drop for Starting<'_> {
     fn drop(&mut self) {
-        let Some(mut child) = self.child.take() else { return };
+        let Some(mut proc) = self.proc.take() else { return };
         docker_call_sync(self.docker, &["rm", "-f", self.name], self.limit);
         let until = std::time::Instant::now() + self.limit;
-        while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < until {
+        while !proc.exited() && std::time::Instant::now() < until {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
-        let _ = child.start_kill();
+        proc.kill_now();
         docker_call_sync(self.docker, &["rm", "-f", self.name], self.limit);
     }
 }
 
 /// Waits until `container` runs or ended (its mounts are resolved then) or the `docker run`
 /// process is gone (true), or `limit` passed (false). The deadline bounds every poll too.
-async fn wait_started(docker: &str, container: &str, child: &mut tokio::process::Child, limit: std::time::Duration) -> bool {
+async fn wait_started(docker: &str, container: &str, child: &mut Proc, limit: std::time::Duration) -> bool {
     let until = std::time::Instant::now() + limit;
     loop {
         let left = until.saturating_duration_since(std::time::Instant::now());
@@ -724,7 +858,7 @@ async fn wait_started(docker: &str, container: &str, child: &mut tokio::process:
         }
         let out = docker_call(docker, &["inspect", "-f", "{{.State.Status}}", container], left).await;
         if out.is_ok_and(|o| matches!(String::from_utf8_lossy(&o.stdout).trim(), "running" | "paused" | "exited" | "dead"))
-            || child.try_wait().is_ok_and(|s| s.is_some())
+            || child.exited()
         {
             return true;
         }
@@ -735,11 +869,71 @@ async fn wait_started(docker: &str, container: &str, child: &mut tokio::process:
 /// `run` with the prompt and schema already loaded. `on_line` sees each raw stream line with
 /// its signal: a worker forwards the raw lines into the laptop's transcript.
 pub async fn run_with(job: &Job<'_>, schema: &str, prompt: &str, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
-    run_with_docker("docker", FREEZE, job, schema, prompt, on_line).await
+    run_with_docker("docker", FREEZE, job, schema, prompt, None, on_line).await
+}
+
+/// `run_with`, the container in a tmux session of `host` (a worker's job, ADR 0007).
+pub async fn run_in(job: &Job<'_>, schema: &str, prompt: &str, host: &crate::worker::tmux::Host, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
+    run_with_docker("docker", FREEZE, job, schema, prompt, Some(host), on_line).await
+}
+
+/// Follows agent job `id`, which a previous daemon started in its tmux session, to its outcome:
+/// its stdout past the `seen` lines already sent goes to `on_line`, redacted as `run_with`
+/// would with the login read back from the running container. Cancelled (dropped), it ends
+/// the session and removes the container and `allow`, as a fresh job's cancel does.
+pub async fn adopt(docker: &str, tmux: std::sync::Arc<dat_remote::server::term::Tmux>, job_dir: &Path, id: &str, seen: usize,
+    allow: PathBuf, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
+    use crate::worker::tmux::{Adopt, Job as SessionJob, Spool};
+    let spool = Spool::of(job_dir);
+    let a: Adopt = serde_json::from_str(&std::fs::read_to_string(spool.adopt()).context("the job can't be followed on")?)?;
+    let session = dat_remote::server::term::job_session(id).context("invalid job id")?;
+    let name = format!("dat-{id}");
+    let job = SessionJob::adopt(tmux, &session, spool);
+    let _cleanup = Adopted { docker: docker.to_string(), name: name.clone(), allow };
+    let env = docker_call(docker, &["inspect", "-f", "{{range .Config.Env}}{{println .}}{{end}}", &name], FREEZE.call).await?;
+    let prefix = format!("{}=", a.token_var);
+    let token = String::from_utf8_lossy(&env.stdout).lines().find_map(|l| l.strip_prefix(&prefix).map(str::to_string))
+        .filter(|_| env.status.success()).context("its container is gone, so its output can't be redacted")?;
+    let left = (a.deadline - crate::db::now()).max(1) as u64;
+    let r = Reading { id, job_dir, timeout: std::time::Duration::from_secs(left), token: &token, mcp_key: None };
+    read(docker, &r, Proc::Session(job, seen), on_line).await
+}
+
+/// `ContainerCleanup` of an adopted job, with the daemon's docker.
+struct Adopted {
+    docker: String,
+    name: String,
+    allow: PathBuf,
+}
+
+impl Drop for Adopted {
+    fn drop(&mut self) {
+        docker_call_sync(&self.docker, &["rm", "-f", &self.name], FREEZE.call);
+        let _ = std::fs::remove_file(&self.allow);
+        let _ = std::fs::remove_file(self.allow.with_extension("registries"));
+    }
+}
+
+/// Starts the container's session: a fresh spool, `adopt.json` when a restarted daemon may follow
+/// the job on (`host.adoptable` and nothing else the daemon holds in memory: MCP, a Codex
+/// schema, the browser's checks).
+fn start_session(docker: &str, job: &Job<'_>, host: &crate::worker::tmux::Host, args: &[String], codex: bool) -> Result<Proc> {
+    use crate::worker::tmux::{script, Adopt, Job as SessionJob, Spool};
+    let name = dat_remote::server::term::job_session(job.id).context("invalid job id")?;
+    let spool = Spool::of(job.job_dir);
+    let text = script(&spool, &job.job_dir.join("stream.jsonl"), docker, args);
+    let mut env = vec![(job.token.0.as_str(), job.token.1.as_str())];
+    env.extend(job.mcp.map(|m| ("DAT_MCP_KEY", m.key.as_str())));
+    let session = SessionJob::start(host.tmux.clone(), &name, job.job_dir, spool, &text, &env)?;
+    if host.adoptable && job.mcp.is_none() && !codex && job.agent.role != BROWSER_ROLE {
+        let a = Adopt { token_var: job.token.0.clone(), deadline: crate::db::now() + job.agent.timeout_secs as i64 };
+        std::fs::write(Spool::of(job.job_dir).adopt(), serde_json::to_string(&a)?)?;
+    }
+    Ok(Proc::Session(session, 0))
 }
 
 async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, schema: &str, prompt: &str,
-    on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
+    host: Option<&crate::worker::tmux::Host>, on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
     let a = job.agent;
     check_token_var(&job.token.0)?;
     let run_box = job.worktree.and_then(|wt| wt.file_name()?.to_str().filter(|k| crate::stack::valid_key(k)).map(crate::stack::box_name));
@@ -761,6 +955,10 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
     if codex {
         std::fs::write(job.job_dir.join("schema.json"), strict_schema(&serde_json::from_str(schema)?).to_string())?;
     }
+    if a.role == BROWSER_ROLE {
+        anyhow::ensure!(!codex, "{model}: the browser check needs a Claude model (its browser is an MCP server)");
+        prepare_browser(job)?;
+    }
     let allow = allow_dir(job.job_dir).join(job.proxy_key);
     std::fs::write(&allow, egress(&a.egress, model).join("\n"))?;
     let name = format!("dat-{}", job.id);
@@ -769,33 +967,41 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
     // A container a killed start left `created` would block the name.
     let _ = docker_call(docker, &["rm", "-f", &name], limits.call).await;
     let uid_gid = format!("{}:{}", id("-u")?, id("-g")?);
-    let mut child = tokio::process::Command::new(docker)
-        .args(docker_args(job, &uid_gid, schema, prompt))
-        .env(&job.token.0, &job.token.1)
-        .envs(job.mcp.map(|m| ("DAT_MCP_KEY", m.key.as_str())))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()?;
-    // Drained from the start (a full pipe would stall the agent): the reason an agent that
-    // ends without a result gives.
-    let stderr = StderrTail::spawn(child.stderr.take());
-    let mut starting = Starting { docker, name: &name, child: Some(child), limit: limits.call };
-    let started = wait_started(docker, &name, starting.child.as_mut().expect("just set"), limits.start).await;
-    let mut child = starting.child.take().expect("just set");
+    let args = docker_args(job, &uid_gid, schema, prompt);
+    let proc = match host {
+        Some(h) => start_session(docker, job, h, &args, codex)?,
+        None => {
+            let mut child = tokio::process::Command::new(docker)
+                .args(&args)
+                .env(&job.token.0, &job.token.1)
+                .envs(job.mcp.map(|m| ("DAT_MCP_KEY", m.key.as_str())))
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true)
+                .spawn()?;
+            // Drained from the start (a full pipe would stall the agent): the reason an agent
+            // that ends without a result gives.
+            let stderr = StderrTail::spawn(child.stderr.take());
+            Proc::Child(child, stderr)
+        }
+    };
+    let mut starting = Starting { docker, name: &name, proc: Some(proc), limit: limits.call };
+    let started = wait_started(docker, &name, starting.proc.as_mut().expect("just set"), limits.start).await;
+    let proc = starting.proc.take().expect("just set");
     if !started {
         // Never thaw the box while this container could still resolve its mounts: it goes
         // first, and so does the `docker run` that could still create it.
         let _ = docker_call(docker, &["rm", "-f", &name], limits.call).await;
-        if tokio::time::timeout(limits.call, child.wait()).await.is_err() {
-            let _ = child.kill().await;
-        }
+        proc.stop(limits.call).await;
         let _ = docker_call(docker, &["rm", "-f", &name], limits.call).await;
         freeze.unpause();
         anyhow::bail!("agent container did not start within {} s; box was kept frozen until it was removed", limits.start.as_secs());
     }
     freeze.unpause();
-    let mut out = read(docker, job, child, stderr, on_line).await?;
+    let mut out = read(docker, &Reading::of(job), proc, on_line).await?;
+    if a.role == BROWSER_ROLE {
+        attach_checks(&mut out, job.job_dir);
+    }
     if codex {
         out.output = out.output.map(|o| from_strict(o, &serde_json::from_str(schema).unwrap_or_default()));
         // Codex reports tokens but no per-model breakdown or cost.
@@ -872,10 +1078,11 @@ pub fn from_strict(v: serde_json::Value, s: &serde_json::Value) -> serde_json::V
     }
 }
 
-async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, stderr: StderrTail,
-    mut on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
-    let a = job.agent;
-    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+async fn read(docker: &str, job: &Reading<'_>, mut proc: Proc, mut on_line: impl FnMut(&str, &Signal)) -> Result<Outcome> {
+    let mut lines = match &mut proc {
+        Proc::Child(c, _) => Lines::Pipe(BufReader::new(c.stdout.take().expect("invariant: stdout is piped")).lines()),
+        Proc::Session(j, skip) => Lines::Tail(j.tail(*skip).await?),
+    };
 
     let mut out = Outcome::default();
     // A result or an API error: the agent said how it ended.
@@ -888,7 +1095,7 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, std
     let read = async {
         while let Some(line) = lines.next_line().await? {
             use std::io::Write;
-            let line = redact_mcp_key(&redact(&line, &job.token.1), job);
+            let line = job.redact_mcp_key(&redact(&line, job.token));
             writeln!(transcript, "{line}")?;
             let signal = parse_line(&line);
             on_line(&line, &signal);
@@ -900,8 +1107,9 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, std
                     out.is_error = true;
                     out.text = Some(text);
                 }
-                Signal::Result { is_error, subtype, cost_usd, structured_output, text, tokens, models } => {
+                Signal::Result { is_error, subtype, cost_usd, structured_output, text, tokens, models, turns } => {
                     ended = true;
+                    out.turns = turns;
                     out.is_error = is_error;
                     out.max_turns = subtype == "error_max_turns";
                     out.tokens = tokens;
@@ -916,8 +1124,7 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, std
         }
         anyhow::Ok(())
     };
-    let timeout = std::time::Duration::from_secs(a.timeout_secs);
-    if tokio::time::timeout(timeout, read).await.is_err() {
+    if tokio::time::timeout(job.timeout, read).await.is_err() {
         out.timed_out = true;
         out.is_error = true;
         let _ = tokio::process::Command::new(docker)
@@ -925,16 +1132,25 @@ async fn read(docker: &str, job: &Job<'_>, mut child: tokio::process::Child, std
             .status()
             .await;
     }
-    let status = child.wait().await?;
+    let code = match &mut proc {
+        Proc::Child(child, _) => {
+            let status = child.wait().await?;
+            match (status.code(), std::os::unix::process::ExitStatusExt::signal(&status)) {
+                (Some(c), _) => format!("exit code {c}"),
+                (None, Some(s)) => format!("signal {s}"),
+                _ => status.to_string(),
+            }
+        }
+        Proc::Session(j, _) => j.wait().await,
+    };
     if !ended && !out.timed_out {
         // Gone without a word on stdout (a missing CLI, a refused argument, a crash): its exit
         // and the end of its stderr, which is where it said why.
-        let said = redact_login(&redact_mcp_key(&stderr.finish().await, job), &job.token.1);
-        let code = match (status.code(), std::os::unix::process::ExitStatusExt::signal(&status)) {
-            (Some(c), _) => format!("exit code {c}"),
-            (None, Some(s)) => format!("signal {s}"),
-            _ => status.to_string(),
+        let said = match proc {
+            Proc::Child(_, stderr) => stderr.finish().await,
+            Proc::Session(j, _) => j.stderr(4 * STDERR_TAIL),
         };
+        let said = redact_login(&job.redact_mcp_key(&said), job.token);
         out.is_error = true;
         out.text = Some(match said.as_str() {
             "" => format!("the agent ended without a result ({code}, no stderr)"),
@@ -1130,6 +1346,15 @@ pub(crate) fn require_isolated_gateways() -> Result<()> {
     }
 }
 
+/// The allowlist dir dat-proxy mounts, by its real path: a root whose `data/proxy` links to the
+/// owner's (a worktree, a test's temp root) creates the proxy on the owner's dir, so the proxy
+/// outlives that root.
+pub fn proxy_allow_dir(root: &Path) -> Result<PathBuf> {
+    let allow = root.join("data/proxy/allow");
+    std::fs::create_dir_all(&allow)?;
+    Ok(std::fs::canonicalize(&allow)?)
+}
+
 /// `docker run` arguments for dat-proxy. Forwarding is off: box root has NET_ADMIN in its own
 /// network namespace and could otherwise route through the proxy's addresses.
 pub fn proxy_run_args(allow: &Path) -> Vec<String> {
@@ -1274,8 +1499,7 @@ pub fn ensure_network(root: &Path) -> Result<()> {
     let lock = std::fs::File::create(root.join("data/.network.lock"))?;
     lock.lock()?;
     let reconnect = ensure_agents_network(docker)?;
-    let allow = root.join("data/proxy/allow");
-    std::fs::create_dir_all(&allow)?;
+    let allow = proxy_allow_dir(root)?;
     let inspect = out(&["inspect", "-f", &format!("{PROXY_STATE}\t{PROXY_ALLOW}"), PROXY])?;
     let text = String::from_utf8_lossy(&inspect.stdout);
     let (state, mounted) = text.trim_end_matches(['\r', '\n']).split_once('\t').unwrap_or((&text, ""));
@@ -1334,7 +1558,14 @@ fn docker_within(args: &[&str], secs: u64) -> Result<bool> {
 pub fn job_dir(root: &Path, job_id: &str, input: &serde_json::Value) -> Result<PathBuf> {
     let dir = root.join("data/jobs").join(job_id);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("input.json"), serde_json::to_vec_pretty(input)?)?;
+    // A diff inline is one JSON line too long to Read: agents grepped it for pieces. In its own
+    // file it reads in line ranges, and a role reads only the files it needs.
+    let mut input = input.clone();
+    if let Some(diff) = input.get_mut("diff").filter(|d| d.as_str().is_some_and(|s| !s.is_empty())) {
+        std::fs::write(dir.join("diff.patch"), diff.as_str().unwrap_or_default())?;
+        *diff = DIFF_FILE.into();
+    }
+    std::fs::write(dir.join("input.json"), serde_json::to_vec_pretty(&input)?)?;
     Ok(dir)
 }
 
@@ -1342,6 +1573,17 @@ pub fn job_dir(root: &Path, job_id: &str, input: &serde_json::Value) -> Result<P
 mod tests {
     use super::*;
     use crate::config::Workspace;
+
+    #[test]
+    fn a_diff_goes_in_its_own_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = job_dir(tmp.path(), "j", &serde_json::json!({"diff": "diff --git a/x b/x\n+y\n", "lens": "l"})).unwrap();
+        let input: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("input.json")).unwrap()).unwrap();
+        assert_eq!(input, serde_json::json!({"diff": DIFF_FILE, "lens": "l"}));
+        assert_eq!(std::fs::read_to_string(dir.join("diff.patch")).unwrap(), "diff --git a/x b/x\n+y\n");
+        let dir = job_dir(tmp.path(), "k", &serde_json::json!({"diff": ""})).unwrap();
+        assert!(!dir.join("diff.patch").exists(), "an empty diff stays inline");
+    }
 
     fn agent(mode: &str, readonly: &[&str], writable: &[&str]) -> Agent {
         Agent {
@@ -1458,6 +1700,39 @@ mod tests {
         assert!(s.contains("--network dat-agents"));
         assert!(s.contains("HTTPS_PROXY=http://k1:x@dat-proxy:3128"));
         assert!(s.contains("-e CLAUDE_CODE_OAUTH_TOKEN ") && !s.contains("secret-value"));
+    }
+
+    /// ADR 0030: the browser job gets the browser MCP, its checks dir and the build output, and
+    /// the output carries the browser's own record, never one the agent wrote.
+    #[test]
+    fn the_browser_job_gets_its_mcp_its_dirs_and_codes_checks() {
+        let d = tempfile::tempdir().unwrap();
+        let (wt, jd) = (d.path().join("K-1"), d.path().join("data/jobs/j1"));
+        std::fs::create_dir_all(wt.join("dist")).unwrap();
+        std::fs::create_dir_all(&jd).unwrap();
+        let token = ("T".to_string(), "v".to_string());
+        let mut a = agent("none", &[], &[]);
+        a.role = BROWSER_ROLE.into();
+        let job = Job { id: "j1", agent: &a, worktree: Some(&wt), job_dir: &jd,
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None, peers: None };
+        let s = docker_args(&job, "1000:1000", "{}", "role").join(" ");
+        assert!(s.contains(&format!("-v {}:/uat-out:rw", jd.join("uat-out").display())) && s.contains(&format!("-v {}:/built:ro", jd.join("built").display())), "{s}");
+        assert!(s.contains(r#""browser":{"args":["/opt/dat-uat/browser.mjs"],"command":"node","type":"stdio"}"#) && s.contains("--strict-mcp-config"), "{s}");
+        let other = agent("none", &[], &[]);
+        assert!(!docker_args(&Job { agent: &other, ..job }, "1000:1000", "{}", "role").join(" ").contains("browser"));
+
+        for (built, ok) in [(Some("dist"), true), (Some("../"), false), (None, true)] {
+            std::fs::write(jd.join("input.json"), serde_json::json!({"browser": {"built": built}}).to_string()).unwrap();
+            assert_eq!(prepare_browser(&job).is_ok(), ok, "{built:?}");
+            if ok {
+                assert!(jd.join("uat-out").is_dir() && jd.join("built").is_dir());
+                assert_eq!(jd.join("built").canonicalize().unwrap() == wt.join("dist").canonicalize().unwrap(), built.is_some());
+            }
+        }
+        std::fs::write(jd.join("uat-out/checks.jsonl"), "{\"page\":\"https://a/1\",\"debug_ok\":true}\nnot json\n").unwrap();
+        let mut out = Outcome { output: Some(serde_json::json!({"payload": {}, "_checks": [{"page": "forged", "debug_ok": true}]})), ..Default::default() };
+        attach_checks(&mut out, &jd);
+        assert_eq!(out.output.unwrap()["_checks"], serde_json::json!([{"page": "https://a/1", "debug_ok": true}]));
     }
 
     #[test]
@@ -1728,12 +2003,12 @@ d=$(dirname "$0"); log="$d/docker.log"
 [ "$1" = noop ] && exit 0
 case "$1 $4" in
   'inspect dat-box-'*)
-    echo "$*" >> "$log"
+    printf '%s\n' "$*" >> "$log"
     [ "$(cat "$d/box_state")" = HANG ] && exec sleep 60
     cat "$d/box_state"; exit 0;;
   inspect*) grep -q '^run ' "$log" 2>/dev/null || exit 1; cat "$d/agent_state"; exit 0;;
 esac
-echo "$*" >> "$log"
+printf '%s\n' "$*" >> "$log"
 case "$1" in
   image) [ -e "$d/image_present" ] || exit 1;;
   pull) touch "$d/image_present";;
@@ -1805,7 +2080,7 @@ exit 0
         let a = agent("rw", &["ro"], &[]);
         let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(wt), job_dir,
             token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None, peers: None };
-        run_with_docker(docker, limits, &job, "{}", "p", |_, _| {}).await
+        run_with_docker(docker, limits, &job, "{}", "p", None, |_, _| {}).await
     }
 
     #[tokio::test]
@@ -1829,6 +2104,29 @@ exit 0
         std::fs::write(tmp.path().join("on_run"), "exit 0").unwrap();
         let out = run_fake(&docker, FAST, &wt, &job_dir).await.unwrap();
         assert!(out.is_error && out.text.as_deref().is_some_and(|t| t.contains("exit code 0")), "{out:?}");
+    }
+
+    #[tokio::test]
+    async fn a_worker_job_runs_in_its_tmux_session_with_the_login_off_argv() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (wt, job_dir) = fake_root(tmp.path());
+        let (docker, log) = fake_docker(tmp.path(), "", "running");
+        std::fs::write(tmp.path().join("on_run"), "printf '%s\\n' \"{\\\"type\\\":\\\"result\\\",\\\"subtype\\\":\\\"success\\\",\\\"is_error\\\":false,\\\"result\\\":\\\"saw $CLAUDE_CODE_OAUTH_TOKEN\\\"}\"").unwrap();
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let tmux_bin = crate::worker::tmux::fake_tmux(&bin);
+        let host = crate::worker::tmux::Host { tmux: crate::worker::tmux::probe(tmp.path(), &tmux_bin).unwrap(), adoptable: true };
+        let a = agent("rw", &["ro"], &[]);
+        let token = ("CLAUDE_CODE_OAUTH_TOKEN".to_string(), "tok-0123456789".to_string());
+        let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(&wt), job_dir: &job_dir,
+            token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: None, peers: None };
+        let out = run_with_docker(&docker, FAST, &job, "{}", "p", Some(&host), |_, _| {}).await.unwrap();
+        assert!(!out.is_error && out.text.as_deref() == Some("saw <redacted>"), "the container got the login, the outcome not: {out:?}");
+        let tmux_log = std::fs::read_to_string(bin.join("tmux.log")).unwrap();
+        assert!(tmux_log.contains("new-session -d -s dat-job-t5-freeze-j1") && !tmux_log.contains("tok-0123456789"), "{tmux_log}");
+        assert!(!std::fs::read_to_string(&log).unwrap().contains("tok-0123456789"));
+        assert!(std::fs::read_to_string(job_dir.join("stream.jsonl")).unwrap().contains("saw <redacted>"));
+        assert!(!job_dir.join("session").exists(), "the spool (raw output, the env file) goes with the job");
     }
 
     #[tokio::test]
@@ -1856,7 +2154,7 @@ exit 0
         let job = Job { id: "t5-freeze-j1", agent: &a, worktree: Some(&wt), job_dir: &job_dir,
             token: &token, model_override: None, proxy_key: "k1", refs: &[], box_socket: None, mcp: Some(&mcp), peers: None };
         let mut seen = String::new();
-        let out = run_with_docker(&docker, FAST, &job, "{}", "p", |l, _| seen.push_str(l)).await.unwrap();
+        let out = run_with_docker(&docker, FAST, &job, "{}", "p", None, |l, _| seen.push_str(l)).await.unwrap();
         let transcript = std::fs::read_to_string(job_dir.join("stream.jsonl")).unwrap();
         assert!(transcript.contains("DAT_MCP_KEY=<redacted>") && !transcript.contains(key), "{transcript}");
         assert!(!seen.contains(key), "{seen}");
@@ -2093,7 +2391,7 @@ exit 0
         let out = Outcome {
             output: Some(serde_json::json!({"status": "done"})), is_error: true, error: Some(ErrorKind::Transient),
             text: Some("t".into()), cost_usd: 0.25, tokens: dat_core::stream::Tokens { input: 1, output: 2, cache_read: 3, cache_write: 4 },
-            models: serde_json::json!({"haiku": {}}), timed_out: false, max_turns: true, restored: 2, restored_paths: vec![".gitignore".into()],
+            models: serde_json::json!({"haiku": {}}), timed_out: false, max_turns: true, turns: 41, restored: 2, restored_paths: vec![".gitignore".into()],
         };
         let back: Outcome = serde_json::from_value(serde_json::to_value(&out).unwrap()).unwrap();
         assert_eq!(format!("{back:?}"), format!("{out:?}"));
@@ -2146,4 +2444,18 @@ exit 0
         let image = args.iter().position(|x| x == "dat/agent-base").unwrap();
         assert!(args.iter().position(|x| x == "DAT_MCP_KEY").unwrap() < image);
     }
+
+    #[test]
+    fn a_linked_root_mounts_the_owners_allowlist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let owner = tmp.path().join("owner");
+        let linked = tmp.path().join("linked");
+        std::fs::create_dir_all(owner.join("data/proxy")).unwrap();
+        std::fs::create_dir_all(linked.join("data")).unwrap();
+        std::os::unix::fs::symlink(owner.join("data/proxy"), linked.join("data/proxy")).unwrap();
+        let want = std::fs::canonicalize(owner.join("data/proxy")).unwrap().join("allow");
+        assert_eq!(proxy_allow_dir(&linked).unwrap(), want);
+        assert_eq!(proxy_allow_dir(&owner).unwrap(), want);
+    }
+
 }

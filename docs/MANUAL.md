@@ -5,9 +5,28 @@ For what happens under the hood, see [How it works](HOW_IT_WORKS.md).
 
 ## 1. Install
 
-The easiest way is a `.deb` or `.rpm` from the GitHub release page: see the
-README, "Prebuilt Linux x86_64 releases". It needs Docker, but no Rust, Node or
-build packages. To build from source instead:
+The easiest way is a prebuilt Linux x86_64 release. Each `v*` tag publishes a `.deb`, an
+`.rpm`, an `.AppImage` and a tarball on the GitHub release page (built on Ubuntu 22.04;
+tested on Ubuntu 22.04, 24.04 and current Fedora). Tags with a suffix (`v0.2.0-alpha.1`)
+are pre-releases. They need Docker, but no Rust, Node or build packages.
+
+The app runs `dat serve` itself while it is open (it stays in the tray when you close
+the window, and starts at login); its log is `data/serve.log`. A `dat serve` that already
+runs for the same folder (the systemd service) takes precedence.
+
+- **AppImage** (one file, no install): `chmod +x dev-agent-team-<tag>-x86_64.AppImage`
+  and open it. Needs FUSE 2 (`libfuse2`), or run it with `--appimage-extract-and-run`.
+- **deb / rpm**: `sudo apt install ./dev-agent-team-<tag>-amd64.deb` or
+  `sudo dnf install ./dev-agent-team-<tag>-x86_64.rpm`. Installs `dat-app` with an app
+  menu entry, `dat`, and a systemd user service; to run `dat serve` without the app,
+  `systemctl --user enable --now dat-serve`.
+
+AppImage, deb and rpm share the folder `~/.local/share/dev-agent-team` (`.env`, `data/`,
+`config/local/`); shipped files there (profiles, prompts, schemas, ...) are refreshed on
+each start, so edit those through Settings. Build the images once from that folder:
+`dat doctor` prints the exact commands.
+
+To build from source instead:
 
 You need Linux (macOS should work, untested), Docker, Rust (stable), Node 24, pnpm 11
 and the [Tauri v2 system packages](https://v2.tauri.app/start/prerequisites/).
@@ -35,7 +54,8 @@ target/release/dat doctor
 ```
 
 Every line marked `FIX` says what is missing and the command that fixes it. The
-same check is in the app under **Settings → Workspace → Setup check**.
+same check is in the app under **Settings → Workspace → Setup check**; its image, Docker version
+and agent network rows are under **Settings → Machines → local → Details**.
 
 ## 2. Connect your accounts
 
@@ -80,11 +100,12 @@ login itself and gives a job only its access token. The egress gets
 ## 3. Pick your profile
 
 A **profile** describes a team's tracker and repositories. Profiles live in
-`profiles/<name>/` and are shared through Git:
+`profiles/<name>/`:
 
-- `default`: base values every profile inherits.
-- `r2b2`, `account-manager`, …: team profiles.
-- `e2e`: local sandbox for testing.
+- `default`: base values every profile inherits (in dat's Git).
+- `e2e`: local sandbox for testing (in dat's Git).
+- your team's profile: not in dat's Git (`.gitignore` skips it). Put the team's
+  `profile.yaml`, `repos.yaml` and `templates/` in `profiles/<team>/` yourself.
 
 Choose yours in **Settings → Workspace → Active profile**. The choice is stored in
 `config/active_profile`, which is per machine and not in Git. `DAT_PROFILE=<name>`
@@ -147,6 +168,42 @@ target/release/dat-app       # desktop app; closing the window hides it to the t
 `dat serve` does the work. The app shows state and takes your decisions. Both find
 this folder on their own when started from it (or from `target/release/`). Set
 `DAT_ROOT=/path/to/dev-agent-team` to run them from elsewhere.
+
+### Run a second checkout on your real data
+
+Each checkout is its own root: its `data/` (state.db, repos, worktrees) and
+`config/local` (your profile, `active_profile`). An app built in a second checkout,
+such as a `refactor` worktree, shows that checkout's data, usually test data: no
+repos, no connections, test cards in Needs you. Nothing is lost; it reads another folder.
+
+To run the second checkout's build on your real data:
+
+1. Stop the running one: `systemctl --user stop dat-serve` and quit the app. Only one
+   `dat serve` may use a state.db, and one root per Docker host owns `dat-proxy`.
+2. Back up the database, since a newer build may change it:
+   `python3 -c "import sqlite3; sqlite3.connect('data/state.db').backup(sqlite3.connect('data/state.db.bak'))"`
+   in the main checkout.
+3. In the second checkout, move its own `data/` and `config/local` aside and link the
+   real ones: `ln -s /path/to/main/data data`, `ln -s /path/to/main/config/local config/local`,
+   then copy `config/active_profile`.
+4. Point the service at it with a drop-in,
+   `~/.config/systemd/user/dat-serve.service.d/override.conf`:
+
+   ```ini
+   [Service]
+   WorkingDirectory=/path/to/second
+   Environment=DAT_ROOT=/path/to/second
+   ExecStart=
+   ExecStart=/bin/bash -lc "exec /path/to/second/bin/dat serve"
+   ```
+
+   Copy `target/release/dat` to the second checkout's `bin/`, then
+   `systemctl --user daemon-reload && systemctl --user start dat-serve`, and start
+   `target/release/dat-app` from the second checkout.
+
+To go back, delete the drop-in, `daemon-reload`, restart `dat-serve`, and start the
+main checkout's app. The e2e scripts build their own temp roots from the tracked
+`profiles/e2e`, so they keep working with the links in place.
 
 On Linux, `scripts/install-desktop.sh` does this for you: an app menu entry for
 `dat-app` and a systemd user service for `dat serve` that starts at login and
@@ -318,6 +375,25 @@ aym:
   Traffic from an `open` box leaves from your own public IP address, as if you sent it.
   A host that is only on a private network (an internal registry on a VPN) can't be
   reached from a box in either mode.
+
+### Private registries (`registries:`)
+
+A repository without a box whose gates install from a private npm or composer registry lists
+it on its entry; the token stays in dat's secrets (`.env`) and only dat-proxy uses it:
+
+```yaml
+  registries:
+    - {name: gh, kind: npm, url: https://npm.pkg.github.com, secret: NPM_GH, scope: "@acme"}
+    - {name: packagist, kind: composer, url: https://repo.packagist.com/acme, secret: PACKAGIST}
+```
+
+A secret with a `:` (`token:<token>` for Private Packagist) is sent as HTTP Basic, else as
+`Bearer`. The gate container gets mirror URLs only (`http://dat-proxy:3129/<job>/<name>/`, read
+only): npm through `npm_config_registry` or `npm_config_@scope:registry`; composer has no env for
+repositories, so its setup command adds `$DAT_REGISTRY_<NAME>` itself, e.g.
+`composer config -g secure-http false && composer config -g repositories.acme composer "$DAT_REGISTRY_PACKAGIST" && composer install`.
+Lockfile URLs on a private host go through the mirror only for an unscoped npm registry.
+Repositories with `stack` don't get the mirror yet ([ADR 0023](adr/0023-private-registries-via-mirror.md)).
 
 ### Agent shell (`agent_shell`)
 
@@ -1046,7 +1122,7 @@ gets those tools, workflow packages included.
 
 **OAuth servers**: `dat mcp login <server>` lists the origins it will contact
 (confirm, or pass `--yes-origins a,b`), opens your browser and catches the login
-on a local 127.0.0.1 callback. Settings → MCP servers has a **Log in** button.
+on a local 127.0.0.1 callback. Chat → **MCP servers** (header) has a **Log in** button.
 
 **Status**: `dat mcp status [--json]` shows each server as `ok`, `down: <reason>`
 or `needs_login`, and whether a restart is pending. It never starts the gateway:

@@ -28,10 +28,54 @@ pub struct Review {
     /// The diff is only what came after the last push to the PR.
     pub incremental: bool,
     pub pr_body: Option<String>,
+    /// PR reviews: the PR's title (Guided › Intent, ADR 0039).
+    #[serde(default)]
+    pub pr_title: Option<String>,
+    /// The linked ticket, `{key, title, url}`: a PR review's ticket or an issue run's issue.
+    #[serde(default)]
+    pub ticket: Option<Value>,
+    /// Review track: findings the verifier rejected, shown counted and one click away.
+    #[serde(default)]
+    pub rejected: Vec<Value>,
     /// Review track: team-drafted comments (verified findings) to prefill.
     pub pr_review: bool,
     pub provider: Option<String>,
     pub drafts: Vec<Value>,
+    /// Review track: comments posted on an earlier pass and still open, with the reviewer's
+    /// note (ADR 0031): `{id, file, line, text, note}`.
+    #[serde(default)]
+    pub still_open: Vec<Value>,
+    /// Review track: the PR's CI as the pass read it (`green`, `running`, `no status`,
+    /// `failed: <url>`), shown as a flag when not green (ADR 0030).
+    #[serde(default)]
+    pub ci: Option<String>,
+    /// Review track: why the browser check didn't run, when it didn't (ADR 0030).
+    #[serde(default)]
+    pub uat_not_run: Option<String>,
+    /// Review track: the browser check ran, `{pages, findings}` (findings before the verifier).
+    #[serde(default)]
+    pub uat_ran: Option<Value>,
+    /// Review track: the repo's checks on this head (ADR 0037), `{name, ok, tail}`; `ok: null`
+    /// is "checks not run" with the reason in `tail`.
+    #[serde(default)]
+    pub checks: Vec<serde_json::Value>,
+    /// Issue runs and PR reviews: the branch's hunks with their risk tier (ADR 0018): `{id, file, new_start,
+    /// tier, reasons}`; issue runs send every `must-read` id back in the approval's `opened`.
+    #[serde(default)]
+    pub tiers: Vec<Value>,
+    /// What the tiers or structure signals couldn't cover, shown as missing.
+    #[serde(default)]
+    pub tiers_missing: Vec<String>,
+    /// Issue runs: ADR 0018's trace, `{chunks: [{chunk, criteria, tests, hunks}], untraced}`
+    /// (hunk ids as in `tiers`), when the run built one.
+    #[serde(default)]
+    pub trace: Option<Value>,
+    /// Issue runs: each repo's latest result per gate, from its `gate` events: `{repo, name, ok, ts}`.
+    #[serde(default)]
+    pub evidence: Vec<Value>,
+    /// Issue runs: evidence ADR 0018 asks for that the pack doesn't have, shown as missing.
+    #[serde(default)]
+    pub evidence_missing: Vec<String>,
     /// Review track: the PR head this diff is of; sent back with the submission.
     pub head: Option<String>,
     /// What the diff is: `worktree` (a local issue run's worktree), `pr` (the full PR diff at
@@ -56,8 +100,9 @@ impl Host {
     pub async fn review(&self, key: String) -> Result<Review, String> {
         // SQLite (5 s busy timeout) and git block: they run off the async runtime.
         let h = Host::with_bin(self.root.clone(), self.bin.clone());
-        let (ctx, diff, scope, peers) = tokio::task::spawn_blocking(move || -> Result<(Value, String, &'static str, Vec<RepoReview>), String> {
-            let ctx: Value = h.open()?
+        let (ctx, diff, scope, peers, gates, uat_event) = tokio::task::spawn_blocking(move || -> Result<(Value, String, &'static str, Vec<RepoReview>, Vec<Value>, Option<Value>), String> {
+            let c = h.open()?;
+            let ctx: Value = c
                 .query_row("SELECT ctx FROM issues WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
                 .map_err(|e| format!("{key}: {e}"))
                 .and_then(|s| serde_json::from_str(&s).map_err(|e| e.to_string()))?;
@@ -77,7 +122,10 @@ impl Host {
                     since: state["pushed_sha"].as_str().map(String::from),
                 }
             }).collect();
-            Ok((ctx, diff, scope, peers))
+            let gates = latest_gates(&c, &key, ctx["repo"].as_str().unwrap_or_default())?;
+            let uat_event = c.query_row("SELECT json FROM events WHERE team_id = ?1 AND kind = 'uat' ORDER BY seq DESC LIMIT 1", [&key],
+                |r| r.get::<_, String>(0)).ok().and_then(|j| serde_json::from_str::<Value>(&j).ok());
+            Ok((ctx, diff, scope, peers, gates, uat_event))
         }).await.map_err(|e| e.to_string())??;
         let r = &ctx["review"];
         let base = match scope {
@@ -87,6 +135,8 @@ impl Host {
         let config = self.settings().await?;
         let provider = config["repos"].as_array().and_then(|repos| repos.iter().find(|r| r["name"] == ctx["repo"]))
             .and_then(|r| r["vcs"].as_str()).map(String::from);
+        let ticket = [&r["ticket"], &ctx["issue"]].into_iter().find(|t| t["key"].is_string())
+            .map(|t| serde_json::json!({"key": t["key"], "title": t["summary"], "url": t["url"]}));
         Ok(Review {
             provider,
             diff,
@@ -95,9 +145,23 @@ impl Host {
             pr_url: ctx["pr"]["url"].as_str().map(String::from),
             incremental: ctx["pushed_sha"].is_string(),
             pr_body: ctx["pr_body"].as_str().map(String::from),
+            pr_title: r["info"]["title"].as_str().filter(|s| !s.is_empty()).map(String::from),
+            ticket,
+            rejected: r["rejected"].as_array().cloned().unwrap_or_default(),
             pr_review: r.is_object(),
             head: r["head"].as_str().map(String::from),
             drafts: r["findings"].as_array().or(ctx["self_review"]["findings"].as_array()).cloned().unwrap_or_default(),
+            still_open: still_open(r),
+            ci: r["ci"].as_str().filter(|s| !s.is_empty()).map(String::from),
+            uat_not_run: r["uat"]["not_run"].as_str().map(String::from),
+            uat_ran: uat_event.filter(|e| r["uat"]["done"] == true && r["uat"]["not_run"].is_null() && e["not_run"].is_null())
+                .map(|e| serde_json::json!({"pages": e["pages"], "findings": e["findings"]})),
+            checks: r["checks"].as_array().cloned().unwrap_or_default(),
+            tiers: ctx["tiers"].as_array().cloned().unwrap_or_default(),
+            trace: ctx.get("trace").cloned(),
+            evidence: if r.is_object() { vec![] } else { gates },
+            evidence_missing: if r.is_object() { vec![] } else { EVIDENCE_MISSING.iter().map(|s| s.to_string()).collect() },
+            tiers_missing: ctx["tiers_missing"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(String::from)).collect(),
             scope: scope.into(),
             since: r["since"].as_str().map(String::from),
             checkpoint: (scope == "checkpoint").then(|| ctx["synced_sha"].as_str().map(String::from)).flatten(),
@@ -105,6 +169,26 @@ impl Host {
             peers,
         })
     }
+}
+
+/// What ADR 0018's evidence pack lists that runs don't produce yet (mutation testing is not built).
+const EVIDENCE_MISSING: &[&str] = &["gate logs: not available (gate events keep pass or fail only)",
+    "red → green test output: not available", "mutation testing: not available", "screenshots: not available",
+    "sample API requests: not available"];
+
+/// The latest `gate` event per (repo, gate name) of run `key`; events without a repo are `primary`'s.
+fn latest_gates(c: &rusqlite::Connection, key: &str, primary: &str) -> Result<Vec<Value>, String> {
+    let mut s = c.prepare("SELECT ts, json FROM events WHERE team_id = ?1 AND kind = 'gate' ORDER BY seq").map_err(|e| e.to_string())?;
+    let rows = s.query_map([key], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+    let mut last: std::collections::BTreeMap<(String, String), Value> = Default::default();
+    for row in rows {
+        let (ts, json) = row.map_err(|e| e.to_string())?;
+        let e: Value = serde_json::from_str(&json).map_err(|e| format!("gate event: {e}"))?;
+        let repo = e["repo"].as_str().unwrap_or(primary).to_string();
+        let name = e["name"].as_str().unwrap_or_default().to_string();
+        last.insert((repo.clone(), name.clone()), serde_json::json!({"repo": repo, "name": name, "ok": e["ok"] == true, "ts": ts}));
+    }
+    Ok(last.into_values().collect())
 }
 
 /// Writable peers that aren't frozen: (repo, state).
@@ -118,7 +202,8 @@ fn writable_peers(ctx: &Value) -> impl Iterator<Item = (&str, &Value)> {
 /// base and sync fields: the ctx itself for the primary, `peers[i].state` for a peer.
 /// `ctx` is the run: its PR review and its worker.
 fn diff_of(state: &Value, ctx: &Value) -> Result<(String, &'static str), String> {
-    let extra = ["--no-color", "-U5"];
+    // ADR 0039 §0: the same context and rename detection as the tiers (`git::REVIEW_DIFF_ARGS`).
+    let extra = ["--no-color", "-U5", "-M"];
     // A checkout or bare clone on this machine, never a worktree an agent can write to.
     let pinned = |base: &str, head: &str| -> Result<String, String> {
         let src = state["source"].as_str().ok_or("this run's checkout on this machine isn't recorded yet; it is after its next step")?;
@@ -159,7 +244,7 @@ fn branch_diff(wt: &std::path::Path, base: &str) -> Result<String, String> {
     // The agent can rewrite the worktree's .git: git runs on its pinned git dir, without
     // external diff drivers or textconv.
     let mut cmd = dat_core::git::pinned_cmd(wt).map_err(|e| e.to_string())?;
-    cmd.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U5", &format!("{base}...HEAD")]);
+    cmd.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U5", "-M", &format!("{base}...HEAD")]);
     bounded(cmd)
 }
 
@@ -192,8 +277,31 @@ fn bounded(mut cmd: std::process::Command) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&diff).into_owned())
 }
 
+
+/// The review's earlier comments not reported addressed or outdated this pass (as dat's
+/// `review::open_previous`), with the reviewer's note.
+fn still_open(r: &Value) -> Vec<Value> {
+    r["previous"].as_array().into_iter().flatten().filter_map(|p| {
+        let st = &r["previous_status"][p["id"].as_str().unwrap_or_default()];
+        let status = st["status"].as_str().unwrap_or("open");
+        (status == "open" && p["thread_id"].is_string()).then(|| serde_json::json!({
+            "id": p["id"], "file": p["file"], "line": p["line"], "text": p["text"], "note": st["note"]}))
+    }).collect()
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn still_open_lists_earlier_comments_not_addressed() {
+        let r = serde_json::json!({
+            "previous": [
+                {"id": "p1", "file": "a", "line": 1, "text": "x", "thread_id": "41"},
+                {"id": "p2", "file": "b", "line": 2, "text": "y", "thread_id": "42"},
+                {"id": "p3", "file": "c", "line": 3, "text": "old, no thread"}],
+            "previous_status": {"p1": {"status": "open", "note": "still"}, "p2": {"status": "addressed"}}});
+        assert_eq!(super::still_open(&r), [serde_json::json!({"id": "p1", "file": "a", "line": 1, "text": "x", "note": "still"})]);
+    }
+
     use crate::testing::TestHost;
     use serde_json::Value;
 
@@ -256,6 +364,25 @@ mod tests {
         assert_eq!(r.head, None);
         let json = serde_json::to_value(&r).unwrap();
         assert!(json.get("repo").is_none() && json.get("peers").is_none(), "a single-repo review's JSON is as before: {json}");
+    }
+
+    /// ADR 0018: an issue run's review carries its trace, each gate's latest result per repo, and
+    /// the evidence it lacks as missing lines.
+    #[tokio::test]
+    async fn review_carries_the_trace_and_the_latest_gate_results() {
+        let t = TestHost::new();
+        t.fake_dat(r#"echo '{}'"#);
+        let mut ctx: Value = serde_json::from_str(&repo_with_branch(&t, "two\n")).unwrap();
+        ctx["trace"] = serde_json::json!({"chunks": [{"chunk": "1", "criteria": ["c"], "tests": [], "hunks": ["a.txt:1"]}], "untraced": ["a.txt:1"]});
+        t.host.open().unwrap().execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('T-1', 'LOCAL_REVIEW', 1, 1, ?1)", [ctx.to_string()]).unwrap();
+        t.sql(r#"INSERT INTO events (ts, team_id, kind, json) VALUES (1, 'T-1', 'gate', '{"name":"test","ok":false}'),
+            (2, 'T-1', 'gate', '{"name":"test","ok":true}'), (3, 'T-1', 'gate', '{"name":"lint","ok":true,"repo":"web"}'),
+            (4, 'T-2', 'gate', '{"name":"test","ok":false}')"#);
+        let r = t.host.review("T-1".into()).await.unwrap();
+        assert_eq!(r.trace.unwrap()["untraced"][0], "a.txt:1");
+        assert_eq!(r.evidence, [serde_json::json!({"repo": "app", "name": "test", "ok": true, "ts": 2}),
+            serde_json::json!({"repo": "web", "name": "lint", "ok": true, "ts": 3})]);
+        assert!(r.evidence_missing.iter().any(|m| m == "mutation testing: not available"), "{:?}", r.evidence_missing);
     }
 
     #[tokio::test]

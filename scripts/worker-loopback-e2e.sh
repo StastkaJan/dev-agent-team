@@ -120,8 +120,8 @@ cleanup() {
 trap cleanup EXIT
 
 cargo build -q -p dat
-L=$(mktemp -d /tmp/dat-laptop.XXXXXX)
-W=$(mktemp -d /tmp/dat-worker.XXXXXX)
+L=$(mktemp -d "${TMPDIR:-/tmp}/dat-laptop.XXXXXX")
+W=$(mktemp -d "${TMPDIR:-/tmp}/dat-worker.XXXXXX")
 SRC=$L/data/sandbox/calcstack
 VOLS_BEFORE=$(docker volume ls -q --filter name=dat-boxcache-calcs) && VOLS_READ=1
 
@@ -162,7 +162,7 @@ calcshell:
   source: data/sandbox/calcstack
   base: master
   commands: { test: "node --test" }
-  stack: { compose: docker-compose.yml, service: app, agent_shell: true }
+  stack: { compose: docker-compose.yml, service: app, agent_shell: true, memory: 2g }
 EOF
 ln -s "$ROOT/.env" "$L/.env"
 mkdir -p "$L/config/local/e2e" "$L/data/local/issues" "$L/data/sandbox"

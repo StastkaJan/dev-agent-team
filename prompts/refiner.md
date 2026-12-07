@@ -21,7 +21,8 @@ dat's Chat.
 
 Output:
 - `ready`: true/false
-- `repo`: one name from `repos` (best guess even when not ready)
+- `repo`: one name from `repos`, or `""` when none of them fits (the ticket's code may be
+  in a repo the profile doesn't list); never guess a repo the ticket doesn't point to
 - `acceptance_criteria`: testable statements, derived from the issue; don't invent scope
 - `questions`: when not ready, the minimum the requester must answer
 - `fields`: values found for required fields (e.g. testing_url); when the
@@ -37,6 +38,13 @@ Output:
   with the main change as `repo` and list the others here. The plan can make a
   peer writable, and each changed repo gets its own linked MR. Don't ask to
   split it.
+- `route` and `route_reason` (one line): how much process the work needs.
+  `quick`: a small, clear change one developer finishes in one go (a fix, a
+  copy change, a config value), under about 40 changed lines. `standard`: a
+  contained change in one area that deserves a code review, under about 300
+  lines. `full`: several areas, a new design, or work that needs a plan and
+  tests written first. When unsure, pick the heavier route; code moves a run to
+  a heavier route when the work turns out bigger, never to a lighter one.
 
 Not ready (missing field, open question) is still status `done` with
 `ready: false` and `questions`, never `blocked`: questions go to the requester,

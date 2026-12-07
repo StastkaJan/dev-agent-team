@@ -85,8 +85,8 @@ pub async fn open(root: &Path, name: &str, p: &Paired) -> Result<link::Opened> {
     let key = p.key_bytes().with_context(|| format!("worker {name}: bad paired.key"))?;
     let me = laptop_key_for_link(root)?;
     let eps = endpoints(root, name, p);
-    let hello = link::Hello { proto: super::proto::VERSION, release: link::release(), images: super::stale::expected(root, name),
-        arch: Some(std::env::consts::ARCH.into()) };
+    let hello = link::Hello { release: link::release(), images: super::stale::expected(root, name),
+        arch: Some(std::env::consts::ARCH.into()), ..link::Hello::ours() };
     match link::open_client(&eps, &key, &me, &hello).await {
         Ok(opened) => {
             if opened.direct_failed {
@@ -112,8 +112,8 @@ pub async fn try_endpoints(root: &Path, name: &str, p: &Paired) -> Result<Via> {
     let key = p.key_bytes().with_context(|| format!("worker {name}: bad paired.key"))?;
     let me = laptop_key_for_link(root)?;
     let eps = p.endpoints();
-    let hello = link::Hello { proto: super::proto::VERSION, release: link::release(), images: super::stale::expected(root, name),
-        arch: Some(std::env::consts::ARCH.into()) };
+    let hello = link::Hello { release: link::release(), images: super::stale::expected(root, name),
+        arch: Some(std::env::consts::ARCH.into()), ..link::Hello::ours() };
     match link::open_client(&eps, &key, &me, &hello).await {
         Ok(opened) => Ok(opened.via),
         Err(e) => Err(open_failed(name, &eps, e)),
@@ -1005,7 +1005,10 @@ mod tests {
     /// Spec §6.2: a daemon that stops reading fills the connector's 8 MiB queue, the pump stops
     /// reading the relay leg, and the relay's 10 s write timeout closes the pair; the laptop's
     /// reconnect follows the job on from its last seq (spec §12 "a stalled daemon reader").
-    #[tokio::test]
+    // Multi-threaded: encoding the 20 MiB line blocks its thread for seconds in a debug build on
+    // a busy CI runner; on one thread that froze the laptop's link pings too, and the worker's
+    // 2 s test silence limit closed the pair before the relay's 10 s write timeout could.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_full_daemon_queue_is_closed_by_the_relays_write_timeout_and_the_job_resumes() {
         let (laptop, w) = laptop_and_worker().await;
         let sock = StallingSock::start(w.root.path());
@@ -1013,7 +1016,7 @@ mod tests {
         let want = lines(400); // 20 s: lines keep the laptop's link alive through the stall
         let seen = Mutex::new(Vec::new());
         let (out, (took, old)) = job_with(&r, "op-full", &want, 50, &seen, async {
-            until("20 lines", 20, || count(&seen) >= 20).await;
+            until("20 lines", 40, || count(&seen) >= 20).await;
             let old = r.live_conn().expect("the job's connection");
             sock.stall();
             // One line of 20 MiB: more than the queue and the socket buffers on the way, yet
@@ -1026,7 +1029,7 @@ mod tests {
             until("the stalled connection closed", 40, || old.is_dead()).await;
             let took = t.elapsed();
             let at = seen.lock().unwrap().len();
-            until("the job's lines on a new connection", 20, || seen.lock().unwrap().len() > at).await;
+            until("the job's lines on a new connection", 40, || seen.lock().unwrap().len() > at).await;
             (took, old)
         }).await;
         assert!(took >= Duration::from_secs(9) && took < Duration::from_secs(25), "closed after {took:?}: the relay's 10 s write timeout");

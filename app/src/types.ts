@@ -18,6 +18,22 @@ export interface Issue {
   tokens: number;
   kind: "issue" | "review";
   package: string;
+  /// The worker the run is on; null: this machine.
+  machine?: string | null;
+  /// Why it waits or stopped.
+  note?: string | null;
+  package_version?: number | null;
+  /// ADR 0022's route; null: the package's path.
+  route?: string | null;
+  /// ADR 0004: why a suspended run waits and where it resumes; null while it works.
+  suspension?: Suspension | null;
+}
+export interface Suspension {
+  kind: "quota" | "host" | "escalation" | "check";
+  reason: string;
+  resume: string;
+  since: number;
+  card?: string | null;
 }
 export interface Cred {
   id: string;
@@ -39,6 +55,7 @@ export interface IssueDetail {
   key: string;
   state: string;
   prev_state: string | null;
+  suspension?: Suspension | null;
   created_at: number;
   updated_at: number;
   ctx: any;
@@ -55,4 +72,10 @@ export interface IssueDetail {
   cancel_pending?: string | null;
   /** Why that cancel stays pending when the worker refused it (bounded plain text, with the owner's recovery). */
   cancel_pending_why?: string | null;
+}
+
+/// One row of `dat connections --json` (ADR 0006).
+export interface Connection {
+  name: string; kind: string; auth: "secret" | "cli" | "missing" | "local"; via: string;
+  status: string; identity: string | null; scopes: string[] | null; detail: string | null; checked_at: number;
 }

@@ -369,6 +369,16 @@ pub fn diff_refs(repo: &Path, base: &str, branch: &str) -> Result<String> {
     git(repo, &["diff", "--no-ext-diff", "--no-textconv", &format!("{base}...{branch}")])
 }
 
+/// What a review shows and tiers (ADR 0039 §0): `-U5` and rename detection, the same as the
+/// app's diff (`crates/api/src/review.rs`), so hunk ids match one to one.
+pub const REVIEW_DIFF_ARGS: &[&str] = &["--no-ext-diff", "--no-textconv", "-U5", "-M"];
+
+/// `git diff base...head` as a review shows it, from any checkout of the repo.
+pub fn review_diff(repo: &Path, base: &str, head: &str) -> Result<String> {
+    let range = format!("{base}...{head}");
+    git(repo, &[&["diff"], REVIEW_DIFF_ARGS, &[range.as_str()]].concat())
+}
+
 /// Collapse the WIP commits since `base` into one.
 pub fn squash(wt: &Path, base: &str, message: &str) -> Result<()> {
     git(wt, &["reset", "-q", "--soft", base])?;
@@ -557,6 +567,24 @@ pub fn rev_parse(dir: &Path, rev: &str) -> Result<String> {
 
 pub fn is_ancestor(dir: &Path, a: &str, b: &str) -> bool {
     git_cmd(dir).and_then(|mut c| Ok(c.args(["merge-base", "--is-ancestor", a, b]).status()?)).is_ok_and(|s| s.success())
+}
+
+/// `path` as committed at `rev` (a branch, tag or sha); `None` when it isn't there.
+pub fn show_file(repo: &Path, rev: &str, path: &str) -> Option<String> {
+    git(repo, &["show", &format!("{rev}:{path}")]).ok()
+}
+
+/// The commit that last changed each line of `path` at HEAD; `None` for lines from `base` or before.
+pub fn blame(wt: &Path, base: &str, path: &str) -> Result<Vec<Option<String>>> {
+    Ok(git(wt, &["blame", "-l", "-s", &format!("{base}..HEAD"), "--", path])?.lines()
+        .map(|l| (!l.starts_with('^')).then(|| l.split(' ').next().unwrap_or_default().to_string())).collect())
+}
+
+/// Commits in `range` (`a..b`), only those touching `path` when given.
+pub fn rev_list(dir: &Path, range: &str, path: Option<&str>) -> Result<Vec<String>> {
+    let mut args = vec!["rev-list", range];
+    if let Some(p) = path { args.extend(["--", p]); }
+    Ok(git(dir, &args)?.lines().map(String::from).collect())
 }
 
 pub fn changed_files(wt: &Path, base: &str) -> Result<Vec<String>> {

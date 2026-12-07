@@ -446,16 +446,16 @@ impl Ctx {
 /// R1's connector hello: the protocol only (decision 6). Only a connector without a judge answers it: R1's test
 /// fixtures (R2d decision 13).
 fn judge_r1(hello: &Hello) -> Result<Welcome, Refuse> {
-    if hello.proto == proto::VERSION {
-        return Ok(Welcome { worker: cli::code_name(&hostname()), release: link::release(), proto: hello.proto, update: None, relay_token: None });
+    if let Some(agreed) = proto::SUPPORTED.agree(hello.range()) {
+        return Ok(Welcome { worker: cli::code_name(&hostname()), release: link::release(), proto: agreed, update: None, relay_token: None });
     }
     Err(Refuse {
         kind: "no_updater".into(),
         detail: format!(
             "{} speaks worker protocol {}, this laptop {}; it runs dat without self-update, so its owner must update it there",
             hostname(),
-            proto::VERSION,
-            hello.proto
+            proto::SUPPORTED,
+            hello.range()
         ),
         extra: Default::default(),
     })
@@ -901,7 +901,7 @@ pub(crate) async fn probe_daemon(root: &Path) -> DaemonSeen {
     let Ok(sock) = UnixStream::connect(crate::worker::daemon::socket_path(root)).await else { return DaemonSeen::Absent };
     let asked = tokio::time::timeout(Duration::from_secs(2), async move {
         let (r, mut w) = sock.into_split();
-        proto::write_msg(&mut w, &Msg::Hello { version: proto::VERSION, client: "dat-worker-connector".into() }).await.ok()?;
+        proto::write_msg(&mut w, &Msg::hello("dat-worker-connector")).await.ok()?;
         let mut r = tokio::io::BufReader::new(r);
         let proto::Line::Text(l) = proto::read_line_capped(&mut r, JSON_CAP).await.ok()? else { return None };
         match proto::decode(&l).ok()? {
@@ -1325,7 +1325,7 @@ mod tests {
         /// `hello` as `client`, and its `ok`.
         async fn hello(o: Opened, client: &str) -> LineClient {
             let mut c = LineClient { r: BufReader::new(o.r), w: o.w };
-            c.send(&Msg::Hello { version: proto::VERSION, client: client.into() }).await;
+            c.send(&Msg::hello(client)).await;
             assert!(matches!(c.recv().await, Some(Msg::Ok(_))));
             c
         }
@@ -1833,7 +1833,7 @@ mod tests {
         assert!(told.contains("removed a moment ago"), "the owner hears it too: {told}");
         let o = w.open(&a, &w.endpoints(false, true)).await.unwrap();
         let mut c = LineClient { r: BufReader::new(o.r), w: o.w };
-        c.send(&Msg::Hello { version: proto::VERSION, client: "x".into() }).await;
+        c.send(&Msg::hello("x")).await;
         match c.recv().await {
             Some(Msg::Error(e)) => assert!(e.contains("was just revoked") && e.contains("try again in a minute"), "{e}"),
             other => panic!("expected the tombstone's refusal, got {other:?}"),
@@ -2118,7 +2118,16 @@ mod tests {
             link::send_ctl(&mut raw, &Ctl::Ping(1)).await.unwrap();
             assert_eq!(tokio::time::timeout(Duration::from_secs(5), link::tests::pong(&mut raw)).await.unwrap(), 1);
             tokio::time::timeout(Duration::from_secs(20), cli::rekey(w.root.path(), keep_ops, true)).await.unwrap().unwrap();
-            let e = tokio::time::timeout(Duration::from_secs(5), raw.recv()).await.expect("the old link closes").unwrap_err();
+            // A keepalive the worker sent before the close may come first.
+            let e = tokio::time::timeout(Duration::from_secs(5), async {
+                loop {
+                    match raw.recv().await {
+                        Ok(Some(_)) => continue,
+                        Ok(None) => panic!("closed without a refusal"),
+                        Err(e) => break e,
+                    }
+                }
+            }).await.expect("the old link closes");
             assert!(e.downcast_ref::<dat_remote::ws::Refused>().is_some_and(|r| r.0 == "unknown controller"), "{e:#}");
             assert!(c.recv_eventually_none().await, "the old RPC connection closed");
             if keep_ops {
@@ -2465,7 +2474,7 @@ mod tests {
         let docker = Arc::new(FakeDocker::new());
         for r in ["0.1.0", "0.2.0"] {
             tree(&layout.asset_root(&rel(r)));
-            let info = ReleaseInfo { version: r.into(), proto: proto::VERSION, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true };
+            let info = ReleaseInfo { version: r.into(), proto: proto::VERSION, proto_min: None, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: true };
             std::fs::write(layout.release(&rel(r)).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
             for c in crate::update::stage::contexts(&Install::Layout { layout: layout.clone(), version: rel(r) }).unwrap() {
                 docker.put(&format!("{}:dat-{r}", c.image), &c.digest);
@@ -2514,7 +2523,7 @@ mod tests {
 
         /// Release `r`'s side, as its asset root has it.
         fn side(&self, r: &str) -> Side {
-            Side::of(&Install::Layout { layout: self.layout.clone(), version: rel(r) }, proto::VERSION)
+            Side::of(&Install::Layout { layout: self.layout.clone(), version: rel(r) }, proto::SUPPORTED)
         }
 
         /// The worker on 0.2.0 (current, live tags), 0.1.0 retained as previous.
@@ -2677,7 +2686,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_downgrade_from_an_unpacked_cli_is_confirmed_against_the_connectors_current() {
         let mut fx = up_fx("0.2.0", "0.2.0");
-        let info = ReleaseInfo { version: "0.2.0".into(), proto: proto::VERSION, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: false };
+        let info = ReleaseInfo { version: "0.2.0".into(), proto: proto::VERSION, proto_min: None, min_updater: "0.1.0".into(), auto: true, rollback_to_previous: false };
         std::fs::write(fx.layout.release(&rel("0.2.0")).join("release.json"), serde_json::to_vec(&info).unwrap()).unwrap();
         fx.set(|s| (s.current, s.previous) = (Some("0.2.0".into()), None));
         let d = fx.daemon("0.2.0").await;
@@ -3004,7 +3013,7 @@ mod tests {
 
     /// A laptop on `release` whose setup images have `side`'s contexts.
     fn laptop_hello(release: &str, side: &Side) -> Hello {
-        Hello { proto: side.proto, release: Some(release.into()), images: side.contexts.clone(), arch: Some(ARCH.into()) }
+        Hello { proto: side.proto.max, protocol: Some(side.proto), release: Some(release.into()), images: side.contexts.clone(), arch: Some(ARCH.into()), caps: vec![] }
     }
 
     /// `side` with another dat/agent-base context.
@@ -3056,7 +3065,7 @@ mod tests {
         let laptop_tree = tempfile::tempdir().unwrap();
         tree(laptop_tree.path());
         edit_030(laptop_tree.path());
-        let side_030 = Side::of(&Install::Checkout { asset_root: laptop_tree.path().into() }, proto::VERSION);
+        let side_030 = Side::of(&Install::Checkout { asset_root: laptop_tree.path().into() }, proto::SUPPORTED);
         assert_ne!(side_030.contexts["dat/agent-base"], fx.side("0.2.0").contexts["dat/agent-base"]);
         let hello = laptop_hello("0.3.0", &side_030);
 
@@ -3194,7 +3203,7 @@ mod tests {
         let checkout = root.path().join("checkout");
         tree(&checkout);
         let install = Install::Checkout { asset_root: checkout };
-        let side = Side::of(&install, proto::VERSION);
+        let side = Side::of(&install, proto::SUPPORTED);
         let docker = Arc::new(FakeDocker::new());
         for (image, digest) in &side.contexts {
             docker.put(image, digest);

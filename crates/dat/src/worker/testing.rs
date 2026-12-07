@@ -33,7 +33,7 @@ pub(crate) fn fake_job(lines: &[&str], gap_ms: u64) -> JobSpec {
         id: "job-1".into(), agent: agent(), prompt: "p".into(), schema: "{}".into(),
         input: json!({"lines": lines, "gap_ms": gap_ms, "output": {"status": "done"}}), input_blob: None, worktree: None,
         token: ("CLAUDE_CODE_OAUTH_TOKEN".into(), "sekrit-token".into()), proxy_key: "k".into(), refs: vec![], ref_names: vec![], shell: None, worker_mcp: None,
-        mcp: None, peers: None,
+        mcp: None, peers: None, tmux: None,
     }
 }
 
@@ -372,7 +372,7 @@ impl Client {
 
     pub async fn hello_as(sock: &Path, client: &str) -> Client {
         let mut c = Self::connect(sock).await;
-        c.send(&Msg::Hello { version: proto::VERSION, client: client.into() }).await;
+        c.send(&Msg::hello(client)).await;
         assert!(matches!(c.recv().await, Some(Msg::Ok(_))));
         c
     }
@@ -385,7 +385,7 @@ impl Client {
     pub async fn via_as(sock: &Path, principal: &str, client: &str) -> Client {
         let mut c = Self::connect(sock).await;
         c.send(&Msg::Via { principal: principal.into(), controller: "test-laptop".into() }).await;
-        c.send(&Msg::Hello { version: proto::VERSION, client: client.into() }).await;
+        c.send(&Msg::hello(client)).await;
         assert!(matches!(c.recv().await, Some(Msg::Ok(_))));
         c
     }
@@ -587,13 +587,13 @@ pub(crate) fn files_under(dir: &Path) -> Vec<PathBuf> {
     out
 }
 
-/// target/debug/dat. Unit tests run from target/debug/deps/dat-<hash>; cargo builds the binary
-/// beside it because the package has integration tests (crates/dat/tests/).
+/// target/debug/dat. Unit tests run from target/debug/deps/dat-<hash> (or deeper, in newer
+/// cargo's build-dir layout); cargo builds the binary in target/debug because the package has
+/// integration tests (crates/dat/tests/). The nearest ancestor holding a `dat` file.
 pub(crate) fn test_dat_exe() -> PathBuf {
     let exe = std::env::current_exe().unwrap();
-    let dat = exe.parent().and_then(Path::parent).unwrap().join("dat");
-    assert!(dat.is_file(), "{} is missing: run `cargo test -p dat`, which builds it for crates/dat/tests", dat.display());
-    dat
+    exe.ancestors().skip(1).map(|a| a.join("dat")).find(|d| d.is_file())
+        .unwrap_or_else(|| panic!("no dat binary above {}: run `cargo test -p dat`, which builds it for crates/dat/tests", exe.display()))
 }
 
 /// Kills the `dat worker daemon` of a root when dropped.
@@ -660,7 +660,7 @@ pub(crate) fn repo_with_commits(dir: &Path, n: usize) -> String {
 const FAKE_DOCKER: &str = r#"#!/bin/sh
 [ "$1" = noop ] && exit 0
 d=$(dirname "$0")
-echo "$*" >> "$d/docker.log"
+printf '%s\n' "$*" >> "$d/docker.log"
 if [ "$1" = ps ] && [ -e "$d/ps_out" ]; then cat "$d/ps_out"; fi
 exit 0
 "#;
@@ -669,7 +669,7 @@ exit 0
 pub fn laptop_with_images(root: &Path) {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../images");
     for f in ["box/Dockerfile", "egress/Dockerfile", "agent-base/Dockerfile", "agent-base/dat-box",
-        "agent-playwright/Dockerfile", "proxy/prebuilt.Dockerfile", "mcp/prebuilt.Dockerfile"] {
+        "agent-playwright/Dockerfile", "agent-playwright/browser.mjs", "agent-playwright/browser.test.mjs", "proxy/prebuilt.Dockerfile", "mcp/prebuilt.Dockerfile"] {
         let to = root.join("images").join(f);
         std::fs::create_dir_all(to.parent().unwrap()).unwrap();
         std::fs::copy(src.join(f), &to).unwrap();

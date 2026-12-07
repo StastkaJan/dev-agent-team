@@ -38,14 +38,14 @@ impl Vcs {
             "github" | "gitlab" => Ok(Vcs::Hosted(crate::hosted_vcs::Hosted::new(root, repo)?)),
             "local" => Ok(Vcs::Local { dir: root.join("data/local/prs") }),
             "bitbucket" => {
-                let env = crate::config::secrets(root)?;
-                let get = |k: &str| env.get(k).filter(|v| !v.is_empty()).cloned();
-                let auth = match (get("BITBUCKET_EMAIL"), get("BITBUCKET_TOKEN")) {
-                    (Some(e), Some(t)) => Some((e, t)),
-                    (None, None) => None,
-                    _ => bail!(".env needs both BITBUCKET_EMAIL and BITBUCKET_TOKEN (or neither: bkt is used)"),
+                use crate::connections::Auth;
+                let auth = match crate::connections::resolve_for_repo(root, repo, "bitbucket.org")? {
+                    Auth::Secret { user, token, .. } => Some((user, token)),
+                    Auth::CliToken { .. } | Auth::Cli { .. } => None,
                 };
-                Ok(Vcs::Bitbucket { http: reqwest::Client::new(), auth })
+                // The same timeout as hosted_vcs.rs: a stalled request is a lost connection, not a hang.
+                let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(45)).build()?;
+                Ok(Vcs::Bitbucket { http, auth })
             }
             other => bail!("unknown vcs {other}"),
         }
@@ -71,7 +71,7 @@ impl Vcs {
         let status = res.status();
         let text = res.text().await?;
         if !status.is_success() {
-            bail!("bitbucket {status}: {}", text.chars().take(300).collect::<String>());
+            return Err(crate::net::status_error(status, format!("bitbucket {status}: {}", text.chars().take(300).collect::<String>())));
         }
         Ok(text)
     }
@@ -339,15 +339,15 @@ impl Vcs {
     /// `set_review` the verdict) to it. Bitbucket has no revision binding, so
     /// there it is ignored and the caller's head pre-check is the only guard.
     #[allow(clippy::too_many_arguments)]
-    pub async fn post_comment(&self, repo: &Repo, name: &str, id: u64, head: &str, file: &str, line: Option<u64>, text: &str) -> Result<()> {
+    pub async fn post_comment(&self, repo: &Repo, name: &str, id: u64, head: &str, file: &str, line: Option<u64>, text: &str) -> Result<Posted> {
         match self {
             Vcs::Hosted(v) => v.post_comment(repo, name, id, head, file, line, text).await,
             Vcs::Local { dir } => {
-                use std::io::Write;
-                let mut f = std::fs::OpenOptions::new().create(true).append(true)
-                    .open(dir.join(name).join(format!("{id}.review.jsonl")))?;
-                writeln!(f, "{}", json!({"file": file, "line": line, "text": text, "head": head}))?;
-                Ok(())
+                // The comment's id is its line number in the log.
+                let path = dir.join(name).join(format!("{id}.review.jsonl"));
+                let n = std::fs::read_to_string(&path).map(|s| s.lines().count()).unwrap_or(0) + 1;
+                Self::local_append(&path, json!({"file": file, "line": line, "text": text, "head": head, "id": format!("c{n}")}))?;
+                Ok(Posted { id: format!("c{n}"), thread: format!("c{n}") })
             }
             Vcs::Bitbucket { .. } => {
                 let mut inline = json!({"path": file});
@@ -355,10 +355,44 @@ impl Vcs {
                     inline["to"] = l.into();
                 }
                 let url = format!("{API}/{}/pullrequests/{id}/comments", repo.remote(name));
-                self.bb(reqwest::Method::POST, url, Some(json!({"content": {"raw": text}, "inline": inline}))).await?;
+                let v = self.bb(reqwest::Method::POST, url, Some(json!({"content": {"raw": text}, "inline": inline}))).await?;
+                Ok(Posted::from_response(&v))
+            }
+        }
+    }
+
+    /// A reply on the thread of an earlier comment (ADR 0031): never a new top-level comment.
+    pub async fn reply(&self, repo: &Repo, name: &str, id: u64, thread: &str, text: &str) -> Result<()> {
+        match self {
+            Vcs::Hosted(v) => v.reply(repo, name, id, thread, text).await,
+            Vcs::Local { dir } => Self::local_append(&dir.join(name).join(format!("{id}.review.jsonl")), json!({"reply_to": thread, "text": text})),
+            Vcs::Bitbucket { .. } => {
+                let url = format!("{API}/{}/pullrequests/{id}/comments", repo.remote(name));
+                let parent: Value = thread.parse::<u64>().map(Value::from).unwrap_or_else(|_| thread.into());
+                self.bb(reqwest::Method::POST, url, Some(json!({"content": {"raw": text}, "parent": {"id": parent}}))).await?;
                 Ok(())
             }
         }
+    }
+
+    /// Marks an earlier comment's thread resolved (ADR 0031).
+    pub async fn resolve(&self, repo: &Repo, name: &str, id: u64, thread: &str) -> Result<()> {
+        match self {
+            Vcs::Hosted(v) => v.resolve(repo, name, id, thread).await,
+            Vcs::Local { dir } => Self::local_append(&dir.join(name).join(format!("{id}.review.jsonl")), json!({"resolve": thread})),
+            Vcs::Bitbucket { .. } => {
+                let url = format!("{API}/{}/pullrequests/{id}/comments/{thread}/resolve", repo.remote(name));
+                self.bb(reqwest::Method::POST, url, None).await?;
+                Ok(())
+            }
+        }
+    }
+
+    fn local_append(path: &Path, rec: Value) -> Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+        writeln!(f, "{rec}")?;
+        Ok(())
     }
 
     /// `approve` | `request_changes`.
@@ -384,6 +418,22 @@ impl Vcs {
                 Ok(())
             }
         }
+    }
+}
+
+/// A posted comment's identity on the forge: its id and the thread a reply goes to.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct Posted {
+    pub id: String,
+    pub thread: String,
+}
+
+impl Posted {
+    /// From a forge's create response: Bitbucket and GitHub return the comment `id` (replies go
+    /// to it); a GitLab discussion returns its own `id` (string), a note its numeric `id`.
+    pub fn from_response(v: &Value) -> Posted {
+        let id = match &v["id"] { Value::String(s) => s.clone(), Value::Number(n) => n.to_string(), _ => String::new() };
+        Posted { thread: id.clone(), id }
     }
 }
 
@@ -443,7 +493,7 @@ fn local_info(repo: &Repo, rec: &Value) -> Result<PrInfo> {
 }
 
 /// Same request through `bkt api` (uses the CLI's own Bitbucket login).
-async fn bkt(method: reqwest::Method, url: &str, body: Option<Value>) -> Result<String> {
+pub(crate) async fn bkt(method: reqwest::Method, url: &str, body: Option<Value>) -> Result<String> {
     let u = reqwest::Url::parse(url)?;
     let mut cmd = tokio::process::Command::new("bkt");
     cmd.args(["api", u.path(), "-X", method.as_str()]);
@@ -455,7 +505,8 @@ async fn bkt(method: reqwest::Method, url: &str, body: Option<Value>) -> Result<
     }
     let out = cmd.output().await.context("running bkt (install it, or set BITBUCKET_EMAIL/BITBUCKET_TOKEN in .env)")?;
     if !out.status.success() {
-        bail!("bkt api {}: {}", u.path(), String::from_utf8_lossy(&out.stderr).trim().chars().take(300).collect::<String>());
+        let err = String::from_utf8_lossy(&out.stderr);
+        return Err(crate::net::cli_error(format!("bkt api {}: {}", u.path(), err.trim().chars().take(300).collect::<String>()), &err));
     }
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }

@@ -1,4 +1,5 @@
-Choose the repository from the provided list and extract acceptance criteria
+Choose the repository from the provided list (`repo: ""` when none fits; don't
+guess) and extract acceptance criteria
 and required fields from the ticket and answers. There is no checkout yet.
 Return ready=true when the task is actionable. Otherwise ask only questions
 whose answers are needed to proceed. Do not invent requirements.
@@ -13,3 +14,4 @@ Not ready (missing field, open question) is still status `done` with
 and loses your repo choice.
 Set `existing_pr` (PR number) only when the ticket says to continue an existing
 open PR in the chosen repo; the work then builds on that PR's branch.
+Set `route` to `quick` with a one-line `route_reason`: this package runs one lead.

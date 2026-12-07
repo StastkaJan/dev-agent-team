@@ -49,6 +49,39 @@ pub struct PlanReview {
     pub label: String,
 }
 
+/// `routes:` (ADR 0022): routes the team forbids (its check floor) and the light routes' bounds.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Routes {
+    pub forbid: Vec<crate::workflow::Route>,
+    pub quick: RouteBounds,
+    pub standard: RouteBounds,
+}
+
+/// A light route's bounds; unset: the defaults of `Routes::bounds`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RouteBounds {
+    /// Over this many changed lines the run promotes.
+    pub max_diff_lines: Option<usize>,
+    /// Lead attempts with failing gates before the run promotes.
+    pub rounds: Option<u32>,
+}
+
+impl Routes {
+    /// `(max_diff_lines, rounds)` of `route`; `None` for `full`, which has no heavier route.
+    /// The defaults are guesses until the eval set tunes them (workflows.md).
+    pub fn bounds(&self, route: crate::workflow::Route) -> Option<(usize, u32)> {
+        use crate::workflow::Route;
+        let (b, lines, rounds) = match route {
+            Route::Quick => (&self.quick, 40, 2),
+            Route::Standard => (&self.standard, 300, 3),
+            Route::Full => return None,
+        };
+        Some((b.max_diff_lines.unwrap_or(lines), b.rounds.unwrap_or(rounds)))
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Profile {
     pub name: String,
@@ -57,6 +90,11 @@ pub struct Profile {
     pub tracker: Tracker,
     pub vcs_defaults: VcsDefaults,
     pub plan_review: PlanReview,
+    #[serde(default)]
+    pub routes: Routes,
+    /// The checks every package keeps at least (ADR 0004); unset: none required.
+    #[serde(default)]
+    pub checks_floor: crate::packages::Checks,
     #[serde(default)]
     pub pr: PrRules,
     #[serde(default)]
@@ -75,6 +113,9 @@ pub struct Profile {
     /// Minutes a run waits for its machine (`WAITING_HOST`) before it goes to the Inbox.
     #[serde(default = "fifteen")]
     pub host_wait: u64,
+    /// The knowledge catalogue and the executable assets every job applies (ADR 0016).
+    #[serde(default)]
+    pub knowledge: Option<crate::knowledge::Cfg>,
     #[serde(skip)]
     pub dir: PathBuf,
     #[serde(skip)]
@@ -244,6 +285,10 @@ pub struct Commands {
     /// Runs on the host in the worktree, with the user's own git/npm access (private
     /// dependencies), before `setup`. Must not run package scripts (e.g. `npm ci --ignore-scripts`).
     pub setup_host: Option<String>,
+    /// Why `setup_host` must run on the host (e.g. private git dependencies only the member's
+    /// login can fetch). Recorded once, it stops the setup check's warning for this repo.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_host_why: Option<String>,
     pub setup: Option<String>,
     pub test: Option<String>,
     pub lint: Option<String>,
@@ -663,9 +708,13 @@ pub struct Repo {
     pub commands: Commands,
     #[serde(default)]
     pub pr: PrRules,
-    /// `none` or a map, see profiles/r2b2/repos.yaml.
+    /// `none` or a map, parsed by `crate::uat`.
     #[serde(default)]
     pub uat: Value,
+    /// Risk-tier settings for `local_review` (ADR 0018, 0035): `sensitive_paths`,
+    /// `max_file_lines`, `max_nesting`. A repo may add must-read paths, never remove rules.
+    #[serde(default)]
+    pub review_tiers: crate::tiers::Rules,
     #[serde(default)]
     pub egress: Vec<String>,
     /// `name=ip` entries for the gate container's /etc/hosts: it has no DNS, only the proxy resolves.
@@ -677,6 +726,42 @@ pub struct Repo {
     /// `server:tool` (or `server:*`) entries from mcp.yaml every agent of a run on this repo gets.
     #[serde(default)]
     pub mcp: Vec<String>,
+    /// Private package registries this repo's gates install from, through dat-proxy's mirror
+    /// (ADR 0023). Only the profile declares them, never the worktree.
+    #[serde(default)]
+    pub registries: Vec<Registry>,
+    /// The repo's own token (Settings › Repos): the key of a secret in `.env`, used for this
+    /// repo instead of its provider's connection (`connections::resolve_for_repo`). Personal:
+    /// only in config/local/<profile>/repos.yaml.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_secret: Option<String>,
+    /// The email key that goes with `token_secret` where the API needs one (Bitbucket).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_secret: Option<String>,
+}
+
+/// A `registries:` entry. `secret` names the credential in dat's secrets (`.env`): a token
+/// (sent as `Bearer`) or `user:password` (sent as HTTP Basic, e.g. Private Packagist's
+/// `token:<token>`). Only dat-proxy gets it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Registry {
+    pub name: String,
+    pub kind: RegistryKind,
+    /// The upstream, `https://`: a private npm registry, `https://registry.npmjs.org` for
+    /// private scoped packages, or a Private Packagist / Satis URL.
+    pub url: String,
+    pub secret: String,
+    /// npm only: the `@scope` served from this registry; without it, it is the default registry.
+    #[serde(default)]
+    pub scope: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RegistryKind {
+    Npm,
+    Composer,
 }
 
 impl Repo {
@@ -710,6 +795,28 @@ impl Repo {
         Ok(())
     }
 
+    pub fn check_registries(&self) -> Result<()> {
+        for (i, r) in self.registries.iter().enumerate() {
+            let n = &r.name;
+            anyhow::ensure!(!n.is_empty() && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+                "registry name {n:?}: lowercase letters, digits and `-` only (it is a path segment of the mirror URL)");
+            anyhow::ensure!(!self.registries[..i].iter().any(|o| &o.name == n), "registry {n:?} is listed twice");
+            let host = r.url.strip_prefix("https://").map(|rest| rest.split('/').next().unwrap_or(""));
+            anyhow::ensure!(host.is_some_and(|h| !h.is_empty() && !h.contains('@')) && !r.url.contains([' ', '?', '#']),
+                "registry {n}: `url` must be an https:// URL without credentials, query or spaces; the token goes in `secret`");
+            anyhow::ensure!(!r.secret.is_empty() && !r.secret.contains(['=', ' ']), "registry {n}: `secret` names a key in dat's secrets");
+            match (r.kind, &r.scope) {
+                (RegistryKind::Npm, Some(s)) => anyhow::ensure!(s.len() > 1 && s.starts_with('@') && !s.contains(['/', ':', '=', ' ']),
+                    "registry {n}: `scope` is an npm scope like `@acme`"),
+                (RegistryKind::Composer, Some(_)) => anyhow::bail!("registry {n}: `scope` is for npm registries"),
+                (RegistryKind::Npm | RegistryKind::Composer, None) => {}
+            }
+        }
+        anyhow::ensure!(self.registries.is_empty() || self.stack.is_none(),
+            "`registries` serve the gate container; repositories with `stack` (boxes) don't get the mirror");
+        Ok(())
+    }
+
     pub fn remote(&self, name: &str) -> String {
         if self.project.is_empty() { format!("{}/{name}", self.workspace) } else { self.project.clone() }
     }
@@ -721,24 +828,22 @@ impl Repo {
 
     pub async fn ensure_source(&self, root: &Path, name: &str) -> Result<PathBuf> {
         let source = self.source_path().context("repository checkout")?;
-        if source.join("HEAD").is_file() || source.join(".git").exists() { return Ok(source); }
-        anyhow::ensure!(!source.exists() && source.starts_with(root.join("data/repos")), "repository checkout is missing: {}", source.display());
-        let mut host = if !self.api_url.is_empty() {
-            let url = reqwest::Url::parse(&self.api_url)?;
-            let host = url.host_str().context("PR provider host")?;
-            url.port().map_or_else(|| host.to_string(), |port| format!("{host}:{port}"))
-        } else {
-            match self.vcs.as_str() {
-                "github" => "github.com".into(), "gitlab" => "gitlab.com".into(), "bitbucket" => "bitbucket.org".into(),
-                _ => anyhow::bail!("local repositories need an existing checkout"),
+        let managed = source.starts_with(root.join("data/repos"));
+        if source.join("HEAD").is_file() || source.join(".git").exists() {
+            // A clone from before the repo had its own token asks for the connection's: point its
+            // helper at this repo so fetch and push use the repo's token.
+            if managed && self.token_secret.is_some() {
+                let helpers = std::process::Command::new("git").arg("-C").arg(&source).args(["config", "--local", "--get-all", "credential.helper"]).output()?;
+                let helpers = String::from_utf8_lossy(&helpers.stdout);
+                if helpers.contains(" git-credential ") && !helpers.contains(" --repo ") {
+                    if let Some(helper) = self.credential_helper(root, name, &self.git_host()?)? { set_helper(&source, &helper)?; }
+                }
             }
-        };
-        if host == "api.github.com" { host = "github.com".into(); }
-        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
-        let helper = if crate::config::git_auth(root, &self.vcs, &host)?.is_some() {
-            Some(format!("!{} --root {} git-credential --provider {} --host {}",
-                quote(&std::env::current_exe()?.to_string_lossy()), quote(&root.to_string_lossy()), quote(&self.vcs), quote(&host)))
-        } else { None };
+            return Ok(source);
+        }
+        anyhow::ensure!(!source.exists() && managed, "repository checkout is missing: {}", source.display());
+        let host = self.git_host()?;
+        let helper = self.credential_helper(root, name, &host)?;
         let parent = source.parent().context("repository directory")?;
         std::fs::create_dir_all(parent)?;
         let staging = tempfile::tempdir_in(parent)?;
@@ -763,16 +868,35 @@ impl Repo {
         let Some((checkout, helper)) = cloned else {
             anyhow::bail!("could not clone the repository; check your Git/SSH authentication\n{}", failures.join("\n"));
         };
-        if let Some(helper) = helper {
-            let configured = std::process::Command::new("git").arg("-C").arg(&checkout).args(["config", "--local", "--replace-all", "credential.helper", ""]).output()?;
-            anyhow::ensure!(configured.status.success(), "could not configure managed repository authentication");
-            let configured = std::process::Command::new("git").arg("-C").arg(&checkout).args(["config", "--local", "--add", "credential.helper", &helper]).output()?;
-            anyhow::ensure!(configured.status.success(), "could not configure managed repository authentication");
-        }
+        if let Some(helper) = helper { set_helper(&checkout, &helper)?; }
         if let Err(error) = std::fs::rename(&checkout, &source) {
             if !source.join("HEAD").is_file() { return Err(error.into()); }
         }
         Ok(source)
+    }
+
+    /// The Git host of the repo's remote (with a port for self-hosted APIs on one).
+    fn git_host(&self) -> Result<String> {
+        let mut host = if !self.api_url.is_empty() {
+            let url = reqwest::Url::parse(&self.api_url)?;
+            let host = url.host_str().context("PR provider host")?;
+            url.port().map_or_else(|| host.to_string(), |port| format!("{host}:{port}"))
+        } else {
+            match self.vcs.as_str() {
+                "github" => "github.com".into(), "gitlab" => "gitlab.com".into(), "bitbucket" => "bitbucket.org".into(),
+                _ => anyhow::bail!("local repositories need an existing checkout"),
+            }
+        };
+        if host == "api.github.com" { host = "github.com".into(); }
+        Ok(host)
+    }
+
+    /// dat as Git's credential helper for this repo, when there is a token to give.
+    fn credential_helper(&self, root: &Path, name: &str, host: &str) -> Result<Option<String>> {
+        if crate::config::git_auth(root, &self.vcs, host, Some(self))?.is_none() { return Ok(None); }
+        let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+        Ok(Some(format!("!{} --root {} git-credential --provider {} --host {} --repo {}",
+            quote(&std::env::current_exe()?.to_string_lossy()), quote(&root.to_string_lossy()), quote(&self.vcs), quote(host), quote(name))))
     }
 
     /// Checkout the app clones and owns: `<root>/data/repos/<vcs>[/<host-port>]/<remote>.git`.
@@ -969,8 +1093,10 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
     let (team_repos, repos) = layered(root, name, "repos.yaml")?;
     if let Some(m) = team_repos.as_mapping() {
         for (repo, v) in m {
-            anyhow::ensure!(v.get("run_on").is_none(),
-                "profiles/{name}/repos.yaml: {}.run_on belongs in config/local/{name}/repos.yaml", repo.as_str().unwrap_or("?"));
+            for key in ["run_on", "token_secret", "user_secret"] {
+                anyhow::ensure!(v.get(key).is_none(),
+                    "profiles/{name}/repos.yaml: {}.{key} belongs in config/local/{name}/repos.yaml", repo.as_str().unwrap_or("?"));
+            }
         }
     }
     p.repos = serde_yaml::from_value(repos).context("repos.yaml")?;
@@ -979,6 +1105,8 @@ pub fn load(root: &Path, name: &str) -> Result<Profile> {
             check_run_on(&p.workers, v).with_context(|| format!("repository {name}"))?;
         }
         r.check_stack().with_context(|| format!("repository {name}: stack"))?;
+        r.check_registries().with_context(|| format!("repository {name}: registries"))?;
+        crate::uat::parse(&serde_json::to_value(&r.uat)?).with_context(|| format!("repository {name}"))?;
         r.layout.check().with_context(|| format!("repository {name}: layout"))?;
         if r.workspace.is_empty() {
             r.workspace = p.vcs_defaults.workspace.clone();
@@ -1052,6 +1180,15 @@ pub(crate) fn test_bundle(root: &Path, local: &str, repos: &str) {
     std::fs::write(root.join("config/local/t/profile.yaml"), local).unwrap();
 }
 
+/// Makes dat the managed checkout's only credential helper.
+fn set_helper(checkout: &Path, helper: &str) -> Result<()> {
+    for args in [["config", "--local", "--replace-all", "credential.helper", ""], ["config", "--local", "--add", "credential.helper", helper]] {
+        let configured = std::process::Command::new("git").arg("-C").arg(checkout).args(args).output()?;
+        anyhow::ensure!(configured.status.success(), "could not configure managed repository authentication");
+    }
+    Ok(())
+}
+
 /// Remotes a first clone tries, in order: SSH with the user's keys, then HTTPS with the
 /// managed token's credential helper when there is one. An API token may lack Git scopes, and
 /// SSH needs nothing from dat.
@@ -1075,6 +1212,16 @@ mod tests {
     fn a_repo_without_layout_gets_the_default_dirs() {
         let r: super::Repo = serde_yaml::from_str("vcs: local").unwrap();
         assert_eq!(r.expand("{src}|{tests}"), "src|tests");
+    }
+
+    /// ADR 0022: the light routes' bounds default, one may be set alone, `full` has none.
+    #[test]
+    fn route_bounds_default_and_override_one_field() {
+        use crate::workflow::Route;
+        assert_eq!(super::Routes::default().bounds(Route::Quick), Some((40, 2)));
+        let r: super::Routes = serde_yaml::from_str("forbid: [full]\nstandard: {max_diff_lines: 500}\n").unwrap();
+        assert_eq!((r.bounds(Route::Standard), r.bounds(Route::Full), r.forbid), (Some((500, 3)), None, vec![Route::Full]));
+        assert!(serde_yaml::from_str::<super::Routes>("quick: {max_lines: 5}\n").is_err(), "a typo is refused");
     }
 
     /// Glob layouts spec §3: a value is a glob when it holds `*`, `?` or `[`; only `tests` may
@@ -1175,6 +1322,9 @@ mod tests {
         std::fs::write(&team_repos, "aym: {vcs: local, run_on: desk}\ncalc: {vcs: local}\n").unwrap();
         let e = load(tmp.path(), "t").unwrap_err().to_string();
         assert!(e.contains("profiles/t/repos.yaml: aym.run_on belongs in config/local/t/repos.yaml"), "{e}");
+        std::fs::write(&team_repos, "aym: {vcs: local, token_secret: REPO_AYM_TOKEN}\ncalc: {vcs: local}\n").unwrap();
+        let e = load(tmp.path(), "t").unwrap_err().to_string();
+        assert!(e.contains("aym.token_secret belongs in config/local/t/repos.yaml"), "a repo's own token is personal: {e}");
         std::fs::write(&team_repos, "aym: {vcs: local}\ncalc: {vcs: local}\n").unwrap();
 
         // Only `local` or a configured worker.
@@ -1189,6 +1339,23 @@ mod tests {
     }
 
     use super::*;
+
+    /// A managed clone made before the repo had its own token: its helper gets `--repo`, so Git
+    /// asks dat for this repo's token, not the connection's.
+    #[tokio::test]
+    async fn an_old_clone_asks_for_the_repos_own_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        let source = tmp.path().join("data/repos/github/o/web.git");
+        let git = |args: &[&str]| assert!(std::process::Command::new("git").args(args).output().unwrap().status.success());
+        git(&["init", "-q", "--bare", source.to_str().unwrap()]);
+        git(&["-C", source.to_str().unwrap(), "config", "--add", "credential.helper", "!'dat' git-credential --provider 'github' --host 'github.com'"]);
+        std::fs::write(tmp.path().join(".env"), "REPO_WEB_TOKEN=own\n").unwrap();
+        let repo: Repo = serde_yaml::from_str(&format!("{{vcs: github, project: o/web, source: {}, token_secret: REPO_WEB_TOKEN}}", source.display())).unwrap();
+        repo.ensure_source(tmp.path(), "web").await.unwrap();
+        let out = std::process::Command::new("git").args(["-C", source.to_str().unwrap(), "config", "--get-all", "credential.helper"]).output().unwrap();
+        let helpers = String::from_utf8_lossy(&out.stdout).to_string();
+        assert!(helpers.lines().last().unwrap().ends_with("--repo 'web'"), "{helpers}");
+    }
 
     #[test]
     fn clone_tries_ssh_before_the_managed_token() {
@@ -1428,19 +1595,10 @@ mod tests {
     #[test]
     fn loads_repo_profiles() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let p = load(&root, "r2b2").unwrap();
-        assert_eq!(p.branch("PL-7"), "shelly-PL-7");
-        let vp = &p.repos["video-player"];
-        assert_eq!(vp.expand("{tests}"), "test");
-        assert!(vp.has_uat());
-        assert!(!p.repos["api-data"].has_uat());
         let d = load(&root, "default").unwrap();
         assert_eq!(d.tracker.trigger_keyword, "@claude");
         assert!(d.features().coding && d.features().reviews);
-        let account = load(&root, "account-manager").unwrap();
-        assert!(account.features().tickets);
-        assert!(!account.features().coding && !account.features().reviews);
-        assert!(account.repos.is_empty());
+        assert!(!load(&root, "e2e").unwrap().repos.is_empty());
     }
 
     #[test]
@@ -1544,6 +1702,7 @@ stack:
         assert!(serde_yaml::from_str::<Repo>("vcs: local\nstack: {dockerfile: D, typo: 1}").is_err());
         let plain: Repo = serde_yaml::from_str("vcs: local").unwrap();
         plain.check_stack().unwrap();
+        assert!(plain.registries.is_empty());
         let mode = |m: &str| serde_yaml::from_str::<Repo>(&format!("vcs: local\nstack: {{dockerfile: D, network: {m}}}")).map(|r| r.stack.unwrap().network);
         assert_eq!(mode("proxy").unwrap(), NetworkMode::Proxy);
         assert_eq!(mode("open").unwrap(), NetworkMode::Open);
@@ -1586,5 +1745,26 @@ stack:
         assert_eq!(back.stack.unwrap().history_depth, Some(50));
         let plain: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: D}").unwrap();
         assert_eq!(plain.stack.unwrap().history_depth, None);
+    }
+
+    #[test]
+    fn registries_parse_and_are_checked() {
+        let repo: Repo = serde_yaml::from_str("vcs: local\nregistries:\n  - {name: gh, kind: npm, url: 'https://npm.pkg.github.com', secret: NPM_GH, scope: '@acme'}\n  - {name: packagist, kind: composer, url: 'https://repo.packagist.com/acme/', secret: PACKAGIST}\n").unwrap();
+        repo.check_registries().unwrap();
+        assert_eq!(repo.registries[0], Registry { name: "gh".into(), kind: RegistryKind::Npm, url: "https://npm.pkg.github.com".into(),
+            secret: "NPM_GH".into(), scope: Some("@acme".into()) });
+        assert_eq!((repo.registries[1].kind, repo.registries[1].scope.as_deref()), (RegistryKind::Composer, None));
+        let bad = |entry: &str| serde_yaml::from_str::<Repo>(&format!("vcs: local\nregistries: [{entry}]")).unwrap().check_registries().unwrap_err().to_string();
+        assert!(bad("{name: Gh, kind: npm, url: 'https://a.example', secret: S}").contains("lowercase"));
+        assert!(bad("{name: a, kind: npm, url: 'http://a.example', secret: S}").contains("https://"));
+        assert!(bad("{name: a, kind: npm, url: 'https://u:p@a.example', secret: S}").contains("without credentials"));
+        assert!(bad("{name: a, kind: npm, url: 'https://a.example', secret: ''}").contains("secret"));
+        assert!(bad("{name: a, kind: npm, url: 'https://a.example', secret: S, scope: acme}").contains("scope"));
+        assert!(bad("{name: a, kind: composer, url: 'https://a.example', secret: S, scope: '@a'}").contains("scope"));
+        assert!(bad("{name: a, kind: npm, url: 'https://a.example', secret: S}, {name: a, kind: npm, url: 'https://b.example', secret: T}").contains("twice"));
+        assert!(serde_yaml::from_str::<Repo>("vcs: local\nregistries: [{name: a, kind: cargo, url: 'https://a.example', secret: S}]").is_err());
+        assert!(serde_yaml::from_str::<Repo>("vcs: local\nregistries: [{name: a, kind: npm, url: 'https://a.example', secret: S, token: x}]").is_err());
+        let boxed: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: D}\nregistries: [{name: a, kind: npm, url: 'https://a.example', secret: S}]").unwrap();
+        assert!(boxed.check_registries().unwrap_err().to_string().contains("stack"));
     }
 }

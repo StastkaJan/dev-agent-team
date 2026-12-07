@@ -1,0 +1,89 @@
+{
+ "type": "object",
+ "required": [
+  "status",
+  "summary",
+  "payload"
+ ],
+ "properties": {
+  "status": {
+   "enum": [
+    "done",
+    "blocked"
+   ]
+  },
+  "summary": {
+   "type": "string"
+  },
+  "payload": {
+   "type": "object",
+   "required": [
+    "pages",
+    "findings"
+   ],
+   "properties": {
+    "pages": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "required": [
+       "url",
+       "ran"
+      ],
+      "properties": {
+       "url": {
+        "type": "string"
+       },
+       "ran": {
+        "type": "boolean"
+       },
+       "note": {
+        "type": "string"
+       }
+      }
+     }
+    },
+    "findings": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "required": [
+       "url",
+       "check",
+       "expected",
+       "observed",
+       "severity"
+      ],
+      "properties": {
+       "url": {
+        "type": "string"
+       },
+       "check": {
+        "type": "string"
+       },
+       "expected": {
+        "type": "string"
+       },
+       "observed": {
+        "type": "string"
+       },
+       "severity": {
+        "enum": [
+         "blocker",
+         "major",
+         "minor"
+        ]
+       },
+       "screenshot": {
+        "type": "string"
+       },
+       "console": {
+        "type": "string"
+       }
+      }
+     }
+    }
+   }
+  }
+ }
+}

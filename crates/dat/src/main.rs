@@ -6,6 +6,7 @@ mod hosted_vcs;
 mod packages;
 mod config;
 mod db;
+mod effects;
 mod executor;
 mod flow;
 mod host;
@@ -22,6 +23,16 @@ mod review_snapshot;
 mod tracker;
 mod update;
 mod vcs;
+mod net;
+mod connections;
+mod workflow;
+mod uat;
+mod tiers;
+mod trace;
+mod guardrails;
+mod facts;
+mod knowledge;
+mod baseline;
 mod redact;
 mod boxshell;
 mod runner;
@@ -159,6 +170,10 @@ enum Cmd {
         /// No peers, whatever the refiner says.
         #[arg(long, conflicts_with = "peer")]
         no_peers: bool,
+        /// `quick`, `standard` or `full` instead of the package's path (ADR 0022); the run may still
+        /// be promoted to a heavier route.
+        #[arg(long)]
+        route: Option<workflow::Route>,
     },
     /// Hand a chat thread to the dev team as a ticket-less run; the conversation comes on stdin.
     StartChat {
@@ -187,7 +202,7 @@ enum Cmd {
     },
     /// Internal Git credential-helper protocol (tokens go directly to Git).
     #[command(hide = true)]
-    GitCredential { #[arg(long)] provider: String, #[arg(long)] host: String, action: String },
+    GitCredential { #[arg(long)] provider: String, #[arg(long)] host: String, #[arg(long)] repo: Option<String>, action: String },
     /// Installed workflow packages (JSON).
     Packages,
     /// Scaffold a single-agent workflow bundle without credentials or a database.
@@ -202,6 +217,15 @@ enum Cmd {
     AppPackages,
     /// Check this machine's setup (Docker, images, logins) and print how to fix gaps.
     Doctor,
+    /// The tracker and VC connections the active profile uses: auth, whoami, status (ADR 0006).
+    Connections {
+        /// Print JSON: `[{name, kind, auth, via, status, identity, scopes, detail, checked_at}]`.
+        #[arg(long)]
+        json: bool,
+        /// Test again instead of using a test from the last 10 minutes.
+        #[arg(long)]
+        fresh: bool,
+    },
     /// Read settings, or apply a settings/secret/install operation from JSON on stdin.
     Settings {
         #[arg(long)]
@@ -248,10 +272,46 @@ enum Cmd {
         #[command(subcommand)]
         cmd: McpCmd,
     },
+    /// Knowledge catalogue (profile `knowledge:`): sync it, check it, serve it to the gateway.
+    Knowledge {
+        #[command(subcommand)]
+        cmd: KnowledgeCmd,
+    },
     /// Open items waiting for you.
     Inbox,
     /// Answer an inbox item: `approve`, `retry`, `stop`, or free text.
     Answer { id: String, text: Vec<String> },
+    /// A rule's shrink-only baseline (ADR 0036), for a repo's check command; no dat root needed.
+    Baseline {
+        #[command(subcommand)]
+        action: BaselineCmd,
+    },
+}
+
+/// Occurrences come from stdin or `--cmd`, one per line as grep's `path:line:text` or `path:text`.
+#[derive(Subcommand)]
+enum BaselineCmd {
+    /// Fail on an occurrence the baseline doesn't list, or a baseline that grew against `--base`.
+    Check {
+        rule: String,
+        /// Default: checks/baseline/<rule>.txt.
+        #[arg(long)]
+        file: Option<String>,
+        /// Shell command printing the occurrences, instead of stdin.
+        #[arg(long)]
+        cmd: Option<String>,
+        /// The ref the baseline may not grow against; skipped when git or the ref isn't there.
+        #[arg(long, default_value = "origin/HEAD")]
+        base: String,
+    },
+    /// Rewrite the baseline after a cleanup (removals only); a missing file starts with every occurrence.
+    Update {
+        rule: String,
+        #[arg(long)]
+        file: Option<String>,
+        #[arg(long)]
+        cmd: Option<String>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -684,6 +744,16 @@ enum RelayCmd {
 }
 
 #[derive(Subcommand)]
+enum KnowledgeCmd {
+    /// Clone or fast-forward the catalogue (with its tags).
+    Sync,
+    /// Catalogue, assets by kind, and whether each executable asset in `apply` is signed.
+    Status,
+    /// Serve search_assets, get_asset and search_code over MCP for the gateway (token: MCP_KNOWLEDGE_TOKEN).
+    Serve,
+}
+
+#[derive(Subcommand)]
 enum McpCmd {
     /// Authorize an OAuth upstream (opens the browser).
     Login {
@@ -757,6 +827,13 @@ async fn main() -> Result<()> {
     if let Cmd::Worker { action: WorkerCmd::ReleasePolicy { root, version } } = &cli.cmd {
         println!("{}", update::cli::release_policy(root, version)?);
         return Ok(());
+    }
+    // Runs in a repo's check command, which has no dat root.
+    if let Cmd::Baseline { action } = &cli.cmd {
+        return match action {
+            BaselineCmd::Check { rule, file, cmd, base } => baseline::cli_check(rule, file.as_deref(), cmd.as_deref(), base),
+            BaselineCmd::Update { rule, file, cmd } => baseline::cli_update(rule, file.as_deref(), cmd.as_deref()),
+        };
     }
     // Refused before any root is read: only a harness build has the op.
     if let Cmd::Worker { action: WorkerCmd::E2eOp { .. } } = &cli.cmd {
@@ -877,8 +954,8 @@ async fn main() -> Result<()> {
         bail!("{} is no dat bundle (no profiles/default/profile.yaml): pass --root <bundle>, \
                or run this on the laptop (a worker only runs `dat worker daemon|rpc`)", root.display());
     }
-    if let Cmd::GitCredential { provider, host, action } = &cli.cmd {
-        return config::git_credential(&root, provider, host, action);
+    if let Cmd::GitCredential { provider, host, repo, action } = &cli.cmd {
+        return config::git_credential(&root, provider, host, repo.as_deref(), action);
     }
     if let Cmd::Remote { action } = &cli.cmd {
         let name = profile::active_name(&root);
@@ -954,14 +1031,26 @@ async fn main() -> Result<()> {
             return Ok(());
         }
         Cmd::PackageCheck => {
-            println!("{}", serde_json::to_string(&packages::list(&root)?)?);
+            // No profile yet: no floor to keep.
+            let floor = profile::load(&root, &profile::active_name(&root)).map(|p| p.checks_floor).unwrap_or_default();
+            println!("{}", serde_json::to_string(&packages::check(&root, &floor)?)?);
+            return Ok(());
+        }
+        Cmd::Connections { json, fresh } => {
+            let p = profile::load(&root, &profile::active_name(&root))?;
+            let rows = connections::rows(&root, &p, *fresh).await?;
+            if *json { println!("{}", serde_json::to_string(&rows)?); }
+            for r in rows.iter().filter(|_| !*json) {
+                println!("{:<24} {:<10} {} {}", r.name, r.status, r.identity.as_deref().or(r.detail.as_deref()).unwrap_or_default(),
+                    if r.via.is_empty() { String::new() } else { format!("({})", r.via) });
+            }
             return Ok(());
         }
         _ => {}
     }
     let conn = db::open(&root.join("data/state.db"))?;
     match cli.cmd {
-        Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::Org { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck => unreachable!(),
+        Cmd::GitCredential { .. } | Cmd::Remote { .. } | Cmd::Org { .. } | Cmd::PackageNew { .. } | Cmd::PackageCheck | Cmd::Baseline { .. } | Cmd::Connections { .. } => unreachable!(),
         Cmd::Worker { action } => match action {
             WorkerCmd::List { json } => worker::cli::list(&root, json)?,
             WorkerCmd::Add { name, ssh, worker_root, pair, update_endpoints, jobs, json, replace_key } => match (ssh, pair, update_endpoints) {
@@ -995,7 +1084,16 @@ async fn main() -> Result<()> {
             }
         },
         // Outlives each `App` the loop rebuilds on a settings change.
-        Cmd::Serve { max_jobs, model } => { let shared = flow::ServeShared::default(); loop {
+        Cmd::Serve { max_jobs, model } => {
+            // One serve per root: dat-app starts one, and the systemd unit may already run one.
+            let lock_path = root.join("data/serve.lock");
+            let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)
+                .with_context(|| format!("opening {}", lock_path.display()))?;
+            if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
+                eprintln!("dat serve already runs for {}", root.display());
+                return Ok(());
+            }
+            let shared = flow::ServeShared::default(); loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let automation = profile.features().coding || profile.features().reviews;
             // Fail fast on a Docker without isolated gateways, rather than once per job.
@@ -1159,18 +1257,24 @@ async fn main() -> Result<()> {
             flow::move_run(&root, &profile::active_name(&root), &conn, &key, &on)?;
             println!("Move of {key} to {on} requested; `dat serve` applies it between steps");
         }
-        Cmd::Start { key, package, subagents, instructions, on, peer, no_peers } => {
+        Cmd::Start { key, package, subagents, instructions, on, peer, no_peers, route } => {
             let selection = packages::select(&root, &package, packages::Capability::Ticket, subagents)?;
             let profile = profile::load(&root, &profile::active_name(&root))?;
             anyhow::ensure!(profile.features().coding, "coding app package is disabled for this profile");
             let choice = host::HostChoice::from_on(on.as_deref());
             let light = selection.package(&root)?.engine == packages::Engine::SingleAgent;
+            if let Some(r) = route {
+                let allowed = selection.package(&root)?.allowed_routes(&profile.routes.forbid);
+                anyhow::ensure!(allowed.contains(&r), "route {r} is not allowed for package {package} here (allowed: {})",
+                    allowed.iter().map(|r| r.as_str()).collect::<Vec<_>>().join(", "));
+            }
             let peers = start_peers(&profile, &peer, no_peers, light)?;
             let tracker = tracker::Tracker::connect(&root, &profile).await?;
             let issue = tracker.get(&key).await?;
             let instructions = instructions.filter(|s| !s.trim().is_empty());
             flow::start_run(&root, &profile.name, &conn, &choice, |c| {
                 flow::enqueue_with_package(c, &issue, "manual", Some(selection), instructions, &choice, peers)?;
+                if let Some(r) = route { flow::force_route(c, &issue.key, r)?; }
                 Ok(issue.key.clone())
             })?;
             println!("{key} handed to the team{}; `dat serve` picks it up within seconds", placement(&choice));
@@ -1186,7 +1290,7 @@ async fn main() -> Result<()> {
                 summary,
                 description: format!("Agreed in a chat between the developer and an assistant; implement what the conversation settles on.\n\n{conversation}"),
                 labels: vec![], comments: vec![], url: String::new(), status: String::new(), priority: String::new(),
-                priority_rank: None, created: String::new(), updated: String::new(), due: String::new(),
+                priority_rank: None, created: String::new(), updated: String::new(), due: String::new(), issue_type: String::new(),
             };
             let choice = host::HostChoice::from_on(on.as_deref());
             let instructions = instructions.filter(|s| !s.trim().is_empty());
@@ -1330,6 +1434,14 @@ async fn main() -> Result<()> {
             mcp::allow_tools(&root, &profile, &server, &tools)?;
             mcp::ensure_gateway(&root, &mcp::load(&root, &profile)?).await?;
             println!("{server}: {} tools listed", tools.len());
+        }
+        Cmd::Knowledge { cmd } => {
+            let p = profile::load(&root, &profile::active_name(&root))?;
+            match cmd {
+                KnowledgeCmd::Sync => println!("catalogue at {}", knowledge::sync(&root, &p)?),
+                KnowledgeCmd::Status => println!("{}", serde_json::to_string_pretty(&knowledge::status(&root, &p)?)?),
+                KnowledgeCmd::Serve => knowledge::serve(&root, &p).await?,
+            }
         }
         Cmd::Mcp { cmd: McpCmd::Status { json } } => {
             // Read-only: never starts the gateway or creates files (Settings polls this).

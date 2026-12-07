@@ -1,0 +1,31 @@
+{
+  "_comment": "Canned role outputs for the scripted review-track e2e (flow_e2e.rs). A role not listed answers done + approve with no findings.",
+  "uat": {
+    "status": "done",
+    "summary": "checked",
+    "payload": {
+      "pages": [
+        {
+          "url": "https://showcase.test/p1",
+          "ran": true
+        }
+      ],
+      "findings": [
+        {
+          "url": "https://showcase.test/p1",
+          "check": "slot filled",
+          "expected": "an ad",
+          "observed": "empty",
+          "severity": "major"
+        }
+      ]
+    },
+    "_checks": [
+      {
+        "page": "https://showcase.test/p1",
+        "url": "https://showcase.test/p1",
+        "debug_ok": true
+      }
+    ]
+  }
+}

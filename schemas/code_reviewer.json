@@ -58,6 +58,36 @@
        },
        "suggestion": {
         "type": "string"
+       },
+       "rule_key": {
+        "type": "string",
+        "pattern": "^(boundary|react-effect|error-handling|naming|test-gap|structure|async|types|security|perf|config|docs|other)/[a-z0-9-]{1,60}$",
+        "description": "category/sub-key: the kind of problem, the same words each time it recurs (e.g. docs/stale-after-change, structure/duplicated-logic, test-gap/vacuous-assertion)."
+       }
+      }
+     }
+    },
+    "previous_status": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "required": [
+       "id",
+       "status"
+      ],
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "status": {
+        "enum": [
+         "addressed",
+         "open",
+         "outdated"
+        ]
+       },
+       "note": {
+        "type": "string"
        }
       }
      }

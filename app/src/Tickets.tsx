@@ -59,7 +59,8 @@ function loadView(): View {
   }
 }
 
-export default function Tickets({ coding, issues, onOpenIssue }: { coding: boolean; issues: Issue[]; onOpenIssue: (key: string) => void }) {
+/// `compact`: the desktop Start screen, where running runs live on Runs instead.
+export default function Tickets({ coding, issues, onOpenIssue, compact }: { coding: boolean; issues: Issue[]; onOpenIssue: (key: string) => void; compact?: boolean }) {
   const [tickets, setTickets] = useState<Ticket[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -137,7 +138,7 @@ export default function Tickets({ coding, issues, onOpenIssue }: { coding: boole
   const filtered = view.text || view.statuses.length || view.projects.length || view.priorities.length ||
     view.team !== "any" || view.sort !== "tracker";
 
-  const running = coding ? issues.filter((i) => i.kind === "issue" && i.state !== "DONE") : [];
+  const running = coding && !compact ? issues.filter((i) => i.kind === "issue" && i.state !== "DONE") : [];
   return (
     <>
       {running.length > 0 && <>

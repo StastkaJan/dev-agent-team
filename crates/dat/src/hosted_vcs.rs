@@ -1,6 +1,5 @@
 //! GitHub and GitLab implementations of the host's PR contract.
 use crate::{
-    config,
     profile::Repo,
     tracker::Comment,
     vcs::{Ci, Pr, PrInfo},
@@ -29,30 +28,27 @@ fn segment(s: &str) -> String {
     url.path().trim_start_matches('/').to_string()
 }
 
+/// The provider, API base URL and login host (github.com for api.github.com) of a hosted repo.
+pub fn api_host(repo: &Repo) -> Result<(Provider, Url, String)> {
+    let (provider, default) = match repo.vcs.as_str() {
+        "github" => (Provider::Github, "https://api.github.com"),
+        "gitlab" => (Provider::Gitlab, "https://gitlab.com/api/v4"),
+        _ => bail!("unknown hosted PR provider"),
+    };
+    let url = Url::parse(if repo.api_url.is_empty() { default } else { repo.api_url.trim_end_matches('/') })?;
+    let host = match url.host_str().unwrap_or_default() {
+        "api.github.com" => "github.com",
+        h => h,
+    }.to_string();
+    Ok((provider, url, host))
+}
+
 impl Hosted {
     pub fn new(root: &Path, repo: &Repo) -> Result<Self> {
-        let (provider, default, key) = match repo.vcs.as_str() {
-            "github" => (Provider::Github, "https://api.github.com", "GITHUB_TOKEN"),
-            "gitlab" => (
-                Provider::Gitlab,
-                "https://gitlab.com/api/v4",
-                "GITLAB_TOKEN",
-            ),
-            _ => bail!("unknown hosted PR provider"),
-        };
-        let api = if repo.api_url.is_empty() {
-            default
-        } else {
-            repo.api_url.trim_end_matches('/')
-        };
-        let url = Url::parse(api)?;
-        let host = match url.host_str().unwrap_or_default() {
-            "api.github.com" => "github.com",
-            h => h,
-        };
-        let token = config::provider_token(root, &repo.vcs, host)?.with_context(|| {
-            format!("Set {key} in Settings → Secrets, or log in with `{}`", if provider == Provider::Github { "gh auth login" } else { "glab auth login" })
-        })?;
+        let (provider, url, host) = api_host(repo)?;
+        let api = url.as_str().trim_end_matches('/').to_string();
+        let auth = crate::connections::resolve_for_repo(root, repo, &host)?;
+        let token = auth.token().context("hosted providers authenticate with a token")?.to_string();
         ensure!(
             url.scheme() == "https"
                 && url.username().is_empty()
@@ -102,10 +98,10 @@ impl Hosted {
         })?;
         let status = response.status();
         // Provider bodies may echo submitted content; don't put them into logs.
-        ensure!(
-            status.is_success(),
-            "PR provider returned {status}; check permissions, token, and repository configuration"
-        );
+        if !status.is_success() {
+            return Err(crate::net::status_error(status,
+                format!("PR provider returned {status}; check permissions, token, and repository configuration")));
+        }
         let bytes = response.bytes().await?;
         if bytes.is_empty() {
             return Ok(Value::Null);
@@ -344,7 +340,7 @@ impl Hosted {
         file: &str,
         line: Option<u64>,
         text: &str,
-    ) -> Result<()> {
+    ) -> Result<crate::vcs::Posted> {
         let base = format!("{}/{id}", self.prs(repo, name));
         let (path, data) = match self.provider {
             Provider::Github => {
@@ -401,8 +397,32 @@ impl Hosted {
                 }
             }
         };
+        let v = self.request(Method::POST, &path, Some(data)).await?;
+        Ok(crate::vcs::Posted::from_response(&v))
+    }
+
+    /// A reply on an existing thread (ADR 0031); never a new top-level comment.
+    pub async fn reply(&self, repo: &Repo, name: &str, id: u64, thread: &str, text: &str) -> Result<()> {
+        let base = format!("{}/{id}", self.prs(repo, name));
+        let (path, data) = match self.provider {
+            Provider::Github => (format!("{base}/comments/{thread}/replies"), json!({"body": text})),
+            Provider::Gitlab => (format!("{base}/discussions/{thread}/notes"), json!({"body": text})),
+        };
         self.request(Method::POST, &path, Some(data)).await?;
         Ok(())
+    }
+
+    /// Marks a thread resolved. GitHub resolves review threads only through GraphQL by a thread
+    /// node id dat doesn't have: there it is refused with a hint.
+    pub async fn resolve(&self, repo: &Repo, name: &str, id: u64, thread: &str) -> Result<()> {
+        match self.provider {
+            Provider::Github => bail!("resolving a thread isn't available on GitHub from dat; resolve it on the PR page"),
+            Provider::Gitlab => {
+                let base = format!("{}/{id}", self.prs(repo, name));
+                self.request(Method::PUT, &format!("{base}/discussions/{thread}?resolved=true"), None).await?;
+                Ok(())
+            }
+        }
     }
 
     pub async fn set_review(

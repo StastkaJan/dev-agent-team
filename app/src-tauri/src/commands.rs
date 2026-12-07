@@ -61,13 +61,14 @@ remote_commands! {
     issue_detail(key: String);
     job(id: String, from: usize);
     review(key: String);
-    submit_review(key: String, verdict: String, summary: String, comments: Value, head: Option<String>);
+    submit_review(key: String, verdict: String, summary: String, comments: Value, head: Option<String>, previous_actions: Option<Value>, opened: Option<Value>);
     findings(key: Option<String>);
     review_requests();
     review_preview(repo: String, id: u64);
     submit_pr_review(repo: String, id: u64, verdict: String, comments: Value, head: String);
     start_review(repo: String, id: u64, package: Option<String>, subagents: Option<bool>, claude: Option<bool>, codex: Option<bool>, instructions: Option<String>, host: Option<String>);
     hosts(repo: Option<String>, review: Option<bool>);
+    connections(fresh: Option<bool>);
     move_run(key: String, host: String);
     stop_action(key: String);
     packages();

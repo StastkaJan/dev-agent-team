@@ -80,14 +80,13 @@ pub fn choose(ctx: &mut Ctx, choice: &HostChoice) {
     }
 }
 
-/// A run waiting for its machine (spec §3.5), kept apart from `prev_state`.
+/// A run waiting for its machine (spec §3.5): when it asks again. Why it waits and where it
+/// resumes are the run's `Suspension` (ADR 0004); older rows' `resume_state`/`why` fields are
+/// read there and ignored here.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct HostWait {
-    /// The state the run left; a resumed wait goes back to exactly this one.
-    pub resume_state: dat_core::model::IssueState,
     pub wait_started_at: i64,
     pub next_probe: i64,
-    pub why: String,
 }
 
 /// The run's machine takes no new runs, or didn't answer the probe: the run waits.

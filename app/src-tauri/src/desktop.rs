@@ -141,8 +141,8 @@ async fn tickets() -> Result<Value, String> { host().tickets().await }
 async fn ticket(key: String) -> Result<Value, String> { host().ticket(key).await }
 
 #[tauri::command]
-async fn start_ticket(key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>, peers: Option<String>, no_peers: Option<bool>) -> Result<(), String> {
-    self::host().start_ticket(key, package, subagents, instructions, host, peers, no_peers).await
+async fn start_ticket(key: String, package: Option<String>, subagents: Option<bool>, instructions: Option<String>, host: Option<String>, peers: Option<String>, no_peers: Option<bool>, route: Option<String>) -> Result<(), String> {
+    self::host().start_ticket(key, package, subagents, instructions, host, peers, no_peers, route).await
 }
 
 #[tauri::command]
@@ -258,6 +258,9 @@ pub fn run() {
                 })
                 .build(app)?;
             watch_inbox(app.handle().clone());
+            if !cfg!(debug_assertions) {
+                run_serve();
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -267,8 +270,53 @@ pub fn run() {
                 api.prevent_close();
             }
         })
-        .run(tauri::generate_context!())
-        .expect("error while running dev-agent-team");
+        .build(tauri::generate_context!())
+        .expect("error while running dev-agent-team")
+        .run(|_, event| {
+            if let tauri::RunEvent::Exit = event {
+                if let Some(mut c) = SERVE.lock().unwrap().take() {
+                    let _ = c.kill();
+                }
+            }
+        });
+}
+
+/// The `dat serve` this app started; killed when the app quits.
+static SERVE: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
+
+/// Keeps `dat serve` running while the app runs, so opening the app (an AppImage, the tarball)
+/// is all it takes. The dat binary next to this one serves this app's root; when one already
+/// runs (the systemd unit), the new one exits at once on its lock and is retried later.
+// ponytail: a crashed app leaves its serve running; PR_SET_PDEATHSIG if that bites.
+fn run_serve() {
+    let Some(dat) = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join("dat"))).filter(|d| d.is_file()) else { return };
+    let root = host().root.clone();
+    std::thread::spawn(move || loop {
+        let log = std::fs::OpenOptions::new().create(true).append(true).open(root.join("data/serve.log"));
+        let mut cmd = std::process::Command::new("bash");
+        // Login shell: PATH from the profile for docker, git, gh, glab (as the systemd unit).
+        cmd.args(["-lc", "exec \"$0\" --root \"$1\" serve"]).arg(&dat).arg(&root).stdin(std::process::Stdio::null());
+        if let Ok(log) = log {
+            if let Ok(out) = log.try_clone() { cmd.stdout(out); }
+            cmd.stderr(log);
+        }
+        match cmd.spawn() {
+            Ok(child) => {
+                *SERVE.lock().unwrap() = Some(child);
+                loop {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let mut guard = SERVE.lock().unwrap();
+                    match guard.as_mut().map(|c| c.try_wait()) {
+                        Some(Ok(None)) => continue,
+                        None => return, // the app is quitting
+                        _ => { guard.take(); break; }
+                    }
+                }
+            }
+            Err(e) => eprintln!("starting {}: {e}", dat.display()),
+        }
+        std::thread::sleep(Duration::from_secs(15));
+    });
 }
 
 #[cfg(test)]

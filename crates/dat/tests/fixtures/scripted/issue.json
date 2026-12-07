@@ -1,0 +1,69 @@
+{
+  "_comment": "Canned role outputs for the scripted issue-track e2e (flow_e2e.rs). A role not listed answers done + approve.",
+  "refiner": {
+    "status": "done",
+    "summary": "ready",
+    "payload": {
+      "ready": true,
+      "repo": "calc",
+      "acceptance_criteria": [
+        "add(a, b) returns a + b"
+      ],
+      "questions": [],
+      "fields": {},
+      "peers": []
+    }
+  },
+  "manager": {
+    "status": "done",
+    "summary": "plan",
+    "payload": {
+      "approach": "one chunk",
+      "size": "small",
+      "chunks": [
+        {
+          "id": "1",
+          "title": "add",
+          "spec": "implement add",
+          "acceptance": [
+            "add(a, b) returns a + b"
+          ],
+          "files": [
+            "src/add.js"
+          ],
+          "tests": true
+        }
+      ]
+    }
+  },
+  "pr_writer": {
+    "status": "done",
+    "summary": "pr",
+    "payload": {
+      "title": "Add add()",
+      "summary": "Adds add().",
+      "changes": "src/add.js",
+      "testing": "node --test"
+    }
+  },
+  "uat": {
+    "status": "done",
+    "summary": "checked",
+    "payload": {
+      "pages": [
+        {
+          "url": "https://showcase.test/p1?x",
+          "ran": true
+        }
+      ],
+      "findings": []
+    },
+    "_checks": [
+      {
+        "page": "https://showcase.test/p1?x",
+        "url": "https://showcase.test/p1?x",
+        "debug_ok": true
+      }
+    ]
+  }
+}

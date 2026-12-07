@@ -878,7 +878,7 @@ SQLite `data/state.db` (schema in [crates/core/src/schema.rs](../../crates/core/
 | `cleanup` | `key`, `gen`, `host`, `root`, `source`, `op`, `op_worker`, `created_at`, `tries`, `error`, `next_at` | `write_state` on a review's first `DONE`; `finish_cleanups` (delete or backoff) | `run_cleanups`, `review_context` (key reuse), `last_review_gen`, `dat worker rm` |
 | `teams`, `jobs`, `seen` | created by the schema | nothing | nothing |
 
-Common event kinds: `detected`, `placed` (`machine`, `reason`: `--on`, `repo default`, `profile default`, `upgrade`), `moved`, `move_refused`, `state`, `job_started`, `job_finished`, `job_lost`, `finalize`, `out_of_turns`, `gate`, `gate_started`, `inbox`, `inbox_answered`, `review`, `existing_pr`, `rebased`, `pr`, `ci`, `synced`, `refs_skipped`, `readonly_put_back`, `self_review`, `review_pass`, `review_round`, `review_posted`, `review_stale`, `review_ignored`, `pr_updated`, `issue_updated`, `box_down`, `box_teardown_failed`.
+Common event kinds: `detected`, `placed` (`machine`, `reason`: `--on`, `repo default`, `profile default`, `upgrade`), `moved`, `move_refused`, `state`, `job_started`, `job_finished`, `job_lost`, `finalize`, `out_of_turns`, `failure_loop` (`role`, `pattern`, `times`; also listed in `job_finished.loops`), `fact_kept`, `fact_dismissed`, `gate`, `gate_started`, `inbox`, `inbox_answered`, `review`, `existing_pr`, `rebased`, `pr`, `ci`, `synced`, `refs_skipped`, `readonly_put_back`, `self_review`, `review_pass`, `review_round`, `review_posted`, `review_stale`, `review_ignored`, `pr_updated`, `issue_updated`, `box_down`, `box_teardown_failed`.
 
 ```mermaid
 erDiagram

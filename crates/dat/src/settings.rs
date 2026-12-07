@@ -15,6 +15,15 @@ const SECRET_KEYS: &[&str] = &[
     "JIRA_TOKEN",
 ];
 
+/// `.env` key prefix of a repo's own token and email (Settings › Repos): `REPO_<NAME>_TOKEN`.
+const REPO_PREFIX: &str = "REPO_";
+
+/// What Settings shows of a secret: its last 4 characters, only when the rest stays hidden.
+fn hint(value: &str) -> Option<String> {
+    let n = value.chars().count();
+    (n >= 12).then(|| value.chars().skip(n - 4).collect())
+}
+
 fn chat_keys() -> impl Iterator<Item = &'static &'static str> {
     crate::chat::PROVIDERS.iter().map(|p| &p.3).filter(|k| !k.is_empty())
 }
@@ -410,14 +419,15 @@ pub fn read(root: &Path) -> Result<Value> {
     let mut keys: BTreeSet<String> = SECRET_KEYS.iter().chain(chat_keys()).map(|k| k.to_string()).collect();
     keys.extend(
         env.keys()
-            .filter(|k| config::token_id(k).is_some())
+            .filter(|k| config::token_id(k).is_some() || k.starts_with(REPO_PREFIX))
             .cloned(),
     );
+    // Never a value: whether it is set and at most its last 4 characters.
     let secrets: Vec<Value> = keys
         .into_iter()
         .map(|key| {
-            let configured = env.get(&key).is_some_and(|v| !v.is_empty());
-            json!({"key": key, "configured": configured})
+            let value = env.get(&key).filter(|v| !v.is_empty());
+            json!({"key": key, "configured": value.is_some(), "hint": value.and_then(|v| hint(v))})
         })
         .collect();
     let repos: Vec<Value> = p
@@ -431,6 +441,20 @@ pub fn read(root: &Path) -> Result<Value> {
             })
         })
         .collect();
+    // Read-only facts per repo for Workspace › Repos, apart from `repos` (which round-trips into
+    // a save): its machine and the keys the member's repos.yaml changes.
+    let (team_repos, my_repos) = profile::layered(root, &name, "repos.yaml")?;
+    let repo_info: serde_json::Map<String, Value> = p.repos.iter().map(|(name, repo)| {
+        let overrides: Vec<String> = my_repos.get(name).and_then(|m| m.as_mapping()).map(|m| m.iter()
+            .filter(|(k, v)| team_repos.get(name).and_then(|t| t.get(*k)) != Some(*v))
+            .filter_map(|(k, _)| k.as_str().filter(|k| !k.ends_with("_secret")).map(String::from)).collect()).unwrap_or_default();
+        (name.clone(), json!({"run_on": repo.run_on, "overrides": overrides,
+            "token_secret": repo.token_secret, "user_secret": repo.user_secret}))
+    }).collect();
+    // Settings › Subscriptions: kind, job limit and reserve per credential (no token).
+    let credentials: Vec<Value> = config::load_credentials(root).unwrap_or_default().iter().map(|c| json!({
+        "id": c.id, "kind": c.kind, "max_concurrent": c.max_concurrent, "reserve_for_human": c.reserve_for_human, "codex": c.codex,
+    })).collect();
     let mut profiles = Vec::new();
     for entry in std::fs::read_dir(root.join("profiles"))? {
         let entry = entry?;
@@ -474,8 +498,36 @@ pub fn read(root: &Path) -> Result<Value> {
         json!({"profile": name, "profiles": profiles, "profile_from_env": std::env::var("DAT_PROFILE").is_ok(),
         "app_packages": p.app_packages, "tracker": {"kind": p.tracker.kind, "base_url": p.tracker.base_url,
             "backlog_jql": p.tracker.backlog_jql, "jql": p.tracker.jql, "trigger_keyword": p.tracker.trigger_keyword},
-        "review_auto": p.review.auto, "repos": repos, "overrides": has_overrides(&profile::overlay_dir(root, &name)), "secrets": secrets, "packages": installed, "package_errors": package_errors}),
+        "review_auto": p.review.auto, "repos": repos, "overrides": has_overrides(&profile::overlay_dir(root, &name)), "secrets": secrets, "packages": installed, "package_errors": package_errors,
+        "member": crate::org::files::linked(root).ok().flatten().map(|l| json!({"org": l.org_name, "handle": l.handle})),
+        "data_dir": root.join("data"), "profile_source": profile_source(root, &name),
+        "checks_floor": p.checks_floor, "forbid": p.routes.forbid, "run_on": p.run_on,
+        "remote": remote_info(&p.remote), "credentials": credentials, "repo_info": repo_info}),
     )
+}
+
+/// Where the team profile comes from: its folder, the checkout's `origin` and when it was last
+/// fetched (FETCH_HEAD's mtime), and the member's overlay folder. Git facts are null off a checkout.
+fn profile_source(root: &Path, name: &str) -> Value {
+    let git = |args: &[&str]| crate::git::git_cmd(root).ok()?.args(args).stderr(Stdio::null()).output().ok()
+        .filter(|o| o.status.success()).map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty());
+    let fetched = git(&["rev-parse", "--path-format=absolute", "--git-path", "FETCH_HEAD"])
+        .and_then(|f| std::fs::metadata(f).ok()?.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map(|d| d.as_secs());
+    json!({"dir": root.join("profiles").join(name), "remote": git(&["config", "--get", "remote.origin.url"]),
+        "fetched": fetched, "overlay": profile::overlay_dir(root, name)})
+}
+
+/// Settings › Remote: the listen addresses, the address a pairing code carries (the same rule as
+/// `remote_cli::pair_code`), and the relay with its room, never its secret.
+fn remote_info(r: &profile::Remote) -> Value {
+    let pairing = crate::tailscale::dialable(&r.listen).filter(|a| !crate::tailscale::wildcard(a));
+    let relay = match crate::remote_cli::relay_of(r) {
+        Ok(Some((url, _, room))) => json!({"url": url, "room": room}),
+        Ok(None) => Value::Null,
+        Err(e) => json!({"error": format!("{e:#}")}),
+    };
+    json!({"listen": r.listen, "pairing_addr": pairing, "relay": relay})
 }
 
 #[derive(Deserialize)]
@@ -673,12 +725,7 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
             // Both documents are fully validated before either file is replaced.
             std::fs::create_dir_all(&local)?;
             for (file, team, mine) in [("repos.yaml", &team_repos, &repos), ("profile.yaml", &team_doc, &doc)] {
-                let path = local.join(file);
-                match profile::diff(team, mine) {
-                    Some(overlay) => atomic_write(&path, serde_yaml::to_string(&overlay)?.as_bytes(), false)?,
-                    None if path.exists() => std::fs::remove_file(&path)?,
-                    None => {}
-                }
+                write_overlay(&local.join(file), team, mine)?;
             }
             read(root)
         }
@@ -762,8 +809,80 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
         "secret" => {
             let key = input["key"].as_str().context("secret key")?;
             let value = input["value"].as_str().context("secret value")?;
+            ensure!(!key.starts_with(REPO_PREFIX), "set a repository's own token with repo-token");
             save_secret(root, key, value)?;
             Ok(json!({"saved": true}))
+        }
+        // Settings › Repos › Set token: the repo's own token (and Bitbucket email) in .env under
+        // its REPO_<NAME>_ keys, which the personal repos.yaml names; an empty token goes back
+        // to the connection's. An empty email keeps the saved one.
+        "repo-token" => {
+            let repo = input["repo"].as_str().context("repository")?;
+            let token = input["token"].as_str().unwrap_or_default();
+            let name = profile::active_name(root);
+            ensure!(identifier(&name), "invalid profile name");
+            let _lock = settings_lock(root)?;
+            let vcs = profile::load(root, &name)?.repos.get(repo).context("no such repository")?.vcs.clone();
+            ensure!(vcs != "local", "local repositories use no token");
+            let stem = format!("{REPO_PREFIX}{}", repo.to_uppercase().replace('-', "_"));
+            let (key, user_key) = (format!("{stem}_TOKEN"), format!("{stem}_EMAIL"));
+            let email = vcs == "bitbucket" && !token.is_empty();
+            let user = match input["user"].as_str().unwrap_or_default() {
+                "" => config::secrets(root)?.get(&user_key).cloned().unwrap_or_default(),
+                u => u.to_string(),
+            };
+            ensure!(!email || !user.is_empty(), "Bitbucket needs the account email with the token");
+            let (team, mut mine) = profile::layered(root, &name, "repos.yaml")?;
+            let entry = mine.get_mut(repo).and_then(|v| v.as_mapping_mut()).context("no such repository")?;
+            entry.remove("token_secret");
+            entry.remove("user_secret");
+            if !token.is_empty() { entry.insert("token_secret".into(), key.clone().into()); }
+            if email { entry.insert("user_secret".into(), user_key.clone().into()); }
+            save_secret(root, &user_key, if email { &user } else { "" })?;
+            save_secret(root, &key, token)?;
+            write_overlay(&profile::overlay_dir(root, &name).join("repos.yaml"), &team, &mine)?;
+            read(root)
+        }
+        // The connection dialog's Test: whoami with the token typed (not saved), or the saved
+        // login without one. Target: a repo, a connection by name, or a kind (Add connection).
+        "connection-test" => {
+            use crate::connections::{self, Auth};
+            let p = profile::load(root, &profile::active_name(root))?;
+            let env = config::secrets(root)?;
+            let token = input["token"].as_str().unwrap_or_default().trim();
+            let user = input["user"].as_str().unwrap_or_default().trim();
+            let (c, saved, user_keys) = if let Some(repo) = input["repo"].as_str() {
+                let r = p.repos.get(repo).context("no such repository")?;
+                let c = connections::endpoint(r).context("repository API URL")?;
+                let saved = connections::resolve_for_repo(root, r, c.host());
+                (c, saved, [r.user_secret.clone().unwrap_or_default(), format!("{}_EMAIL", r.vcs.to_uppercase())])
+            } else {
+                let kind = input["kind"].as_str().context("connection kind")?;
+                let url = input["base_url"].as_str().unwrap_or_default().trim().trim_end_matches('/');
+                if !url.is_empty() { validate_api(url)?; }
+                let named = input["conn"].as_str().and_then(|n| connections::list(&p).into_iter().find(|c| c.name == n));
+                let c = named.or_else(|| connections::for_kind(&p, kind, url)).context("enter the Jira URL to test the connection")?;
+                let saved = connections::resolve(root, &c.kind, c.host());
+                let email = format!("{}_EMAIL", c.kind.to_uppercase());
+                (c, saved, [String::new(), email])
+            };
+            let user = if user.is_empty() { user_keys.iter().find_map(|k| env.get(k).filter(|v| !v.is_empty())).cloned().unwrap_or_default() } else { user.into() };
+            let auth = if token.is_empty() { saved } else { Ok(Auth::Secret { key: String::new(), user, token: token.into() }) };
+            Ok(serde_json::to_value(connections::test_one(&c, auth).await)?)
+        }
+        // Settings › Subscriptions › Delete: out of the pool, its token out of .env. A job that
+        // holds it keeps its token; the next pick no longer sees it. The last one stays: runs
+        // would have nothing to use.
+        "credential-remove" => {
+            let id = input["id"].as_str().context("credential id")?;
+            let pool = config::load_credentials(root)?;
+            ensure!(!(pool.len() == 1 && pool[0].id == id),
+                "{id} is the last enabled credential: add another one before deleting it, or new jobs have nothing to run on");
+            let env = config::secrets(root)?;
+            let key = config::token_key(id, env.contains_key(&config::token_key(id, true)));
+            ensure!(env.contains_key(&key) || pool.iter().any(|c| c.id == id), "no credential {id}");
+            save_secret(root, &key, "")?;
+            read(root)
         }
         "install" => install(root, input).await,
         "remove" => {
@@ -813,11 +932,21 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
     }
 }
 
+/// The personal overlay file holding only what `mine` changes from `team`; none when nothing does.
+fn write_overlay(path: &Path, team: &serde_yaml::Value, mine: &serde_yaml::Value) -> Result<()> {
+    match profile::diff(team, mine) {
+        Some(overlay) => atomic_write(path, serde_yaml::to_string(&overlay)?.as_bytes(), false)?,
+        None if path.exists() => std::fs::remove_file(path)?,
+        None => {}
+    }
+    Ok(())
+}
+
 pub(crate) fn save_secret(root: &Path, key: &str, value: &str) -> Result<()> {
     ensure!(
         SECRET_KEYS.contains(&key)
             || chat_keys().any(|k| *k == key)
-            || [config::CLAUDE_PREFIX, config::CODEX_PREFIX, "MCP_"].iter().any(|p| key
+            || [config::CLAUDE_PREFIX, config::CODEX_PREFIX, "MCP_", REPO_PREFIX].iter().any(|p| key
                 .strip_prefix(p)
                 .is_some_and(|s| !s.is_empty()
                     && s.bytes()
@@ -853,6 +982,7 @@ pub(crate) fn save_secret(root: &Path, key: &str, value: &str) -> Result<()> {
         lines.push(&entry);
     }
     atomic_write(&path, format!("{}\n", lines.join("\n")).as_bytes(), true)?;
+    crate::connections::forget(root);
     let pool_path = root.join("config/credentials.yaml");
     if let (Some((id, _)), true) = (config::token_id(key), pool_path.exists()) {
         let mut pool = document(&pool_path)?;
@@ -976,7 +1106,11 @@ fn install_checkout(root: &Path, url: &str, subdir: &str, checkout: &Path) -> Re
             std::fs::write(dir.join(file), bytes)?;
         }
     }
-    packages::load(staging.path(), &package.id)?;
+    let loaded = packages::load(staging.path(), &package.id)?;
+    // Threat model #14: an install below the team's check floor is refused (no profile: no floor).
+    if let Ok(p) = profile::load(root, &profile::active_name(root)) {
+        loaded.keeps_floor(&p.checks_floor)?;
+    }
     let commit = std::process::Command::new("git")
         .arg("-C")
         .arg(checkout)
@@ -1071,7 +1205,7 @@ fn tmux_version() -> Option<String> {
 fn tmux_row(version: Option<&str>) -> Value {
     let Some(text) = version else {
         return json!({"name": "tmux", "ok": true, "warn": true,
-            "detail": "install tmux for host terminals (desktop and phone)"});
+            "detail": "install tmux for host terminals (desktop and phone) and attachable worker jobs"});
     };
     let shown = text.trim().trim_start_matches("tmux").trim();
     match dat_remote::server::term::tmux_version(text) {
@@ -1094,7 +1228,7 @@ fn mcp_doctor_scope(cfg: Result<dat_core::mcp::GatewayConfig>) -> Option<Result<
 }
 
 /// Local setup check for a fresh machine: what is missing and the command that fixes it.
-/// Network logins (acli, bkt, gh, glab) are only checked for presence; "Test connections" calls them.
+/// Network logins (acli, bkt, gh, glab) are only checked for presence; `dat connections` calls them.
 pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     let ok = |name: &str, detail: String| json!({"name": name, "ok": true, "detail": detail});
     let fail = |name: &str, detail: String| json!({"name": name, "ok": false, "detail": detail});
@@ -1194,17 +1328,17 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
         }
     }
     // A worker's identity comes from the host that sends it the run (spec §11a).
+    // Shown only where it is missing: run commits fail without it.
     if !dat_core::git::worker_mode() {
         for (name, r) in &p.repos {
             let Some(source) = r.source_path().filter(|s| s.join("HEAD").is_file() || s.join(".git").exists()) else { continue };
-            let label = format!("Commit identity ({name})");
-            out.push(match crate::git::commit_identity(&source) {
-                Ok(()) => ok(&label, "user.name and user.email set".into()),
-                Err(e) => fail(&label, format!("{e:#}")),
-            });
+            if let Err(e) = crate::git::commit_identity(&source) {
+                out.push(fail(&format!("Commit identity ({name})"), format!("{e:#}")));
+            }
         }
     }
-    for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()) {
+    for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()
+        && r.commands.setup_host_why.as_deref().is_none_or(|w| w.trim().is_empty())) {
         out.push(warn(&format!("setup_host ({name})"),
             "setup_host runs on the host in the agent-edited worktree; prefer setup (runs in a container)".into()));
     }
@@ -1228,32 +1362,13 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     }
     let creds = config::load_credentials(root)?;
     let usable = creds.iter().filter(|c| c.token(root).is_ok()).count();
-    out.push(if usable > 0 { ok("Claude subscriptions", format!("{usable} of {} with a token", creds.len())) }
-        else { fail("Claude subscriptions", "add one in the Subscriptions tab, or scripts/credentials-add.sh <name>".into()) });
-    let env = config::secrets(root)?;
-    let set = |k: &str| env.get(k).is_some_and(|v| !v.is_empty());
-    let cli = |tool: &str, login: &str, keys: &str| if runs(tool, &["--version"]) || runs(tool, &["version"]) {
-        ok("", format!("uses the `{tool}` login (`{login}`); Test connections verifies it"))
-    } else {
-        fail("", format!("set {keys} in Settings → Secrets, or install `{tool}` and run `{login}`"))
-    };
-    let mut named = |name: &str, mut v: Value| { v["name"] = name.into(); out.push(v); };
-    if p.tracker.kind == "jira" {
-        named("Jira", if set("JIRA_EMAIL") && set("JIRA_TOKEN") { ok("", "JIRA_EMAIL + JIRA_TOKEN".into()) }
-            else { cli("acli", "acli jira auth login --web", "JIRA_EMAIL and JIRA_TOKEN") });
+    // Subscriptions and connections have their own tabs: here only when something is wrong.
+    if usable == 0 {
+        out.push(fail("Claude subscriptions", "add one in the Subscriptions tab, or scripts/credentials-add.sh <name>".into()));
     }
-    let providers: BTreeSet<&str> = p.repos.values().map(|r| r.vcs.as_str()).collect();
-    for vcs in providers {
-        match vcs {
-            "github" | "gitlab" => {
-                let (label, host, key, tool) = if vcs == "github" { ("GitHub", "github.com", "GITHUB_TOKEN", "gh") } else { ("GitLab", "gitlab.com", "GITLAB_TOKEN", "glab") };
-                named(label, if set(key) { ok("", key.into()) }
-                    else if config::provider_token(root, vcs, host)?.is_some() { ok("", format!("uses the `{tool}` login")) }
-                    else { fail("", format!("set {key} in Settings → Secrets, or run `{tool} auth login`")) });
-            }
-            "bitbucket" => named("Bitbucket", if set("BITBUCKET_EMAIL") && set("BITBUCKET_TOKEN") { ok("", "BITBUCKET_EMAIL + BITBUCKET_TOKEN".into()) }
-                else { cli("bkt", "bkt auth login", "BITBUCKET_EMAIL and BITBUCKET_TOKEN") }),
-            _ => {}
+    for c in crate::connections::list(&p) {
+        if let Some(Err(e)) = c.auth(root) {
+            out.push(fail(&c.name, format!("{e:#}")));
         }
     }
     let missing: Vec<&String> = p.repos.iter()
@@ -1685,6 +1800,20 @@ mod tests {
         tmp
     }
 
+    /// Settings › Workspace shows each repo's member overrides and the team profile's source.
+    #[test]
+    fn read_lists_repo_overrides_and_the_profile_source() {
+        let tmp = fixture();
+        std::fs::write(tmp.path().join("profiles/default/repos.yaml"), "r:\n  vcs: local\n  source: src\n  base: main\n").unwrap();
+        std::fs::create_dir_all(tmp.path().join("config/local/default")).unwrap();
+        std::fs::write(tmp.path().join("config/local/default/repos.yaml"), "r:\n  run_on: local\n  base: main\n").unwrap();
+        let v = read(tmp.path()).unwrap();
+        assert_eq!(v["repo_info"]["r"]["overrides"], json!(["run_on"]), "base is the team's value, so not an override");
+        assert_eq!(v["repo_info"]["r"]["run_on"], "local");
+        assert!(v["profile_source"]["dir"].as_str().unwrap().ends_with("profiles/default"));
+        assert_eq!((v["member"].clone(), v["forbid"].clone()), (Value::Null, json!([])));
+    }
+
     #[test]
     fn secrets_are_private_not_echoed_and_cannot_inject_other_keys() {
         let tmp = fixture();
@@ -1958,6 +2087,69 @@ mod tests {
         for (name, content) in [("../x", md), ("x", "no frontmatter"), ("x", "---\nname: x\n---\n")] {
             assert!(apply(tmp.path(), &conn, "skill", json!({"name": name, "content": content})).await.is_err(), "{name} {content}");
         }
+    }
+
+    /// Settings › Repos › Set token: the value lands in .env, only its key in the personal
+    /// repos.yaml, git and the API use it, and `dat settings` shows at most its last 4 characters.
+    #[tokio::test]
+    async fn a_repo_gets_its_own_token_which_is_never_shown() {
+        let tmp = fixture();
+        std::fs::write(tmp.path().join("profiles/default/repos.yaml"), "web-app: {vcs: github, project: o/web}
+bb: {vcs: bitbucket, project: w/bb}
+").unwrap();
+        save_secret(tmp.path(), "GITHUB_TOKEN", "ghp_connection_token_c3d4").unwrap();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let input = json!({"repo": "web-app", "token": "ghp_repo_own_token_a1b2"});
+        let v = apply(tmp.path(), &conn, "repo-token", input).await.unwrap();
+        let shown = v.to_string();
+        assert!(!shown.contains("ghp_repo_own_token") && !shown.contains("ghp_connection_token"), "no secret value: {shown}");
+        assert_eq!(v["repo_info"]["web-app"]["token_secret"], "REPO_WEB_APP_TOKEN");
+        let hint = |k: &str| v["secrets"].as_array().unwrap().iter().find(|s| s["key"] == k).unwrap()["hint"].clone();
+        assert_eq!((hint("REPO_WEB_APP_TOKEN"), hint("GITHUB_TOKEN")), (json!("a1b2"), json!("c3d4")));
+        assert_eq!(v["repo_info"]["web-app"]["overrides"], json!([]), "the token column shows it, not overrides");
+        let local = std::fs::read_to_string(tmp.path().join("config/local/default/repos.yaml")).unwrap();
+        assert!(local.contains("token_secret: REPO_WEB_APP_TOKEN") && !local.contains("ghp_"), "{local}");
+        assert!(!std::fs::read_to_string(tmp.path().join("profiles/default/repos.yaml")).unwrap().contains("token"), "never the team profile");
+        let p = profile::load(tmp.path(), "default").unwrap();
+        let repo = &p.repos["web-app"];
+        assert_eq!(config::git_auth(tmp.path(), "github", "github.com", Some(repo)).unwrap(),
+            Some(("x-access-token".into(), "ghp_repo_own_token_a1b2".into())), "git push/fetch for this repo");
+        assert_eq!(config::git_auth(tmp.path(), "github", "github.com", None).unwrap().unwrap().1, "ghp_connection_token_c3d4", "other repos keep the connection");
+        assert_eq!(config::provider_token(tmp.path(), repo, "github.com").unwrap().as_deref(), Some("ghp_repo_own_token_a1b2"));
+        // Bitbucket needs the email; a short value shows no hint at all.
+        assert!(apply(tmp.path(), &conn, "repo-token", json!({"repo": "bb", "token": "t"})).await.is_err());
+        let v = apply(tmp.path(), &conn, "repo-token", json!({"repo": "bb", "token": "short", "user": "me@x.io"})).await.unwrap();
+        assert_eq!(v["repo_info"]["bb"]["user_secret"], "REPO_BB_EMAIL");
+        assert!(!v.to_string().contains("me@x.io") && !v.to_string().contains("\"short\""));
+        let bb = profile::load(tmp.path(), "default").unwrap().repos["bb"].clone();
+        assert_eq!(config::git_auth(tmp.path(), "bitbucket", "bitbucket.org", Some(&bb)).unwrap(), Some(("me@x.io".into(), "short".into())));
+        // An empty token goes back to the connection's and removes the repo's keys.
+        let v = apply(tmp.path(), &conn, "repo-token", json!({"repo": "web-app", "token": ""})).await.unwrap();
+        assert!(v["repo_info"]["web-app"]["token_secret"].is_null());
+        assert!(!config::secrets(tmp.path()).unwrap().contains_key("REPO_WEB_APP_TOKEN"));
+        assert!(apply(tmp.path(), &conn, "repo-token", json!({"repo": "nope", "token": "x"})).await.is_err());
+        assert!(apply(tmp.path(), &conn, "secret", json!({"key": "REPO_BB_TOKEN", "value": "x"})).await.is_err(), "repo keys only via repo-token");
+    }
+
+    #[tokio::test]
+    async fn deleting_a_credential_removes_it_and_its_token_but_never_the_last() {
+        let tmp = fixture();
+        save_secret(tmp.path(), "CLAUDE_TOKEN_WORK", "sk-ant-work").unwrap();
+        save_secret(tmp.path(), "CODEX_TOKEN_HOME", "sk-proj-home").unwrap();
+        let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+        let v = apply(tmp.path(), &conn, "credential-remove", json!({"id": "home"})).await.unwrap();
+        assert_eq!(v["credentials"].as_array().unwrap().len(), 1);
+        assert!(!config::secrets(tmp.path()).unwrap().contains_key("CODEX_TOKEN_HOME"), "the token is deleted");
+        let e = apply(tmp.path(), &conn, "credential-remove", json!({"id": "work"})).await.unwrap_err().to_string();
+        assert!(e.contains("last enabled credential"), "{e}");
+        assert!(config::secrets(tmp.path()).unwrap().contains_key("CLAUDE_TOKEN_WORK"));
+        assert!(apply(tmp.path(), &conn, "credential-remove", json!({"id": "gone"})).await.is_err());
+        // With an explicit pool the entry goes too (save_secret's pool path).
+        save_secret(tmp.path(), "CLAUDE_TOKEN_SPARE", "sk-ant-spare").unwrap();
+        atomic_write(&tmp.path().join("config/credentials.yaml"), b"credentials: [{id: work}, {id: spare}]\n", false).unwrap();
+        apply(tmp.path(), &conn, "credential-remove", json!({"id": "spare"})).await.unwrap();
+        assert_eq!(config::load_credentials(tmp.path()).unwrap().iter().map(|c| c.id.clone()).collect::<Vec<_>>(), ["work"]);
+        assert!(!std::fs::read_to_string(tmp.path().join("config/credentials.yaml")).unwrap().contains("spare"));
     }
 
     #[test]

@@ -600,7 +600,8 @@ async fn a_restart_during_a_short_outage_admits_from_the_persisted_snapshot() {
     );
     let addr = hosted(t).await;
     let mut ctl = owner_with(addr, 1, &m.token).await;
-    assert!(matches!(next_msg(&mut ctl).await, Message::Ping(_)));
+    let first = next_msg(&mut ctl).await;
+    assert!(matches!(first, Message::Ping(_)), "admitted: the keepalive comes first, not {first:?}");
 }
 
 #[tokio::test]

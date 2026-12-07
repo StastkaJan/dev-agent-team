@@ -10,7 +10,7 @@ calcstack:
   source: data/sandbox/calcstack
   base: master
   commands: { test: "node --test" }
-  stack: { compose: docker-compose.yml, service: app }
+  stack: { compose: docker-compose.yml, service: app, memory: 2g }
 # Peer repos (spec 2026-11-11-peer-repos): calcpeer's prepare makes the network calcstack2's
 # app joins, so calcstack2's tests pass only when calcpeer runs in the same box.
 calcpeer:

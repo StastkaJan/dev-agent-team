@@ -4,6 +4,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
+/// `_meta` key of an upstream result naming the knowledge assets it served (`name@version`).
+/// The gateway copies it into the call's audit line, so a run's records name what it used.
+pub const ASSETS_META: &str = "dat/assets";
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct GatewayConfig {

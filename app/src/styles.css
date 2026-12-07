@@ -9,7 +9,10 @@
   --muted: #6b7486;
   --line: #e1e4ea;
   --accent: #3b6fd8;
-  --warn: #c2410c;
+  --warn: #b93d0b;
+  --ok: #15803d;
+  --wait: #a16207;
+  --muted: #5d6678;
   font: 14px/1.45 system-ui, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
@@ -21,6 +24,9 @@
     --line: #2c3240;
     --accent: #6ea8fe;
     --warn: #fb923c;
+    --ok: #4ade80;
+    --wait: #facc15;
+    --muted: #9aa2b3;
   }
 }
 * { box-sizing: border-box; }
@@ -281,6 +287,10 @@ nav { flex-wrap: wrap; }
 .help-dialog { max-width: 680px; max-height: 85vh; overflow-y: auto; }
 .help-dialog h4 { margin: 14px 0 4px; }
 .help-dialog pre { white-space: pre-wrap; word-break: break-all; margin: 6px 0; }
+.secret-input { display: flex; gap: 6px; margin-top: 4px; }
+.secret-input input { flex: 1; min-width: 0; }
+.start-dialog label > input, .start-dialog label > select { display: block; width: 100%; box-sizing: border-box; margin-top: 4px; }
+.dialog-result { margin-top: 10px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .add-sub { justify-content: flex-start; } .add-sub input, .add-sub select { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--text); font: inherit; } .add-sub input { min-width: 220px; }
 table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .flow-row .flow { border: 0; background: none; padding: 4px 0; }
@@ -288,13 +298,7 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .settings-used-by { width: 150px; }
 .settings-used-by summary { cursor: pointer; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .settings-used-by > div { max-height: 112px; overflow-y: auto; overflow-wrap: anywhere; margin-top: 8px; font-size: 12px; }
-.settings-workers td { vertical-align: top; padding-left: 6px; padding-right: 6px; }
 .settings-workers input { box-sizing: border-box; }
-.settings-workers input.name { width: 104px; }
-.settings-workers input.ssh { width: 184px; }
-.settings-workers input.root { width: 120px; }
-.settings-workers input.jobs { width: 60px; }
-.settings-worker-actions { display: flex; flex-wrap: wrap; gap: 4px; width: 216px; }
 .settings-workers td.nowrap .error { white-space: nowrap; padding: 0; }
 .settings-worker-status { font-size: 12.5px; display: flex; flex-direction: column; gap: 2px; }
 .settings-worker-status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; background: var(--muted); }
@@ -379,6 +383,8 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .chat-history-row button:first-child { flex: 1; min-width: 0; display: flex; gap: 8px; align-items: baseline; }
 .chat-history-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .chat-history-row .icon { flex: none; width: auto; opacity: 0.5; }
+/* A row action after the name (MCP servers: Log in, Tools…), not the full-width row button. */
+.chat-history-row > button:not(:first-child):not(.icon) { flex: none; width: auto; }
 .chat-history-row .icon:hover { opacity: 1; }
 .chat-popover-foot { border-top: 1px solid var(--line); border-radius: 0; color: var(--muted); padding: 6px 10px; }
 
@@ -515,3 +521,167 @@ table.clickable tbody tr.flow-row { cursor: default; background: var(--bg); } .f
 .connect-scan:disabled { opacity: 0.5; }
 .connect-host.idle { border-left-color: var(--line); }
 .connect-another { align-self: stretch; min-height: 44px; font: inherit; color: var(--accent); background: none; border: 1px dashed var(--line); border-radius: 8px; cursor: pointer; }
+
+/* ADR 0018: the must-read hunks a local approval has to open. */
+.must-read { margin: 0.5rem 0; }
+.must-read-item { margin: 0.25rem 0; }
+.must-read-item button { min-width: 5.5rem; }
+
+/* Sidebar layout (ui.md › Navigation by intent; docs/ui-mockups). */
+.app.sidebar-app { flex-direction: row; }
+.sidebar { flex-direction: column; gap: 2px; width: 200px; flex: none; padding: 16px 10px; border-bottom: 0; border-right: 1px solid var(--line); overflow-y: auto; flex-wrap: nowrap; }
+.sidebar .brand { font-weight: 700; font-size: 1.1rem; padding: 4px 10px 12px; }
+.sidebar .nav-group { font-size: 0.75rem; font-weight: 600; letter-spacing: 0.06em; text-transform: uppercase; color: var(--muted); padding: 14px 10px 4px; }
+.sidebar a { display: flex; justify-content: space-between; align-items: center; padding: 7px 10px; border-radius: 6px; color: var(--text); text-decoration: none; }
+.sidebar a:hover { background: var(--bg); }
+.sidebar a.on { background: var(--bg); font-weight: 600; }
+.sidebar-app .content { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+.sidebar-app .content main { flex: 1; overflow-y: auto; }
+.subtabs { display: flex; gap: 6px; margin: 0 0 12px; }
+.subtabs a { padding: 4px 12px; border-radius: 6px; border: 1px solid var(--line); color: var(--text); text-decoration: none; }
+.subtabs a.on { background: var(--accent); border-color: var(--accent); color: #fff; }
+.group-title { font-size: 0.8rem; font-weight: 500; letter-spacing: 0.05em; text-transform: uppercase; color: var(--muted); margin: 18px 0 6px; }
+.run-list { border: 1px solid var(--line); border-radius: 8px; background: var(--panel); overflow: hidden; }
+.run-row { display: grid; grid-template-columns: minmax(0, 3fr) auto minmax(0, 1.4fr) minmax(0, 1fr) 70px; gap: 12px; align-items: center;
+  width: 100%; padding: 10px 14px; background: none; border: 0; border-top: 1px solid var(--line); color: var(--text); font: inherit; text-align: left; cursor: pointer; }
+.run-row:first-child { border-top: 0; }
+.run-row:hover { background: var(--bg); }
+.run-row .run-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.run-row .cost { text-align: right; }
+.chip { font-size: 0.75rem; padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); white-space: nowrap; }
+.chip.s-escalated { color: var(--bad, #c0392b); }
+.chip.s-done { color: var(--ok, #1e8e3e); }
+
+.status-strip { display: flex; flex-wrap: wrap; gap: 14px; padding: 8px 14px; border: 1px solid var(--line); border-radius: 8px; background: var(--panel); font-size: 0.85rem; }
+.status-strip .ok { color: var(--ok, #1e8e3e); }
+.status-strip .warn { color: var(--warn); }
+.status-strip a { text-decoration: none; }
+.detail-meta { margin: -4px 0 8px; }
+/* ADR 0018: trace gaps and hunk links in the review pack. */
+.gap { color: var(--warn); font-weight: 600; }
+button.link { background: none; border: none; padding: 0; color: var(--accent); text-decoration: underline; font-family: monospace; cursor: pointer; }
+
+
+/* ---- Mockup visual language (docs/ui-mockups/index.html): compact headings, underline tabs,
+   panel tables, plain buttons. Last in the file so it wins over the older per-screen rules. ---- */
+.sidebar-app main { padding: 20px 24px; gap: 14px; width: 100%; }
+.sidebar-app main h1 { font-size: 20px; margin: 0; }
+.sidebar-app main h2 { font-size: 15px; margin: 0; }
+.sidebar-app main h3 { font-size: 15px; margin: 0 0 6px; }
+.sidebar-app button { font: inherit; padding: 6px 14px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--text); cursor: pointer; }
+.sidebar-app button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+@media (prefers-color-scheme: dark) { .sidebar-app button.primary, .sidebar-app .badge { color: #0b1220; } }
+.sidebar-app button:disabled { opacity: 0.55; cursor: default; }
+.sidebar-app .sidebar a, .sidebar-app .run-row { font: inherit; }
+.sidebar-app .run-row { padding: 10px 14px; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: none; }
+.sidebar-app .run-row:first-child { border-top: 0; }
+.subtabs, .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--line); margin: 0 0 4px; }
+.subtabs a, .tabs a, .tabs button { padding: 6px 12px; border: 0; border-bottom: 2px solid transparent; border-radius: 0; background: none; color: var(--muted); text-decoration: none; margin-bottom: -1px; }
+.subtabs a:hover, .tabs a:hover, .tabs button:hover { color: var(--text); }
+.subtabs a.on, .tabs a.on, .tabs button.on { color: var(--text); background: none; border-bottom-color: var(--accent); font-weight: 600; }
+.sidebar-app table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
+.sidebar-app th, .sidebar-app td { text-align: left; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.sidebar-app th { color: var(--muted); font-weight: 500; font-size: 12px; }
+.chip { background: var(--bg); }
+.chip.s-local_review, .chip.s-plan_review, .chip.s-needs_info, .chip.s-my_review, .chip.s-pr_ready, .chip.s-waiting_quota, .chip.s-waiting_host { color: var(--wait); }
+.ok { color: var(--ok); } .wt { color: var(--wait); } .er { color: var(--warn); }
+.cards-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; }
+@media (max-width: 900px) { .cards-2 { grid-template-columns: 1fr; } }
+.card.plain { border-left-color: var(--line); }
+.run-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; }
+.run-head h1 .title { font-weight: 600; }
+.run-head .actions { margin: 0; }
+a.backlink { color: var(--accent); font-size: 12px; text-decoration: underline; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 6px 16px; margin: 0; }
+.kv dt { color: var(--muted); } .kv dd { margin: 0; }
+nav.tabs { background: none; padding: 0; }
+.sidebar-app .card header { align-items: flex-start; }
+.sidebar-app .card header .chip { flex: none; }
+.settings .card, .runs .card { border-left-color: var(--line); }
+/* Settings as docs/ui-mockups (#s-workspace … #s-remote): full width, cards in a 14 px column,
+   key/value tables without their own frame inside a card. */
+.sidebar-app .settings { max-width: none; margin: 0; display: flex; flex-direction: column; gap: 14px; }
+.settings fieldset { margin: 0; display: flex; flex-direction: column; gap: 14px; }
+.settings .section-col:not([hidden]), .settings-workers { display: flex; flex-direction: column; gap: 14px; }
+.settings section, .settings p { margin: 0; }
+.settings .card h2 { margin: 0 0 6px; }
+.settings .card header { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 6px; }
+.settings .card header h2 { margin: 0; }
+.settings .card table { margin-top: 2px; }
+.sidebar-app .kv-table, .sidebar-app .card table { border: 0; border-radius: 0; }
+.settings .cards-2 > .card, .settings .stack > .card { margin: 0; }
+.settings .stack { display: flex; flex-direction: column; gap: 14px; }
+.settings .group-title { margin: 4px 0 -4px; font-size: 12px; }
+.feature-checks { display: flex; flex-wrap: wrap; gap: 6px 18px; margin-top: 8px; }
+.settings .feature-checks label { flex-direction: row; align-items: center; gap: 6px; margin: 0; }
+.settings-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0 12px; align-items: end; }
+.settings .settings-grid label { margin: 6px 0; }
+.settings .kv-table .settings-row select { width: auto; padding: 4px 8px; }
+.settings .kv-table button, .settings td button { padding: 4px 10px; }
+.sidebar-app tr.edit-row > td { background: var(--bg); }
+tr.on > td:first-child { box-shadow: inset 3px 0 0 var(--accent); }
+.save-bar { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.secret-field { display: grid; grid-template-columns: minmax(150px, max-content) 70px minmax(180px, 1fr) auto auto; gap: 8px; align-items: center; padding: 4px 0; }
+.secret-field .chip { justify-self: start; }
+details.card summary { cursor: pointer; }
+details.card[open] summary { margin-bottom: 8px; }
+.add-machine { display: flex; gap: 8px; margin-top: 8px; }
+.settings .add-machine input:first-child { max-width: 220px; }
+.settings-worker-actions { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0; }
+.settings-workers .settings-grid { max-width: 900px; }
+.remote-pair { text-align: center; display: flex; flex-direction: column; align-items: center; gap: 6px; }
+.remote-pair .remote-qr { width: 170px; height: 170px; }
+.remote-code-text { overflow-wrap: anywhere; }
+.settings .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 10px; }
+/* Package state diagram: steps as boxes, amber where the run stops for you. */
+.diagram .tabs { margin-bottom: 10px; }
+.states { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 0; }
+.states.side { gap: 8px; margin: 10px 0 8px; }
+.state-hop { display: inline-flex; align-items: center; }
+.state-hop .arrow { padding: 0 6px; color: var(--muted); }
+.sidebar-app .state-box, .state-box { display: inline-block; padding: 8px 12px; border: 1px solid var(--line); border-radius: 6px; background: var(--panel); color: var(--text); font-size: 13px; }
+.state-box.stop { border-color: var(--wait); }
+.state-box.esc { border-color: var(--warn); }
+.state-box.on { box-shadow: 0 0 0 2px var(--accent); }
+.state-box.planned { border-style: dashed; opacity: .7; }
+.state-detail { padding: 8px 12px; margin-bottom: 8px; background: var(--bg); border-radius: 6px; font-size: 13px; }
+.kv-table td:first-child { white-space: nowrap; }
+.settings .cards-2 { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
+@media (max-width: 900px) { .settings .cards-2 { grid-template-columns: minmax(0, 1fr); } }
+.kv-table code { overflow-wrap: anywhere; }
+.kv-table .settings-row { gap: 6px 8px; }
+.sidebar-app td .meter { width: 90px; } .sidebar-app td .meter-row b { min-width: 0; }
+span.nowrap { white-space: nowrap; }
+.settings-workers td { vertical-align: middle; }
+.settings-workers .card > .small + .settings-row, .settings-workers .card .settings-row { margin-top: 8px; }
+
+/* Plan review page */
+.dl.dl-plan { grid-template-columns: 44px 72px 1fr; }
+.dl.dl-plan.dl-narrow { grid-template-columns: 26px 62px 1fr; }
+.dl-narrow .plan-kind { font-size: 10px; }
+.dl-plan code { white-space: pre-wrap; word-break: normal; overflow-wrap: anywhere; }
+.plan-kind { color: var(--muted); font-size: 11px; padding-right: 8px; user-select: none; }
+.dl-plan.plan-accept { background: rgba(22,163,74,0.08); }
+.dl-plan.plan-risk { background: rgba(220,38,38,0.08); }
+.plan-head-line { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; cursor: default; }
+.plan-doc .file > .line-comment { margin-left: 12px; }
+.plan-comment-text { white-space: pre-wrap; }
+.plan-question { padding: 6px 0; border-top: 1px solid var(--line); }
+.plan-question textarea { width: 100%; margin-top: 6px; }
+.plan-options { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.chip.tier-must-read { border-color: var(--warn); color: var(--warn); }
+
+/* ADR 0039: the Guided review's steps (docs/ui-mockups #review). */
+.guided .steps { display: flex; flex-wrap: wrap; gap: 4px; margin: 0.5rem 0; }
+.guided .steps button { border-radius: 999px; font-size: 0.85rem; }
+.guided .steps button.cur { border-color: var(--accent, #4b7bec); font-weight: 600; }
+.guided .steps button.done { color: var(--ok, #2e7d32); }
+.guided-step h2 { margin-top: 0; }
+.snippet-table { width: 100%; border-collapse: collapse; margin-bottom: 0.5rem; }
+.snippet-table td { padding: 2px 6px; vertical-align: top; }
+.snippet-table tr { cursor: pointer; }
+.snippet-table tr.cur { background: var(--hover, rgba(127, 127, 127, 0.12)); }
+.snippet-nav { display: flex; align-items: center; gap: 8px; margin: 0.5rem 0; }
+.guided .steps button:disabled { opacity: 0.6; cursor: default; }
+.guided-md { max-height: none; overflow: visible; }
+.guided .finding { margin-bottom: 0.75rem; }

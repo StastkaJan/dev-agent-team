@@ -1029,6 +1029,7 @@ dependencies = [
  "clap",
  "dat-api",
  "dat-core",
+ "dat-knowledge",
  "dat-org",
  "dat-relay",
  "dat-remote",
@@ -1036,6 +1037,7 @@ dependencies = [
  "minisign",
  "minisign-verify",
  "qrcode",
+ "regex",
  "reqwest 0.12.28",
  "rusqlite",
  "rustix",
@@ -1094,6 +1096,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "dat-knowledge"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "dat-core",
+ "rmcp",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "dat-mcp"
 version = "0.1.0"
 dependencies = [
@@ -1102,6 +1119,7 @@ dependencies = [
  "axum",
  "base64 0.22.1",
  "dat-core",
+ "dat-knowledge",
  "http",
  "http-body-util",
  "oauth2",
@@ -1142,6 +1160,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
+ "reqwest 0.12.28",
  "tokio",
 ]
 

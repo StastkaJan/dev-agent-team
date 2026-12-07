@@ -574,42 +574,42 @@ mod secrets_tests {
     }
 }
 
-/// GitHub / GitLab token: `GITHUB_TOKEN` / `GITLAB_TOKEN` in .env, else the token of
-/// the logged-in `gh` / `glab` CLI for `host` (e.g. github.com, gitlab.example.com).
-pub fn provider_token(root: &Path, provider: &str, host: &str) -> Result<Option<String>> {
-    let (key, cli): (&str, &[&str]) = match provider {
-        "github" => ("GITHUB_TOKEN", &["gh", "auth", "token", "--hostname"]),
-        "gitlab" => ("GITLAB_TOKEN", &["glab", "config", "get", "token", "--host"]),
-        _ => return Ok(None),
-    };
-    if let Some(token) = secrets(root)?.remove(key).filter(|v| !v.is_empty()) {
-        return Ok(Some(token));
-    }
-    let out = std::process::Command::new(cli[0]).args(&cli[1..]).arg(host)
-        .stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output();
-    Ok(out.ok().filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|t| !t.is_empty() && !t.contains(char::is_whitespace)))
+/// GitHub / GitLab token of `repo` on `host` (e.g. github.com, gitlab.example.com): the repo's own,
+/// else Settings → Connections, else the `gh` / `glab` login (`connections::resolve_for_repo`).
+/// None for other providers or no login.
+pub fn provider_token(root: &Path, repo: &crate::profile::Repo, host: &str) -> Result<Option<String>> {
+    if !matches!(repo.vcs.as_str(), "github" | "gitlab") { return Ok(None); }
+    Ok(crate::connections::resolve_for_repo(root, repo, host).ok().and_then(|a| a.token().map(String::from)))
 }
 
 /// Git asks for credentials over stdin; no token is persisted in Git config or argv.
-pub fn git_auth(root: &Path, provider: &str, host: &str) -> Result<Option<(String, String)>> {
+/// A Bitbucket `bkt` login has no token for Git: None, and Git uses its own helpers.
+/// `repo`: the repo the helper serves, whose own token goes first.
+pub fn git_auth(root: &Path, provider: &str, host: &str, repo: Option<&crate::profile::Repo>) -> Result<Option<(String, String)>> {
+    use crate::connections::Auth;
+    let username = match provider { "github" => "x-access-token", "gitlab" => "oauth2", "bitbucket" => "", _ => anyhow::bail!("unknown Git provider") };
     let env = secrets(root)?;
-    let (token, username) = match provider {
-        "github" => (provider_token(root, provider, host)?, "x-access-token".to_string()),
-        "gitlab" => (provider_token(root, provider, host)?, "oauth2".to_string()),
-        "bitbucket" => (env.get("BITBUCKET_TOKEN").cloned(), env.get("BITBUCKET_EMAIL").cloned().unwrap_or_default()),
-        _ => anyhow::bail!("unknown Git provider"),
+    let cli = &crate::connections::run_cli;
+    let auth = match repo.filter(|r| r.vcs == provider) {
+        Some(r) => crate::connections::resolve_repo_with(&env, r, host, cli),
+        None => crate::connections::resolve_with(&env, provider, host, cli),
     };
-    Ok(token.filter(|token| !token.is_empty() && !username.is_empty()).map(|token| (username, token)))
+    let Ok(auth) = auth else { return Ok(None) };
+    Ok(match (provider, auth) {
+        ("bitbucket", Auth::Secret { user, token, .. }) => Some((user, token)),
+        ("bitbucket", Auth::CliToken { .. } | Auth::Cli { .. }) | (_, Auth::Cli { .. }) => None,
+        (_, Auth::Secret { token, .. } | Auth::CliToken { token, .. }) => Some((username.into(), token)),
+    })
 }
 
-pub fn git_credential(root: &Path, provider: &str, host: &str, action: &str) -> Result<()> {
+pub fn git_credential(root: &Path, provider: &str, host: &str, repo: Option<&str>, action: &str) -> Result<()> {
     if action != "get" { return Ok(()); }
     let input = std::io::read_to_string(std::io::stdin())?;
     let fields: HashMap<&str, &str> = input.lines().filter_map(|line| line.split_once('=')).collect();
     if fields.get("protocol") != Some(&"https") || fields.get("host") != Some(&host) { return Ok(()); }
-    if let Some((username, password)) = git_auth(root, provider, host)? {
+    let profile = repo.map(|_| crate::profile::load(root, &crate::profile::active_name(root))).transpose()?;
+    let repo = repo.and_then(|r| profile.as_ref()?.repos.get(r));
+    if let Some((username, password)) = git_auth(root, provider, host, repo)? {
         println!("username={username}\npassword={password}\n");
     }
     Ok(())

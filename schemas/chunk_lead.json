@@ -1,0 +1,91 @@
+{
+ "type": "object",
+ "properties": {
+  "status": {
+   "enum": [
+    "done",
+    "blocked"
+   ]
+  },
+  "summary": {
+   "type": "string"
+  },
+  "payload": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "enum": [
+      "retry",
+      "route",
+      "reclassify",
+      "request_replan",
+      "escalate"
+     ]
+    },
+    "step": {
+     "enum": [
+      "write_tests",
+      "implement"
+     ]
+    },
+    "note": {
+     "type": "string"
+    },
+    "role": {
+     "enum": [
+      "test_author",
+      "implementer"
+     ]
+    },
+    "findings": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "id": {
+        "type": "string"
+       },
+       "severity": {
+        "type": "string"
+       },
+       "file": {
+        "type": "string"
+       },
+       "claim": {
+        "type": "string"
+       },
+       "suggestion": {
+        "type": "string"
+       }
+      },
+      "required": [
+       "id",
+       "severity",
+       "file",
+       "claim",
+       "suggestion"
+      ]
+     }
+    },
+    "kind": {
+     "enum": [
+      "merge_next",
+      "split",
+      "reorder"
+     ]
+    },
+    "reason": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "action"
+   ]
+  }
+ },
+ "required": [
+  "status",
+  "summary",
+  "payload"
+ ]
+}

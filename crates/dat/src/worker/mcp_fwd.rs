@@ -452,7 +452,7 @@ mod tests {
         std::fs::create_dir_all(&bin).unwrap();
         let log = tmp.path().join("docker.log");
         crate::worker::testing::write_script(&bin.join("docker"), &format!(r#"#!/bin/sh
-echo "$@" >> {log}
+printf '%s\n' "$*" >> {log}
 case "$1 $2" in
   "image inspect") echo sha256:new ;;
   "inspect -f") echo "sha256:old|true" ;;

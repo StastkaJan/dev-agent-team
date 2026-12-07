@@ -43,6 +43,7 @@ async fn run_cmd(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
     std::fs::write(&allow, hosts.join("\n"))?;
     let container = format!("dat-gate-{key}");
     let _cleanup = crate::runner::ContainerCleanup { name: container.clone(), allow, grant: None };
+    write_registry_file(root, repo, &key)?;
     let proxy = format!("http://{key}:x@dat-proxy:3128");
     let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output()?.stdout)?;
     let gid = String::from_utf8(std::process::Command::new("id").arg("-g").output()?.stdout)?;
@@ -57,6 +58,7 @@ async fn run_cmd(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
         .args(["--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--memory", "4g", "--cpus", "2"])
         .args(["-e", &format!("HTTPS_PROXY={proxy}"), "-e", &format!("HTTP_PROXY={proxy}")])
         .args(["-e", &format!("https_proxy={proxy}"), "-e", &format!("http_proxy={proxy}")])
+        .args(registry_env(repo, &key).into_iter().flat_map(|e| ["-e".to_string(), e]))
         .args(["-e", "CI=true", "-v", &format!("{}:/work:rw", wt.display()), "-w", "/work"])
         .args(["--entrypoint", "sh", &repo.image, "-c", cmd])
         .kill_on_drop(true)
@@ -66,6 +68,63 @@ async fn run_cmd(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
     let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
     text.push_str(&String::from_utf8_lossy(&out.stderr));
     Ok(GateResult { name: name.into(), ok: out.status.success(), output: text })
+}
+
+/// The mirror URL of `repo`'s registry `name` for the job with proxy key `key` (ADR 0023).
+fn mirror_url(key: &str, name: &str) -> String {
+    format!("http://{}:3129/{key}/{name}/", crate::runner::PROXY)
+}
+
+/// `NAME=value` env pointing the gate's package managers at dat-proxy's mirror for each of
+/// `repo`'s `registries:`; empty without them. npm reads `npm_config_*` over any `.npmrc`; a
+/// default (unscoped) registry also takes lockfile URLs on its host through the mirror.
+/// Composer has no env for repositories: a setup command adds `$DAT_REGISTRY_<NAME>` with
+/// `composer config` (and `secure-http false`, the mirror is plain HTTP inside dat's network).
+pub(crate) fn registry_env(repo: &Repo, key: &str) -> Vec<String> {
+    use crate::profile::RegistryKind;
+    if repo.registries.is_empty() { return vec![]; }
+    // The mirror is called directly, not through the CONNECT proxy.
+    let mut env = vec![format!("NO_PROXY={}", crate::runner::PROXY), format!("no_proxy={}", crate::runner::PROXY)];
+    for r in &repo.registries {
+        let url = mirror_url(key, &r.name);
+        env.push(format!("DAT_REGISTRY_{}={url}", r.name.to_ascii_uppercase().replace('-', "_")));
+        match (r.kind, &r.scope) {
+            (RegistryKind::Npm, Some(scope)) => env.push(format!("npm_config_{scope}:registry={url}")),
+            (RegistryKind::Npm, None) => {
+                env.push(format!("npm_config_registry={url}"));
+                let host = r.url.trim_start_matches("https://").split('/').next().unwrap_or_default();
+                env.push(format!("npm_config_replace_registry_host={host}"));
+            }
+            (RegistryKind::Composer, _) => {}
+        }
+    }
+    env
+}
+
+/// Writes `data/proxy/allow/<key>.registries`, the credentials dat-proxy's mirror uses for this
+/// job (format: crates/proxy). Only the proxy mounts that directory; `ContainerCleanup` removes
+/// the file with the job's allowlist.
+fn write_registry_file(root: &Path, repo: &Repo, key: &str) -> Result<()> {
+    use base64::Engine;
+    use std::os::unix::fs::PermissionsExt;
+    if repo.registries.is_empty() { return Ok(()); }
+    let secrets = crate::config::secrets(root)?;
+    let mut lines = String::new();
+    for r in &repo.registries {
+        let value = secrets.get(&r.secret).filter(|v| !v.is_empty())
+            .with_context(|| format!("registry {}: secret {} is not set (Settings → Secrets)", r.name, r.secret))?;
+        anyhow::ensure!(!value.contains(['\n', '\r']), "registry {}: secret {} spans lines", r.name, r.secret);
+        let auth = match value.contains(':') {
+            true => format!("Basic {}", base64::engine::general_purpose::STANDARD.encode(value)),
+            false => format!("Bearer {value}"),
+        };
+        lines += &format!("{} {} {auth}\n", r.name, r.url);
+    }
+    let path = root.join("data/proxy/allow").join(format!("{key}.registries"));
+    std::fs::write(&path, lines)?;
+    // dat-proxy runs as nobody.
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))?;
+    Ok(())
 }
 
 /// Only these configured checks are callable from an agent; never host setup or arbitrary shell.
@@ -140,7 +199,7 @@ fn provider_env(root: &Path, repo: &Repo) -> Option<(&'static str, String)> {
     let (key, default) = match repo.vcs.as_str() { "github" => ("GITHUB_TOKEN", "github.com"), "gitlab" => ("GITLAB_TOKEN", "gitlab.com"), _ => return None };
     let url = reqwest::Url::parse(&repo.api_url).ok();
     let host = match url.as_ref().and_then(|u| u.host_str()) { Some("api.github.com") | None => default, Some(h) => h };
-    crate::config::provider_token(root, &repo.vcs, host).ok().flatten().map(|t| (key, t))
+    crate::config::provider_token(root, repo, host).ok().flatten().map(|t| (key, t))
 }
 
 async fn run_host(root: &Path, repo: &Repo, wt: &Path, cmd: &str) -> Result<GateResult> {
@@ -240,6 +299,36 @@ mod tests {
         assert_eq!(code, 1, "one failed gate fails the command");
         assert_eq!(out, "setup ok\nsetup output\ntest FAILED\ntest output\ngreen ok\ngreen output\n");
         assert_eq!(run(&[r("box", false)]).0, 1);
+    }
+
+    #[test]
+    fn gates_of_a_repo_with_registries_get_the_mirror_and_never_the_token() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("data/proxy/allow")).unwrap();
+        std::fs::write(tmp.path().join(".env"), "NPM_GH=ghp_s3cret\nPACKAGIST=token:pk_s3cret\n").unwrap();
+        let repo: Repo = serde_yaml::from_str("vcs: local\nregistries:\n  - {name: gh, kind: npm, url: 'https://npm.pkg.github.com', secret: NPM_GH, scope: '@acme'}\n  \
+            - {name: pub, kind: npm, url: 'https://npm.example.com/', secret: NPM_GH}\n  - {name: private-packagist, kind: composer, url: 'https://repo.packagist.com/acme', secret: PACKAGIST}\n").unwrap();
+        let env = registry_env(&repo, "k1");
+        assert_eq!(env, [
+            "NO_PROXY=dat-proxy", "no_proxy=dat-proxy",
+            "DAT_REGISTRY_GH=http://dat-proxy:3129/k1/gh/", "npm_config_@acme:registry=http://dat-proxy:3129/k1/gh/",
+            "DAT_REGISTRY_PUB=http://dat-proxy:3129/k1/pub/", "npm_config_registry=http://dat-proxy:3129/k1/pub/",
+            "npm_config_replace_registry_host=npm.example.com",
+            "DAT_REGISTRY_PRIVATE_PACKAGIST=http://dat-proxy:3129/k1/private-packagist/",
+        ]);
+        assert!(!env.iter().any(|e| e.contains("s3cret")), "{env:?}");
+        write_registry_file(tmp.path(), &repo, "k1").unwrap();
+        let file = std::fs::read_to_string(tmp.path().join("data/proxy/allow/k1.registries")).unwrap();
+        assert_eq!(file, "gh https://npm.pkg.github.com Bearer ghp_s3cret\npub https://npm.example.com/ Bearer ghp_s3cret\n\
+            private-packagist https://repo.packagist.com/acme Basic dG9rZW46cGtfczNjcmV0\n");
+
+        let plain: Repo = serde_yaml::from_str("vcs: local").unwrap();
+        assert!(registry_env(&plain, "k2").is_empty(), "a repo without registries gets no mirror env");
+        write_registry_file(tmp.path(), &plain, "k2").unwrap();
+        assert!(!tmp.path().join("data/proxy/allow/k2.registries").exists(), "nor credentials in the proxy");
+        std::fs::write(tmp.path().join(".env"), "").unwrap();
+        let err = write_registry_file(tmp.path(), &repo, "k3").unwrap_err().to_string();
+        assert!(err.contains("NPM_GH is not set"), "{err}");
     }
 
     #[tokio::test]

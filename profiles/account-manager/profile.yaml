@@ -1,4 +1,0 @@
-# Shared ticket tracking, without coding or PR reviews.
-app_packages: []
-tracker:
-  backlog_jql: assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC

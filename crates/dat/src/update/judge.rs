@@ -122,7 +122,7 @@ pub struct Judge {
 impl Judge {
     /// Computes this release's side (blocking file reads) and logs the images it can't judge (decision 2).
     pub fn new(root: PathBuf, install: Install, layout: Layout, docker: Arc<dyn Docker>, updater: Option<Arc<Updater>>) -> Judge {
-        let side = Side::of(&install, proto::VERSION);
+        let side = Side::of(&install, proto::SUPPORTED);
         let unjudged: Vec<&str> = crate::worker::status::SETUP_IMAGES.iter().copied().filter(|i| !side.contexts.contains_key(*i)).collect();
         if !unjudged.is_empty() {
             log(&format!("the hello doesn't judge {}: no build context for them under {}", unjudged.join(", "), install.asset_root().display()));
@@ -172,7 +172,8 @@ impl Judge {
             Reply::Welcome(info) => Some(Ok(Welcome {
                 worker: crate::worker::connector::cli::code_name(&crate::worker::hostname()),
                 release: self.own().map(|v| v.as_str()),
-                proto: self.side.proto,
+                // The version this laptop and worker agreed; a welcome means their ranges overlap.
+                proto: self.side.proto.agree(hello.range()).unwrap_or(self.side.proto.max),
                 update: info.and_then(|i| serde_json::to_value(i).ok()),
                 // The connector's `Ctx::answer` fills it in.
                 relay_token: None,
@@ -231,7 +232,7 @@ impl Judge {
         let side = previous.and_then(|p| Release::parse(p).ok()).and_then(|v| {
             let info = self.layout.release_info(&v)?;
             let install = Install::Layout { layout: self.layout.clone(), version: v.clone() };
-            install.asset_root().is_dir().then(|| (v, Side::of(&install, info.proto), info))
+            install.asset_root().is_dir().then(|| (v, Side::of(&install, info.proto_range()), info))
         });
         *cached = Some((previous.map(String::from), side.clone()));
         side
