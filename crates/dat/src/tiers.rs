@@ -300,7 +300,10 @@ pub fn classify(diff: &str, rules: &Rules, facts: &BTreeMap<String, FileFacts>) 
             reasons.push(format!("structure: file crosses {} lines", rules.max_file_lines));
         }
         let fact = facts.get(&r.file);
-        let (tier, rule) = if !reasons.is_empty() { (Tier::MustRead, None) }
+        // A lockfile alone is skim (user, 2026-12-07): the manifest beside it stays must-read.
+        let lock_only = !reasons.is_empty() && reasons.iter().all(|r| r.starts_with("lockfile"));
+        let (tier, rule) = if lock_only { (Tier::Skim, None) }
+            else if !reasons.is_empty() { (Tier::MustRead, None) }
             else if let Some((rule, why)) = skip_rule(r, rules, fact, test) { reasons.push(why); (Tier::Skip, Some(rule.to_string())) }
             else { (Tier::Skim, None) };
         out.push(Hunk {
@@ -564,7 +567,7 @@ pub fn mark_reviewed(hunks: &mut [Hunk], reviewed: &std::collections::BTreeSet<S
 }
 
 /// Bumped when `classify`'s output changes shape or grouping: open reviews recompute (ADR 0039).
-pub const VERSION: u32 = 2;
+pub const VERSION: u32 = 3;
 
 pub fn is_unset(v: &u32) -> bool { *v == 0 }
 
@@ -608,7 +611,8 @@ mod tests {
 
     #[test]
     fn rule_hits_are_must_read_with_their_reason() {
-        assert_eq!(tier(&diff("yarn.lock", 1, &["a"], &["b"])).0, Tier::MustRead);
+        assert_eq!(tier(&diff("yarn.lock", 1, &["a"], &["b"])).0, Tier::Skim, "a lockfile alone is skim");
+        assert_eq!(tier(&diff("package.json", 1, &["a"], &["b"])).0, Tier::MustRead);
         assert!(tier(&diff("src/auth/login.ts", 3, &[], &["x()"])).1[0].contains("auth"));
         assert!(tier(&diff("test/a.test.ts", 3, &["expect(a).toBe(1)"], &["// gone"])).1.iter().any(|r| r.contains("assert(s) removed")));
         assert!(tier(&diff("src/a.ts", 3, &[], &["// eslint-disable-next-line"])).1.iter().any(|r| r.contains("suppression")));
@@ -655,11 +659,11 @@ mod tests {
 
     #[test]
     fn an_approval_must_list_every_must_read_hunk() {
-        let d = diff("yarn.lock", 1, &["a"], &["b"]) + &diff("src/calc.ts", 10, &["a"], &["b"]);
+        let d = diff("package.json", 1, &["a"], &["b"]) + &diff("src/calc.ts", 10, &["a"], &["b"]);
         let h = classify(&d, &Rules::default(), &BTreeMap::new());
-        assert_eq!(unopened(&h, &[]), ["yarn.lock:1"]);
-        assert!(unopened(&h, &["yarn.lock:1".into()]).is_empty());
-        assert_eq!(signals_unavailable(&d), ["yarn.lock"]);
+        assert_eq!(unopened(&h, &[]), ["package.json:1"]);
+        assert!(unopened(&h, &["package.json:1".into()]).is_empty());
+        assert_eq!(signals_unavailable(&d), ["package.json"]);
     }
 
     fn skip(d: &str) -> Option<String> {

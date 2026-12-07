@@ -388,6 +388,40 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
     );
   };
 
+  /// ADR 0039 Findings: the diff lines around a finding's line (±4), commentable like a snippet.
+  const renderAround = (path: string, line: number) => {
+    const fi = files.findIndex((f) => f.path === path);
+    const f = files[fi];
+    for (const [hi, h] of (f?.hunks ?? []).entries()) {
+      const li = h.lines.findIndex((l) => l.new === line && l.kind !== "del");
+      if (li < 0) continue;
+      const from = Math.max(0, li - 4);
+      const to = Math.min(h.lines.length, li + 5);
+      const lines = h.lines.slice(from, to);
+      const near = new Set(lines.filter((l) => l.kind !== "del").map((l) => l.new));
+      const mine = (c: Comment | null) => c && c.file === path && c.line != null && near.has(c.line) && onShown(c) ? c : null;
+      return (
+        <FileDiff
+          key={`${path}:${line}`}
+          title={`${path}:${line}`}
+          file={{ ...f, hunks: [{ header: `lines ${lines.find((l) => l.new)?.new ?? line}–${[...lines].reverse().find((l) => l.new)?.new ?? line}`, lines }], adds: lines.filter((l) => l.kind === "add").length, dels: lines.filter((l) => l.kind === "del").length }}
+          highlighted={highlighted?.files === files ? [highlighted.html[fi][hi].slice(from, to)] : undefined}
+          comments={comments.filter((c) => mine(c))}
+          focus={mine(focus)}
+          draft={!narrow ? mine(draft) : null}
+          narrow={narrow}
+          onLine={(l) => newDraft({ file: path, line: l, text: "", repo: activeRepo })}
+          onDraft={(text) => draft && setDraft({ ...draft, text })}
+          onSave={addComment}
+          onCancel={cancelDraft}
+          onDelete={(c) => setComments(comments.filter((x) => x !== c))}
+          onEdit={editComment}
+        />
+      );
+    }
+    return <p className="muted small">Line {line} isn't in the diff.</p>;
+  };
+
   return (
     <div className="review" inert={busy}>
       {error && <div className="error" role="alert">{error}</div>}
@@ -453,7 +487,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
         onShow={(sn) => setSeenPieces((old) => sn.pieces.every((p) => old.has(pieceKey(p))) ? old : new Set([...old, ...sn.pieces.map(pieceKey)]))}
         renderSnippet={renderSnippet}
         trace={tracePanel || null} traceWhy={review.pr_review ? "no trace for someone else's PR (it has no chunks)" : "this run built no trace"}
-        findings={review.drafts} rejected={review.rejected ?? []}
+        findings={review.drafts} rejected={review.rejected ?? []} renderAround={renderAround}
+        noEvidence={review.pr_review ? !review.ci && !review.checks?.length && !review.uat_not_run : !evidencePanel}
         evidence={review.pr_review ? flags || <p className="muted small">CI green, no checks configured.</p> : evidencePanel || <p className="muted small">No gate results yet.</p>}
         missing={review.tiers_missing ?? []}
       />}

@@ -682,4 +682,6 @@ span.nowrap { white-space: nowrap; }
 .snippet-table tr { cursor: pointer; }
 .snippet-table tr.cur { background: var(--hover, rgba(127, 127, 127, 0.12)); }
 .snippet-nav { display: flex; align-items: center; gap: 8px; margin: 0.5rem 0; }
-.guided .steps button:disabled { opacity: 0.45; text-decoration: line-through; }
+.guided .steps button:disabled { opacity: 0.6; cursor: default; }
+.guided-md { max-height: none; overflow: visible; }
+.guided .finding { margin-bottom: 0.75rem; }

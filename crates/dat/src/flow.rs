@@ -2237,7 +2237,7 @@ impl App {
         match trace_of(ctx, &wt, &base, &diff) {
             Ok(Some(t)) => {
                 // A tool-verified `skip` (whitespace only) needs no test.
-                for h in ctx.tiers.iter_mut().filter(|h| h.tier != crate::tiers::Tier::Skip && t.untraced.contains(&h.id)) {
+                for h in ctx.tiers.iter_mut().filter(|h| h.tier != crate::tiers::Tier::Skip && !h.reasons.iter().any(|r| r.starts_with("lockfile")) && t.untraced.contains(&h.id)) {
                     h.tier = crate::tiers::Tier::MustRead;
                     h.rule = None;
                     h.reasons.push("not explained by any test".into());

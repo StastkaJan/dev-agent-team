@@ -51,7 +51,9 @@ A hunk is `skip` when no `must-read` rule matched and one rule below holds; the 
 
 Snapshot files (`*.snap`, `__snapshots__/`) are test expectations: Tests step, never `skip`.
 
-Everything else stays as today: rule hits `must-read`, ordinary logic `skim`.
+Everything else stays as today: rule hits `must-read`, ordinary logic `skim`. A lockfile hunk
+whose only reason is "lockfile" is `skim` (its manifest stays `must-read`); a file without a known
+language is one snippet `(whole file)`.
 
 ADR 0018 said `skip` needs a tool to verify the change (formatter, AST diff, regenerate,
 compiler). These rules are narrower syntactic checks instead; this ADR accepts that, with the
@@ -105,6 +107,10 @@ hidden.
    Each links to its snippet.
 7. **Evidence.** PRs: CI status and ADR 0037 checks. Own runs: gates; red→green and mutation
    testing show as "not available" (they aren't built).
+
+A step with nothing in it (no trace, tests, must-read, skim, findings or evidence) shows ✓ and
+can't be opened; Back/Next skip it. Intent renders the description as Markdown; each finding
+shows the diff lines around it (±4), commentable.
 
 The verdict bar (comment count, Request changes, Approve) stays under every step. Approve reads
 "Approve (3 must-read unopened)" while some are: PR reviews confirm on click, own runs keep the

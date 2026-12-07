@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { filteredSummary, pieceKey, type Snippet, type Snippets } from "./guided";
 import { Link } from "./util";
+import { Markdown } from "./Chat";
 
 /// ADR 0039 §3: the Guided review as steps, one on screen at a time (docs/ui-mockups #review).
 export interface Finding { id?: string; file: string; line?: number | null; severity?: string; comment?: string; anchor?: string }
@@ -17,7 +18,11 @@ export default function GuidedReview(props: {
   traceWhy: string;
   findings: Finding[];
   rejected: Finding[];
+  /// The diff lines around `file:line`, or null when they aren't in the diff.
+  renderAround: (file: string, line: number) => React.ReactNode;
   evidence: React.ReactNode;
+  /// Nothing to show under Evidence (no CI, checks or gates).
+  noEvidence: boolean;
   missing: string[];
 }) {
   const { snippets, shown } = props;
@@ -32,9 +37,11 @@ export default function GuidedReview(props: {
     { label: `Must-read ${mustReadDone}/${snippets.mustRead.length}`, why: snippets.mustRead.length ? undefined : "nothing must-read",
       done: mustReadDone === snippets.mustRead.length && visited.has(3) },
     { label: `Skim ${snippets.skim.length}`, why: snippets.skim.length ? undefined : "nothing left to skim", done: visited.has(4) },
-    { label: `Findings ${props.findings.length}`, done: visited.has(5) },
-    { label: "Evidence", done: visited.has(6) },
+    { label: `Findings ${props.findings.length}`, why: props.findings.length ? undefined : "the reviewers kept no findings", done: visited.has(5) },
+    { label: "Evidence", why: props.noEvidence ? "no CI, checks or gate results" : undefined, done: visited.has(6) },
   ];
+  // A step with nothing in it is done by definition: shown ✓, not clickable.
+  for (const s of steps) if (s.why) s.done = true;
   const enabled = (i: number) => !steps[i].why;
   const [step, setStepState] = useState(0);
   const setStep = (i: number) => { setStepState(i); setVisited((v) => new Set(v).add(i)); };
@@ -57,15 +64,18 @@ export default function GuidedReview(props: {
   const severities = [...new Set(props.findings.map((f) => f.severity ?? "minor"))]
     .sort((a, b) => rankSeverity(a) - rankSeverity(b)).filter((s) => s !== "nit");
   const findingRow = (f: Finding, i: number) => (
-    <li key={f.id ?? i}><code>{f.file}{f.line ? `:${f.line}` : ""}</code> {f.comment}{" "}
-      {f.anchor !== "outside_diff" && <button className="link" onClick={() => showFinding(f)}>show</button>}</li>
+    <li key={f.id ?? i} className="finding">
+      <div><code>{f.file}{f.line ? `:${f.line}` : ""}</code> {f.comment}{" "}
+        {f.anchor !== "outside_diff" && <button className="link" onClick={() => showFinding(f)}>open in its step</button>}</div>
+      {f.line ? props.renderAround(f.file, f.line) : null}
+    </li>
   );
 
   return (
     <section className="guided">
       <nav className="steps" aria-label="Review steps">
         {steps.map((s, i) => (
-          <button key={i} className={i === step ? "cur" : s.done ? "done" : undefined} disabled={!enabled(i)}
+          <button key={i} className={i === step ? "cur" : s.why ? "done" : s.done ? "done" : undefined} disabled={!enabled(i)}
             title={s.why} aria-current={i === step ? "step" : undefined} onClick={() => setStep(i)}>
             {i + 1} {s.label}{s.done && i !== step ? " ✓" : ""}
           </button>
@@ -76,7 +86,7 @@ export default function GuidedReview(props: {
         {step === 0 && <>
           <h2>{props.title ?? "Intent"}</h2>
           {props.ticket && <div className="small">Ticket: {props.ticket.url ? <Link url={props.ticket.url} label={props.ticket.key} /> : <b>{props.ticket.key}</b>} {props.ticket.title}</div>}
-          {props.body ? <pre className="text">{props.body}</pre> : <p className="muted small">No description.</p>}
+          {props.body ? <div className="guided-md"><Markdown text={props.body} /></div> : <p className="muted small">No description.</p>}
           <p>
             To read: <b>{snippets.mustRead.length}</b> must-read, <b>{snippets.tests.length}</b> test and <b>{snippets.skim.length}</b> skim snippet(s).
             {snippets.filtered.length > 0 && <> Filtered out: {filteredSummary(snippets.filtered)}.</>}
@@ -105,7 +115,7 @@ export default function GuidedReview(props: {
           {bySeverity("nit").length > 0 && <details><summary>{bySeverity("nit").length} nit(s)</summary><ul>{bySeverity("nit").map(findingRow)}</ul></details>}
           {props.rejected.length > 0 && (
             <details><summary className="muted">{props.rejected.length} rejected by the verifier</summary>
-              <ul>{props.rejected.map((f, i) => <li key={i}><code>{f.file}{f.line ? `:${f.line}` : ""}</code> {f.comment}</li>)}</ul>
+              <ul>{props.rejected.map(findingRow)}</ul>
             </details>
           )}
         </>}

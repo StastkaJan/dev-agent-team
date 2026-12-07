@@ -395,7 +395,7 @@ function SkillsPicker({ off, onToggle, onError }: { off: string[] | null; onTogg
   );
 }
 
-function Markdown({ text, done = true }: { text: string; done?: boolean }) {
+export function Markdown({ text, done = true }: { text: string; done?: boolean }) {
   return <>{blocks(text).map((b, i) => {
     switch (b.kind) {
       case "code": return <CodeBlock key={i} lang={b.lang} text={b.text} done={done} />;
