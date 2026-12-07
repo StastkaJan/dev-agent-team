@@ -5640,13 +5640,9 @@ fn host_wait_title(key: &str, host: &str, why: &str) -> String {
 
 
 impl App {
-    /// The browser check (ADR 0030): the repo's skill from its base branch, the pages with the
-    /// debug parameter, egress limited to the pages' hosts and `allow_hosts`. Returns review
-    /// candidates and, when it didn't run, why.
-    /// `built`: the build output, relative to the worktree, for `local` mode's `serve_at` and rewrites.
-    pub(crate) async fn run_uat(&self, key: &str, ctx: &mut Ctx, cfg: &crate::uat::Uat, pages: &[String], context: Value,
-        built: Option<&str>) -> Result<(Vec<Value>, Option<String>)> {
-        let Some(skill) = cfg.skill.as_deref() else { return Ok((vec![], Some("uat.skill is not set".into()))) };
+    /// The browser check's skill text: the repo's `.claude/skills` on its base branch, else the
+    /// member's copy in the local profile (see `local_skill`).
+    pub(crate) fn uat_skill(&self, ctx: &Ctx, skill: &str) -> Result<Option<String>> {
         let repo = self.repo(ctx)?.clone();
         let base = repo.base_branch()?;
         let text = repo.source_path().and_then(|src| {
@@ -5656,10 +5652,20 @@ impl App {
         });
         // Not committed to the repo yet: the member's own copy in the local profile (out of a PR's reach).
         let local = self.root.join("config/local").join(&self.profile.name).join("skills");
-        let repo_name = ctx.repo.clone().unwrap_or_default();
-        let text = text.or_else(|| local_skill(&local, &repo_name, skill));
-        let Some(text) = text else {
-            return Ok((vec![], Some(format!("skill {skill} isn't in .claude/skills on {base} nor in config/local/{}/skills/{}/{skill}", self.profile.name, repo_name))))
+        Ok(text.or_else(|| local_skill(&local, ctx.repo.as_deref().unwrap_or_default(), skill)))
+    }
+
+    /// The browser check (ADR 0030): the repo's skill from its base branch, the pages with the
+    /// debug parameter, egress limited to the pages' hosts and `allow_hosts`. Returns review
+    /// candidates and, when it didn't run, why.
+    /// `built`: the build output, relative to the worktree, for `local` mode's `serve_at` and rewrites.
+    pub(crate) async fn run_uat(&self, key: &str, ctx: &mut Ctx, cfg: &crate::uat::Uat, pages: &[String], context: Value,
+        built: Option<&str>) -> Result<(Vec<Value>, Option<String>)> {
+        let Some(skill) = cfg.skill.as_deref() else { return Ok((vec![], Some("uat.skill is not set".into()))) };
+        let Some(text) = self.uat_skill(ctx, skill)? else {
+            let base = self.repo(ctx)?.base_branch()?;
+            return Ok((vec![], Some(format!("skill {skill} isn't in .claude/skills on {base} nor in config/local/{}/skills/{}/{skill}",
+                self.profile.name, ctx.repo.clone().unwrap_or_default()))))
         };
         let shown: Vec<String> = pages.iter().map(|p| cfg.with_debug(p)).collect();
         let out = self.agent(key, ctx, "uat", json!({"pages": shown, "skill": text, "context": context,

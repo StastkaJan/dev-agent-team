@@ -1017,6 +1017,22 @@ impl App {
     /// Waits for my review from the app; `post` / `skip` also work on the inbox card.
     pub(crate) async fn my_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         self.backfill_tiers(ctx);
+        if self.uat_now_possible(ctx)? {
+            // The browser check was skipped for a missing skill that is there now: run it, and
+            // let the verifier see what it found before the review comes back to me.
+            if Self::rv(ctx)?.uat["done"] == true { Self::rv(ctx)?.uat = Value::Null; }
+            self.review_uat(key, ctx).await?;
+            let r = Self::rv(ctx)?;
+            if !r.candidates.is_empty() {
+                r.stage = "verify".into();
+                ctx.inbox = None;
+                self.db(|c| {
+                    c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='pr_review' AND state='open'", [key])?;
+                    Ok(())
+                })?;
+                return Ok(IssueState::ReviewLoop);
+            }
+        }
         if let Some(a) = ctx.inbox.as_deref().map(|id| self.inbox_answer(id)).transpose()?.flatten() {
             match a.trim() {
                 v @ ("skip" | "post") => self.submit_drafts(key, ctx, if v == "post" { "comment" } else { "skip" })?,
@@ -1211,6 +1227,24 @@ impl App {
     }
 
     /// New commits → another pass (incremental); merged/declined → done.
+    /// The pass's browser check didn't run because its skill was missing, and the skill resolves
+    /// now (committed, or the local profile's copy, ADR 0030); not after a light review.
+    fn uat_now_possible(&self, ctx: &mut Ctx) -> Result<bool> {
+        let r = Self::rv(ctx)?.clone();
+        if r.stage == "light_done" { return Ok(false) }
+        // Re-run, still waiting for CI or the testing URL: try again every PR_CHECK_SECS until `uat.wait`.
+        if r.uat["done"] == false {
+            if db::now() < ctx.next_check { return Ok(false) }
+            ctx.next_check = db::now() + PR_CHECK_SECS;
+            return Ok(true);
+        }
+        if !r.uat["not_run"].as_str().is_some_and(|w| w.starts_with("skill ")) { return Ok(false) }
+        let repo = self.repo(ctx)?.clone();
+        let Some(cfg) = crate::uat::parse(&serde_json::to_value(&repo.uat)?)? else { return Ok(false) };
+        let Some(skill) = cfg.skill.as_deref() else { return Ok(false) };
+        Ok(self.uat_skill(ctx, skill)?.is_some())
+    }
+
     /// Reviews whose pass activated before tiers (or ADR 0039's parts) existed get them once,
     /// here (saved with the step).
     fn backfill_tiers(&self, ctx: &mut Ctx) {
