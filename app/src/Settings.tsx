@@ -61,7 +61,6 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
   const [busy, setBusy] = useState(false);
   const [dirty, setDirty] = useState(false);
   const [updating, setUpdating] = useState(false);
-  const [profile, setProfile] = useState("");
   const [url, setUrl] = useState("");
   const [revision, setRevision] = useState("");
   const [subdir, setSubdir] = useState("");
@@ -77,7 +76,7 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
   const load = useCallback(async () => {
     try {
       const d = await invoke<SettingsData>("settings");
-      setData(d); setSaved(d); setProfile(d.profile); setError(null); setDirty(false); setEditRepo(null);
+      setData(d); setSaved(d); setError(null); setDirty(false); setEditRepo(null);
     } catch (e) { setError(String(e)); }
   }, []);
   useEffect(() => { load(); }, [load]);
@@ -161,8 +160,6 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
   // connections::list puts the tracker first, then one row per VC provider and host.
   const connOf = (vcs: string) => conns?.find((c, i) => i > 0 && c.kind === vcs)?.name ?? PROVIDER[vcs] ?? vcs;
   const identities = conns?.filter((c) => c.identity).map((c) => `${c.identity} (${c.name})`).join(", ");
-  const src = data.profile_source;
-  const floor = checksText(data.checks_floor);
   const kv = (rows: [string, React.ReactNode][]) => <table className="kv-table"><tbody>
     {rows.map(([k, v]) => <tr key={k}><td className="muted">{k}</td><td>{v}</td></tr>)}</tbody></table>;
   const otherKeys = data.secrets.filter((s) => !/^(CLAUDE_TOKEN_|CODEX_TOKEN_|REPO_)/.test(s.key)
@@ -178,7 +175,6 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
     </div>}
     <fieldset disabled={busy}>
       {section === "workspace" && <>
-        <div className="cards-2">
           <section className="card plain"><h2>Member</h2>
             {kv([
               ["Handle", data.member?.handle ?? <span className="muted">— (not linked to an org)</span>],
@@ -187,25 +183,6 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
               ["Data dir", <code>{data.data_dir ?? "—"}</code>],
             ])}
           </section>
-          <section className="card plain"><h2>Team profile</h2>
-            {kv([
-              ["Profile", <div className="settings-row">
-                <select aria-label="Active profile" value={profile} disabled={data.profile_from_env || dirty} onChange={(e) => setProfile(e.target.value)}>
-                  {data.profiles.map((p) => <option key={p}>{p}</option>)}
-                </select>
-                <button disabled={data.profile_from_env || dirty || profile === data.profile} onClick={() => run("profile", { profile }, "Profile selected.", true)}>Switch</button>
-                {data.profile_from_env && <span className="chip" title="This session's profile is set by DAT_PROFILE: remove it and restart to switch here">DAT_PROFILE</span>}
-              </div>],
-              ["Source", src ? <><code>{src.remote ?? "this checkout"}</code> <span className="small muted">profiles/{data.profile}</span></> : "—"],
-              ["Fetched", src?.fetched ? <>{ago(src.fetched)} <span className="small muted">· kept in the checkout for offline</span></> : <span className="muted">never</span>],
-              ["Your changes", data.overrides
-                ? <><span className="small muted">in <code>config/local/{data.profile}/</code></span> <button disabled={dirty} onClick={() => confirm("Drop your personal changes and use the team profile as it is?") && run("reset", {}, "Back to the team profile.", true)}>Reset to team profile</button></>
-                : <span className="muted">none</span>],
-              ["Check floor", floor ? <>{floor} <span className="chip">locked</span></> : "none"],
-              ["Forbidden routes", data.forbid?.length ? <>{data.forbid.join(", ")} <span className="chip">locked</span></> : "none"],
-            ])}
-          </section>
-        </div>
         <section className="card plain"><h2>Features</h2>
           <div className="small muted">What you use dat for. Tickets, Usage and Settings are always on.</div>
           <div className="feature-checks">
@@ -241,7 +218,7 @@ export default function Settings({ section = "workspace", issues = [], onOpenIss
               </div></td></tr>];
             })}</tbody>
           </table>
-          <p className="small muted">A repo uses its connection’s token unless you give it its own (Set token), kept in your private .env, never in the team profile.
+          <p className="small muted">A repo uses its connection’s token unless you give it its own (Set token), kept in your private .env, never in the profile.
             The app manages each checkout and uses the repository’s default branch. For GitLab, paste the repository URL to fill in the project and API URL on save.
             {data.repos.some((r) => r.vcs === "gitlab") && " GitLab “Request changes” removes your approval and posts a note; it does not set a blocking verdict."}</p>
         </section>
