@@ -664,6 +664,8 @@ impl App {
         ctx.main.base_sha = Some(pass.merge_base.clone());
         ctx.main.pr = Some(Pr { id: r.info.id, url: r.info.url.clone() });
         ctx.main.pr_body = Some(r.info.description.clone());
+        // ADR 0018's risk tiers for the Guided view, from the pinned commits.
+        self.compute_tiers(ctx);
         // Logged with the save of the activated pass: a retry before it doesn't log it twice.
         ctx.save_events.push(("review_pass", json!({"head": r.head, "gen": pass.gen, "incremental": r.since.is_some(), "ci": r.ci})));
         // Older generations are no longer read: `since` is pinned under this one.

@@ -2140,6 +2140,30 @@ impl App {
         ctx.tiers.clear();
         ctx.tiers_missing.clear();
         ctx.trace = None;
+        // A PR review: the pinned pass's commits in the source checkout on this machine (its
+        // worktree may be on a worker). Someone else's PR has no chunks, so no trace.
+        if let Some(r) = ctx.review.as_ref().filter(|r| !r.head.is_empty()) {
+            let (head, base) = (r.head.clone(), r.merge_base.clone());
+            let Some(src) = ctx.main.source.clone().filter(|s| s.is_dir()) else {
+                ctx.tiers_missing.push("risk tiers: no checkout of this PR on this machine".into());
+                return;
+            };
+            let rules = self.repo(ctx).map(|r| r.review_tiers.clone()).unwrap_or_default();
+            let diff = match git::diff_refs(&src, &base, &head) {
+                Ok(d) => d,
+                Err(e) => { ctx.tiers_missing.push(format!("risk tiers: {e:#}")); return; }
+            };
+            let mut facts = BTreeMap::new();
+            for file in crate::review::new_side_lines(&diff).into_keys() {
+                let old = git::show_file(&src, &base, &file).map(|t| t.lines().count()).or(Some(0));
+                facts.insert(file.clone(), crate::tiers::FileFacts { old_lines: old, new_text: git::show_file(&src, &head, &file) });
+            }
+            ctx.tiers = crate::tiers::classify(&diff, &rules, &facts);
+            ctx.tiers_missing.push("trace: not available (someone else's PR has no chunks)".into());
+            let none = crate::tiers::signals_unavailable(&diff);
+            if !none.is_empty() { ctx.tiers_missing.push(format!("structure signals: not available for {}", none.join(", "))); }
+            return;
+        }
         let (Some(wt), Some(base)) = (ctx.main.worktree.clone().filter(|w| w.is_dir()), ctx.main.base_sha.clone()) else {
             ctx.tiers_missing.push("risk tiers: the branch isn't checked out on this machine".into());
             return;
@@ -6400,6 +6424,9 @@ pub(crate) mod tests {
         let pass: Value = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='review_pass'", [], |r| r.get::<_, String>(0))?))
             .map(|s| serde_json::from_str(&s).unwrap()).unwrap();
         assert_eq!((pass["gen"].as_u64(), pass["head"].as_str()), (Some(1), Some(head.as_str())));
+        // ADR 0018 tiers for the Guided view, from the pinned commits; no trace for someone else's PR.
+        assert!(!ctx.tiers.is_empty(), "{:?}", ctx.tiers_missing);
+        assert!(ctx.tiers_missing.iter().any(|m| m.starts_with("trace: not available")), "{:?}", ctx.tiers_missing);
     }
 
     #[tokio::test]

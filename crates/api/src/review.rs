@@ -43,8 +43,8 @@ pub struct Review {
     /// Review track: why the browser check didn't run, when it didn't (ADR 0030).
     #[serde(default)]
     pub uat_not_run: Option<String>,
-    /// Issue runs: the branch's hunks with their risk tier (ADR 0018): `{id, file, new_start,
-    /// tier, reasons}`; every `must-read` id goes back in the approval's `opened`.
+    /// Issue runs and PR reviews: the branch's hunks with their risk tier (ADR 0018): `{id, file, new_start,
+    /// tier, reasons}`; issue runs send every `must-read` id back in the approval's `opened`.
     #[serde(default)]
     pub tiers: Vec<Value>,
     /// What the tiers or structure signals couldn't cover, shown as missing.

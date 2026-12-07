@@ -21,6 +21,13 @@ evidence. Nothing here replaces a gate: a change that fails a gate never reaches
 Approving requires every `must-read` hunk to have been opened (the approve request lists the
 hunk ids opened; serve refuses an approval that misses one). Everything else is one click away.
 
+**Someone else's PR** (review track): tiers are computed from the pinned pass (merge base → head,
+in the source checkout on this machine) and shown as a view, not a gate. The review page has two
+tabs, remembered per machine: **Guided** (must-read list with progress, files with must-read
+hunks first, skip-only files folded, tier chip per file; Approve warns when must-read hunks are
+unopened) and **Full diff** (the classic diff in git order, no pack). No trace (such PRs have no
+chunks); CI status stands in for evidence.
+
 ## Risk tiers
 Computed by **rules in code**, not by a model, when the run enters `local_review`. Each hunk gets
 exactly one tier and the rule that put it there.

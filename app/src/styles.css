@@ -669,3 +669,4 @@ span.nowrap { white-space: nowrap; }
 .plan-question { padding: 6px 0; border-top: 1px solid var(--line); }
 .plan-question textarea { width: 100%; margin-top: 6px; }
 .plan-options { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
+.chip.tier-must-read { border-color: var(--warn); color: var(--warn); }
