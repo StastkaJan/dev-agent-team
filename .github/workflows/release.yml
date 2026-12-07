@@ -16,6 +16,7 @@ jobs:
       ASSET: dev-agent-team-${{ github.ref_name }}-linux-x86_64.tar.gz
       DEB: dev-agent-team-${{ github.ref_name }}-amd64.deb
       RPM: dev-agent-team-${{ github.ref_name }}-x86_64.rpm
+      APPIMAGE: dev-agent-team-${{ github.ref_name }}-x86_64.AppImage
     steps:
       - uses: actions/checkout@v5
         with:
@@ -68,6 +69,7 @@ jobs:
           cp target/release/dat target/release/dat-app target/release/dat-proxy target/release/dat-mcp "$RUNNER_TEMP/pkg/dev-agent-team/target/release/"
           tar -czf "$ASSET" -C "$RUNNER_TEMP/pkg" dev-agent-team
           cp target/release/bundle/rpm/*.rpm "$RPM"
+          cp target/release/bundle/appimage/*.AppImage "$APPIMAGE"
           deb=$(ls target/release/bundle/deb/*.deb)
           if [[ -n $PRE ]]; then
             dpkg-deb -R "$deb" "$RUNNER_TEMP/deb"
@@ -122,6 +124,15 @@ jobs:
             "apt-get update -qq && apt-get install -y -qq /pkg/$DEB >/dev/null && $check"
           docker run --rm -v "$PWD:/pkg:ro" fedora:latest bash -ec \
             "dnf install -y -q /pkg/$RPM >/dev/null && $check"
+      # The AppImage, unpacked (no FUSE here): dat-app starts the dat next to it, which finds
+      # the bundle in usr/lib/dev-agent-team like the deb's /usr/bin/dat does.
+      - name: Smoke test AppImage
+        run: |
+          cd "$RUNNER_TEMP" && chmod +x "$GITHUB_WORKSPACE/$APPIMAGE"
+          "$GITHUB_WORKSPACE/$APPIMAGE" --appimage-extract >/dev/null
+          test -x squashfs-root/usr/bin/dat-app
+          (cd / && HOME=$RUNNER_TEMP/appimage-home "$RUNNER_TEMP/squashfs-root/usr/bin/dat" app-packages)
+          test -f "$RUNNER_TEMP/appimage-home/.local/share/dev-agent-team/profiles/default/profile.yaml"
       - uses: actions/upload-artifact@v4
         with:
           name: desktop
@@ -129,6 +140,7 @@ jobs:
             ${{ env.ASSET }}
             ${{ env.DEB }}
             ${{ env.RPM }}
+            ${{ env.APPIMAGE }}
             release-info.json
           if-no-files-found: error
 

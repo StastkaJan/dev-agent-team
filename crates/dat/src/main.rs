@@ -1084,7 +1084,16 @@ async fn main() -> Result<()> {
             }
         },
         // Outlives each `App` the loop rebuilds on a settings change.
-        Cmd::Serve { max_jobs, model } => { let shared = flow::ServeShared::default(); loop {
+        Cmd::Serve { max_jobs, model } => {
+            // One serve per root: dat-app starts one, and the systemd unit may already run one.
+            let lock_path = root.join("data/serve.lock");
+            let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(&lock_path)
+                .with_context(|| format!("opening {}", lock_path.display()))?;
+            if let Err(std::fs::TryLockError::WouldBlock) = lock.try_lock() {
+                eprintln!("dat serve already runs for {}", root.display());
+                return Ok(());
+            }
+            let shared = flow::ServeShared::default(); loop {
             let profile = profile::load(&root, &profile::active_name(&root))?;
             let automation = profile.features().coding || profile.features().reviews;
             // Fail fast on a Docker without isolated gateways, rather than once per job.

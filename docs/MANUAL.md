@@ -5,9 +5,28 @@ For what happens under the hood, see [How it works](HOW_IT_WORKS.md).
 
 ## 1. Install
 
-The easiest way is a `.deb` or `.rpm` from the GitHub release page: see the
-README, "Prebuilt Linux x86_64 releases". It needs Docker, but no Rust, Node or
-build packages. To build from source instead:
+The easiest way is a prebuilt Linux x86_64 release. Each `v*` tag publishes a `.deb`, an
+`.rpm`, an `.AppImage` and a tarball on the GitHub release page (built on Ubuntu 22.04;
+tested on Ubuntu 22.04, 24.04 and current Fedora). Tags with a suffix (`v0.2.0-alpha.1`)
+are pre-releases. They need Docker, but no Rust, Node or build packages.
+
+The app runs `dat serve` itself while it is open (it stays in the tray when you close
+the window, and starts at login); its log is `data/serve.log`. A `dat serve` that already
+runs for the same folder (the systemd service) takes precedence.
+
+- **AppImage** (one file, no install): `chmod +x dev-agent-team-<tag>-x86_64.AppImage`
+  and open it. Needs FUSE 2 (`libfuse2`), or run it with `--appimage-extract-and-run`.
+- **deb / rpm**: `sudo apt install ./dev-agent-team-<tag>-amd64.deb` or
+  `sudo dnf install ./dev-agent-team-<tag>-x86_64.rpm`. Installs `dat-app` with an app
+  menu entry, `dat`, and a systemd user service; to run `dat serve` without the app,
+  `systemctl --user enable --now dat-serve`.
+
+AppImage, deb and rpm share the folder `~/.local/share/dev-agent-team` (`.env`, `data/`,
+`config/local/`); shipped files there (profiles, prompts, schemas, ...) are refreshed on
+each start, so edit those through Settings. Build the images once from that folder:
+`dat doctor` prints the exact commands.
+
+To build from source instead:
 
 You need Linux (macOS should work, untested), Docker, Rust (stable), Node 24, pnpm 11
 and the [Tauri v2 system packages](https://v2.tauri.app/start/prerequisites/).
