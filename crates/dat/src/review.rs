@@ -1016,6 +1016,7 @@ impl App {
 
     /// Waits for my review from the app; `post` / `skip` also work on the inbox card.
     pub(crate) async fn my_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        self.backfill_tiers(ctx);
         if let Some(a) = ctx.inbox.as_deref().map(|id| self.inbox_answer(id)).transpose()?.flatten() {
             match a.trim() {
                 v @ ("skip" | "post") => self.submit_drafts(key, ctx, if v == "post" { "comment" } else { "skip" })?,
@@ -1204,7 +1205,13 @@ impl App {
     }
 
     /// New commits → another pass (incremental); merged/declined → done.
+    /// Reviews whose pass activated before tiers existed get them once, here (saved with the step).
+    fn backfill_tiers(&self, ctx: &mut Ctx) {
+        if ctx.tiers.is_empty() && ctx.tiers_missing.is_empty() { self.compute_tiers(ctx); }
+    }
+
     pub(crate) async fn review_watch(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
+        self.backfill_tiers(ctx);
         // A review submitted while watching (e.g. Approve after the first pass) still gets posted.
         let reviews = self.pending_reviews(key)?;
         if !reviews.is_empty() {

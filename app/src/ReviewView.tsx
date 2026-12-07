@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { parseDiff, searchDiff, type DiffFile, type DiffLine, type DiffMatch } from "./diff";
+import { parseDiff, searchDiff, type DiffFile, type DiffLine, type DiffMatch, type Hunk } from "./diff";
 import { Link, useNarrow } from "./util";
 
 /// A writable peer's diff in a multi-repo run.
@@ -85,7 +85,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
   /// Phone: comments and the verdict live in a bottom sheet; the diff gets the whole width.
   const narrow = useNarrow();
   const [sheet, setSheet] = useState(false);
-  /// PR reviews: Guided (ADR 0018 pack: must-read first, skip-only files folded) or the classic Full diff; last choice kept.
+  /// PR reviews: Guided (ADR 0018 pack: the diff as hunk snippets, must-read first, skip folded) or the classic Full diff; last choice kept.
   const [mode, setModeState] = useState<"guided" | "full">(() => localStorage.getItem("dat.prReviewMode") === "full" ? "full" : "guided");
   const setMode = (m: "guided" | "full") => { localStorage.setItem("dat.prReviewMode", m); setModeState(m); };
 
@@ -211,11 +211,18 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
   // Someone else's PR: the pack is a view (Guided tab), never a gate on Approve.
   const guided = !preview && (!review.pr_review || mode === "guided");
   const tiers = guided ? review.tiers ?? [] : [];
+  // Guided: the diff as ordered snippets, one per hunk, by tier (untiered hunks count as skim); stable sort keeps git order within a tier.
+  const snippets = guided && !multi && tiers.length > 0
+    ? files.flatMap((f, fi) => f.hunks.map((h, hi) => {
+      const t = tiers.find((x) => x.file === f.path && x.new_start === hunkStart(h));
+      return { fi, hi, t, rank: t ? ["must-read", "skim", "skip"].indexOf(t.tier) : 1 };
+    })).sort((a, b) => a.rank - b.rank)
+    : null;
   const mustRead = tiers.filter((t) => t.tier === "must-read");
   const unopened = mustRead.filter((t) => !opened.includes(t.id));
   const openHunk = (t: Tier) => {
     setOpened((o) => (o.includes(t.id) ? o : [...o, t.id]));
-    document.getElementById(`file-${t.file}`)?.scrollIntoView({ block: "start", behavior: "smooth" });
+    (document.getElementById(`hunk-${t.id}`) ?? document.getElementById(`file-${t.file}`))?.scrollIntoView({ block: "start", behavior: "smooth" });
   };
   const tierPanel = guided && (tiers.length > 0 || (review.tiers_missing?.length ?? 0) > 0) && (
     <details className="must-read" open={unopened.length > 0}>
@@ -399,21 +406,28 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
       {review.pr_review && <OutsideDiff drafts={review.drafts} />}
       {active?.error && <p className="error" role="alert">{active.repo}: {active.error}</p>}
       {files.length === 0 && !active?.error && <p className="muted">No changes on the branch yet.</p>}
-      {files.map((f, fi) => ({ f, fi, rank: fileRank(tiers, f.path) }))
-        // Guided: files with must-read hunks first, skip-only ones last and folded; Full diff keeps git's order.
-        .sort((a, b) => (multi || !tiers.length ? 0 : a.rank - b.rank))
-        .map(({ f, fi, rank }) => (
+      {(snippets ?? files.map((f, fi) => ({ fi, hi: -1, t: undefined as Tier | undefined, rank: 1 }))).map(({ fi, hi, t, rank }, i, all) => {
+        const f = files[fi];
+        // Guided: one snippet per hunk, must-read first, skip last and folded; Full diff: whole files in git order.
+        const h = hi < 0 ? null : f.hunks[hi];
+        const file = h ? { ...f, hunks: [h], adds: h.lines.filter((l) => l.kind === "add").length, dels: h.lines.filter((l) => l.kind === "del").length } : f;
+        const firstOfFile = all.findIndex((x) => x.fi === fi) === i;
+        const inHunk = (line: number | null | undefined) => !h || (line == null ? firstOfFile : h.lines.some((l) => l.new === line && l.kind !== "del"));
+        const mine = (c: Comment | null) => c && c.file === f.path && inHunk(c.line) ? c : null;
+        return (
         <FileDiff
-          key={`${f.path}:${guided && !multi && rank === 2 ? "skip" : "open"}`}
-          defaultOpen={!(guided && !multi && rank === 2)}
-          tier={guided && !multi ? (["must-read", "skim", "skip"] as const)[rank] : undefined}
-          file={f}
+          key={h ? `${fi}:${hi}` : f.path}
+          anchor={t ? `hunk-${t.id}` : h ? undefined : `file-${f.path}`}
+          defaultOpen={rank !== 2}
+          tier={t?.tier}
+          reasons={t?.reasons}
+          file={file}
           query={query.toLowerCase()}
-          searchHit={hit?.file === fi ? hit : undefined}
-          highlighted={highlighted?.files === files ? highlighted.html[fi] : undefined}
-          comments={comments.filter((c) => c.file === f.path && onShown(c))}
-          focus={focus?.file === f.path ? focus : null}
-          draft={!narrow && draft?.file === f.path ? draft : null}
+          searchHit={hit?.file === fi && (!h || hit.hunk === hi) ? { ...hit, hunk: h ? 0 : hit.hunk } : undefined}
+          highlighted={highlighted?.files === files ? (h ? [highlighted.html[fi][hi]] : highlighted.html[fi]) : undefined}
+          comments={comments.filter((c) => mine(c) && onShown(c))}
+          focus={mine(focus)}
+          draft={!narrow ? mine(draft) : null}
           narrow={narrow}
           onLine={(line) => newDraft({ file: f.path, line, text: "", repo: activeRepo })}
           onDraft={(text) => draft && setDraft({ ...draft, text })}
@@ -422,7 +436,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
           onDelete={(c) => setComments(comments.filter((x) => x !== c))}
           onEdit={editComment}
         />
-      ))}
+        );
+      })}
 
       {narrow ? (
         <div className="sheet-bar">
@@ -506,17 +521,16 @@ function OutsideDiff({ drafts }: { drafts: any[] }) {
   );
 }
 
-/// 0 when the file has a must-read hunk, 1 a skim one, 2 only skip (or untiered: 1).
-function fileRank(tiers: Tier[], path: string): number {
-  const mine = tiers.filter((t) => t.file === path);
-  if (mine.some((t) => t.tier === "must-read")) return 0;
-  return mine.length && mine.every((t) => t.tier === "skip") ? 2 : 1;
-}
+/// New-side start line from a hunk header, as tiers.rs keys hunks (`file:new_start`).
+const hunkStart = (h: Hunk) => +(/\+(\d+)/.exec(h.header)?.[1] ?? 0);
 
 function FileDiff(props: {
   file: DiffFile;
   defaultOpen?: boolean;
   tier?: "must-read" | "skim" | "skip";
+  reasons?: string[];
+  /// Element id to scroll to; whole files use `file-<path>`, guided snippets `hunk-<tier id>`.
+  anchor?: string;
   query?: string;
   searchHit?: DiffMatch;
   highlighted?: string[][];
@@ -548,11 +562,12 @@ function FileDiff(props: {
   }, [searchHit, open]);
   const lineNo = (l: DiffLine) => l.new ?? l.old ?? 0;
   return (
-    <section className="file" ref={ref} id={`file-${file.path}`}>
+    <section className="file" ref={ref} id={props.anchor}>
       <div className="file-head" onClick={() => setOpen(!open)}>
         <span className="caret">{open ? "▾" : "▸"}</span> <b>{file.path}</b>{" "}
         <span className="add-n">+{file.adds}</span> <span className="del-n">−{file.dels}</span>
         {props.tier && <span className={`chip tier-${props.tier}`}>{props.tier}</span>}
+        {props.reasons?.length ? <span className="muted small"> {props.reasons.join(" · ")}</span> : null}
         {comments.length > 0 && <span className="badge">{comments.length}</span>}
         {props.onLine && <button className="chip" onClick={(e) => { e.stopPropagation(); setOpen(true); props.onLine?.(null); }}>Comment on file</button>}
       </div>
