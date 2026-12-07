@@ -2,10 +2,11 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { parseDiff, searchDiff, type DiffFile, type DiffLine, type DiffMatch, type Hunk } from "./diff";
 import { Link, useNarrow } from "./util";
+import { buildSnippets, hunkStart, openedIds, pieceKey, type Snippet, type Tier } from "./guided";
+import GuidedReview from "./GuidedReview";
 
 /// A writable peer's diff in a multi-repo run.
 interface RepoReview { repo: string; diff: string; base: string; branch: string | null; pr_url: string | null; since?: string | null; error?: string }
-interface Tier { id: string; file: string; new_start: number; tier: "must-read" | "skim" | "skip"; reasons: string[] }
 /// ADR 0018: a chunk's acceptance criteria, the test hunks and code hunks its commits wrote.
 interface TraceChunk { chunk: string; criteria: string[]; tests: string[]; hunks: string[] }
 interface Gate { repo: string; name: string; ok: boolean; ts: number }
@@ -16,6 +17,11 @@ interface Review {
   pr_url: string | null;
   incremental: boolean;
   pr_body: string | null;
+  /// ADR 0039 Intent step: the PR's title and the linked ticket.
+  pr_title?: string | null;
+  ticket?: { key: string; title?: string | null; url?: string | null } | null;
+  /// Review track: findings the verifier rejected.
+  rejected?: any[];
   pr_review: boolean;
   provider?: string;
   drafts: any[];
@@ -77,15 +83,17 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
   /// What to do with each earlier comment still open: leave (default), reply on its thread, resolve.
   const [previous, setPrevious] = useState<Record<string, PreviousAction>>({});
   const [sent, setSent] = useState<string | null>(null);
-  /// Must-read hunk ids opened from the panel (ADR 0018): the approval sends them.
+  /// Must-read hunk ids opened from the panel (ADR 0018), multi-repo runs: the approval sends them.
   const [opened, setOpened] = useState<string[]>([]);
+  /// Guided (ADR 0039): pieces of hunks shown in a step; a hunk is opened when all its pieces were.
+  const [seenPieces, setSeenPieces] = useState<Set<string>>(new Set());
   const [busy, setBusy] = useState(false);
   /// Comment the prev/next buttons last jumped to.
   const [focus, setFocus] = useState<Comment | null>(null);
   /// Phone: comments and the verdict live in a bottom sheet; the diff gets the whole width.
   const narrow = useNarrow();
   const [sheet, setSheet] = useState(false);
-  /// PR reviews: Guided (ADR 0018 pack: the diff as hunk snippets, must-read first, skip folded) or the classic Full diff; last choice kept.
+  /// PR reviews: Guided (ADR 0039 steps over function snippets, safe and reviewed changes filtered) or the classic Full diff; last choice kept.
   const [mode, setModeState] = useState<"guided" | "full">(() => localStorage.getItem("dat.prReviewMode") === "full" ? "full" : "guided");
   const setMode = (m: "guided" | "full") => { localStorage.setItem("dat.prReviewMode", m); setModeState(m); };
 
@@ -161,7 +169,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
       setError(null);
       if (preview) await invoke("submit_pr_review", { ...preview, verdict, comments, head: review.head ?? "" });
       else await invoke("submit_review", { key: issueKey, verdict, summary, comments, head: review.head ?? null,
-        previous_actions: Object.entries(previous).filter(([, a]) => a.action !== "leave").map(([id, a]) => ({ id, ...a })), opened });
+        previous_actions: Object.entries(previous).filter(([, a]) => a.action !== "leave").map(([id, a]) => ({ id, ...a })), opened: openedAll });
       setSent(review.pr_review
         ? verdict === "skip" ? "Skipped: nothing posted." : preview
           ? `Posted ${comments.length} comment(s), verdict ${verdict}.`
@@ -211,20 +219,17 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
   // Someone else's PR: the pack is a view (Guided tab), never a gate on Approve.
   const guided = !preview && (!review.pr_review || mode === "guided");
   const tiers = guided ? review.tiers ?? [] : [];
-  // Guided: the diff as ordered snippets, one per hunk, by tier (untiered hunks count as skim); stable sort keeps git order within a tier.
-  const snippets = guided && !multi && tiers.length > 0
-    ? files.flatMap((f, fi) => f.hunks.map((h, hi) => {
-      const t = tiers.find((x) => x.file === f.path && x.new_start === hunkStart(h));
-      return { fi, hi, t, rank: t ? ["must-read", "skim", "skip"].indexOf(t.tier) : 1 };
-    })).sort((a, b) => a.rank - b.rank)
-    : null;
+  // ADR 0039: a stepper over function snippets; multi-repo runs keep the must-read list over the whole diff.
+  const stepper = guided && !multi && tiers.length > 0;
+  const snippets = stepper ? buildSnippets(files, tiers) : null;
   const mustRead = tiers.filter((t) => t.tier === "must-read");
-  const unopened = mustRead.filter((t) => !opened.includes(t.id));
+  const openedAll = stepper ? openedIds(tiers, seenPieces) : opened;
+  const unopened = mustRead.filter((t) => !openedAll.includes(t.id));
   const openHunk = (t: Tier) => {
     setOpened((o) => (o.includes(t.id) ? o : [...o, t.id]));
     (document.getElementById(`hunk-${t.id}`) ?? document.getElementById(`file-${t.file}`))?.scrollIntoView({ block: "start", behavior: "smooth" });
   };
-  const tierPanel = guided && (tiers.length > 0 || (review.tiers_missing?.length ?? 0) > 0) && (
+  const tierPanel = guided && !stepper && (tiers.length > 0 || (review.tiers_missing?.length ?? 0) > 0) && (
     <details className="must-read" open={unopened.length > 0}>
       <summary>
         Must-read: {mustRead.length - unopened.length}/{mustRead.length} opened
@@ -309,7 +314,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
       <button disabled={busy || !!draft} onClick={() => submit("skip")}>Skip</button>
       <button disabled={busy || !!draft || comments.length === 0} onClick={() => submit("comment")}>Comment only</button>
       <button disabled={busy || !!draft} title={unopened.length ? `${unopened.length} must-read hunk(s) not opened` : undefined}
-        onClick={() => (!unopened.length || confirm(`${unopened.length} must-read hunk(s) not opened. Approve anyway?`)) && submit("approve")}>Approve</button>
+        onClick={() => (!unopened.length || confirm(`${unopened.length} must-read hunk(s) not opened. Approve anyway?`)) && submit("approve")}>
+        {unopened.length ? `Approve (${unopened.length} must-read unopened)` : "Approve"}</button>
       <button className="primary" disabled={busy || !!draft || comments.length === 0} onClick={() => submit("request_changes")}>
         Request changes
       </button>
@@ -320,7 +326,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
     <div className="actions">
       {!narrow && nav}
       <button disabled={busy || !!draft || unopened.length > 0} onClick={() => submit("approve")}
-        title={unopened.length ? `Open the ${unopened.length} must-read hunk(s) first` : undefined}>Approve</button>
+        title={unopened.length ? `Open the ${unopened.length} must-read hunk(s) first` : undefined}>
+        {unopened.length ? `Approve (${unopened.length} must-read unopened)` : "Approve"}</button>
       <button
         className="primary"
         disabled={busy || !!draft || (!summary.trim() && comments.length === 0)}
@@ -347,6 +354,40 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
     setEditing(null);
   };
 
+  /// ADR 0039: one snippet = its pieces of the diff, each shown as a hunk under the snippet's title.
+  const renderSnippet = (sn: Snippet) => {
+    const f = files[sn.pieces[0]?.fi ?? -1];
+    if (!f) return <p className="muted small">{sn.file}: no lines in the diff.</p>;
+    const hunks = sn.pieces.map((p) => {
+      const lines = f.hunks[p.hi].lines.slice(p.from, p.to);
+      const nums = lines.map((l) => l.new ?? l.old ?? 0).filter((n) => n > 0);
+      return { header: `${sn.symbol} · lines ${Math.min(...nums)}–${Math.max(...nums)}`, lines };
+    });
+    const file = { ...f, hunks, adds: hunks.flatMap((h) => h.lines).filter((l) => l.kind === "add").length, dels: hunks.flatMap((h) => h.lines).filter((l) => l.kind === "del").length };
+    const lineSet = new Set(hunks.flatMap((h) => h.lines).filter((l) => l.kind !== "del").map((l) => l.new));
+    const mine = (c: Comment | null) => c && c.file === sn.file && (c.line == null || lineSet.has(c.line)) && onShown(c) ? c : null;
+    return (
+      <FileDiff
+        key={sn.key}
+        title={`${sn.file} › ${sn.symbol}`}
+        tier={sn.filtered ? "skip" : sn.tier}
+        reasons={sn.filtered ? [sn.filtered] : sn.reasons}
+        file={file}
+        highlighted={highlighted?.files === files ? sn.pieces.map((p) => highlighted.html[p.fi][p.hi].slice(p.from, p.to)) : undefined}
+        comments={comments.filter((c) => mine(c))}
+        focus={mine(focus)}
+        draft={!narrow ? mine(draft) : null}
+        narrow={narrow}
+        onLine={(line) => newDraft({ file: sn.file, line, text: "", repo: activeRepo })}
+        onDraft={(text) => draft && setDraft({ ...draft, text })}
+        onSave={addComment}
+        onCancel={cancelDraft}
+        onDelete={(c) => setComments(comments.filter((x) => x !== c))}
+        onEdit={editComment}
+      />
+    );
+  };
+
   return (
     <div className="review" inert={busy}>
       {error && <div className="error" role="alert">{error}</div>}
@@ -361,8 +402,8 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
         </div>
       )}
       {tierPanel}
-      {tracePanel}
-      {evidencePanel}
+      {!stepper && tracePanel}
+      {!stepper && evidencePanel}
       {review.pr_review && review.provider === "gitlab" && <p className="muted">GitLab: “Request changes” removes your approval and posts a note; it does not set a blocking review verdict.</p>}
       <section>
         <div className="toolbar">
@@ -384,7 +425,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
           </span>
           <button onClick={load}>Reload diff</button>
         </div>
-        {review.pr_body && (
+        {review.pr_body && !stepper && (
           <details>
             <summary>PR description</summary>
             <pre className="text">{review.pr_body}</pre>
@@ -392,7 +433,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
         )}
       </section>
 
-      <div className="diff-search" role="search" aria-label="Search diff">
+      {!stepper && <div className="diff-search" role="search" aria-label="Search diff">
         <input ref={searchInput} type="search" aria-label="Search in diff" placeholder="Search in diff…" value={query}
           onChange={(e) => { setQuery(e.target.value); setMatchIndex(0); }}
           onKeyDown={(e) => {
@@ -402,32 +443,31 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
         <span role="status">{query ? `${hit ? matches.indexOf(hit) + 1 : 0}/${matches.length} lines` : ""}</span>
         <button aria-label="Previous match" title="Previous match (Shift+Enter)" disabled={!matches.length} onClick={() => moveMatch(-1)}>↑</button>
         <button aria-label="Next match" title="Next match (Enter)" disabled={!matches.length} onClick={() => moveMatch(1)}>↓</button>
-      </div>
+      </div>}
       {review.pr_review && <OutsideDiff drafts={review.drafts} />}
       {active?.error && <p className="error" role="alert">{active.repo}: {active.error}</p>}
       {files.length === 0 && !active?.error && <p className="muted">No changes on the branch yet.</p>}
-      {(snippets ?? files.map((f, fi) => ({ fi, hi: -1, t: undefined as Tier | undefined, rank: 1 }))).map(({ fi, hi, t, rank }, i, all) => {
-        const f = files[fi];
-        // Guided: one snippet per hunk, must-read first, skip last and folded; Full diff: whole files in git order.
-        const h = hi < 0 ? null : f.hunks[hi];
-        const file = h ? { ...f, hunks: [h], adds: h.lines.filter((l) => l.kind === "add").length, dels: h.lines.filter((l) => l.kind === "del").length } : f;
-        const firstOfFile = all.findIndex((x) => x.fi === fi) === i;
-        const inHunk = (line: number | null | undefined) => !h || (line == null ? firstOfFile : h.lines.some((l) => l.new === line && l.kind !== "del"));
-        const mine = (c: Comment | null) => c && c.file === f.path && inHunk(c.line) ? c : null;
-        return (
+      {snippets && <GuidedReview
+        title={review.pr_title ?? null} ticket={review.ticket ?? null} body={review.pr_body}
+        snippets={snippets} shown={seenPieces}
+        onShow={(sn) => setSeenPieces((old) => sn.pieces.every((p) => old.has(pieceKey(p))) ? old : new Set([...old, ...sn.pieces.map(pieceKey)]))}
+        renderSnippet={renderSnippet}
+        trace={tracePanel || null} traceWhy={review.pr_review ? "no trace for someone else's PR (it has no chunks)" : "this run built no trace"}
+        findings={review.drafts} rejected={review.rejected ?? []}
+        evidence={review.pr_review ? flags || <p className="muted small">CI green, no checks configured.</p> : evidencePanel || <p className="muted small">No gate results yet.</p>}
+        missing={review.tiers_missing ?? []}
+      />}
+      {!snippets && files.map((f, fi) => (
         <FileDiff
-          key={h ? `${fi}:${hi}` : f.path}
-          anchor={t ? `hunk-${t.id}` : h ? undefined : `file-${f.path}`}
-          defaultOpen={rank !== 2}
-          tier={t?.tier}
-          reasons={t?.reasons}
-          file={file}
+          key={f.path}
+          anchor={`file-${f.path}`}
+          file={f}
           query={query.toLowerCase()}
-          searchHit={hit?.file === fi && (!h || hit.hunk === hi) ? { ...hit, hunk: h ? 0 : hit.hunk } : undefined}
-          highlighted={highlighted?.files === files ? (h ? [highlighted.html[fi][hi]] : highlighted.html[fi]) : undefined}
-          comments={comments.filter((c) => mine(c) && onShown(c))}
-          focus={mine(focus)}
-          draft={!narrow ? mine(draft) : null}
+          searchHit={hit?.file === fi ? hit : undefined}
+          highlighted={highlighted?.files === files ? highlighted.html[fi] : undefined}
+          comments={comments.filter((c) => c.file === f.path && onShown(c))}
+          focus={focus?.file === f.path ? focus : null}
+          draft={!narrow && draft?.file === f.path ? draft : null}
           narrow={narrow}
           onLine={(line) => newDraft({ file: f.path, line, text: "", repo: activeRepo })}
           onDraft={(text) => draft && setDraft({ ...draft, text })}
@@ -436,8 +476,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
           onDelete={(c) => setComments(comments.filter((x) => x !== c))}
           onEdit={editComment}
         />
-        );
-      })}
+      ))}
 
       {narrow ? (
         <div className="sheet-bar">
@@ -521,11 +560,11 @@ function OutsideDiff({ drafts }: { drafts: any[] }) {
   );
 }
 
-/// New-side start line from a hunk header, as tiers.rs keys hunks (`file:new_start`).
-const hunkStart = (h: Hunk) => +(/\+(\d+)/.exec(h.header)?.[1] ?? 0);
 
 function FileDiff(props: {
   file: DiffFile;
+  /// Guided snippets: `file › definition` instead of the path.
+  title?: string;
   defaultOpen?: boolean;
   tier?: "must-read" | "skim" | "skip";
   reasons?: string[];
@@ -564,7 +603,7 @@ function FileDiff(props: {
   return (
     <section className="file" ref={ref} id={props.anchor}>
       <div className="file-head" onClick={() => setOpen(!open)}>
-        <span className="caret">{open ? "▾" : "▸"}</span> <b>{file.path}</b>{" "}
+        <span className="caret">{open ? "▾" : "▸"}</span> <b>{props.title ?? file.path}</b>{" "}
         <span className="add-n">+{file.adds}</span> <span className="del-n">−{file.dels}</span>
         {props.tier && <span className={`chip tier-${props.tier}`}>{props.tier}</span>}
         {props.reasons?.length ? <span className="muted small"> {props.reasons.join(" · ")}</span> : null}

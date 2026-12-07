@@ -3,6 +3,8 @@
 - Status: accepted (2026-12-05, Jan Šťástka in chat, with every other proposed ADR)
 - Date: 2026-11-10
 - Deciders: Jan Šťástka (agent-drafted)
+- Amended by: [0039](0039-guided-review-steps-function-snippets.md) (`skip` may rest on narrow
+  syntactic checks instead of a tool run; escapes counted per skip rule)
 
 ## Context
 Agents write more code than a member can read line by line. Reviewing everything means either

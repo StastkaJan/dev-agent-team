@@ -43,7 +43,7 @@ A hunk is `skip` when no `must-read` rule matched and one rule below holds; the 
 |---|---|
 | Whitespace only | same number of added and removed lines; each pair equal after trimming leading and trailing whitespace; never for indentation-sensitive files (`.py`, `.yml`/`.yaml`, `Makefile`, `.haml`, `.pug`) |
 | Moved code | the removed lines of one hunk equal the added lines of another hunk of the diff (trimmed per line), at least 3 lines that are not only brackets/punctuation; every changed line of both hunks is part of the moved block; the block starts with a definition line (`fn`, `function`, `def`, `class`, …, see §2) and its brackets balance, so it is a whole definition, not a fragment placed into new control flow. Both ends: "moved from/to `file:line`" |
-| Imports reordered | every changed line is an import (Rust `use`, TS/JS `import … from`, PHP `use`, Python `import`/`from … import`, Go import lines) and the multiset of trimmed import lines is the same before and after. Side-effect imports (`import './x'`, `require(`), `mod x;` and any added or removed import do not qualify |
+| Imports reordered | every changed line is an import (Rust `use`, TS/JS `import … from`, PHP `use`, Python `import`/`from … import`; Go not yet: its import block lines look like any string) and the multiset of trimmed import lines is the same before and after. Side-effect imports (`import './x'`, `require(`), `mod x;` and any added or removed import do not qualify |
 | Comments only | language known (§2 list); every changed line is a whole-line `//` or `#` comment (not `#[`/`#!` in Rust), or inside a `/* … */` block whose both edges are unchanged context; no changed line contains a directive: `//go:build`, `// +build`, `@jsx`, `@ts-`, `eslint`, `prettier-ignore`, `# type:`, `noqa`, `pragma`, `#region`, doc-test fences (```` ``` ````) |
 | Docs | `*.md`/`*.rst`/`*.adoc` under `docs/`, or a `README*`/`CHANGELOG*`/`LICENSE*` file; never agent config (`must-read` wins) and never repo-configured `review.doc_exclude` paths (e.g. prompt files) |
 | Generated | the file's **base** version already starts with a `@generated` or `DO NOT EDIT` marker in its first 5 lines (a marker added by the change does not count), or the path matches the repo's `review.generated` globs. No built-in `dist/`/`build/` guess |
@@ -153,8 +153,11 @@ on a mocked PR review (`dat-ui-screenshot`).
   `symbol`, `parts` (`{symbol, new_start, new_end, old_start, old_end, fp}`), `rule` for skip;
   renames become file-level hunks with `new_start: 0`. Serde defaults keep old stored tiers loadable.
 - `compute_tiers` (`flow.rs`) and the API diff share one context size constant and base choice.
-- `backfill_tiers` (`review.rs`): recompute when tiers are empty **or** lack `parts`; called for
-  PR reviews and when a `local_review` run's review is loaded.
+- `backfill_tiers` (`review.rs`): recompute when tiers are empty **or** a hunk lacks `parts`;
+  called for PR reviews (`my_review`, `review_watch`). Own runs compute tiers on entering
+  `local_review`; an older run without `parts` shows one snippet per hunk.
+- Guided steps show only when tiers exist and the run has one repo; otherwise the diff and the
+  must-read list as before.
 - API `Review` gains `pr_title`, `ticket` (`{key, title, url}`), `rejected`.
 - UI: grouping and ordering are a pure TS function over `tiers` + parsed diff (unit-tested);
   Guided becomes a `GuidedReview` component; Full diff keeps today's code path.

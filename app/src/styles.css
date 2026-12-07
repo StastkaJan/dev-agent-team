@@ -670,3 +670,16 @@ span.nowrap { white-space: nowrap; }
 .plan-question textarea { width: 100%; margin-top: 6px; }
 .plan-options { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; }
 .chip.tier-must-read { border-color: var(--warn); color: var(--warn); }
+
+/* ADR 0039: the Guided review's steps (docs/ui-mockups #review). */
+.guided .steps { display: flex; flex-wrap: wrap; gap: 4px; margin: 0.5rem 0; }
+.guided .steps button { border-radius: 999px; font-size: 0.85rem; }
+.guided .steps button.cur { border-color: var(--accent, #4b7bec); font-weight: 600; }
+.guided .steps button.done { color: var(--ok, #2e7d32); }
+.guided-step h2 { margin-top: 0; }
+.snippet-table { width: 100%; border-collapse: collapse; margin-bottom: 0.5rem; }
+.snippet-table td { padding: 2px 6px; vertical-align: top; }
+.snippet-table tr { cursor: pointer; }
+.snippet-table tr.cur { background: var(--hover, rgba(127, 127, 127, 0.12)); }
+.snippet-nav { display: flex; align-items: center; gap: 8px; margin: 0.5rem 0; }
+.guided .steps button:disabled { opacity: 0.45; text-decoration: line-through; }
