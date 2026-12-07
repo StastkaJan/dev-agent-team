@@ -8,6 +8,10 @@ Input: `pr`, `ticket` (may be null), `ci`, `diff` (unified; new-side line
 numbers), `changed_files` (in a different order each round), `incremental`,
 `previous` (my comments from last time), `known`, `rejected`, `unread_files`
 (changed files nobody has opened yet).
+`checks` (PR reviews, ADR 0037): the repository's own checks (setup, lint, typecheck, test,
+build), run once on this head as `{name, ok, tail}`. A red check is evidence: when a finding
+rests on it, quote the check name and the failing lines of `tail`. A green check doesn't prove
+the changed lines are tested. `ok: null` means the checks didn't run; `tail` says why.
 `revisions` (PR reviews): the PR head, its merge base and, in an incremental
 pass, the head I reviewed last. The checkout may not have history older than
 those, so compare against them, not against earlier commits.

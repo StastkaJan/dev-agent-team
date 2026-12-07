@@ -23,6 +23,7 @@ interface Review {
   still_open?: StillOpen[];
   /// Review track: CI as the pass read it ("green", "running", "no status", "failed: <url>").
   ci?: string | null;
+  checks?: { name: string; ok: boolean | null; tail: string }[];
   /// Review track: why the browser check didn't run.
   uat_not_run?: string | null;
   /// Review track: the PR head this diff is of.
@@ -277,6 +278,16 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
         {ciFailed ? <>CI failed: <Link url={ciFailed} label="failing job" /></> : `CI ${review.ci} on this head.`}
       </div>
     )}
+    {review.checks?.filter((c) => c.ok === false).map((c) => (
+      <details key={c.name} className="error" role="status">
+        <summary>Check <code>{c.name}</code> failed on this head.</summary>
+        <pre className="small">{c.tail}</pre>
+      </details>
+    ))}
+    {!!review.checks?.some((c) => c.ok) && (
+      <div className="muted small">Checks passed: {review.checks.filter((c) => c.ok).map((c) => c.name).join(", ")}</div>
+    )}
+    {review.checks?.filter((c) => c.ok === null).map((c) => <div key={c.name} className="muted small">Checks not run: {c.tail}</div>)}
     {review.uat_not_run && <div className="muted small">Browser check not run: {review.uat_not_run}</div>}
   </>);
 

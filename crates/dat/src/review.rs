@@ -44,6 +44,10 @@ pub struct Review {
     pub last_reviewed: Option<String>,
     pub ticket: Option<Issue>,
     pub ci: String,
+    /// The repo's checks on this pass (ADR 0037): `{name, ok, tail}` per check that ran, or one
+    /// `{name: "checks", ok: null, tail: <why not>}`; empty when the repo has no checks.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub checks: Vec<Value>,
     pub round: u32,
     /// "" = reviewers running, "verify" = verifier on this round's candidates.
     pub stage: String,
@@ -623,6 +627,13 @@ impl App {
         // reuse), so its forget can't remove the new checkout; then detached at the pinned head.
         self.finish_cleanups(key, Some(&self.run_host(ctx))).await?;
         self.prepare_review_checkout(key, ctx, &*exec, &name, &source, &pass.head).await?;
+        // 0037: the repo's checks, once per pass, before it is activated. A failed check is a
+        // result; an error from the gate call itself (Docker down, a lost worker) is retried.
+        let checks = match review_checks_skip(&repo, exec.worker().is_some()) {
+            Some(skip) => skip,
+            None => self.run_gate(key, ctx, crate::executor::GateKind::Green).await?.iter()
+                .map(|g| json!({"name": g.name, "ok": g.ok, "tail": crate::gates::tail(&g.output)})).collect(),
+        };
         // 6: the remaining network reads, then the pass becomes the current one.
         let mut ticket = Self::rv(ctx)?.ticket.clone();
         if ticket.is_none() {
@@ -640,6 +651,7 @@ impl App {
         r.info = info;
         r.ticket = ticket;
         r.ci = ci;
+        r.checks = checks;
         r.previous = carry_previous(&r.previous, &r.previous_status, std::mem::take(&mut r.posted));
         r.previous_status.clear();
         r.previous_done.clear();
@@ -727,7 +739,7 @@ impl App {
                 let later = r.round > 0;
                 let input = json!({
                     "lens": lens, "focus": focus, "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r),
-                    "ci": r.ci, "diff": diff, "changed_files": changed, "incremental": r.since.is_some(),
+                    "ci": r.ci, "checks": r.checks, "diff": diff, "changed_files": changed, "incremental": r.since.is_some(),
                     "revisions": Self::revisions(&r), "previous": r.previous,
                     "known": if later { r.findings.iter().map(brief).collect() } else { vec![] },
                     "rejected": if later { r.rejected.iter().map(brief).collect() } else { vec![] },
@@ -807,7 +819,7 @@ impl App {
         let diff = snap.pass().diff.clone();
         let changed = snap.pass().changed.clone();
         let input = json!({
-            "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "ci": r.ci,
+            "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "ci": r.ci, "checks": r.checks,
             "diff": diff, "changed_files": changed, "previous": r.previous,
             "incremental": r.since.is_some(), "revisions": Self::revisions(&r),
         });
@@ -887,7 +899,7 @@ impl App {
                 "finding": {"claim": c["claim"], "file": c["file"], "line": c["line"], "evidence": c["evidence"],
                             "suggestion": c["suggestion"], "severity": c["severity"]},
                 "pr": Self::pr_json(&r), "ticket": Self::ticket_json(&r), "diff": diff,
-                "revisions": Self::revisions(&r),
+                "revisions": Self::revisions(&r), "checks": r.checks,
                 // Earlier posted comments, as `p…` ids: a candidate making one of their points is a duplicate.
                 "known": r.findings.iter().map(brief).chain(r.previous.iter().map(|p| brief(&previous_as_finding(p)))).collect::<Vec<_>>(),
             });
@@ -1399,6 +1411,19 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn review_checks_run_only_where_they_can() {
+        use super::review_checks_skip;
+        let repo = |y: &str| serde_yaml::from_str::<crate::profile::Repo>(&format!("vcs: local\n{y}")).unwrap();
+        assert_eq!(review_checks_skip(&repo(""), false), Some(vec![]), "no checks: nothing shown");
+        assert_eq!(review_checks_skip(&repo("commands: {test: t}"), false), None);
+        assert_eq!(review_checks_skip(&repo("commands: {test: t}"), true), None, "a worker runs plain checks");
+        let host = repo("commands: {test: t, setup_host: npm ci}");
+        assert_eq!(review_checks_skip(&host, false), None);
+        let skipped = review_checks_skip(&host, true).unwrap();
+        assert!(skipped[0]["ok"].is_null() && skipped[0]["tail"].as_str().unwrap().contains("setup_host"), "{skipped:?}");
+    }
+
+    #[test]
     fn earlier_comments_carry_until_addressed_and_never_post_twice() {
         use super::*;
         // Pass 1 posted one comment; pass 2 starts with it as p1.
@@ -1573,5 +1598,21 @@ mod tests {
         assert!(ignored("app/package-lock.json") && ignored("dist/caroda.min.js") && !ignored("src/dist.ts"));
         assert!(security_relevant("+++ b/x\n+window.addEventListener('message', e => el.innerHTML = e.data)"));
         assert!(!security_relevant("-el.innerHTML = x\n+const y = 1"));
+    }
+}
+
+/// What `ReviewContext` stores instead of running the repo's checks (ADR 0037 decision 4), or
+/// `None` when they run: no checks → nothing; `stack:` → not run (a review is no box state);
+/// a worker with `setup_host` → not run (workers refuse it).
+fn review_checks_skip(repo: &crate::profile::Repo, worker: bool) -> Option<Vec<Value>> {
+    let not_run = |why: &str| Some(vec![json!({"name": "checks", "ok": null, "tail": why})]);
+    if crate::gates::check_commands(repo).next().is_none() {
+        Some(vec![])
+    } else if repo.stack.is_some() {
+        not_run("the repository has a stack box, and reviews don't start one yet")
+    } else if worker && repo.commands.setup_host.is_some() {
+        not_run("the review runs on a worker, and this repository's setup_host runs only on the local host")
+    } else {
+        None
     }
 }

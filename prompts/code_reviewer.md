@@ -9,6 +9,10 @@ author, branch), `ticket` (Jira issue, may be null), `ci`, `diff` (unified; line
 numbers on the new side), `changed_files`, `incremental` (true: the diff covers
 only commits since my last review), `previous` (comments I posted last time),
 `known` / `rejected` / `unread_files` (empty in the first round).
+`checks` (PR reviews, ADR 0037): the repository's own checks (setup, lint, typecheck, test,
+build), run once on this head as `{name, ok, tail}`. A red check is evidence: when a finding
+rests on it, quote the check name and the failing lines of `tail`. A green check doesn't prove
+the changed lines are tested. `ok: null` means the checks didn't run; `tail` says why.
 `revisions` (PR reviews): the PR head, its merge base and, in an incremental
 pass, the head I reviewed last. The checkout may not have history older than
 those, so compare against them, not against earlier commits.

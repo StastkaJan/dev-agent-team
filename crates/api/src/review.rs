@@ -43,6 +43,10 @@ pub struct Review {
     /// Review track: why the browser check didn't run, when it didn't (ADR 0030).
     #[serde(default)]
     pub uat_not_run: Option<String>,
+    /// Review track: the repo's checks on this head (ADR 0037), `{name, ok, tail}`; `ok: null`
+    /// is "checks not run" with the reason in `tail`.
+    #[serde(default)]
+    pub checks: Vec<serde_json::Value>,
     /// Issue runs and PR reviews: the branch's hunks with their risk tier (ADR 0018): `{id, file, new_start,
     /// tier, reasons}`; issue runs send every `must-read` id back in the approval's `opened`.
     #[serde(default)]
@@ -131,6 +135,7 @@ impl Host {
             still_open: still_open(r),
             ci: r["ci"].as_str().filter(|s| !s.is_empty()).map(String::from),
             uat_not_run: r["uat"]["not_run"].as_str().map(String::from),
+            checks: r["checks"].as_array().cloned().unwrap_or_default(),
             tiers: ctx["tiers"].as_array().cloned().unwrap_or_default(),
             trace: ctx.get("trace").cloned(),
             evidence: if r.is_object() { vec![] } else { gates },

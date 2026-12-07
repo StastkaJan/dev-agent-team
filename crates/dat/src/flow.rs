@@ -669,6 +669,13 @@ impl Drop for ClearOnDrop<'_> {
 }
 
 /// States that run gates; a run's box is reaped in every other state (stack.rs).
+/// The line a role without `Bash` gets in its system prompt (ADR 0037 decision 5).
+pub(crate) const NO_SHELL: &str = "You have no shell: you can't run code, tests or git commands; don't call Bash.";
+
+fn has_bash(agent: &Agent) -> bool {
+    agent.tools.iter().any(|t| t == "Bash")
+}
+
 pub(crate) fn needs_box(state: IssueState) -> bool {
     use IssueState::*;
     matches!(state, Planning | Chunks | CodeReview | Verify)
@@ -1440,6 +1447,7 @@ impl App {
         let mcp_prepared = self.mcp_prepare(&agent, &job_id, &mut input).await?;
         let (mut prompt, schema) = runner::load_prompt(&agent)?;
         if !stack_note.is_empty() { prompt = format!("{prompt}\n\n{stack_note}"); }
+        if !has_bash(&agent) && !crate::config::is_codex(&agent.model) { prompt = format!("{prompt}\n\n{NO_SHELL}"); }
 
         let mut transient_left: u64 = 3;
         for _ in 0..=self.creds.len() + transient_left as usize {
@@ -3419,7 +3427,10 @@ impl App {
     pub(crate) fn box_shell(&self, key: &str, ctx: &Ctx, agent: &mut Agent, remote: bool) -> Result<(Option<ShellSpec>, String)> {
         let (Some(repo), _) = self.work_opt(ctx)? else { return Ok((None, String::new())) };
         let (repo, name) = (&repo, work_repo(ctx));
-        if repo.stack.is_none() && !crate::boxshell::enabled(repo) || agent.workspace.mode == "none" { return Ok((None, String::new())); }
+        // A role without Bash gets `NO_SHELL` instead (ADR 0037 decision 5), never a stack note.
+        if repo.stack.is_none() && !crate::boxshell::enabled(repo) || agent.workspace.mode == "none" || !has_bash(agent) {
+            return Ok((None, String::new()));
+        }
         let state = self.db(|c| Ok(c.query_row("SELECT state FROM issues WHERE key = ?1", [key], |r| r.get::<_, String>(0)).optional()?))?;
         let allowed = state.is_some_and(|s| parse_state(&s).is_ok_and(|s| crate::boxshell::shell_allowed(repo, agent, s)));
         let shell = match allowed {
@@ -6579,6 +6590,13 @@ pub(crate) mod tests {
         // No box in this state.
         app.db(|c| { set_state(c, IssueState::ReviewLoop); Ok(()) }).unwrap();
         assert!(!unchanged("shell", false).contains("dat-box"));
+        // A role without Bash gets no note (it gets `NO_SHELL` in its prompt instead, ADR 0037).
+        app.db(|c| { set_state(c, IssueState::Chunks); Ok(()) }).unwrap();
+        let mut a = agent("ro", &[], &[]);
+        a.tools = vec!["Read".into(), "Grep".into()];
+        let (spec, note) = app.box_shell("S-1", &ctx("plain"), &mut a, false).unwrap();
+        assert!(spec.is_none() && note.is_empty(), "{note}");
+        assert!(!has_bash(&a) && NO_SHELL.contains("don't call Bash"));
         // A role without a workspace gets no note.
         let mut a = agent("none", &[], &[]);
         assert_eq!(app.box_shell("S-1", &ctx("plain"), &mut a, false).unwrap().1, "");

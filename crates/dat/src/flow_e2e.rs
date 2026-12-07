@@ -72,7 +72,11 @@ impl Executor for Scripted {
         let red = self.roles.lock().unwrap().last().is_some_and(|r| (g == GateKind::Tests && (r == "test_author" || r == "test_reviewer"))
             || (red_lead && r == "lead"));
         let inner = FakeExecutor.gate(s, g, k);
+        // `_green` in the outputs: "red" fails the Green gate, "error" makes the call itself fail.
+        let green = (g == GateKind::Green).then(|| self.outputs["_green"].as_str()).flatten();
+        let red = red || green == Some("red");
         Box::pin(async move {
+            if green == Some("error") { anyhow::bail!("docker: Cannot connect to the Docker daemon"); }
             let mut r = inner.await?;
             if red { for x in &mut r { x.ok = false; x.output = "1 failing: add is not defined".into(); } }
             Ok(r)
@@ -216,6 +220,78 @@ async fn scripted_review_run_reaches_review_watch() {
     let path = run_until(&app, &key, IssueState::ReviewWatch, 30, |s| (s == IssueState::MyReview).then_some("post")).await;
     assert_eq!(escalations(&app), 0, "path {path:?}");
     assert!(!exec.roles.lock().unwrap().is_empty(), "no reviewer ran");
+}
+
+/// ADR 0037: a repo with checks runs them once in `ReviewContext`; every reviewer reads them.
+#[tokio::test]
+async fn a_review_runs_the_repos_checks_once_and_reviewers_read_them() {
+    for (extra, want) in [("  commands: {test: 'npm test'}\n", true), ("", false)] {
+        let (tmp, mut app, _, src) = root_with(extra);
+        let exec = Scripted::new("review", Some(Arc::new(LocalExecutor::new(tmp.path(), app.profile.boxes.clone()))));
+        app.local = Some(exec.clone());
+        let g = |a: &[&str]| crate::worker::testing::git(&src, a);
+        g(&["checkout", "-qb", "feature"]);
+        std::fs::write(src.join("f"), "pr change\n").unwrap();
+        g(&["add", "f"]);
+        g(&["commit", "-qm", "pr"]);
+        g(&["checkout", "-q", "master"]);
+        let prs = tmp.path().join("data/local/prs/calc");
+        std::fs::create_dir_all(&prs).unwrap();
+        std::fs::write(prs.join("1.json"), json!({"pr": {"id": 1, "url": "local://calc/pr/1"}, "title": "t", "body": "b",
+            "branch": "feature", "author": "colleague", "reviewers": ["me"], "state": "OPEN"}).to_string()).unwrap();
+        let repo = app.profile.repos["calc"].clone();
+        let info = Vcs::for_repo(&app.root, &repo).unwrap().pr_info(&repo, "calc", 1).await.unwrap();
+        let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
+        run_until(&app, &key, IssueState::MyReview, 30, |_| None).await;
+        let inputs = exec.inputs.lock().unwrap().clone();
+        let reviewers: Vec<_> = inputs.iter().filter(|(r, _)| r == "code_reviewer" || r == "gap_hunter" || r == "verifier").collect();
+        assert!(!reviewers.is_empty(), "no reviewer ran");
+        for (role, input) in reviewers {
+            let checks = input["checks"].as_array().cloned().unwrap_or_default();
+            if want {
+                assert_eq!(checks, [json!({"name": "green", "ok": true, "tail": src.display().to_string()})], "{role}");
+            } else {
+                assert!(checks.is_empty(), "{role}: {checks:?}");
+            }
+        }
+        assert_eq!(app.load(&key).unwrap().2.review.unwrap().checks.is_empty(), !want);
+    }
+}
+
+/// ADR 0037 decision 3: a red check is a result and the review goes on; a failing gate call is
+/// not, and `ReviewContext` doesn't activate the pass.
+#[tokio::test]
+async fn a_red_check_is_a_result_and_a_gate_error_is_not() {
+    for mode in ["red", "error"] {
+        let (tmp, mut app, _, src) = root_with("  commands: {test: 'npm test'}\n");
+        let exec = Scripted::with("review", Some(Arc::new(LocalExecutor::new(tmp.path(), app.profile.boxes.clone()))), json!({"_green": mode}));
+        app.local = Some(exec.clone());
+        let g = |a: &[&str]| crate::worker::testing::git(&src, a);
+        g(&["checkout", "-qb", "feature"]);
+        std::fs::write(src.join("f"), "pr change\n").unwrap();
+        g(&["add", "f"]);
+        g(&["commit", "-qm", "pr"]);
+        g(&["checkout", "-q", "master"]);
+        let prs = tmp.path().join("data/local/prs/calc");
+        std::fs::create_dir_all(&prs).unwrap();
+        std::fs::write(prs.join("1.json"), json!({"pr": {"id": 1, "url": "local://calc/pr/1"}, "title": "t", "body": "b",
+            "branch": "feature", "author": "colleague", "reviewers": ["me"], "state": "OPEN"}).to_string()).unwrap();
+        let repo = app.profile.repos["calc"].clone();
+        let info = Vcs::for_repo(&app.root, &repo).unwrap().pr_info(&repo, "calc", 1).await.unwrap();
+        let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
+        if mode == "red" {
+            run_until(&app, &key, IssueState::MyReview, 30, |_| None).await;
+            let checks = app.load(&key).unwrap().2.review.unwrap().checks;
+            assert_eq!(checks[0]["ok"], json!(false), "{checks:?}");
+            assert_eq!(escalations(&app), 0);
+        } else {
+            for _ in 0..3 { let _ = app.step(&key).await; }
+            let (state, _, ctx) = app.load(&key).unwrap();
+            assert!(matches!(state, IssueState::ReviewContext | IssueState::Escalated), "{state:?}");
+            assert!(ctx.review.unwrap().checks.is_empty(), "the pass wasn't activated");
+            assert!(exec.roles.lock().unwrap().is_empty(), "no reviewer ran");
+        }
+    }
 }
 
 #[tokio::test]
