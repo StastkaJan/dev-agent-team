@@ -1,5 +1,7 @@
 config/credentials.yaml
 data/
+# a second checkout links data/ and config/local to the real ones (MANUAL.md › Run a second checkout on your real data)
+/data*
 secrets/  # pre-.env layout
 target/
 /bin/
@@ -12,6 +14,7 @@ app/data/
 .codex-login.*
 app/.check/
 config/local/
+/config/local*
 config/active_profile
 app/src-tauri/binaries/
 

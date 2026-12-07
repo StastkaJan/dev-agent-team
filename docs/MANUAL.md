@@ -149,6 +149,42 @@ target/release/dat-app       # desktop app; closing the window hides it to the t
 this folder on their own when started from it (or from `target/release/`). Set
 `DAT_ROOT=/path/to/dev-agent-team` to run them from elsewhere.
 
+### Run a second checkout on your real data
+
+Each checkout is its own root: its `data/` (state.db, repos, worktrees) and
+`config/local` (your profile, `active_profile`). An app built in a second checkout,
+such as a `refactor` worktree, shows that checkout's data, usually test data: no
+repos, no connections, test cards in Needs you. Nothing is lost; it reads another folder.
+
+To run the second checkout's build on your real data:
+
+1. Stop the running one: `systemctl --user stop dat-serve` and quit the app. Only one
+   `dat serve` may use a state.db, and one root per Docker host owns `dat-proxy`.
+2. Back up the database, since a newer build may change it:
+   `python3 -c "import sqlite3; sqlite3.connect('data/state.db').backup(sqlite3.connect('data/state.db.bak'))"`
+   in the main checkout.
+3. In the second checkout, move its own `data/` and `config/local` aside and link the
+   real ones: `ln -s /path/to/main/data data`, `ln -s /path/to/main/config/local config/local`,
+   then copy `config/active_profile`.
+4. Point the service at it with a drop-in,
+   `~/.config/systemd/user/dat-serve.service.d/override.conf`:
+
+   ```ini
+   [Service]
+   WorkingDirectory=/path/to/second
+   Environment=DAT_ROOT=/path/to/second
+   ExecStart=
+   ExecStart=/bin/bash -lc "exec /path/to/second/bin/dat serve"
+   ```
+
+   Copy `target/release/dat` to the second checkout's `bin/`, then
+   `systemctl --user daemon-reload && systemctl --user start dat-serve`, and start
+   `target/release/dat-app` from the second checkout.
+
+To go back, delete the drop-in, `daemon-reload`, restart `dat-serve`, and start the
+main checkout's app. The e2e scripts build their own temp roots from the tracked
+`profiles/e2e`, so they keep working with the links in place.
+
 On Linux, `scripts/install-desktop.sh` does this for you: an app menu entry for
 `dat-app` and a systemd user service for `dat serve` that starts at login and
 restarts on failure. The service runs a copy in `bin/`, so a rebuild can't crash it:
