@@ -76,8 +76,9 @@ fn parse(head: &str) -> Result<Request> {
     }
 }
 
+/// `*` alone allows any host (the browser check's `allow_hosts: ['*']`, which blocks in the browser).
 fn allowed(list: &str, host: &str) -> bool {
-    list.lines().map(str::trim).filter(|l| !l.is_empty()).any(|entry| match entry.strip_prefix("*.") {
+    list.lines().map(str::trim).filter(|l| !l.is_empty()).any(|entry| entry == "*" || match entry.strip_prefix("*.") {
         Some(domain) => host.ends_with(&format!(".{domain}")),
         None => host == entry,
     })
@@ -327,6 +328,13 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_star_entry_allows_any_host() {
+        assert!(allowed("*\n", "carodastaging.blob.core.windows.net"));
+        assert!(!allowed("ads.caroda.io\n", "carodastaging.blob.core.windows.net"));
+        assert!(allowed("*.caroda.io\n", "ads.caroda.io"));
+    }
 
     #[test]
     fn parses_connect_with_key() {

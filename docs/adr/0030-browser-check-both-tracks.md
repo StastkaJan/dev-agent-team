@@ -142,6 +142,10 @@ Until a repo has it committed, dat reads the member's own copy from the local pr
 (user, 2026-12-07). The local profile is outside any PR's reach, so the guarantee holds; teammates
 need their own copy until the repo has it.
 
+`allow_hosts: ['*']` lets the page load subresources from any host (publisher pages pull ads,
+CDNs and staged builds from many; user, 2026-12-07). `block_hosts` still apply in the browser, and
+top-level navigation stays limited to the listed pages. The egress proxy treats a `*` entry as any host.
+
 ## Options considered
 1. **Run all gates in the review track.** Repeats CI; costs boxes (`boxes.max` 2, issue runs would
    wait); runs the PR author's scripts unseen (threat model #12 assumes the member sees such

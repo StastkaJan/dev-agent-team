@@ -96,7 +96,8 @@ async function context() {
     if (u.protocol === 'data:' || u.protocol === 'blob:') return route.continue();
     const h = u.hostname.toLowerCase();
     if (serveAt && req.url().startsWith(serveAt)) return serve(route, inBuilt(req.url().slice(serveAt.length).split(/[?#]/)[0]));
-    if (isBlocked(h) || !hosts.has(h)) return route.abort('blockedbyclient');
+    // `*` in hosts: any subresource host (allow_hosts: ['*']); blocked hosts and the navigation rule below still hold.
+    if (isBlocked(h) || !(hosts.has(h) || hosts.has('*'))) return route.abort('blockedbyclient');
     if (req.isNavigationRequest() && req.frame().parentFrame() === null) {
       const from = listedOrigin(req);
       if (!from) return route.abort('blockedbyclient');
