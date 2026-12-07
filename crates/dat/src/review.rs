@@ -1021,7 +1021,12 @@ impl App {
             // The browser check was skipped for a missing skill that is there now: run it, and
             // let the verifier see what it found before the review comes back to me.
             if Self::rv(ctx)?.uat["done"] == true { Self::rv(ctx)?.uat = Value::Null; }
-            self.review_uat(key, ctx).await?;
+            // The review is already mine: a check that can't run is said in it, not escalated.
+            if let Err(e) = self.review_uat(key, ctx).await {
+                let Some(b) = e.downcast_ref::<crate::flow::Blocked>() else { return Err(e) };
+                Self::rv(ctx)?.uat = json!({"since": db::now(), "done": true, "not_run": format!("blocked: {}", b.summary)});
+                self.save_ctx(key, ctx)?;
+            }
             let r = Self::rv(ctx)?;
             if !r.candidates.is_empty() {
                 r.stage = "verify".into();
@@ -1238,9 +1243,11 @@ impl App {
             ctx.next_check = db::now() + PR_CHECK_SECS;
             return Ok(true);
         }
-        if !r.uat["not_run"].as_str().is_some_and(|w| w.starts_with("skill ")) { return Ok(false) }
         let repo = self.repo(ctx)?.clone();
         let Some(cfg) = crate::uat::parse(&serde_json::to_value(&repo.uat)?)? else { return Ok(false) };
+        // Reset by an interrupted re-run (e.g. it escalated): try again.
+        if r.uat.is_null() && cfg.on_track("review") { return Ok(true) }
+        if !r.uat["not_run"].as_str().is_some_and(|w| w.starts_with("skill ")) { return Ok(false) }
         let Some(skill) = cfg.skill.as_deref() else { return Ok(false) };
         Ok(self.uat_skill(ctx, skill)?.is_some())
     }
