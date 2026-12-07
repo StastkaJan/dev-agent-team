@@ -43,3 +43,5 @@ say who accepted them. On 2026-12-05 Jan Šťástka accepted every ADR still pro
 | [0034](0034-e4-outer-step-and-table-only.md) | E4 is the outer step and the transition table; handler loops stay | accepted |
 | [0035](0035-structure-review-and-signals.md) | Structure gets its own reviewer and rule-based signals (amends 0018) | accepted |
 | [0036](0036-guardrails-baseline-then-ratchet.md) | Large guardrails land as a baseline, then ratchet down (amends 0024) | accepted |
+| [0037](0037-review-runs-the-repo.md) | A PR review runs the repo's checks once per pass; reviewers read the result (amends 0030) | accepted |
+| [0038](0038-reviews-test-the-change.md) | A PR review tests the change locally: a browser for in-page video, HTTP calls for APIs | accepted |
