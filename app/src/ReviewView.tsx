@@ -32,6 +32,8 @@ interface Review {
   checks?: { name: string; ok: boolean | null; tail: string }[];
   /// Review track: why the browser check didn't run.
   uat_not_run?: string | null;
+  /// Review track: the browser check ran on `pages` pages and reported `findings` (before the verifier).
+  uat_ran?: { pages: number; findings: number } | null;
   /// Review track: the PR head this diff is of.
   head?: string | null;
   /// The hunks with their risk tier (ADR 0018); issue runs need every must-read one opened to approve, PR reviews only show it.
@@ -301,6 +303,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
     )}
     {review.checks?.filter((c) => c.ok === null).map((c) => <div key={c.name} className="muted small">Checks not run: {c.tail}</div>)}
     {review.uat_not_run && <div className="muted small">Browser check not run: {review.uat_not_run}</div>}
+    {review.uat_ran && <div className="muted small">Browser check ran on {review.uat_ran.pages} page(s): {review.uat_ran.findings} finding(s) reported, checked by the verifier (kept ones are under Findings).</div>}
   </>);
 
   const verdict = review.pr_review ? <>
@@ -488,7 +491,7 @@ export default function ReviewView({ issueKey, preview }: { issueKey: string; pr
         renderSnippet={renderSnippet}
         trace={tracePanel || null} traceWhy={review.pr_review ? "no trace for someone else's PR (it has no chunks)" : "this run built no trace"}
         findings={review.drafts} rejected={review.rejected ?? []} renderAround={renderAround}
-        noEvidence={review.pr_review ? !review.ci && !review.checks?.length && !review.uat_not_run : !evidencePanel}
+        noEvidence={review.pr_review ? !review.ci && !review.checks?.length && !review.uat_not_run && !review.uat_ran : !evidencePanel}
         evidence={review.pr_review ? flags || <p className="muted small">CI green, no checks configured.</p> : evidencePanel || <p className="muted small">No gate results yet.</p>}
         missing={review.tiers_missing ?? []}
       />}

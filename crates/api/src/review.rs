@@ -52,6 +52,9 @@ pub struct Review {
     /// Review track: why the browser check didn't run, when it didn't (ADR 0030).
     #[serde(default)]
     pub uat_not_run: Option<String>,
+    /// Review track: the browser check ran, `{pages, findings}` (findings before the verifier).
+    #[serde(default)]
+    pub uat_ran: Option<Value>,
     /// Review track: the repo's checks on this head (ADR 0037), `{name, ok, tail}`; `ok: null`
     /// is "checks not run" with the reason in `tail`.
     #[serde(default)]
@@ -97,7 +100,7 @@ impl Host {
     pub async fn review(&self, key: String) -> Result<Review, String> {
         // SQLite (5 s busy timeout) and git block: they run off the async runtime.
         let h = Host::with_bin(self.root.clone(), self.bin.clone());
-        let (ctx, diff, scope, peers, gates) = tokio::task::spawn_blocking(move || -> Result<(Value, String, &'static str, Vec<RepoReview>, Vec<Value>), String> {
+        let (ctx, diff, scope, peers, gates, uat_event) = tokio::task::spawn_blocking(move || -> Result<(Value, String, &'static str, Vec<RepoReview>, Vec<Value>, Option<Value>), String> {
             let c = h.open()?;
             let ctx: Value = c
                 .query_row("SELECT ctx FROM issues WHERE key = ?1", [&key], |r| r.get::<_, String>(0))
@@ -120,7 +123,9 @@ impl Host {
                 }
             }).collect();
             let gates = latest_gates(&c, &key, ctx["repo"].as_str().unwrap_or_default())?;
-            Ok((ctx, diff, scope, peers, gates))
+            let uat_event = c.query_row("SELECT json FROM events WHERE team_id = ?1 AND kind = 'uat' ORDER BY seq DESC LIMIT 1", [&key],
+                |r| r.get::<_, String>(0)).ok().and_then(|j| serde_json::from_str::<Value>(&j).ok());
+            Ok((ctx, diff, scope, peers, gates, uat_event))
         }).await.map_err(|e| e.to_string())??;
         let r = &ctx["review"];
         let base = match scope {
@@ -149,6 +154,8 @@ impl Host {
             still_open: still_open(r),
             ci: r["ci"].as_str().filter(|s| !s.is_empty()).map(String::from),
             uat_not_run: r["uat"]["not_run"].as_str().map(String::from),
+            uat_ran: uat_event.filter(|e| r["uat"]["done"] == true && r["uat"]["not_run"].is_null() && e["not_run"].is_null())
+                .map(|e| serde_json::json!({"pages": e["pages"], "findings": e["findings"]})),
             checks: r["checks"].as_array().cloned().unwrap_or_default(),
             tiers: ctx["tiers"].as_array().cloned().unwrap_or_default(),
             trace: ctx.get("trace").cloned(),
