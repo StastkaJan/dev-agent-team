@@ -83,7 +83,11 @@ pub(crate) const CODEX_START: &str = r#"if [ -n "$CODEX_AUTH_JSON" ]; then mkdir
 
 const TASK: &str = "Your job input is in /job/input.json. Read it, do the job described by \
 your role, and finish by returning the structured output. If the input has \
-`requester_instructions`, follow them where they fit your role.";
+`requester_instructions`, follow them where they fit your role. If `diff` is a \
+path, the diff is in that file: Grep `^diff --git` there for the file index, then Read the parts you need.";
+
+/// Where `job_dir` puts the input's `diff`.
+const DIFF_FILE: &str = "/job/diff.patch";
 
 fn mount(host: &Path, target: &str, mode: &str) -> [String; 2] {
     ["-v".into(), format!("{}:{target}:{mode}", host.display())]
@@ -1554,7 +1558,14 @@ fn docker_within(args: &[&str], secs: u64) -> Result<bool> {
 pub fn job_dir(root: &Path, job_id: &str, input: &serde_json::Value) -> Result<PathBuf> {
     let dir = root.join("data/jobs").join(job_id);
     std::fs::create_dir_all(&dir)?;
-    std::fs::write(dir.join("input.json"), serde_json::to_vec_pretty(input)?)?;
+    // A diff inline is one JSON line too long to Read: agents grepped it for pieces. In its own
+    // file it reads in line ranges, and a role reads only the files it needs.
+    let mut input = input.clone();
+    if let Some(diff) = input.get_mut("diff").filter(|d| d.as_str().is_some_and(|s| !s.is_empty())) {
+        std::fs::write(dir.join("diff.patch"), diff.as_str().unwrap_or_default())?;
+        *diff = DIFF_FILE.into();
+    }
+    std::fs::write(dir.join("input.json"), serde_json::to_vec_pretty(&input)?)?;
     Ok(dir)
 }
 
@@ -1562,6 +1573,17 @@ pub fn job_dir(root: &Path, job_id: &str, input: &serde_json::Value) -> Result<P
 mod tests {
     use super::*;
     use crate::config::Workspace;
+
+    #[test]
+    fn a_diff_goes_in_its_own_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = job_dir(tmp.path(), "j", &serde_json::json!({"diff": "diff --git a/x b/x\n+y\n", "lens": "l"})).unwrap();
+        let input: serde_json::Value = serde_json::from_slice(&std::fs::read(dir.join("input.json")).unwrap()).unwrap();
+        assert_eq!(input, serde_json::json!({"diff": DIFF_FILE, "lens": "l"}));
+        assert_eq!(std::fs::read_to_string(dir.join("diff.patch")).unwrap(), "diff --git a/x b/x\n+y\n");
+        let dir = job_dir(tmp.path(), "k", &serde_json::json!({"diff": ""})).unwrap();
+        assert!(!dir.join("diff.patch").exists(), "an empty diff stays inline");
+    }
 
     fn agent(mode: &str, readonly: &[&str], writable: &[&str]) -> Agent {
         Agent {

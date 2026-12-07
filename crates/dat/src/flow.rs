@@ -7371,9 +7371,13 @@ pub(crate) mod tests {
         (tmp, app, rec, ctx)
     }
 
-    fn reviewer_input(tmp: &Path, app: &App) -> Value {
+    fn reviewer_job_dir(tmp: &Path, app: &App) -> std::path::PathBuf {
         let job = app.db(|c| Ok(c.query_row("SELECT job_id FROM events WHERE kind='job_started' AND json_extract(json,'$.role')='code_reviewer' LIMIT 1", [], |r| r.get::<_, String>(0))?)).unwrap();
-        serde_json::from_str(&std::fs::read_to_string(tmp.join("data/jobs").join(job).join("input.json")).unwrap()).unwrap()
+        tmp.join("data/jobs").join(job)
+    }
+
+    fn reviewer_input(tmp: &Path, app: &App) -> Value {
+        serde_json::from_str(&std::fs::read_to_string(reviewer_job_dir(tmp, app).join("input.json")).unwrap()).unwrap()
     }
 
     #[tokio::test]
@@ -7383,7 +7387,8 @@ pub(crate) mod tests {
         let diffs = log_of(&rec, "git Diff");
         assert!(diffs[0].contains(r#"prefix: Some("aym")"#) && diffs[1].contains(r#"prefix: Some("pr")"#), "{diffs:?}");
         let input = reviewer_input(tmp.path(), &app);
-        assert_eq!(input["diff"], "=== aym ===\ndiff\n=== pr ===\ndiff");
+        assert_eq!(input["diff"], "/job/diff.patch");
+        assert_eq!(std::fs::read_to_string(reviewer_job_dir(tmp.path(), &app).join("diff.patch")).unwrap(), "=== aym ===\ndiff\n=== pr ===\ndiff");
         assert_eq!(input["changed_files"], json!(["aym/a.txt", "pr/a.txt"]));
         assert_eq!(ctx.self_review.unwrap().head, "aym=f00d,pr=f00d");
     }
@@ -10023,8 +10028,9 @@ pub(crate) mod tests {
             let rows = s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?; Ok(rows) }).unwrap();
         assert!(!inputs.is_empty(), "a code_reviewer ran");
         for job in inputs {
-            let input: Value = serde_json::from_str(&std::fs::read_to_string(w.laptop.path().join("data/jobs").join(job).join("input.json")).unwrap()).unwrap();
-            assert_eq!(input["diff"].as_str(), Some(snap.pass().diff.as_str()));
+            let dir = w.laptop.path().join("data/jobs").join(job);
+            let input: Value = serde_json::from_str(&std::fs::read_to_string(dir.join("input.json")).unwrap()).unwrap();
+            assert_eq!(std::fs::read_to_string(dir.join("diff.patch")).unwrap(), snap.pass().diff);
             assert_eq!(input["revisions"]["head"].as_str(), Some(head.as_str()));
         }
         let r = ctx.review.unwrap();
@@ -10478,7 +10484,8 @@ pub(crate) mod tests {
         // The reviewers' input diff came from the worker's worktree.
         let job = app.db(|c| Ok(c.query_row("SELECT job_id FROM events WHERE kind='job_started' AND json_extract(json,'$.role')='code_reviewer' LIMIT 1", [], |r| r.get::<_, String>(0))?)).unwrap();
         let input: Value = serde_json::from_str(&std::fs::read_to_string(w.laptop.path().join("data/jobs").join(&job).join("input.json")).unwrap()).unwrap();
-        assert!(input["diff"].as_str().unwrap().contains("agent.txt"), "{input}");
+        let diff = std::fs::read_to_string(w.laptop.path().join("data/jobs").join(&job).join("diff.patch")).unwrap();
+        assert!(diff.contains("agent.txt"), "{diff}");
         assert_eq!(input["changed_files"], json!(["agent.txt"]));
         // Same head, findings still blocking: the one automatic fix is spent, so it waits for me.
         let next = app.self_review("W-1", &mut ctx).await.unwrap();
