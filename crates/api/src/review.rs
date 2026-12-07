@@ -28,6 +28,15 @@ pub struct Review {
     /// The diff is only what came after the last push to the PR.
     pub incremental: bool,
     pub pr_body: Option<String>,
+    /// PR reviews: the PR's title (Guided › Intent, ADR 0039).
+    #[serde(default)]
+    pub pr_title: Option<String>,
+    /// The linked ticket, `{key, title, url}`: a PR review's ticket or an issue run's issue.
+    #[serde(default)]
+    pub ticket: Option<Value>,
+    /// Review track: findings the verifier rejected, shown counted and one click away.
+    #[serde(default)]
+    pub rejected: Vec<Value>,
     /// Review track: team-drafted comments (verified findings) to prefill.
     pub pr_review: bool,
     pub provider: Option<String>,
@@ -121,6 +130,8 @@ impl Host {
         let config = self.settings().await?;
         let provider = config["repos"].as_array().and_then(|repos| repos.iter().find(|r| r["name"] == ctx["repo"]))
             .and_then(|r| r["vcs"].as_str()).map(String::from);
+        let ticket = [&r["ticket"], &ctx["issue"]].into_iter().find(|t| t["key"].is_string())
+            .map(|t| serde_json::json!({"key": t["key"], "title": t["summary"], "url": t["url"]}));
         Ok(Review {
             provider,
             diff,
@@ -129,6 +140,9 @@ impl Host {
             pr_url: ctx["pr"]["url"].as_str().map(String::from),
             incremental: ctx["pushed_sha"].is_string(),
             pr_body: ctx["pr_body"].as_str().map(String::from),
+            pr_title: r["info"]["title"].as_str().filter(|s| !s.is_empty()).map(String::from),
+            ticket,
+            rejected: r["rejected"].as_array().cloned().unwrap_or_default(),
             pr_review: r.is_object(),
             head: r["head"].as_str().map(String::from),
             drafts: r["findings"].as_array().or(ctx["self_review"]["findings"].as_array()).cloned().unwrap_or_default(),
@@ -181,7 +195,8 @@ fn writable_peers(ctx: &Value) -> impl Iterator<Item = (&str, &Value)> {
 /// base and sync fields: the ctx itself for the primary, `peers[i].state` for a peer.
 /// `ctx` is the run: its PR review and its worker.
 fn diff_of(state: &Value, ctx: &Value) -> Result<(String, &'static str), String> {
-    let extra = ["--no-color", "-U5"];
+    // ADR 0039 §0: the same context and rename detection as the tiers (`git::REVIEW_DIFF_ARGS`).
+    let extra = ["--no-color", "-U5", "-M"];
     // A checkout or bare clone on this machine, never a worktree an agent can write to.
     let pinned = |base: &str, head: &str| -> Result<String, String> {
         let src = state["source"].as_str().ok_or("this run's checkout on this machine isn't recorded yet; it is after its next step")?;
@@ -222,7 +237,7 @@ fn branch_diff(wt: &std::path::Path, base: &str) -> Result<String, String> {
     // The agent can rewrite the worktree's .git: git runs on its pinned git dir, without
     // external diff drivers or textconv.
     let mut cmd = dat_core::git::pinned_cmd(wt).map_err(|e| e.to_string())?;
-    cmd.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U5", &format!("{base}...HEAD")]);
+    cmd.args(["diff", "--no-color", "--no-ext-diff", "--no-textconv", "-U5", "-M", &format!("{base}...HEAD")]);
     bounded(cmd)
 }
 

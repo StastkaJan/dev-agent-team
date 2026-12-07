@@ -358,6 +358,10 @@ pub struct Ctx {
     /// Why tiers or structure signals are missing for part of the change, shown in the pack.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tiers_missing: Vec<String>,
+    /// Fingerprints of the hunk parts a submitted review covered (ADR 0039 §4): later passes
+    /// omit them while they stay unchanged.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub reviewed: std::collections::BTreeSet<String>,
     /// Each primary-repo chunk's commits, recorded as it starts and ends: what the trace reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunk_spans: Vec<crate::trace::ChunkSpan>,
@@ -1915,6 +1919,9 @@ impl App {
         use IssueState::*;
         // The Code review tab answers LOCAL_REVIEW as well as its inbox item does.
         if state == LocalReview && (changes_requested || approved) {
+            // ADR 0039 §4: what this review covered is omitted from the next one while unchanged.
+            let seen: Vec<String> = crate::tiers::fingerprints(&ctx.tiers).collect();
+            ctx.reviewed.extend(seen);
             self.local_review_answered(key, &mut ctx, if changes_requested { "request_changes" } else { "approve" })?;
             self.db(|c| {
                 c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='local_review' AND state='open'", [key])?;
@@ -2187,42 +2194,50 @@ impl App {
                 return;
             };
             let rules = self.repo(ctx).map(|r| r.review_tiers.clone()).unwrap_or_default();
-            let diff = match git::diff_refs(&src, &base, &head) {
+            let diff = match git::review_diff(&src, &base, &head) {
                 Ok(d) => d,
                 Err(e) => { ctx.tiers_missing.push(format!("risk tiers: {e:#}")); return; }
             };
             let mut facts = BTreeMap::new();
-            for file in crate::review::new_side_lines(&diff).into_keys() {
-                let old = git::show_file(&src, &base, &file).map(|t| t.lines().count()).or(Some(0));
-                facts.insert(file.clone(), crate::tiers::FileFacts { old_lines: old, new_text: git::show_file(&src, &head, &file) });
+            for (file, old_path) in diff_paths(&diff) {
+                let old_text = git::show_file(&src, &base, &old_path);
+                facts.insert(file.clone(), crate::tiers::FileFacts {
+                    old_lines: Some(old_text.as_deref().map_or(0, |t| t.lines().count())), new_text: git::show_file(&src, &head, &file), old_text });
             }
             ctx.tiers = crate::tiers::classify(&diff, &rules, &facts);
+            crate::tiers::mark_reviewed(&mut ctx.tiers, &ctx.reviewed);
             ctx.tiers_missing.push("trace: not available (someone else's PR has no chunks)".into());
             let none = crate::tiers::signals_unavailable(&diff);
             if !none.is_empty() { ctx.tiers_missing.push(format!("structure signals: not available for {}", none.join(", "))); }
             return;
         }
-        let (Some(wt), Some(base)) = (ctx.main.worktree.clone().filter(|w| w.is_dir()), ctx.main.base_sha.clone()) else {
+        // The same base as the app's diff: after a push, only what came since it (ADR 0039 §0).
+        let base = ctx.main.pushed_sha.clone().or(ctx.main.base_sha.clone());
+        let (Some(wt), Some(base)) = (ctx.main.worktree.clone().filter(|w| w.is_dir()), base) else {
             ctx.tiers_missing.push("risk tiers: the branch isn't checked out on this machine".into());
             return;
         };
         let rules = self.repo(ctx).map(|r| r.review_tiers.clone()).unwrap_or_default();
-        let diff = match git::diff(&wt, &base, false, None) {
+        let diff = match git::review_diff(&wt, &base, "HEAD") {
             Ok(d) => d,
             Err(e) => { ctx.tiers_missing.push(format!("risk tiers: {e:#}")); return; }
         };
         let mut facts = BTreeMap::new();
-        for file in crate::review::new_side_lines(&diff).into_keys() {
-            let old = git::show_file(&wt, &base, &file).map(|t| t.lines().count()).or(Some(0));
-            facts.insert(file.clone(), crate::tiers::FileFacts { old_lines: old, new_text: std::fs::read_to_string(wt.join(&file)).ok() });
+        for (file, old_path) in diff_paths(&diff) {
+            let old_text = git::show_file(&wt, &base, &old_path);
+            facts.insert(file.clone(), crate::tiers::FileFacts {
+                old_lines: Some(old_text.as_deref().map_or(0, |t| t.lines().count())), new_text: std::fs::read_to_string(wt.join(&file)).ok(), old_text });
         }
         ctx.tiers = crate::tiers::classify(&diff, &rules, &facts);
+        crate::tiers::mark_reviewed(&mut ctx.tiers, &ctx.reviewed);
         match trace_of(ctx, &wt, &base, &diff) {
             Ok(Some(t)) => {
                 // A tool-verified `skip` (whitespace only) needs no test.
                 for h in ctx.tiers.iter_mut().filter(|h| h.tier != crate::tiers::Tier::Skip && t.untraced.contains(&h.id)) {
                     h.tier = crate::tiers::Tier::MustRead;
+                    h.rule = None;
                     h.reasons.push("not explained by any test".into());
+                    h.rank = crate::tiers::rank_of(&h.reasons);
                 }
                 ctx.trace = Some(t);
             }
@@ -5583,6 +5598,19 @@ fn jobs_to_recover(root: &std::path::Path, ps: &str) -> Vec<String> {
 
 /// Tests: runs once in the next `step_cancellable` on the root it names, after the run's op
 /// cancel is durable and before DONE is saved; an error there stands for a crash at that point.
+
+/// Each file of a unified diff with the path its old version had (renames differ).
+fn diff_paths(diff: &str) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = vec![];
+    for line in diff.lines() {
+        if let Some(rest) = line.strip_prefix("diff --git a/") {
+            if let Some((a, b)) = rest.split_once(" b/") { out.push((b.to_string(), a.to_string())); }
+        } else if let (Some(from), Some(last)) = (line.strip_prefix("rename from "), out.last_mut()) {
+            last.1 = from.to_string();
+        }
+    }
+    out
+}
 #[cfg(test)]
 pub(crate) static STOP_HANDOFF: std::sync::Mutex<Option<(PathBuf, StopHook)>> = std::sync::Mutex::new(None);
 #[cfg(test)]

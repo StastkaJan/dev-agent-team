@@ -1192,6 +1192,12 @@ impl App {
     }
 
     fn pass_done(&self, key: &str, ctx: &mut Ctx, how: &str) -> Result<IssueState> {
+        // ADR 0039 §4: the parts this pass showed are omitted from later passes while unchanged.
+        // A skipped pass was not read, so it doesn't count.
+        if how != "skipped" {
+            let seen: Vec<String> = crate::tiers::fingerprints(&ctx.tiers).collect();
+            ctx.reviewed.extend(seen);
+        }
         let r = Self::rv(ctx)?;
         r.last_reviewed = Some(r.head.clone());
         ctx.inbox = None; // the pr_review card closes with the state change
@@ -1205,9 +1211,12 @@ impl App {
     }
 
     /// New commits → another pass (incremental); merged/declined → done.
-    /// Reviews whose pass activated before tiers existed get them once, here (saved with the step).
+    /// Reviews whose pass activated before tiers (or ADR 0039's parts) existed get them once,
+    /// here (saved with the step).
     fn backfill_tiers(&self, ctx: &mut Ctx) {
-        if ctx.tiers.is_empty() && ctx.tiers_missing.is_empty() { self.compute_tiers(ctx); }
+        let never = ctx.tiers.is_empty() && ctx.tiers_missing.is_empty();
+        let old = ctx.tiers.iter().any(|h| h.parts.is_empty() && h.new_start != 0);
+        if never || old { self.compute_tiers(ctx); }
     }
 
     pub(crate) async fn review_watch(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {

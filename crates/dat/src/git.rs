@@ -369,6 +369,16 @@ pub fn diff_refs(repo: &Path, base: &str, branch: &str) -> Result<String> {
     git(repo, &["diff", "--no-ext-diff", "--no-textconv", &format!("{base}...{branch}")])
 }
 
+/// What a review shows and tiers (ADR 0039 §0): `-U5` and rename detection, the same as the
+/// app's diff (`crates/api/src/review.rs`), so hunk ids match one to one.
+pub const REVIEW_DIFF_ARGS: &[&str] = &["--no-ext-diff", "--no-textconv", "-U5", "-M"];
+
+/// `git diff base...head` as a review shows it, from any checkout of the repo.
+pub fn review_diff(repo: &Path, base: &str, head: &str) -> Result<String> {
+    let range = format!("{base}...{head}");
+    git(repo, &[&["diff"], REVIEW_DIFF_ARGS, &[range.as_str()]].concat())
+}
+
 /// Collapse the WIP commits since `base` into one.
 pub fn squash(wt: &Path, base: &str, message: &str) -> Result<()> {
     git(wt, &["reset", "-q", "--soft", base])?;
