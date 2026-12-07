@@ -708,7 +708,7 @@ pub struct Repo {
     pub commands: Commands,
     #[serde(default)]
     pub pr: PrRules,
-    /// `none` or a map, see profiles/r2b2/repos.yaml.
+    /// `none` or a map, parsed by `crate::uat`.
     #[serde(default)]
     pub uat: Value,
     /// Risk-tier settings for `local_review` (ADR 0018, 0035): `sensitive_paths`,
@@ -1595,19 +1595,10 @@ mod tests {
     #[test]
     fn loads_repo_profiles() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let p = load(&root, "r2b2").unwrap();
-        assert_eq!(p.branch("PL-7"), "shelly-PL-7");
-        let vp = &p.repos["video-player"];
-        assert_eq!(vp.expand("{tests}"), "test");
-        assert!(vp.has_uat());
-        assert!(!p.repos["api-data"].has_uat());
         let d = load(&root, "default").unwrap();
         assert_eq!(d.tracker.trigger_keyword, "@claude");
         assert!(d.features().coding && d.features().reviews);
-        let account = load(&root, "account-manager").unwrap();
-        assert!(account.features().tickets);
-        assert!(!account.features().coding && !account.features().reviews);
-        assert!(account.repos.is_empty());
+        assert!(!load(&root, "e2e").unwrap().repos.is_empty());
     }
 
     #[test]

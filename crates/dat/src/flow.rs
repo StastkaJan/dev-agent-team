@@ -8539,7 +8539,7 @@ pub(crate) mod tests {
         let info = crate::vcs::PrInfo { id: 7, title: "test".into(), ..Default::default() };
         let review = crate::review::enqueue_review(&conn, "repo", &info, "test").unwrap();
         let app = App {
-            profile: profile::load(&root, "account-manager").unwrap(),
+            profile: profile::Profile { app_packages: vec![], ..profile::load(&root, "default").unwrap() },
             tracker: crate::tracker::Tracker::Local { dir: tmp.path().into() },
             creds: vec![], agents: Default::default(), model_override: None,
             conn: std::sync::Mutex::new(conn), running: Default::default(),

@@ -81,11 +81,12 @@ login itself and gives a job only its access token. The egress gets
 ## 3. Pick your profile
 
 A **profile** describes a team's tracker and repositories. Profiles live in
-`profiles/<name>/` and are shared through Git:
+`profiles/<name>/`:
 
-- `default`: base values every profile inherits.
-- `r2b2`, `account-manager`, …: team profiles.
-- `e2e`: local sandbox for testing.
+- `default`: base values every profile inherits (in dat's Git).
+- `e2e`: local sandbox for testing (in dat's Git).
+- your team's profile: not in dat's Git (`.gitignore` skips it). Put the team's
+  `profile.yaml`, `repos.yaml` and `templates/` in `profiles/<team>/` yourself.
 
 Choose yours in **Settings → Workspace → Active profile**. The choice is stored in
 `config/active_profile`, which is per machine and not in Git. `DAT_PROFILE=<name>`
