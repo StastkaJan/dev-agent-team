@@ -1017,6 +1017,16 @@ impl App {
     /// Waits for my review from the app; `post` / `skip` also work on the inbox card.
     pub(crate) async fn my_review(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         self.backfill_tiers(ctx);
+        // Browser-check findings left unverified (e.g. the hand-off back to the loop failed): verify them.
+        let r = Self::rv(ctx)?;
+        if r.stage == "verify" && !r.candidates.is_empty() {
+            ctx.inbox = None;
+            self.db(|c| {
+                c.execute("UPDATE inbox SET state='closed' WHERE team_id=?1 AND kind='pr_review' AND state='open'", [key])?;
+                Ok(())
+            })?;
+            return Ok(IssueState::ReviewLoop);
+        }
         if self.uat_now_possible(ctx)? {
             // The browser check was skipped for a missing skill that is there now: run it, and
             // let the verifier see what it found before the review comes back to me.

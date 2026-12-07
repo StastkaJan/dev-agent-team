@@ -79,7 +79,8 @@ pub fn allowed(track: Track, from: IssueState, to: IssueState) -> bool {
         (Track::Review, ReviewContext) => &[ReviewLoop, MyReview],
         (Track::Review, ReviewLoop) => &[MyReview],
         // A stale submission sends the pass back for the new head.
-        (Track::Review, MyReview) => &[ReviewWatch, ReviewContext],
+        // ReviewLoop: a browser check re-run while waiting on me found something to verify (ADR 0030).
+        (Track::Review, MyReview) => &[ReviewWatch, ReviewContext, ReviewLoop],
         (Track::Review, ReviewWatch) => &[ReviewContext, MyReview],
         (Track::Review, Done) => &[Detected],
         _ => &[],
