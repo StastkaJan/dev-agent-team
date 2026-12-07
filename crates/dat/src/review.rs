@@ -1215,7 +1215,7 @@ impl App {
     /// here (saved with the step).
     fn backfill_tiers(&self, ctx: &mut Ctx) {
         let never = ctx.tiers.is_empty() && ctx.tiers_missing.is_empty();
-        let old = ctx.tiers.iter().any(|h| h.parts.is_empty() && h.new_start != 0);
+        let old = !ctx.tiers.is_empty() && ctx.tiers_version < crate::tiers::VERSION;
         if never || old { self.compute_tiers(ctx); }
     }
 

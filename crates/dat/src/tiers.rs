@@ -468,7 +468,8 @@ fn parts(r: &Raw, fact: Option<&FileFacts>) -> Vec<Part> {
     let res = def_lang(&r.file).map(def_re).unwrap_or_default();
     let new: Vec<&str> = fact.and_then(|f| f.new_text.as_deref()).map(|t| t.lines().collect()).unwrap_or_default();
     let old: Vec<&str> = fact.and_then(|f| f.old_text.as_deref()).map(|t| t.lines().collect()).unwrap_or_default();
-    let fallback = if r.context.is_empty() { "(top level)".to_string() } else { r.context.clone() };
+    // No language (lockfiles, YAML, docs): the whole file is one snippet, not one per hunk.
+    let fallback = if res.is_empty() || r.context.is_empty() { "(whole file)".to_string() } else { r.context.clone() };
     let (mut n, mut o) = (r.new_start.max(1) as usize - 1, r.old_start.max(1) as usize - 1);
     let mut at: Vec<(Option<usize>, Option<usize>)> = vec![];
     for (k, _) in &r.body {
@@ -561,6 +562,11 @@ pub fn mark_reviewed(hunks: &mut [Hunk], reviewed: &std::collections::BTreeSet<S
         }
     }
 }
+
+/// Bumped when `classify`'s output changes shape or grouping: open reviews recompute (ADR 0039).
+pub const VERSION: u32 = 2;
+
+pub fn is_unset(v: &u32) -> bool { *v == 0 }
 
 /// Fingerprints of every part of `hunks`: what a submitted review covered.
 pub fn fingerprints(hunks: &[Hunk]) -> impl Iterator<Item = String> + '_ {
@@ -754,5 +760,12 @@ mod tests {
         assert!(rank_of(&["auth, secrets or permissions (token in the path)".into()]) < rank_of(&["lockfile (x)".into()]));
         assert!(rank_of(&["lockfile (x)".into()]) < rank_of(&["structure: nesting 5 deep (over 4)".into(), "structure: new type escape `any`".into()]));
         assert_eq!(rank_of(&[]), NO_RANK);
+    }
+
+    #[test]
+    fn a_file_without_a_language_is_one_snippet() {
+        let d = "diff --git a/yarn.lock b/yarn.lock\n--- a/yarn.lock\n+++ b/yarn.lock\n@@ -1,1 +1,1 @@ a@1:\n-x\n+y\n@@ -90,1 +90,1 @@ b@2:\n-x\n+z\n";
+        let h = classify(d, &Rules::default(), &BTreeMap::new());
+        assert!(h.iter().all(|h| h.parts[0].symbol == "(whole file)"), "{h:?}");
     }
 }

@@ -362,6 +362,9 @@ pub struct Ctx {
     /// omit them while they stay unchanged.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub reviewed: std::collections::BTreeSet<String>,
+    /// `tiers::VERSION` the stored tiers were computed with; older ones are recomputed.
+    #[serde(default, skip_serializing_if = "crate::tiers::is_unset")]
+    pub tiers_version: u32,
     /// Each primary-repo chunk's commits, recorded as it starts and ends: what the trace reads.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub chunk_spans: Vec<crate::trace::ChunkSpan>,
@@ -2185,6 +2188,7 @@ impl App {
         ctx.tiers.clear();
         ctx.tiers_missing.clear();
         ctx.trace = None;
+        ctx.tiers_version = crate::tiers::VERSION;
         // A PR review: the pinned pass's commits in the source checkout on this machine (its
         // worktree may be on a worker). Someone else's PR has no chunks, so no trace.
         if let Some(r) = ctx.review.as_ref().filter(|r| !r.head.is_empty()) {
