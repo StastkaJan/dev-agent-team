@@ -18,7 +18,7 @@ fn compose_repo() -> Repo {
 #[test]
 fn sink_kinds_lists_every_kind_this_module_emits() {
     let src = [include_str!("../mod.rs"), include_str!("../admission.rs"), include_str!("../commands.rs"), include_str!("../docker.rs"), include_str!("../egress.rs"), include_str!("../exec.rs"), include_str!("../files.rs"), include_str!("../images.rs"), include_str!("../setup.rs"), include_str!("../shell.rs"), include_str!("../state.rs"), include_str!("../sweep.rs"), include_str!("../teardown.rs"),
-        include_str!("../../boxshell/mod.rs")].concat();
+        include_str!("../../boxshell/mod.rs"), include_str!("../../boxshell/call.rs"), include_str!("../../boxshell/close.rs"), include_str!("../../boxshell/gateway.rs"), include_str!("../../boxshell/note.rs"), include_str!("../../boxshell/worktree.rs")].concat();
     let mut found = vec![];
     for pat in ["sink)(\"", "sink(\""] {
         for rest in src.split(pat).skip(1) {
