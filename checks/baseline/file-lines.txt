@@ -1,6 +1,5 @@
 # ADR 0041: over-budget files; entries may only go down (scripts/file_lines.py --ratchet)
 1926 crates/org/src/rules.rs
-1771 crates/dat/src/profile.rs
 1710 crates/relay/src/lib.rs
 1685 crates/dat/src/review.rs
 1681 crates/dat/src/executor.rs
