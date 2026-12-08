@@ -73,7 +73,7 @@ impl Drop for RunningCredential<'_> {
     }
 }
 
-/// States that run gates; a run's box is reaped in every other state (stack.rs).
+/// States that run gates; a run's box is reaped in every other state (stack/).
 /// The line a role without `Bash` gets in its system prompt (ADR 0037 decision 5).
 pub(crate) const NO_SHELL: &str = "You have no shell: you can't run code, tests or git commands; don't call Bash.";
 

@@ -65,7 +65,7 @@ RELS=("$V1" "$V2" "$V3" "$V4" "$V5" "$V6" "$V7" "$V8")
 MIN_UPDATER=0.0.0
 POLICY="{\"min_updater\": \"$MIN_UPDATER\", \"not_auto\": {\"$V5\": \"e2e: installed by hand\"}, \"no_rollback\": {\"$V4\": \"e2e: no way back\"}}"
 IMAGES=(dat/box dat/egress dat/proxy dat/agent-base dat/agent-playwright)
-# The apply unit's log lines (update/apply.rs `say`), in order: the kill points of `applying-kill`.
+# The apply unit's log lines (update/apply/mod.rs `say`), in order: the kill points of `applying-kill`.
 MARKERS=("startup fence" "wait idle before the retag" "retag the images as" "swap current to" "restart dat-worker.service"
          "restart dat-worker-connector.service" "wait up to" "commit: the health marker is there")
 MIRROR_REJECT=(OUTPUT -o lo -p tcp --dport 8001 -j REJECT --reject-with tcp-reset)

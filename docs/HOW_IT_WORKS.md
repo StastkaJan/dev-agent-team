@@ -12,12 +12,12 @@ the [manual](MANUAL.md) covers day-to-day use.
                   │ REST or acli / bkt / gh / glab │
 ┌─────────────────┴────────────────────────────────┴──────────────────────┐
 │ dat serve  (Rust, crates/dat)                                           │
-│   flow.rs    ticket → PR state machine                                  │
-│   review.rs  PR review state machine                                    │
+│   flow/      ticket → PR state machine                                  │
+│   review/    PR review state machine                                    │
 │   pool.rs    Claude subscription choice + quota                         │
-│   runner.rs  one `docker run` per agent call ──► agent container        │
+│   runner/    one `docker run` per agent call ──► agent container        │
 │   gates.rs   tests / lint / build in a container                        │
-│   stack.rs   per-run Sysbox box for repos with stack:                   │
+│   stack/     per-run Sysbox box for repos with stack:                   │
 │        │                                         └─► dat/proxy (egress) │
 │        ▼                                                                │
 │   data/state.db (SQLite)  data/worktrees/  data/repos/  data/jobs/      │
@@ -47,7 +47,7 @@ answer with JSON matching `schemas/<role>.json`. The host validates the output
 and decides what happens next. Loops (review rounds, fix attempts, debates) have
 hard caps. Hitting a cap escalates to your inbox instead of looping forever.
 
-### Ticket → PR (flow.rs)
+### Ticket → PR (flow/)
 
 ```
 DETECTED → TRIAGE ⇄ NEEDS_INFO → PLANNING ⇄ PLAN_REVIEW → CHUNKS
@@ -62,7 +62,7 @@ to the last checkpoint. The host runs the repository's `commands` (test, lint,
 build) as gates, then pushes and opens a draft PR. After that it waits for CI
 and your review.
 
-### PR review (review.rs)
+### PR review (review/)
 
 ```
 DETECTED → REVIEW_CONTEXT → REVIEW_LOOP → MY_REVIEW → REVIEW_WATCH → DONE
@@ -108,7 +108,7 @@ Packages are data only: prompts and a manifest, never executable code. See
 ## Stack boxes
 
 Repositories with a `stack:` block run their gates in a **box** instead of a plain
-gate container (`stack.rs`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
+gate container (`stack/`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
 
 - **What runs where.** One box per run, `dat-box-<key>`: a Sysbox container with its
   own Docker daemon (unix socket only). Each box has its own internal network,
@@ -345,12 +345,12 @@ Per-module detail with diagrams: [code reference](reference/README.md).
 
 | Path | What |
 |---|---|
-| `crates/dat/src/flow.rs` | Ticket state machine, serve loop, job dispatch |
-| `crates/dat/src/review.rs` | Review state machine |
-| `crates/dat/src/runner.rs` | Agent containers, proxy, stream parsing |
+| `crates/dat/src/flow/` | Ticket state machine, serve loop, job dispatch |
+| `crates/dat/src/review/` | Review state machine |
+| `crates/dat/src/runner/` | Agent containers, proxy, stream parsing |
 | `crates/dat/src/pool.rs` | Subscription selection |
-| `crates/dat/src/profile.rs` | Profiles, layering, checkouts |
-| `crates/dat/src/settings.rs` | Settings read/save, secrets, package install, doctor |
+| `crates/dat/src/profile/` | Profiles, layering, checkouts |
+| `crates/dat/src/settings/` | Settings read/save, secrets, package install, doctor |
 | `crates/dat/src/config.rs` | `.env`, agents, credentials, provider tokens |
 | `crates/dat/src/tracker.rs`, `vcs.rs`, `hosted_vcs.rs` | Jira/local tracker; Bitbucket/local and GitHub/GitLab |
 | `crates/dat/src/packages.rs` | Workflow package manifests |

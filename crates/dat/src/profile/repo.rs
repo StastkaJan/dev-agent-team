@@ -102,7 +102,7 @@ pub struct Repo {
     /// `name=ip` entries for the gate container's /etc/hosts: it has no DNS, only the proxy resolves.
     #[serde(default)]
     pub hosts: Vec<String>,
-    /// Gates run in a Sysbox box (stack.rs) instead of `image`.
+    /// Gates run in a Sysbox box (stack/) instead of `image`.
     #[serde(default)]
     pub stack: Option<Stack>,
     /// `server:tool` (or `server:*`) entries from mcp.yaml every agent of a run on this repo gets.

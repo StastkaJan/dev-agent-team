@@ -1,4 +1,4 @@
-# stack.rs integration test: one app, one dependency, unmodified compose.
+# stack/ integration test: one app, one dependency, unmodified compose.
 # The app mounts the worktree like a real project's compose does (gate commands write into it).
 # `built` is built in the box: its RUN step marks the image when it reached dat-proxy (proxy
 # boxes give builds dat-proxy's address; open boxes have no dat-proxy).

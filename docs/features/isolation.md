@@ -17,7 +17,7 @@
 sequenceDiagram
   participant F as flow / review state machine
   participant P as pool.rs
-  participant R as runner.rs
+  participant R as runner/
   participant X as proxy
   participant A as agent container
   F->>P: pick credential (sticky, most free slots)

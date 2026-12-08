@@ -92,8 +92,8 @@ flowchart LR
 flowchart TB
   subgraph ConfigLayer["config, profile, settings"]
     CONF["config.rs: agents.yaml, .env, credentials, provider tokens"]
-    PRO["profile.rs: layered profile + repos, checkouts"]
-    SET["settings.rs: read, apply actions, save_secret, doctor"]
+    PRO["profile/: layered profile + repos, checkouts"]
+    SET["settings/: read, apply actions, save_secret, doctor"]
   end
   subgraph Chat["chat"]
     CH["chat.rs: providers, reply"]
@@ -101,7 +101,7 @@ flowchart TB
     CHS["subscription: docker run claude or codex"]
   end
   subgraph McpHost["MCP host side"]
-    MCPRS["mcp.rs: load, validate, add, allow_tools"]
+    MCPRS["mcp/: load, validate, add, allow_tools"]
     LIFE["ensure_gateway, reload, health"]
     GR["grant_for, chat_grant, sweep"]
     PF["prefetch, login_start, login_finish"]
@@ -177,44 +177,44 @@ ChatGPT login refresh, VCS provider tokens and the Git credential helper.
 - `git_auth` [config.rs:596](../../crates/dat/src/config.rs#L596): username `x-access-token` (GitHub), `oauth2` (GitLab), `BITBUCKET_EMAIL` (Bitbucket, token from `.env` only).
 - `git_credential` [config.rs:607](../../crates/dat/src/config.rs#L607): `dat git-credential` helper; answers `get` only for `protocol=https` and the configured host.
 
-### crates/dat/src/profile.rs
+### crates/dat/src/profile/
 
 Responsibility: profile and repository model, layering, validation, checkout resolution.
 
-- `Tracker` [profile.rs:11](../../crates/dat/src/profile.rs#L11), `VcsDefaults` [profile.rs:31](../../crates/dat/src/profile.rs#L31), `PlanReview` [profile.rs:46](../../crates/dat/src/profile.rs#L46), `Profile` [profile.rs:53](../../crates/dat/src/profile.rs#L53), `Remote` [profile.rs:87](../../crates/dat/src/profile.rs#L87), `RelayCfg` [profile.rs:156](../../crates/dat/src/profile.rs#L156) (Debug redacts `secret`), `PrRules` [profile.rs:168](../../crates/dat/src/profile.rs#L168), `ReviewRules` [profile.rs:178](../../crates/dat/src/profile.rs#L178), `Layout` [profile.rs:198](../../crates/dat/src/profile.rs#L198), `Commands` [profile.rs:243](../../crates/dat/src/profile.rs#L243), `Stack` [profile.rs:257](../../crates/dat/src/profile.rs#L257), `Boxes` [profile.rs:364](../../crates/dat/src/profile.rs#L364), `Worker` [profile.rs:387](../../crates/dat/src/profile.rs#L387), `Repo` [profile.rs:638](../../crates/dat/src/profile.rs#L638). Field tables are in [Configuration reference](#configuration-reference). Stack and worker semantics: [03-stacks-and-boxes.md](03-stacks-and-boxes.md), [04-workers.md](04-workers.md), relay: [05-remote-and-relay.md](05-remote-and-relay.md).
-- `merge` [profile.rs:860](../../crates/dat/src/profile.rs#L860): maps merge recursively, other values replace, `null` deletes the key.
-- `diff` [profile.rs:881](../../crates/dat/src/profile.rs#L881): smallest overlay that turns `base` into `want`; removed keys become `null`.
-- `overlay_dir` [profile.rs:903](../../crates/dat/src/profile.rs#L903), `layered` [profile.rs:908](../../crates/dat/src/profile.rs#L908): returns `(team, team+overlay)` for one file. Missing files read as empty mappings (`read_yaml` [profile.rs:915](../../crates/dat/src/profile.rs#L915)).
-- `active_name` [profile.rs:923](../../crates/dat/src/profile.rs#L923).
-- `load` [profile.rs:949](../../crates/dat/src/profile.rs#L949): see [Profile load flow](#profile-load-and-overlay-merge).
-- `Repo::check_stack` [profile.rs:683](../../crates/dat/src/profile.rs#L683): exactly one of `compose`/`dockerfile`; `compose` needs `service`; no `setup_host` with a stack; relative `files` and contexts; `cache` and `agent_shell` need `compose`.
-- `Repo::remote` [profile.rs:713](../../crates/dat/src/profile.rs#L713): `project`, else `<workspace>/<name>`.
-- `Repo::base_branch` [profile.rs:717](../../crates/dat/src/profile.rs#L717): `base`, else the checkout's default branch.
-- `Repo::ensure_source` [profile.rs:722](../../crates/dat/src/profile.rs#L722): clones a managed bare repo on first use (see [Checkout resolution](#checkout-resolution)).
-- `Repo::managed_source` [profile.rs:779](../../crates/dat/src/profile.rs#L779): `data/repos/<vcs>[/<host>-<port>]/<remote>.git`; the host part only when `api_url` is set.
-- `Repo::source_path` [profile.rs:789](../../crates/dat/src/profile.rs#L789) expands `~/`; `expand` [profile.rs:798](../../crates/dat/src/profile.rs#L798) replaces `{src}` / `{tests}`; `has_uat` [profile.rs:835](../../crates/dat/src/profile.rs#L835): `uat` not null and not `none`.
-- `Profile::template` [profile.rs:1026](../../crates/dat/src/profile.rs#L1026): `profiles/<p>/templates/<name>`, else `profiles/default/templates/<name>`. `render` [profile.rs:1038](../../crates/dat/src/profile.rs#L1038): `{{name}}` substitution.
-- `check_from_file` [profile.rs:324](../../crates/dat/src/profile.rs#L324): `files: {from}` must be a regular file with mode 0600 or 0400.
-- `parse_bytes` [profile.rs:609](../../crates/dat/src/profile.rs#L609): `512m`, `1.5g`, bytes.
-- `home_dirs` [profile.rs:135](../../crates/dat/src/profile.rs#L135): `HOME` plus the passwd home when they differ.
+- `Tracker` [profile/mod.rs:20](../../crates/dat/src/profile/mod.rs#L20), `VcsDefaults` [profile/mod.rs:40](../../crates/dat/src/profile/mod.rs#L40), `PlanReview` [profile/mod.rs:55](../../crates/dat/src/profile/mod.rs#L55), `Profile` [profile/mod.rs:95](../../crates/dat/src/profile/mod.rs#L95), `Remote` [profile/remote.rs:6](../../crates/dat/src/profile/remote.rs#L6), `RelayCfg` [profile/mod.rs:136](../../crates/dat/src/profile/mod.rs#L136) (Debug redacts `secret`), `PrRules` [profile/mod.rs:148](../../crates/dat/src/profile/mod.rs#L148), `ReviewRules` [profile/mod.rs:158](../../crates/dat/src/profile/mod.rs#L158), `Layout` [profile/repo.rs:4](../../crates/dat/src/profile/repo.rs#L4), `Commands` [profile/repo.rs:49](../../crates/dat/src/profile/repo.rs#L49), `Stack` [profile/boxes.rs:6](../../crates/dat/src/profile/boxes.rs#L6), `Boxes` [profile/boxes.rs:113](../../crates/dat/src/profile/boxes.rs#L113), `Worker` [profile/worker.rs:6](../../crates/dat/src/profile/worker.rs#L6), `Repo` [profile/repo.rs:65](../../crates/dat/src/profile/repo.rs#L65). Field tables are in [Configuration reference](#configuration-reference). Stack and worker semantics: [03-stacks-and-boxes.md](03-stacks-and-boxes.md), [04-workers.md](04-workers.md), relay: [05-remote-and-relay.md](05-remote-and-relay.md).
+- `merge` [profile/mod.rs:188](../../crates/dat/src/profile/mod.rs#L188): maps merge recursively, other values replace, `null` deletes the key.
+- `diff` [profile/mod.rs:209](../../crates/dat/src/profile/mod.rs#L209): smallest overlay that turns `base` into `want`; removed keys become `null`.
+- `overlay_dir` [profile/mod.rs:231](../../crates/dat/src/profile/mod.rs#L231), `layered` [profile/mod.rs:236](../../crates/dat/src/profile/mod.rs#L236): returns `(team, team+overlay)` for one file. Missing files read as empty mappings (`read_yaml` [profile/mod.rs:243](../../crates/dat/src/profile/mod.rs#L243)).
+- `active_name` [profile/mod.rs:251](../../crates/dat/src/profile/mod.rs#L251).
+- `load` [profile/mod.rs:277](../../crates/dat/src/profile/mod.rs#L277): see [Profile load flow](#profile-load-and-overlay-merge).
+- `Repo::check_stack` [profile/repo.rs:150](../../crates/dat/src/profile/repo.rs#L150): exactly one of `compose`/`dockerfile`; `compose` needs `service`; no `setup_host` with a stack; relative `files` and contexts; `cache` and `agent_shell` need `compose`.
+- `Repo::remote` [profile/repo.rs:202](../../crates/dat/src/profile/repo.rs#L202): `project`, else `<workspace>/<name>`.
+- `Repo::base_branch` [profile/repo.rs:206](../../crates/dat/src/profile/repo.rs#L206): `base`, else the checkout's default branch.
+- `Repo::ensure_source` [profile/repo.rs:211](../../crates/dat/src/profile/repo.rs#L211): clones a managed bare repo on first use (see [Checkout resolution](#checkout-resolution)).
+- `Repo::managed_source` [profile/repo.rs:285](../../crates/dat/src/profile/repo.rs#L285): `data/repos/<vcs>[/<host>-<port>]/<remote>.git`; the host part only when `api_url` is set.
+- `Repo::source_path` [profile/repo.rs:295](../../crates/dat/src/profile/repo.rs#L295) expands `~/`; `expand` [profile/repo.rs:304](../../crates/dat/src/profile/repo.rs#L304) replaces `{src}` / `{tests}`; `has_uat` [profile/repo.rs:341](../../crates/dat/src/profile/repo.rs#L341): `uat` not null and not `none`.
+- `Profile::template` [profile/mod.rs:358](../../crates/dat/src/profile/mod.rs#L358): `profiles/<p>/templates/<name>`, else `profiles/default/templates/<name>`. `render` [profile/mod.rs:370](../../crates/dat/src/profile/mod.rs#L370): `{{name}}` substitution.
+- `check_from_file` [profile/boxes.rs:73](../../crates/dat/src/profile/boxes.rs#L73): `files: {from}` must be a regular file with mode 0600 or 0400.
+- `parse_bytes` [profile/boxes.rs:134](../../crates/dat/src/profile/boxes.rs#L134): `512m`, `1.5g`, bytes.
+- `home_dirs` [profile/remote.rs:54](../../crates/dat/src/profile/remote.rs#L54): `HOME` plus the passwd home when they differ.
 
-### crates/dat/src/settings.rs
+### crates/dat/src/settings/
 
 Responsibility: what the Settings tab reads and writes, secret storage, package install,
 config revision hash, and `dat doctor`.
 
-- `SECRET_KEYS` [settings.rs:9](../../crates/dat/src/settings.rs#L9): `GITHUB_TOKEN`, `GITLAB_TOKEN`, `BITBUCKET_EMAIL`, `BITBUCKET_TOKEN`, `JIRA_EMAIL`, `JIRA_TOKEN`. `chat_keys` [settings.rs:18](../../crates/dat/src/settings.rs#L18) adds each `chat::PROVIDERS` key.
-- `identifier` [settings.rs:22](../../crates/dat/src/settings.rs#L22): `[A-Za-z0-9_-]+`, used for profile and repo names.
-- `atomic_write` [settings.rs:28](../../crates/dat/src/settings.rs#L28): temp file in the same dir, fsync, rename; `private` forces 0600, else keeps the old mode (default 0644).
-- `settings_lock` [settings.rs:205](../../crates/dat/src/settings.rs#L205): `flock` on `data/settings.lock`, shared by the app, the CLI and `flow.rs`.
-- `read` [settings.rs:405](../../crates/dat/src/settings.rs#L405): JSON for the Settings tab: profile list, tracker, `review_auto`, repos, `overrides` (`has_overrides` [settings.rs:189](../../crates/dat/src/settings.rs#L189)), secrets as `{key, configured}` only, installed packages.
-- `apply` [settings.rs:530](../../crates/dat/src/settings.rs#L530): actions `save`, `profile`, `doctor`, `reset`, `overlay`, `secret`, `install`, `remove`, `skill`, `workers`, `workers-save`. See [Settings flows](#settings-read-save-and-secret-storage).
-- `validate_api` [settings.rs:516](../../crates/dat/src/settings.rs#L516): HTTPS, host, no userinfo, query or fragment.
-- `save_secret` [settings.rs:816](../../crates/dat/src/settings.rs#L816): allowed key set, value trimmed and unquoted, single line without quotes; empty value deletes the key; `.env` rewritten 0600; keeps `config/credentials.yaml` in sync for credential keys.
-- `install` / `install_checkout` [settings.rs:875](../../crates/dat/src/settings.rs#L875), [settings.rs:917](../../crates/dat/src/settings.rs#L917): shallow `--no-checkout` clone with hooks off and `protocol.file.allow=never`, then copies only `package.json`, `_common.md`, `triage.md`, `work.md`, `review.md` (regular blobs up to 1 MB), validates in staging, records `source.json`. Engine must be `single_agent`; ids are never overwritten. Package format: [02-agent-runtime.md](02-agent-runtime.md).
-- `workers_read` / `workers_save` [settings.rs:213](../../crates/dat/src/settings.rs#L213), [settings.rs:317](../../crates/dat/src/settings.rs#L317), `splice_workers` [settings.rs:229](../../crates/dat/src/settings.rs#L229), `verify_splice` [settings.rs:269](../../crates/dat/src/settings.rs#L269): rewrite only the `workers:` block of the local `profile.yaml`, guarded by a revision digest. Details in [04-workers.md](04-workers.md).
-- `revision` [settings.rs:1000](../../crates/dat/src/settings.rs#L1000): hash of `config/active_profile`, `config/agents.yaml`, `config/credentials.yaml`, `.env`, the default, team and local `profile.yaml` and `repos.yaml`. `flow.rs` reloads when it changes.
-- `doctor` [settings.rs:1098](../../crates/dat/src/settings.rs#L1098), `doctor_workers` [settings.rs:1054](../../crates/dat/src/settings.rs#L1054), helpers `tmux_row` [settings.rs:1071](../../crates/dat/src/settings.rs#L1071), `mcp_doctor_scope` [settings.rs:1088](../../crates/dat/src/settings.rs#L1088), `agent_shell_rows` [settings.rs:1026](../../crates/dat/src/settings.rs#L1026), `box_memory_check` [settings.rs:1042](../../crates/dat/src/settings.rs#L1042), `prepare_subnets` [settings.rs:1270](../../crates/dat/src/settings.rs#L1270), `cidr_overlap` [settings.rs:1292](../../crates/dat/src/settings.rs#L1292).
+- `SECRET_KEYS` [settings/mod.rs:9](../../crates/dat/src/settings/mod.rs#L9): `GITHUB_TOKEN`, `GITLAB_TOKEN`, `BITBUCKET_EMAIL`, `BITBUCKET_TOKEN`, `JIRA_EMAIL`, `JIRA_TOKEN`. `chat_keys` [settings/mod.rs:27](../../crates/dat/src/settings/mod.rs#L27) adds each `chat::PROVIDERS` key.
+- `identifier` [settings/mod.rs:31](../../crates/dat/src/settings/mod.rs#L31): `[A-Za-z0-9_-]+`, used for profile and repo names.
+- `atomic_write` [settings/mod.rs:37](../../crates/dat/src/settings/mod.rs#L37): temp file in the same dir, fsync, rename; `private` forces 0600, else keeps the old mode (default 0644).
+- `settings_lock` [settings/workers.rs:150](../../crates/dat/src/settings/workers.rs#L150): `flock` on `data/settings.lock`, shared by the app, the CLI and `flow/`.
+- `read` [settings/mod.rs:80](../../crates/dat/src/settings/mod.rs#L80): JSON for the Settings tab: profile list, tracker, `review_auto`, repos, `overrides` (`has_overrides` [settings/workers.rs:134](../../crates/dat/src/settings/workers.rs#L134)), secrets as `{key, configured}` only, installed packages.
+- `apply` [settings/apply.rs:52](../../crates/dat/src/settings/apply.rs#L52): actions `save`, `profile`, `doctor`, `reset`, `overlay`, `secret`, `install`, `remove`, `skill`, `workers`, `workers-save`. See [Settings flows](#settings-read-save-and-secret-storage).
+- `validate_api` [settings/apply.rs:38](../../crates/dat/src/settings/apply.rs#L38): HTTPS, host, no userinfo, query or fragment.
+- `save_secret` [settings/secret.rs:3](../../crates/dat/src/settings/secret.rs#L3): allowed key set, value trimmed and unquoted, single line without quotes; empty value deletes the key; `.env` rewritten 0600; keeps `config/credentials.yaml` in sync for credential keys.
+- `install` / `install_checkout` [settings/install.rs:3](../../crates/dat/src/settings/install.rs#L3), [settings/install.rs:45](../../crates/dat/src/settings/install.rs#L45): shallow `--no-checkout` clone with hooks off and `protocol.file.allow=never`, then copies only `package.json`, `_common.md`, `triage.md`, `work.md`, `review.md` (regular blobs up to 1 MB), validates in staging, records `source.json`. Engine must be `single_agent`; ids are never overwritten. Package format: [02-agent-runtime.md](02-agent-runtime.md).
+- `workers_read` / `workers_save` [settings/workers.rs:158](../../crates/dat/src/settings/workers.rs#L158), [settings/workers.rs:262](../../crates/dat/src/settings/workers.rs#L262), `splice_workers` [settings/workers.rs:174](../../crates/dat/src/settings/workers.rs#L174), `verify_splice` [settings/workers.rs:214](../../crates/dat/src/settings/workers.rs#L214): rewrite only the `workers:` block of the local `profile.yaml`, guarded by a revision digest. Details in [04-workers.md](04-workers.md).
+- `revision` [settings/mod.rs:200](../../crates/dat/src/settings/mod.rs#L200): hash of `config/active_profile`, `config/agents.yaml`, `config/credentials.yaml`, `.env`, the default, team and local `profile.yaml` and `repos.yaml`. `flow/` reloads when it changes.
+- `doctor` [settings/doctor.rs:77](../../crates/dat/src/settings/doctor.rs#L77), `doctor_workers` [settings/doctor.rs:33](../../crates/dat/src/settings/doctor.rs#L33), helpers `tmux_row` [settings/doctor.rs:50](../../crates/dat/src/settings/doctor.rs#L50), `mcp_doctor_scope` [settings/doctor.rs:67](../../crates/dat/src/settings/doctor.rs#L67), `agent_shell_rows` [settings/doctor.rs:5](../../crates/dat/src/settings/doctor.rs#L5), `box_memory_check` [settings/doctor.rs:21](../../crates/dat/src/settings/doctor.rs#L21), `prepare_subnets` [settings/subnets.rs:3](../../crates/dat/src/settings/subnets.rs#L3), `cidr_overlap` [settings/subnets.rs:25](../../crates/dat/src/settings/subnets.rs#L25).
 
 ### crates/dat/src/chat.rs
 
@@ -235,33 +235,33 @@ Responsibility: list chat providers and stream one reply.
 - `codex_prompt` [chat.rs:349](../../crates/dat/src/chat.rs#L349): Codex has no system prompt flag, so system and notes lead the prompt in `<instructions>`.
 - `subscription` [chat.rs:358](../../crates/dat/src/chat.rs#L358): see [Chat flow](#chat-request-routing-and-streaming).
 
-### crates/dat/src/mcp.rs
+### crates/dat/src/mcp/
 
 Responsibility: dat side of the gateway: merged `mcp.yaml`, validation, server add and
 tool listing, gateway container lifecycle, grants, prefetch, health, OAuth login.
 
-- `Gateway` trait [mcp.rs:10](../../crates/dat/src/mcp.rs#L10) (`ready`, `prefetch`), real one `Docker` [mcp.rs:19](../../crates/dat/src/mcp.rs#L19); tests swap in `worker::testing::FakeGateway`. `prepare` [mcp.rs:41](../../crates/dat/src/mcp.rs#L41): job start for flow and `dat run`: `load`, `resolve_tools`, `ready` (start the gateway, health of every needed server, `on_health` per server), `McpUnavailable` if any is down, prefetch into `input`. Returns `(cfg, tools)` only for a role with `mcp:` entries; a prefetch-only role gets no grant.
-- `load` [mcp.rs:65](../../crates/dat/src/mcp.rs#L65): `layered(.., "mcp.yaml")`; a relative `ca_file` resolves to `config/local/<p>/<f>` if present else `profiles/<p>/<f>`.
-- `resolve_tools` [mcp.rs:79](../../crates/dat/src/mcp.rs#L79): role `server:tool` refs to a server to tools map; `*` = every listed tool; unknown server, tool or prefetch set is an error naming the role.
-- `add` [mcp.rs:99](../../crates/dat/src/mcp.rs#L99): writes a server with empty `tools` to the personal `mcp.yaml`; `bearer` stores the token as `MCP_<NAME>_TOKEN` via `save_secret`; `oauth` writes `auth: {oauth: {}}`.
-- `upstream_tools` [mcp.rs:129](../../crates/dat/src/mcp.rs#L129): `GET /tools/<server>` on the host API.
-- `allow_tools` [mcp.rs:135](../../crates/dat/src/mcp.rs#L135): replaces the whole `tools` map of a server in the personal file; servers only in the team file cannot be edited here.
-- `chat_grant` [mcp.rs:152](../../crates/dat/src/mcp.rs#L152): every listed tool of the chosen servers, `max_calls: 100`, expires in 900 s.
-- `grant_for` [mcp.rs:289](../../crates/dat/src/mcp.rs#L289): per job attempt; `max_calls = mcp_max_calls`, expires `timeout_secs + 300` s.
-- `write_grant` [mcp.rs:279](../../crates/dat/src/mcp.rs#L279), `grant_path` [mcp.rs:165](../../crates/dat/src/mcp.rs#L165), `sweep_expired_grants` [mcp.rs:463](../../crates/dat/src/mcp.rs#L463) (skips `.tmp`; also drops worker grant records past `expires`, or never started after 7 days).
-- Worker grants: `WorkerGrant` [mcp.rs:302](../../crates/dat/src/mcp.rs#L302) (`Debug` leaves out the key; `deadlines` = server `timeout_secs` + 30 s). `worker_grant` [mcp.rs:355](../../crates/dat/src/mcp.rs#L355) writes a new key and record `g<16 hex>` (0600) and no grant file. `probe_grant` [mcp.rs:362](../../crates/dat/src/mcp.rs#L362): `dat worker check`'s probe, every listed tool, one call, live at once. `bind_worker_grant` [mcp.rs:388](../../crates/dat/src/mcp.rs#L388) ties a record to one op. `activate_worker_grant` [mcp.rs:401](../../crates/dat/src/mcp.rs#L401) sets `expires` = start + `timeout_secs` + 300 once, and writes the grant file while unexpired. `revoke_worker_op` [mcp.rs:421](../../crates/dat/src/mcp.rs#L421) / `revoke_worker_grant` [mcp.rs:441](../../crates/dat/src/mcp.rs#L441) delete the grant file, then the record; a record whose file could not go stays for a later revoke.
-- `validate` [mcp.rs:169](../../crates/dat/src/mcp.rs#L169): server names, bearer key present in `.env`, `timeout_secs < 60`, readable PEM `ca_file`, prefetch entries refer to listed tools.
-- Constants [mcp.rs:198](../../crates/dat/src/mcp.rs#L198): container `dat-mcp`, egress network `dat-mcp-out`, host API `http://127.0.0.1:8781`. `AGENT_PORT` 8782 and `agent_endpoint` [mcp.rs:204](../../crates/dat/src/mcp.rs#L204), [mcp.rs:206](../../crates/dat/src/mcp.rs#L206); `LAYOUT` "2" [mcp.rs:212](../../crates/dat/src/mcp.rs#L212): a gateway with another `dat.mcp.layout` label is `outdated` like one of another image [mcp.rs:222](../../crates/dat/src/mcp.rs#L222).
-- `gateway_args` [mcp.rs:230](../../crates/dat/src/mcp.rs#L230): `--read-only --cap-drop ALL no-new-privileges --memory 512m --cpus 1 --user <uid:gid> --restart unless-stopped`, labels `dat.mcp.image=<id>` and `dat.mcp.layout=2`, `-p 127.0.0.1:8781:8781`, `-p 127.0.0.1:8782:8080`, mounts `etc:ro`, `grants:ro`, `oauth:rw`, `audit:rw`. No `-e`: secrets come from files.
-- `host_token` [mcp.rs:268](../../crates/dat/src/mcp.rs#L268) creates `etc/host.token` (32 chars, 0600) once; `read_host_token` [mcp.rs:264](../../crates/dat/src/mcp.rs#L264) never creates it.
-- `lock` [mcp.rs:549](../../crates/dat/src/mcp.rs#L549): `flock` on `data/mcp/.lock`, taken on the blocking pool.
-- `resolved_config` [mcp.rs:599](../../crates/dat/src/mcp.rs#L599), `resolve_relative` [mcp.rs:520](../../crates/dat/src/mcp.rs#L520): prefetch args `now` and `-<duration>` become absolute times in the tool's `time_range.unit`; `ca_file` becomes `<server>.ca.pem`.
-- `ensure_gateway` [mcp.rs:612](../../crates/dat/src/mcp.rs#L612): see [Gateway lifecycle](#gateway-start-and-reload).
-- `call_timeout` [mcp.rs:674](../../crates/dat/src/mcp.rs#L674): 10 s, 60 s for `/oauth/`, 300 s for `/prefetch/`. `reload` [mcp.rs:697](../../crates/dat/src/mcp.rs#L697): 20 tries, 250 ms apart.
-- `health` [mcp.rs:711](../../crates/dat/src/mcp.rs#L711), `unhealthy` [mcp.rs:720](../../crates/dat/src/mcp.rs#L720), `settle` / `needed_health` [mcp.rs:727](../../crates/dat/src/mcp.rs#L727), [mcp.rs:741](../../crates/dat/src/mcp.rs#L741): poll every 500 ms up to 15 s while a needed server is `down: not connected yet`.
-- `status` [mcp.rs:747](../../crates/dat/src/mcp.rs#L747): `dat mcp status`; never starts the gateway or creates files.
-- `prefetch` [mcp.rs:767](../../crates/dat/src/mcp.rs#L767): rewrites `gateway.json` with fresh relative times and reloads under the lock, then `POST /prefetch/<set>` outside it.
-- `parse_cb` [mcp.rs:787](../../crates/dat/src/mcp.rs#L787), `login_start` [mcp.rs:824](../../crates/dat/src/mcp.rs#L824), `login_finish` [mcp.rs:834](../../crates/dat/src/mcp.rs#L834): see [MCP server add and OAuth](#mcp-server-add-and-oauth-login).
+- `Gateway` trait [mcp/mod.rs:10](../../crates/dat/src/mcp/mod.rs#L10) (`ready`, `prefetch`), real one `Docker` [mcp/mod.rs:19](../../crates/dat/src/mcp/mod.rs#L19); tests swap in `worker::testing::FakeGateway`. `prepare` [mcp/mod.rs:41](../../crates/dat/src/mcp/mod.rs#L41): job start for flow and `dat run`: `load`, `resolve_tools`, `ready` (start the gateway, health of every needed server, `on_health` per server), `McpUnavailable` if any is down, prefetch into `input`. Returns `(cfg, tools)` only for a role with `mcp:` entries; a prefetch-only role gets no grant.
+- `load` [mcp/mod.rs:65](../../crates/dat/src/mcp/mod.rs#L65): `layered(.., "mcp.yaml")`; a relative `ca_file` resolves to `config/local/<p>/<f>` if present else `profiles/<p>/<f>`.
+- `resolve_tools` [mcp/mod.rs:79](../../crates/dat/src/mcp/mod.rs#L79): role `server:tool` refs to a server to tools map; `*` = every listed tool; unknown server, tool or prefetch set is an error naming the role.
+- `add` [mcp/mod.rs:99](../../crates/dat/src/mcp/mod.rs#L99): writes a server with empty `tools` to the personal `mcp.yaml`; `bearer` stores the token as `MCP_<NAME>_TOKEN` via `save_secret`; `oauth` writes `auth: {oauth: {}}`.
+- `upstream_tools` [mcp/mod.rs:129](../../crates/dat/src/mcp/mod.rs#L129): `GET /tools/<server>` on the host API.
+- `allow_tools` [mcp/mod.rs:135](../../crates/dat/src/mcp/mod.rs#L135): replaces the whole `tools` map of a server in the personal file; servers only in the team file cannot be edited here.
+- `chat_grant` [mcp/mod.rs:152](../../crates/dat/src/mcp/mod.rs#L152): every listed tool of the chosen servers, `max_calls: 100`, expires in 900 s.
+- `grant_for` [mcp/mod.rs:289](../../crates/dat/src/mcp/mod.rs#L289): per job attempt; `max_calls = mcp_max_calls`, expires `timeout_secs + 300` s.
+- `write_grant` [mcp/mod.rs:279](../../crates/dat/src/mcp/mod.rs#L279), `grant_path` [mcp/mod.rs:165](../../crates/dat/src/mcp/mod.rs#L165), `sweep_expired_grants` [mcp/mod.rs:463](../../crates/dat/src/mcp/mod.rs#L463) (skips `.tmp`; also drops worker grant records past `expires`, or never started after 7 days).
+- Worker grants: `WorkerGrant` [mcp/mod.rs:302](../../crates/dat/src/mcp/mod.rs#L302) (`Debug` leaves out the key; `deadlines` = server `timeout_secs` + 30 s). `worker_grant` [mcp/mod.rs:355](../../crates/dat/src/mcp/mod.rs#L355) writes a new key and record `g<16 hex>` (0600) and no grant file. `probe_grant` [mcp/mod.rs:362](../../crates/dat/src/mcp/mod.rs#L362): `dat worker check`'s probe, every listed tool, one call, live at once. `bind_worker_grant` [mcp/mod.rs:388](../../crates/dat/src/mcp/mod.rs#L388) ties a record to one op. `activate_worker_grant` [mcp/mod.rs:401](../../crates/dat/src/mcp/mod.rs#L401) sets `expires` = start + `timeout_secs` + 300 once, and writes the grant file while unexpired. `revoke_worker_op` [mcp/mod.rs:421](../../crates/dat/src/mcp/mod.rs#L421) / `revoke_worker_grant` [mcp/mod.rs:441](../../crates/dat/src/mcp/mod.rs#L441) delete the grant file, then the record; a record whose file could not go stays for a later revoke.
+- `validate` [mcp/mod.rs:169](../../crates/dat/src/mcp/mod.rs#L169): server names, bearer key present in `.env`, `timeout_secs < 60`, readable PEM `ca_file`, prefetch entries refer to listed tools.
+- Constants [mcp/mod.rs:198](../../crates/dat/src/mcp/mod.rs#L198): container `dat-mcp`, egress network `dat-mcp-out`, host API `http://127.0.0.1:8781`. `AGENT_PORT` 8782 and `agent_endpoint` [mcp/mod.rs:204](../../crates/dat/src/mcp/mod.rs#L204), [mcp/mod.rs:206](../../crates/dat/src/mcp/mod.rs#L206); `LAYOUT` "2" [mcp/mod.rs:212](../../crates/dat/src/mcp/mod.rs#L212): a gateway with another `dat.mcp.layout` label is `outdated` like one of another image [mcp/mod.rs:222](../../crates/dat/src/mcp/mod.rs#L222).
+- `gateway_args` [mcp/mod.rs:230](../../crates/dat/src/mcp/mod.rs#L230): `--read-only --cap-drop ALL no-new-privileges --memory 512m --cpus 1 --user <uid:gid> --restart unless-stopped`, labels `dat.mcp.image=<id>` and `dat.mcp.layout=2`, `-p 127.0.0.1:8781:8781`, `-p 127.0.0.1:8782:8080`, mounts `etc:ro`, `grants:ro`, `oauth:rw`, `audit:rw`. No `-e`: secrets come from files.
+- `host_token` [mcp/mod.rs:268](../../crates/dat/src/mcp/mod.rs#L268) creates `etc/host.token` (32 chars, 0600) once; `read_host_token` [mcp/mod.rs:264](../../crates/dat/src/mcp/mod.rs#L264) never creates it.
+- `lock` [mcp/mod.rs:549](../../crates/dat/src/mcp/mod.rs#L549): `flock` on `data/mcp/.lock`, taken on the blocking pool.
+- `resolved_config` [mcp/mod.rs:599](../../crates/dat/src/mcp/mod.rs#L599), `resolve_relative` [mcp/mod.rs:520](../../crates/dat/src/mcp/mod.rs#L520): prefetch args `now` and `-<duration>` become absolute times in the tool's `time_range.unit`; `ca_file` becomes `<server>.ca.pem`.
+- `ensure_gateway` [mcp/mod.rs:612](../../crates/dat/src/mcp/mod.rs#L612): see [Gateway lifecycle](#gateway-start-and-reload).
+- `call_timeout` [mcp/mod.rs:674](../../crates/dat/src/mcp/mod.rs#L674): 10 s, 60 s for `/oauth/`, 300 s for `/prefetch/`. `reload` [mcp/mod.rs:697](../../crates/dat/src/mcp/mod.rs#L697): 20 tries, 250 ms apart.
+- `health` [mcp/mod.rs:711](../../crates/dat/src/mcp/mod.rs#L711), `unhealthy` [mcp/mod.rs:720](../../crates/dat/src/mcp/mod.rs#L720), `settle` / `needed_health` [mcp/mod.rs:727](../../crates/dat/src/mcp/mod.rs#L727), [mcp/mod.rs:741](../../crates/dat/src/mcp/mod.rs#L741): poll every 500 ms up to 15 s while a needed server is `down: not connected yet`.
+- `status` [mcp/mod.rs:747](../../crates/dat/src/mcp/mod.rs#L747): `dat mcp status`; never starts the gateway or creates files.
+- `prefetch` [mcp/mod.rs:767](../../crates/dat/src/mcp/mod.rs#L767): rewrites `gateway.json` with fresh relative times and reloads under the lock, then `POST /prefetch/<set>` outside it.
+- `parse_cb` [mcp/mod.rs:787](../../crates/dat/src/mcp/mod.rs#L787), `login_start` [mcp/mod.rs:824](../../crates/dat/src/mcp/mod.rs#L824), `login_finish` [mcp/mod.rs:834](../../crates/dat/src/mcp/mod.rs#L834): see [MCP server add and OAuth](#mcp-server-add-and-oauth-login).
 
 ### crates/core/src/mcp.rs
 
@@ -385,7 +385,7 @@ flowchart TD
 
 Three layers for `profile.yaml` (default, team, local), two for `repos.yaml` and
 `mcp.yaml` (team, local). `workers:` and `remote:` are refused outside the local layer.
-Refs: `load` [profile.rs:949](../../crates/dat/src/profile.rs#L949), `merge` [profile.rs:860](../../crates/dat/src/profile.rs#L860), `layered` [profile.rs:908](../../crates/dat/src/profile.rs#L908).
+Refs: `load` [profile/mod.rs:277](../../crates/dat/src/profile/mod.rs#L277), `merge` [profile/mod.rs:188](../../crates/dat/src/profile/mod.rs#L188), `layered` [profile/mod.rs:236](../../crates/dat/src/profile/mod.rs#L236).
 
 ### Checkout resolution
 
@@ -407,7 +407,7 @@ flowchart TD
 
 `local` repos never get a managed clone. The token is fetched by the helper per Git
 call (`dat --root R git-credential --provider P --host H`), so it is never in argv or
-Git config. Refs: `ensure_source` [profile.rs:722](../../crates/dat/src/profile.rs#L722), `managed_source` [profile.rs:779](../../crates/dat/src/profile.rs#L779), `git_credential` [config.rs:607](../../crates/dat/src/config.rs#L607).
+Git config. Refs: `ensure_source` [profile/repo.rs:211](../../crates/dat/src/profile/repo.rs#L211), `managed_source` [profile/repo.rs:285](../../crates/dat/src/profile/repo.rs#L285), `git_credential` [config.rs:607](../../crates/dat/src/config.rs#L607).
 
 ### Settings read, save and secret storage
 
@@ -434,7 +434,7 @@ sequenceDiagram
 - `reset` deletes `config/local/<p>/` but keeps non-empty `workers:` and `remote:` blocks (rewritten 0600 if `remote` is present).
 - `overlay` (from Chat) replaces one whole personal file (`profile.yaml`, `repos.yaml`, `mcp.yaml`) and rolls back if the profile no longer loads or new MCP validation problems appear.
 - `remove` refuses bundled `team`/`opus-light` and packages used by unfinished runs.
-Refs: `apply` [settings.rs:530](../../crates/dat/src/settings.rs#L530), `save_secret` [settings.rs:816](../../crates/dat/src/settings.rs#L816).
+Refs: `apply` [settings/apply.rs:52](../../crates/dat/src/settings/apply.rs#L52), `save_secret` [settings/secret.rs:3](../../crates/dat/src/settings/secret.rs#L3).
 
 ### Credential lookup order
 
@@ -487,7 +487,7 @@ flowchart TD
 Each row is `{name, ok, warn?, detail}`; `dat doctor` prints `ok`, `warn` or `FIX` and
 exits 1 if any row is not ok. CLI logins (`acli`, `bkt`) are only checked for presence;
 `gh`/`glab` tokens are actually read. MCP rows appear only when the active profile's
-`mcp.yaml` has servers or fails to parse. Refs: `doctor` [settings.rs:1098](../../crates/dat/src/settings.rs#L1098), `mcp_doctor_scope` [settings.rs:1088](../../crates/dat/src/settings.rs#L1088), `Cmd::Doctor` in [`main.rs:1123`](../../crates/dat/src/main.rs#L1123).
+`mcp.yaml` has servers or fails to parse. Refs: `doctor` [settings/doctor.rs:77](../../crates/dat/src/settings/doctor.rs#L77), `mcp_doctor_scope` [settings/doctor.rs:67](../../crates/dat/src/settings/doctor.rs#L67), `Cmd::Doctor` in [`main.rs:479`](../../crates/dat/src/main.rs#L479).
 
 ### Chat request routing and streaming
 
@@ -532,7 +532,7 @@ sequenceDiagram
 - Codex: `codex exec --json --ephemeral --dangerously-bypass-approvals-and-sandbox`, `model_reasoning_effort` for low/medium/high, prompt from stdin; only whole `item.completed` messages are emitted; cost is `null`.
 - A retry on another subscription emits `reset` first. Whole history is resent each turn. Each read is bounded by 600 s.
 - `_cleanup` removes the container, the proxy allow file and the chat grant on drop.
-Refs: `reply` [chat.rs:92](../../crates/dat/src/chat.rs#L92), `subscription` [chat.rs:358](../../crates/dat/src/chat.rs#L358), `docker_args` [chat.rs:217](../../crates/dat/src/chat.rs#L217), `compatible` [chat.rs:102](../../crates/dat/src/chat.rs#L102), `Cmd::Chat` in [`main.rs:1263`](../../crates/dat/src/main.rs#L1263).
+Refs: `reply` [chat.rs:92](../../crates/dat/src/chat.rs#L92), `subscription` [chat.rs:358](../../crates/dat/src/chat.rs#L358), `docker_args` [chat.rs:217](../../crates/dat/src/chat.rs#L217), `compatible` [chat.rs:102](../../crates/dat/src/chat.rs#L102), `Cmd::Chat` in [`main.rs:625`](../../crates/dat/src/main.rs#L625).
 
 ### Chat settings proposal
 
@@ -555,9 +555,9 @@ sequenceDiagram
 ```
 
 The model sees `/config/profiles` and `/config/local` read-only; `.env` is never mounted
-or writable through this action. Refs: `CONFIG_NOTE` [chat.rs:334](../../crates/dat/src/chat.rs#L334), overlay action [settings.rs:737](../../crates/dat/src/settings.rs#L737).
+or writable through this action. Refs: `CONFIG_NOTE` [chat.rs:334](../../crates/dat/src/chat.rs#L334), overlay action [settings/apply.rs:254](../../crates/dat/src/settings/apply.rs#L254).
 
-A `dat-skill:<name>` block works the same way with action `skill` ([settings.rs:785](../../crates/dat/src/settings.rs#L785)): name must be letters, digits, `-`, `_`; content needs frontmatter with `description:` and at most 64 KiB; a symlinked `skills/<name>` is refused. It writes `skills/<name>/SKILL.md` (tracked, shared once committed) with no rollback, and Claude chats mount it from the next message.
+A `dat-skill:<name>` block works the same way with action `skill` ([settings/apply.rs:374](../../crates/dat/src/settings/apply.rs#L374)): name must be letters, digits, `-`, `_`; content needs frontmatter with `description:` and at most 64 KiB; a symlinked `skills/<name>` is refused. It writes `skills/<name>/SKILL.md` (tracked, shared once committed) with no rollback, and Claude chats mount it from the next message.
 
 ### MCP server add and OAuth login
 
@@ -599,7 +599,7 @@ sequenceDiagram
 
 The callback waits up to 5 minutes; each socket read 5 s. `--origins-only` prints the
 origins and exits (used by the app before confirming). Later refreshes go through the
-rmcp `FileStore` inside the gateway. Refs: `add` [mcp.rs:99](../../crates/dat/src/mcp.rs#L99), `allow_tools` [mcp.rs:135](../../crates/dat/src/mcp.rs#L135), `login_start` [mcp.rs:824](../../crates/dat/src/mcp.rs#L824), `login_finish` [mcp.rs:834](../../crates/dat/src/mcp.rs#L834), `start` [oauth.rs:232](../../crates/mcp-gateway/src/oauth.rs#L232), `finish` [oauth.rs:276](../../crates/mcp-gateway/src/oauth.rs#L276).
+rmcp `FileStore` inside the gateway. Refs: `add` [mcp/mod.rs:99](../../crates/dat/src/mcp/mod.rs#L99), `allow_tools` [mcp/mod.rs:135](../../crates/dat/src/mcp/mod.rs#L135), `login_start` [mcp/mod.rs:824](../../crates/dat/src/mcp/mod.rs#L824), `login_finish` [mcp/mod.rs:834](../../crates/dat/src/mcp/mod.rs#L834), `start` [oauth.rs:232](../../crates/mcp-gateway/src/oauth.rs#L232), `finish` [oauth.rs:276](../../crates/mcp-gateway/src/oauth.rs#L276).
 
 ### Gateway start and reload
 
@@ -629,13 +629,13 @@ The agent port 8080 is reachable on `dat-agents` and, for worker calls relayed b
 laptop, published on `127.0.0.1:8782`; the host port is published on `127.0.0.1:8781`. A
 gateway made by an older dat (no `dat.mcp.layout=2`, so no 8782) is recreated like an
 outdated image, once no grant is live. Upstream traffic leaves via `dat-mcp-out`, not via dat-proxy.
-Refs: `ensure_gateway` [mcp.rs:612](../../crates/dat/src/mcp.rs#L612), `gateway_args` [mcp.rs:230](../../crates/dat/src/mcp.rs#L230), `State::reload` [state.rs:36](../../crates/mcp-gateway/src/state.rs#L36).
+Refs: `ensure_gateway` [mcp/mod.rs:612](../../crates/dat/src/mcp/mod.rs#L612), `gateway_args` [mcp/mod.rs:230](../../crates/dat/src/mcp/mod.rs#L230), `State::reload` [state.rs:36](../../crates/mcp-gateway/src/state.rs#L36).
 
 ### Job MCP preparation and grant
 
 ```mermaid
 flowchart TD
-  A["role mcp + repo mcp entries merged in flow.rs"] --> B{"any mcp or prefetch?"}
+  A["role mcp + repo mcp entries merged in flow/"] --> B{"any mcp or prefetch?"}
   B -- no --> Z["no MCP"]
   B -- yes --> C["mcp::prepare: load + resolve_tools"]
   C --> D["Gateway.ready: ensure_gateway, needed_health"]
@@ -651,11 +651,11 @@ flowchart TD
   W2 --> W3["worker: --mcp-config http://dat-mcp-fwd-ROOT:8080/S"]
 ```
 
-Codex models cannot use MCP ([`runner.rs:760`](../../crates/dat/src/runner.rs#L760)). The finalize step clears MCP. The serve
+Codex models cannot use MCP ([`runner/launch.rs:88`](../../crates/dat/src/runner/launch.rs#L88)). The finalize step clears MCP. The serve
 loop sweeps expired grants and closes inbox items once health is ok again
-([`flow.rs:1392`](../../crates/dat/src/flow.rs#L1392), `mcp_recheck`). A worker job's grant file
+([`flow/job.rs:492`](../../crates/dat/src/flow/job.rs#L492), `mcp_recheck`). A worker job's grant file
 is written when the worker reports the job started (`{"mcp": "started"}`), so its expiry runs from
-the start, not the queueing. Refs: `mcp_prepare` in [`flow.rs:1378`](../../crates/dat/src/flow.rs#L1378), the grant choice [`flow.rs:1228`](../../crates/dat/src/flow.rs#L1228), `prepare` [mcp.rs:41](../../crates/dat/src/mcp.rs#L41), `grant_for` [mcp.rs:289](../../crates/dat/src/mcp.rs#L289), `worker_grant` [mcp.rs:355](../../crates/dat/src/mcp.rs#L355), runner args in [02-agent-runtime.md](02-agent-runtime.md).
+the start, not the queueing. Refs: `mcp_prepare` in [`flow/job.rs:478`](../../crates/dat/src/flow/job.rs#L478), the grant choice [`flow/job.rs:322`](../../crates/dat/src/flow/job.rs#L322), `prepare` [mcp/mod.rs:41](../../crates/dat/src/mcp/mod.rs#L41), `grant_for` [mcp/mod.rs:289](../../crates/dat/src/mcp/mod.rs#L289), `worker_grant` [mcp/mod.rs:355](../../crates/dat/src/mcp/mod.rs#L355), runner args in [02-agent-runtime.md](02-agent-runtime.md).
 
 ### MCP gateway request path
 
@@ -737,7 +737,7 @@ sequenceDiagram
 ```
 
 Prefetch skips `deny_args`, arg limits and the call budget, but not exposure, cap,
-redaction or audit (`via: prefetch`). Refs: `prefetch` [mcp.rs:767](../../crates/dat/src/mcp.rs#L767), `prefetch` [host_api.rs:68](../../crates/mcp-gateway/src/host_api.rs#L68).
+redaction or audit (`via: prefetch`). Refs: `prefetch` [mcp/mod.rs:767](../../crates/dat/src/mcp/mod.rs#L767), `prefetch` [host_api.rs:68](../../crates/mcp-gateway/src/host_api.rs#L68).
 
 ## Configuration reference
 
@@ -843,7 +843,7 @@ Environment variables read by code: `DAT_ROOT`, `DAT_PROFILE`, `HOME`; in the ga
 | `.env` | `save_secret`, `credentials-add.sh`, `chatgpt_auth` refresh | 0600, atomic rename. |
 | `config/active_profile` | settings `profile` | Plain name. |
 | `config/local/<p>/profile.yaml`, `repos.yaml` | settings `save`, `reset`, `overlay`, `workers-save`, `remote_cli` | Diff vs team file; `remote:` writes are 0600. |
-| `config/local/<p>/mcp.yaml` | `mcp::add`, `allow_tools`, settings `overlay` | `mcp.rs` writes 0600 in a 0700 dir; `overlay` keeps the mode. |
+| `config/local/<p>/mcp.yaml` | `mcp::add`, `allow_tools`, settings `overlay` | `mcp/` writes 0600 in a 0700 dir; `overlay` keeps the mode. |
 | `config/credentials.yaml` | `save_secret` (keeps ids in sync) | Only if it already exists. |
 | `data/settings.lock` | `settings_lock` | flock. |
 | `data/repos/<vcs>[/<host-port>]/<remote>.git` | `ensure_source` | Bare managed clones. |
@@ -889,12 +889,12 @@ changes under unfinished runs. Schema: [01-orchestrator.md](01-orchestrator.md).
 Run with `cargo test -p dat` and `cargo test -p dat-mcp`.
 
 - `config.rs` `secrets_tests`: `.env` parsing and credential discovery, ChatGPT login copy without refresh token, `token_var` never refreshes, usage mapping.
-- `profile.rs` tests: layering and render, workers and remote only in the local layer, worker validation (shared fixture `tests/fixtures/workers/cases.json`), stack validation, `from` file permissions, byte sizes, repo JSON round trip.
-- `settings.rs` tests: workers splice and revision guard, secrets private and not echoed (`secrets_are_private_not_echoed_and_cannot_inject_other_keys`), save preserves repo commands, reset keeps workers and remote, lock ordering, GitLab URL normalization, chat overlay rollback, credential pool sync, package installer, doctor tmux/MCP/box rows, subnet overlap.
+- `profile/` tests: layering and render, workers and remote only in the local layer, worker validation (shared fixture `tests/fixtures/workers/cases.json`), stack validation, `from` file permissions, byte sizes, repo JSON round trip.
+- `settings/` tests: workers splice and revision guard, secrets private and not echoed (`secrets_are_private_not_echoed_and_cannot_inject_other_keys`), save preserves repo commands, reset keeps workers and remote, lock ordering, GitLab URL normalization, chat overlay rollback, credential pool sync, package installer, doctor tmux/MCP/box rows, subnet overlap.
 - `chat.rs` tests: transcript format, subscription choice and rotation, hardened `docker run` args for Claude, Codex and MCP, Codex prompt.
-- `mcp.rs` tests: add/allow/chat grant, OAuth callback parsing, resolve and validate, layered mcp.yaml, hardened gateway args, grant sweep, relative prefetch times, RFC 3339, host token 0600, `ca_file` resolution, `settle`, read-only `status`.
+- `mcp/` tests: add/allow/chat grant, OAuth callback parsing, resolve and validate, layered mcp.yaml, hardened gateway args, grant sweep, relative prefetch times, RFC 3339, host token 0600, `ca_file` resolution, `settle`, read-only `status`.
 - `crates/core/src/mcp.rs` tests: spec example parse, auth wire forms and rejections, JSON round trip, forwarder headers, error ids and `Debug` hiding the key (`forwarder_wire_and_errors` [core/src/mcp.rs:277](../../crates/core/src/mcp.rs#L277)).
-- `mcp.rs` worker grant tests: recorded first and live only from the job's start, revoke keeps a record whose grant file won't go, unknown server refused, records swept (`a_worker_grant_is_recorded_first_and_lives_only_from_the_jobs_start` and following); `an_older_gateway_layout_is_outdated`.
+- `mcp/` worker grant tests: recorded first and live only from the job's start, revoke keeps a record whose grant file won't go, unknown server refused, records swept (`a_worker_grant_is_recorded_first_and_lives_only_from_the_jobs_start` and following); `an_older_gateway_layout_is_outdated`.
 - Gateway unit tests: `grants.rs`, `audit.rs`, `cap.rs` (truncation, redaction forms), `limits.rs` (defaults, clamps, units, overflow).
 - `crates/mcp-gateway/tests/gateway.rs` (with `tests/fake`): grants enforced, exposure and `deny_args`, upstream down, fail closed, host listener auth, OAuth login/refresh/needs_login, reprobe, timeout bound, bad `ca_file`, agent listener body limit (`agent_listener_takes_requests_up_to_the_forwarders_limit` [gateway.rs:110](../../crates/mcp-gateway/tests/gateway.rs#L110)); `loki_fixture` needs `DAT_MCP_FIXTURE_URL` (`scripts/mcp-e2e.sh --gateway-tests`).
 - `crates/mcp-gateway/tests/forward.rs`: allowed headers only, 405/404/408/413 answered by the forwarder itself, a daemon that hangs up, never reads, or sends a garbled, unterminated or over-long line gives `OUTCOME_UNKNOWN`, `probe` counts tools ([forward.rs:44](../../crates/mcp-gateway/tests/forward.rs#L44)-[forward.rs:173](../../crates/mcp-gateway/tests/forward.rs#L173)). Worker-side routing and relay tests are listed in [04-workers.md](04-workers.md#tests).

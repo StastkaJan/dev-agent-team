@@ -1,6 +1,6 @@
 use super::*;
 
-/// Project-defined runtime for gates, run in a Sysbox box (stack.rs).
+/// Project-defined runtime for gates, run in a Sysbox box (stack/).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Stack {

@@ -18,7 +18,7 @@ interface TermCred {
   five_hour: number | null; seven_day: number | null; automatic: boolean;
 }
 
-/// claude/codex: the agent a command starts, which runs in the agent container (term.rs AGENT_COMMANDS).
+/// claude/codex: the agent a command starts, which runs in the agent container (term/mod.rs AGENT_COMMANDS).
 const agentOf = (command: string) => {
   const w = command.trim().split(/\s+/)[0];
   return w === "claude" || w === "codex" ? w : null;

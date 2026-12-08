@@ -133,8 +133,8 @@ and effort are not secrets, so they go on the command line.
     `jobs.effort` records the requested value.
 
 ## Port from `main`
-`runner.rs` (job runs, stream parsing), `stack.rs` (boxes, compose overrides, egress, admission
-limits), `boxshell/`, `gates.rs`, `crates/proxy`, `git.rs` (worktrees), `agent_term.rs`, `images/`, `dat doctor`'s box
+`runner/` (job runs, stream parsing), `stack/` (boxes, compose overrides, egress, admission
+limits), `boxshell/`, `gates.rs`, `crates/proxy`, `git/` (worktrees), `agent_term.rs`, `images/`, `dat doctor`'s box
 checks (Sysbox registered, `nosuid,nodev` worktree mount, budget fit, preload images present).
 Split `stack.rs` along naming / admit / egress / images / compose.
 

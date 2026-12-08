@@ -135,7 +135,7 @@ pub struct Shipped {
     pub peer_bares: std::collections::BTreeMap<String, PathBuf>,
 }
 
-/// Everything `stack.rs` needs for one run; owned, so it can travel to a worker later (#6).
+/// Everything `stack` needs for one run; owned, so it can travel to a worker later (#6).
 #[derive(Clone)]
 pub struct Target {
     pub root: PathBuf,

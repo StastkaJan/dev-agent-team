@@ -394,7 +394,7 @@ The `dat` CLI wrappers, and the app's own files. All caller values reach argv as
 - `Reviews`: shows `cached("review_requests")`, then `review_requests`. "Review with team" calls `start_review`. Running and finished review runs come from `issues` ([`Reviews.tsx:16`](../../app/src/Reviews.tsx#L16)).
 - `usePackages`, `PackageSelect`, `StartButton`: `<dialog>` with package, subagents, Claude/Codex (single-agent review packages), host, and instructions ([`Packages.tsx:95`](../../app/src/Packages.tsx#L95)). `StartButton` takes an optional `repo` (Reviews passes the PR's repo) for the host list ([`Packages.tsx:95`](../../app/src/Packages.tsx#L95)).
 - `useHosts(repo, review)`: `hosts` once per `repo` / `review` ([`Packages.tsx:34`](../../app/src/Packages.tsx#L34)). `HostSelect`: a "Host" `<select>` from `hostOptions`. Hidden when `hasChoice` is false (only this machine). `withDefault={false}` (moves) drops Default and starts at a disabled "Choose…" ([`Packages.tsx:46`](../../app/src/Packages.tsx#L46)).
-- `Workflows`: one row per package and capability. The step lists `ISSUE`, `REVIEW`, `LIGHT_ISSUE`, `LIGHT_REVIEW` are hard-coded and kept in sync by hand with flow.rs and review.rs. `ESCALATED`, `WAITING_QUOTA` and `WAITING_HOST` count under every row (`ANY`). Counts come from `issues` ([`Workflows.tsx:77`](../../app/src/Workflows.tsx#L77)).
+- `Workflows`: one row per package and capability. The step lists `ISSUE`, `REVIEW`, `LIGHT_ISSUE`, `LIGHT_REVIEW` are hard-coded and kept in sync by hand with flow/ and review/. `ESCALATED`, `WAITING_QUOTA` and `WAITING_HOST` count under every row (`ANY`). Counts come from `issues` ([`Workflows.tsx:77`](../../app/src/Workflows.tsx#L77)).
 
 ### app/src/hosts.ts
 

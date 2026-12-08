@@ -67,7 +67,7 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   path for linked roots and the e2e boxes' memory were fixed).
 - **E1**: tests green (`30e5eb9`), `eval_summary.py` and its reference output in
   [docs/eval/](eval/) (`f1812fa`), edge fixture (`a5be37f`, 60 edges), `scripts/check`
-  (`78d5eac`, `a112f6b`), scripted e2e for both tracks in `crates/dat/src/flow_e2e.rs` (`598e478`).
+  (`78d5eac`, `a112f6b`), scripted e2e for both tracks in `crates/dat/src/flow_e2e/` (`598e478`).
   `cargo test -p dat` green 20 times in a row locally on 2026-12-05 after three flaky-test fixes
   (`0947000`, rekey keepalive). `scripts/check` runs in CI on every push (green since
   `b28cac5`). One rare failure of
@@ -109,7 +109,7 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   card's answer → next state, answers/feedback), `workflow::reviews_taken`; an escalation's card
   and its state in one transaction; taken review submissions close in the save's transaction.
   Not done: nothing in the compiler stops a new direct `save` call; today all 6 production call
-  sites are in `flow.rs`'s step, stop and poll paths.
+  sites are in `flow/`'s step, stop and poll paths.
 
 ### Accepted ADRs built on `refactor` (2026-12-05)
 - **0004**: one `Suspension {kind: quota|host|escalation|check, reason, resume, since, card}` in
@@ -285,7 +285,7 @@ Each is its own commit with a unit test; none needs the harness.
 - **`scripts/check`**, in this order: `cargo test --workspace` (default members); then
   `cargo clippy -p dat --lib --bins` as a report, not a gate (14 warnings today; don't apply
   `clippy --fix` blindly, its `cmp_owned` fix in `hosted_vcs.rs` changes the GitLab approver
-  comparison and its cast removals in `boxshell/guard.rs` break other targets). No rustfmt on
+  comparison and its cast removals in `boxshell/guard/` break other targets). No rustfmt on
   existing crates. `.github/workflows/check.yml` runs it on pull requests and pushes to `main`;
   a test that needs Docker or Sysbox the runner lacks is gated by an env var and listed in the
   script.
@@ -318,12 +318,12 @@ Each is its own commit with a unit test; none needs the harness.
 Entry: E1's split. If auth (401/403) is most of the connection escalations after `7a65a17`,
 ADR 0027's revisit applies and auth unification ([ADR 0006](adr/0006-connections-cli-logins-no-oauth.md))
 comes back instead.
-- `offline()` in `flow.rs` also counts: HTTP 5xx and 429, body-read errors, and `bkt` / `acli`
+- `offline()` in `flow/` also counts: HTTP 5xx and 429, body-read errors, and `bkt` / `acli`
   failures whose stderr matches a network pattern (listed next to `offline()`). 401/403 never
   count; they escalate at once with "log in again" in the card.
 - The Bitbucket client in `vcs.rs` gets the same 45 s timeout as `hosted_vcs.rs`.
 - ADR 0029, from the cards since the baseline: a failed `docker pull`
-  (`runner.rs`, a plain `ensure!` today) and request-send errors (`client error (SendRequest)`)
+  (`runner/`, a plain `ensure!` today) and request-send errors (`client error (SendRequest)`)
   count too; a state that only waits for the member (`worker_free` minus the posting states)
   keeps waiting on a lost connection and never escalates on one.
 - `offline()` is a classifier, not a state, so this change lands before E4 moves `App::step`.
@@ -368,7 +368,7 @@ Cause rows (reference window 2026-10-19..2026-11-14, [docs/eval/](eval/)):
 [workflows.md](parts/workflows.md#responsibility) (its state names, routes and removed states are
 the later target, not E4).
 
-**Spike first**, on an unmerged branch: move `review_loop` (`flow.rs`) with its tiebreak tail to
+**Spike first**, on an unmerged branch: move `review_loop` (`flow/`) with its tiebreak tail to
 the shape below. Record in this file: whether it needed a new persisted field, and whether any
 `Outcome` variant maps 1:1 to one next state. Either one means the shape is wrong; stop and
 revisit ADR 0027 before E4a.
@@ -419,7 +419,7 @@ compared against the baseline. Specs stay in these docs as proposals.
 | Show the root and profile in the app (Settings › Setup and the window title) | MANUAL.md › Run a second checkout on your real data | someone again mistakes a second checkout's test data for lost data (first seen 2026-12-07: a `refactor` app build showed e2e data, read as "no repos, lost connections") |
 | Numbered migrations (`PRAGMA user_version`) | data-model.md | the first schema change. Ship the version check one release earlier, in `dat`'s open and `dat-api`'s (`api/src/lib.rs` opens read-write); refuse a higher version; back up with `VACUUM INTO`; `dat_core::schema::SCHEMA` stays the test source; pattern in `crates/org/src/db.rs` |
 | Effects outbox for outbound writes | ADR 0013 (job effects cut) | a lost or doubled write is recorded, or crash-injection tests against today's guards (`intend_push`, `adopt_interrupted_push`, `finish_review`) fail. Those tests need a scripted VC fake that fails mid-call; the live DB has 0 `cleanup` rows, so `cleanup` checks need a fixture |
-| Auth unification, whoami + scope test, status chip, `relogin` card | ADR 0006, connectors.md | E2's split shows auth-caused escalations. Auth sites today: `tracker.rs`, `vcs.rs`, `hosted_vcs.rs`, `config.rs` (`provider_token`, `git_auth`, `git_credential`), `settings.rs`, `gates.rs`, `profile.rs`, `main.rs` (git-credential) |
+| Auth unification, whoami + scope test, status chip, `relogin` card | ADR 0006, connectors.md | E2's split shows auth-caused escalations. Auth sites today: `tracker.rs`, `vcs.rs`, `hosted_vcs.rs`, `config.rs` (`provider_token`, `git_auth`, `git_credential`), `settings/`, `gates.rs`, `profile/`, `main.rs` (git-credential) |
 | Split `crates/dat` further (`workflow`, `worker`, `update` as crates) | [02-containers](architecture/02-containers.md) | a dependency rule needs it; then a `cargo metadata` test with today's edges as a table |
 | Checks declared by packages, check floor | ADR 0004 | a package needs a check `main` hard-codes |
 | Replayed eval set (`dat eval`): frozen tickets and PRs, isolated root, scripted check answers, 3 runs each | this file | built as the first part of whichever starts first: routes, `chunk_lead`, or a prompt or package comparison |
