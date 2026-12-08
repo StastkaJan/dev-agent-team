@@ -31,7 +31,7 @@ Limits and failure modes, Tests, Doc drift (where docs and code disagree).
 | 05 | [Remote access: phone, Noise channel, relay](05-remote-and-relay.md) | `crates/remote`, `crates/relay`, `crates/dat/src/remote_cli.rs`, `app/src-tauri/src/phone*.rs` |
 | 06 | [Desktop app and `dat-api`](06-desktop-app.md) | `app/src`, `app/src-tauri`, `crates/api` |
 | 07 | [Configuration, profiles, settings, chat, MCP](07-config-chat-mcp.md) | `crates/dat/src/{config,settings,profile,chat,mcp}.rs`, `crates/mcp-gateway`, `profiles/` |
-| 08 | [Peer repos and their sandboxing](08-peer-repos.md): multi-repo runs, read-only and writable peers | `crates/dat/src/peers.rs`, peer parts of `flow.rs`, `stack.rs`, `runner.rs`, `worker/` |
+| 08 | [Peer repos and their sandboxing](08-peer-repos.md): multi-repo runs, read-only and writable peers | `crates/dat/src/peers.rs`, peer parts of `flow/`, `stack/`, `runner/`, `worker/` |
 
 ## High level
 

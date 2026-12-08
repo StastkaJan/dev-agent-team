@@ -45,35 +45,35 @@ flowchart LR
 
 | Term | Meaning |
 |---|---|
-| primary | The run's repo (`Ctx.repo`); its per-repo state is `Ctx.main`, flattened into `Ctx` so old run records load unchanged ([flow.rs:204](../../crates/dat/src/flow.rs#L204)). Mounted at `/work` in the box. |
+| primary | The run's repo (`Ctx.repo`); its per-repo state is `Ctx.main`, flattened into `Ctx` so old run records load unchanged ([flow/ctx.rs:91](../../crates/dat/src/flow/ctx.rs#L91)). Mounted at `/work` in the box. |
 | peer | [peers.rs:9](../../crates/dat/src/peers.rs#L9) `Peer { repo, ref, sha, rw, readonly, state }` in `Ctx.peers`. Must be a configured repo with a compose `stack:`, a valid compose project name, not the primary, listed once; the primary needs a compose stack too ([peers.rs:128](../../crates/dat/src/peers.rs#L128) `validate`). |
-| `ref` | The peer branch the run follows (read-only) or its MR target (writable). Empty means the repo's base branch, written back at the first checkout ([flow.rs:1920](../../crates/dat/src/flow.rs#L1920) `resolve_peer`). |
+| `ref` | The peer branch the run follows (read-only) or its MR target (writable). Empty means the repo's base branch, written back at the first checkout ([flow/peer_checkouts.rs:136](../../crates/dat/src/flow/peer_checkouts.rs#L136) `resolve_peer`). |
 | `sha` | The commit the peer's checkout is at; set at checkout, moved at refresh points. |
 | read-only peer | `state == None`. A detached worktree `data/worktrees/peers/<repo>/<key>`, never committed or pushed. |
-| writable peer | `state == Some(RepoState)` ([flow.rs:230](../../crates/dat/src/flow.rs#L230)); writable ⇔ `state.is_some()` ([peers.rs:213](../../crates/dat/src/peers.rs#L213) `is_writable`). Same worktree path, now on the run branch `profile.branch(key)`. |
+| writable peer | `state == Some(RepoState)` ([flow/ctx.rs:155](../../crates/dat/src/flow/ctx.rs#L155)); writable ⇔ `state.is_some()` ([peers.rs:213](../../crates/dat/src/peers.rs#L213) `is_writable`). Same worktree path, now on the run branch `profile.branch(key)`. |
 | `rw` | `--peer <repo>:rw` or `peers: <repo>:rw`: pre-marked writable; the switch happens at the first plan approval anyway. |
 | `readonly` | `readonly: <repo>` answered: the peer stays read-only for the rest of the run; a chunk naming it is rejected. |
 | `peers_fixed` | Set by `--peer`, `--no-peers` or a `peers:` answer: the refiner no longer chooses. |
-| chunk repo | `chunk.repo` in the manager's plan, default the primary ([flow.rs:4559](../../crates/dat/src/flow.rs#L4559) `chunk_repo_of`); the running chunk's is `Ctx.chunk_repo` (`None` = primary). |
-| work repo | The repo jobs and chunk gates work in now: `chunk_repo`, else the primary ([flow.rs:4554](../../crates/dat/src/flow.rs#L4554) `work_repo`). |
+| chunk repo | `chunk.repo` in the manager's plan, default the primary ([flow/chunks.rs:105](../../crates/dat/src/flow/chunks.rs#L105) `chunk_repo_of`); the running chunk's is `Ctx.chunk_repo` (`None` = primary). |
+| work repo | The repo jobs and chunk gates work in now: `chunk_repo`, else the primary ([flow/chunks.rs:100](../../crates/dat/src/flow/chunks.rs#L100) `work_repo`). |
 | `peers_green` | Peer shas at the last all-green Green gate of the primary: what "Tested with" reports. |
-| frozen repo | A writable repo whose MR is merged or closed (`RepoState.merged/closed`): no chunk, rebase, push or gate for it afterwards ([flow.rs:300](../../crates/dat/src/flow.rs#L300) `active_repos`). |
+| frozen repo | A writable repo whose MR is merged or closed (`RepoState.merged/closed`): no chunk, rebase, push or gate for it afterwards ([flow/ctx.rs:238](../../crates/dat/src/flow/ctx.rs#L238) `active_repos`). |
 
 ## Components
 
 ```mermaid
 flowchart TB
   subgraph Laptop["Run owner (dat serve)"]
-    FL["flow.rs: Ctx, RepoState, Peer.state"]
+    FL["flow/: Ctx, RepoState, Peer.state"]
     PE["peers.rs: parse, validate, from_refiner, tested_with"]
     MAIN["main.rs: start --peer, stack gate --peer"]
-    REV["review.rs: self-review per writable repo"]
+    REV["review/: self-review per writable repo"]
     API["crates/api review.rs: per-repo diffs"]
   end
   subgraph Exec["Executor (local or worker daemon)"]
     LE["LocalExecutor: prepare_peer_worktrees, refresh_peer, gate"]
-    RUN["runner.rs: agent container mounts"]
-    STK["stack.rs: Checkout list, box, check_peers, refresh_peer"]
+    RUN["runner/: agent container mounts"]
+    STK["stack/: Checkout list, box, check_peers, refresh_peer"]
     BS["boxshell: dat-box --repo"]
   end
   FL --> PE
@@ -87,10 +87,10 @@ flowchart TB
 ```
 
 - `peers.rs`: the model and pure helpers (parsing `--peer`/answers, validation, the refiner filter, worktree paths, "Tested with", the down check).
-- `flow.rs`: every decision about peers: choosing them, checkouts and refreshes, which repo a chunk works in, the switch to writable, per-repo gates, rebase, publish, CI and monitoring.
-- `stack.rs`: the box with one `Checkout` per repo ([stack.rs:195](../../crates/dat/src/stack.rs#L195)), gate targets, peer health and the in-box refresh. Box internals are in [03-stacks-and-boxes.md](03-stacks-and-boxes.md#peer-repos).
-- `runner.rs`: which checkouts an agent container mounts, and how.
-- `worker/daemon.rs`, `executor.rs`: peer worktrees and refreshes on a worker (protocol 6, [04-workers.md](04-workers.md)).
+- `flow/`: every decision about peers: choosing them, checkouts and refreshes, which repo a chunk works in, the switch to writable, per-repo gates, rebase, publish, CI and monitoring.
+- `stack/`: the box with one `Checkout` per repo ([stack/commands.rs:28](../../crates/dat/src/stack/commands.rs#L28)), gate targets, peer health and the in-box refresh. Box internals are in [03-stacks-and-boxes.md](03-stacks-and-boxes.md#peer-repos).
+- `runner/`: which checkouts an agent container mounts, and how.
+- `worker/daemon/`, `executor/`: peer worktrees and refreshes on a worker (protocol 6, [04-workers.md](04-workers.md)).
 
 ## Module reference
 
@@ -104,29 +104,29 @@ flowchart TB
 - Reporting: `shas` [peers.rs:244](../../crates/dat/src/peers.rs#L244), `moved_note` [peers.rs:253](../../crates/dat/src/peers.rs#L253), `tested_with` [peers.rs:264](../../crates/dat/src/peers.rs#L264), `describe` [peers.rs:277](../../crates/dat/src/peers.rs#L277).
 - Health: `peer_down` over `compose ps -a --format json` [peers.rs:309](../../crates/dat/src/peers.rs#L309).
 
-### crates/dat/src/flow.rs
+### crates/dat/src/flow/
 
-- State: `Ctx.peers`, `peers_fixed`, `peers_green`, `chunk_repo` [flow.rs:143](../../crates/dat/src/flow.rs#L143); `RepoState` [flow.rs:230](../../crates/dat/src/flow.rs#L230); `Ctx::repos` (primary first, then writable peers) [flow.rs:280](../../crates/dat/src/flow.rs#L280), `active_repos` [flow.rs:300](../../crates/dat/src/flow.rs#L300).
-- Choosing: triage passes `peer_repos` to the refiner [flow.rs:2099](../../crates/dat/src/flow.rs#L2099); `refiner_peers` [flow.rs:2077](../../crates/dat/src/flow.rs#L2077); `answer_peers` [flow.rs:1825](../../crates/dat/src/flow.rs#L1825); `answer_readonly` [flow.rs:1848](../../crates/dat/src/flow.rs#L1848); `set_peers` (the only writer after the start; a changed set tears the box down, resets baselines and sets `peers_stale`) [flow.rs:1876](../../crates/dat/src/flow.rs#L1876); the answers are parsed in `waiting_for_me` [flow.rs:1776](../../crates/dat/src/flow.rs#L1776).
-- Checkouts: `resolve_peer` [flow.rs:1920](../../crates/dat/src/flow.rs#L1920), `ensure_peer_checkouts` (prunes dropped peers' worktrees: locally from disk, on a worker once per `peers_stale` through `prepare_peer_worktrees`, even when no peer needs a checkout) [flow.rs:1949](../../crates/dat/src/flow.rs#L1949), `checkout_peers_on_worker` [flow.rs:2000](../../crates/dat/src/flow.rs#L2000), `refresh_peers` [flow.rs:2026](../../crates/dat/src/flow.rs#L2026), `sync_peers` [flow.rs:3258](../../crates/dat/src/flow.rs#L3258).
-- Planning: `repos_json` (each repo's role for the manager) [flow.rs:2309](../../crates/dat/src/flow.rs#L2309), `check_plan_repos` [flow.rs:4566](../../crates/dat/src/flow.rs#L4566), `plan_repos` [flow.rs:4599](../../crates/dat/src/flow.rs#L4599), `switched` [flow.rs:4608](../../crates/dat/src/flow.rs#L4608), `refuse_writable` [flow.rs:2393](../../crates/dat/src/flow.rs#L2393), `plan_review_card` [flow.rs:2331](../../crates/dat/src/flow.rs#L2331).
-- The switch: `make_writable` [flow.rs:2408](../../crates/dat/src/flow.rs#L2408), called first in `chunks` [flow.rs:2365](../../crates/dat/src/flow.rs#L2365); `red_baseline_note` [flow.rs:4614](../../crates/dat/src/flow.rs#L4614).
-- Work repo: `work` (errs for a read-only repo) [flow.rs:1023](../../crates/dat/src/flow.rs#L1023), `work_opt` [flow.rs:1033](../../crates/dat/src/flow.rs#L1033), `enter_chunk_repo` / `set_chunk_repo` [flow.rs:4533](../../crates/dat/src/flow.rs#L4533), `work_repo` [flow.rs:4554](../../crates/dat/src/flow.rs#L4554), `add_peer_context` [flow.rs:4505](../../crates/dat/src/flow.rs#L4505), `writable_worktrees` [flow.rs:4549](../../crates/dat/src/flow.rs#L4549).
-- Gates: `gate_spec` (checked-out peers only) [flow.rs:2863](../../crates/dat/src/flow.rs#L2863), `gate_spec_for` [flow.rs:2887](../../crates/dat/src/flow.rs#L2887), `run_gate_in` (sets `peers_green`, prefixes `moved_note`) [flow.rs:2903](../../crates/dat/src/flow.rs#L2903), `event_gate_in` [flow.rs:2932](../../crates/dat/src/flow.rs#L2932), `green_everywhere` [flow.rs:3577](../../crates/dat/src/flow.rs#L3577).
-- Commits: `checkpoint` (commits in the job's worktree, fetches that repo back from a worker) [flow.rs:3194](../../crates/dat/src/flow.rs#L3194), `fetch_back` [flow.rs:3203](../../crates/dat/src/flow.rs#L3203).
-- Publish: `rebase` [flow.rs:3599](../../crates/dat/src/flow.rs#L3599), `pr_draft` [flow.rs:3663](../../crates/dat/src/flow.rs#L3663), `publish_all` [flow.rs:3730](../../crates/dat/src/flow.rs#L3730), `linked` [flow.rs:3784](../../crates/dat/src/flow.rs#L3784), `publish_repo` [flow.rs:3798](../../crates/dat/src/flow.rs#L3798), `mr_for` [flow.rs:3814](../../crates/dat/src/flow.rs#L3814), `with_tested_with` [flow.rs:44](../../crates/dat/src/flow.rs#L44), `linked_body` [flow.rs:53](../../crates/dat/src/flow.rs#L53), `pr_monitor_all` [flow.rs:4125](../../crates/dat/src/flow.rs#L4125).
-- Cleanup: `drop_safe_peer_branches` [flow.rs:520](../../crates/dat/src/flow.rs#L520), used by `drop_peer_branches` after DONE [flow.rs:906](../../crates/dat/src/flow.rs#L906) and by a re-run's `enqueue_with_package` [flow.rs:554](../../crates/dat/src/flow.rs#L554).
-- Workers: `check_remote_peers` [flow.rs:707](../../crates/dat/src/flow.rs#L707).
+- State: `Ctx.peers`, `peers_fixed`, `peers_green`, `chunk_repo` [flow/ctx.rs:5](../../crates/dat/src/flow/ctx.rs#L5); `RepoState` [flow/ctx.rs:155](../../crates/dat/src/flow/ctx.rs#L155); `Ctx::repos` (primary first, then writable peers) [flow/ctx.rs:218](../../crates/dat/src/flow/ctx.rs#L218), `active_repos` [flow/ctx.rs:238](../../crates/dat/src/flow/ctx.rs#L238).
+- Choosing: triage passes `peer_repos` to the refiner [flow/triage.rs:22](../../crates/dat/src/flow/triage.rs#L22); `refiner_peers` [flow/peer_checkouts.rs:293](../../crates/dat/src/flow/peer_checkouts.rs#L293); `answer_peers` [flow/peer_checkouts.rs:41](../../crates/dat/src/flow/peer_checkouts.rs#L41); `answer_readonly` [flow/peer_checkouts.rs:64](../../crates/dat/src/flow/peer_checkouts.rs#L64); `set_peers` (the only writer after the start; a changed set tears the box down, resets baselines and sets `peers_stale`) [flow/peer_checkouts.rs:92](../../crates/dat/src/flow/peer_checkouts.rs#L92); the answers are parsed in `waiting_for_me` [flow/step.rs:562](../../crates/dat/src/flow/step.rs#L562).
+- Checkouts: `resolve_peer` [flow/peer_checkouts.rs:136](../../crates/dat/src/flow/peer_checkouts.rs#L136), `ensure_peer_checkouts` (prunes dropped peers' worktrees: locally from disk, on a worker once per `peers_stale` through `prepare_peer_worktrees`, even when no peer needs a checkout) [flow/peer_checkouts.rs:165](../../crates/dat/src/flow/peer_checkouts.rs#L165), `checkout_peers_on_worker` [flow/peer_checkouts.rs:216](../../crates/dat/src/flow/peer_checkouts.rs#L216), `refresh_peers` [flow/peer_checkouts.rs:242](../../crates/dat/src/flow/peer_checkouts.rs#L242), `sync_peers` [flow/remote_ops.rs:361](../../crates/dat/src/flow/remote_ops.rs#L361).
+- Planning: `repos_json` (each repo's role for the manager) [flow/planning.rs:186](../../crates/dat/src/flow/planning.rs#L186), `check_plan_repos` [flow/planning.rs:5](../../crates/dat/src/flow/planning.rs#L5), `plan_repos` [flow/planning.rs:38](../../crates/dat/src/flow/planning.rs#L38), `switched` [flow/planning.rs:47](../../crates/dat/src/flow/planning.rs#L47), `refuse_writable` [flow/chunks.rs:177](../../crates/dat/src/flow/chunks.rs#L177), `plan_review_card` [flow/planning.rs:210](../../crates/dat/src/flow/planning.rs#L210).
+- The switch: `make_writable` [flow/chunks.rs:192](../../crates/dat/src/flow/chunks.rs#L192), called first in `chunks` [flow/chunks.rs:136](../../crates/dat/src/flow/chunks.rs#L136); `red_baseline_note` [flow/chunks.rs:111](../../crates/dat/src/flow/chunks.rs#L111).
+- Work repo: `work` (errs for a read-only repo) [flow/store.rs:230](../../crates/dat/src/flow/store.rs#L230), `work_opt` [flow/store.rs:240](../../crates/dat/src/flow/store.rs#L240), `enter_chunk_repo` / `set_chunk_repo` [flow/chunks.rs:49](../../crates/dat/src/flow/chunks.rs#L49), `work_repo` [flow/chunks.rs:100](../../crates/dat/src/flow/chunks.rs#L100), `add_peer_context` [flow/peer_checkouts.rs:10](../../crates/dat/src/flow/peer_checkouts.rs#L10), `writable_worktrees` [flow/chunks.rs:65](../../crates/dat/src/flow/chunks.rs#L65).
+- Gates: `gate_spec` (checked-out peers only) [flow/gates.rs:58](../../crates/dat/src/flow/gates.rs#L58), `gate_spec_for` [flow/gates.rs:82](../../crates/dat/src/flow/gates.rs#L82), `run_gate_in` (sets `peers_green`, prefixes `moved_note`) [flow/gates.rs:98](../../crates/dat/src/flow/gates.rs#L98), `event_gate_in` [flow/gates.rs:127](../../crates/dat/src/flow/gates.rs#L127), `green_everywhere` [flow/review_loop.rs:191](../../crates/dat/src/flow/review_loop.rs#L191).
+- Commits: `checkpoint` (commits in the job's worktree, fetches that repo back from a worker) [flow/remote_ops.rs:297](../../crates/dat/src/flow/remote_ops.rs#L297), `fetch_back` [flow/remote_ops.rs:306](../../crates/dat/src/flow/remote_ops.rs#L306).
+- Publish: `rebase` [flow/chunks.rs:420](../../crates/dat/src/flow/chunks.rs#L420), `pr_draft` [flow/pr.rs:51](../../crates/dat/src/flow/pr.rs#L51), `publish_all` [flow/pr.rs:127](../../crates/dat/src/flow/pr.rs#L127), `linked` [flow/pr.rs:181](../../crates/dat/src/flow/pr.rs#L181), `publish_repo` [flow/pr.rs:195](../../crates/dat/src/flow/pr.rs#L195), `mr_for` [flow/pr.rs:212](../../crates/dat/src/flow/pr.rs#L212), `with_tested_with` [flow/pr.rs:4](../../crates/dat/src/flow/pr.rs#L4), `linked_body` [flow/pr.rs:13](../../crates/dat/src/flow/pr.rs#L13), `pr_monitor_all` [flow/pr.rs:526](../../crates/dat/src/flow/pr.rs#L526).
+- Cleanup: `drop_safe_peer_branches` [flow/cleanup.rs:52](../../crates/dat/src/flow/cleanup.rs#L52), used by `drop_peer_branches` after DONE [flow/cleanup.rs:210](../../crates/dat/src/flow/cleanup.rs#L210) and by a re-run's `enqueue_with_package` [flow/start.rs:19](../../crates/dat/src/flow/start.rs#L19).
+- Workers: `check_remote_peers` [flow/hosts.rs:120](../../crates/dat/src/flow/hosts.rs#L120).
 
 ### Other files
 
-- [runner.rs:122](../../crates/dat/src/runner.rs#L122) `peer_checkouts` and the read-only `/peers/<repo>` mounts [runner.rs:208](../../crates/dat/src/runner.rs#L208).
-- [stack.rs:195](../../crates/dat/src/stack.rs#L195) `Checkout`, [stack.rs:239](../../crates/dat/src/stack.rs#L239) `box_run_args` (every checkout mounted read-write in the box, [stack.rs:264](../../crates/dat/src/stack.rs#L264)), [stack.rs:934](../../crates/dat/src/stack.rs#L934) `target_peer`, [stack.rs:1400](../../crates/dat/src/stack.rs#L1400) `check_peers`, [stack.rs:1446](../../crates/dat/src/stack.rs#L1446) `refresh_peer`, [stack.rs:1542](../../crates/dat/src/stack.rs#L1542) `shell_checkout`, [stack.rs:1804](../../crates/dat/src/stack.rs#L1804) `checkouts`.
-- [boxshell/mod.rs:804](../../crates/dat/src/boxshell/mod.rs#L804): `dat-box --repo` picks the checkout and its default service; [boxshell/mod.rs:106](../../crates/dat/src/boxshell/mod.rs#L106) tells agents about it.
+- [runner/workspace.rs:35](../../crates/dat/src/runner/workspace.rs#L35) `peer_checkouts` and the read-only `/peers/<repo>` mounts [runner/command.rs:115](../../crates/dat/src/runner/command.rs#L115).
+- [stack/commands.rs:28](../../crates/dat/src/stack/commands.rs#L28) `Checkout`, [stack/commands.rs:72](../../crates/dat/src/stack/commands.rs#L72) `box_run_args` (every checkout mounted read-write in the box, [stack/commands.rs:97](../../crates/dat/src/stack/commands.rs#L97)), [stack/mod.rs:163](../../crates/dat/src/stack/mod.rs#L163) `target_peer`, [stack/exec.rs:54](../../crates/dat/src/stack/exec.rs#L54) `check_peers`, [stack/exec.rs:110](../../crates/dat/src/stack/exec.rs#L110) `refresh_peer`, [stack/shell.rs:46](../../crates/dat/src/stack/shell.rs#L46) `shell_checkout`, [stack/setup.rs:166](../../crates/dat/src/stack/setup.rs#L166) `checkouts`.
+- [boxshell/call.rs:152](../../crates/dat/src/boxshell/call.rs#L152): `dat-box --repo` picks the checkout and its default service; [boxshell/note.rs:56](../../crates/dat/src/boxshell/note.rs#L56) tells agents about it.
 - [agent_term.rs:112](../../crates/dat/src/agent_term.rs#L112): a terminal opens in a writable peer's worktree only ([agent_term.rs:123](../../crates/dat/src/agent_term.rs#L123) `writable_peer`).
-- [main.rs:157](../../crates/dat/src/main.rs#L157) `dat start --peer/--no-peers`, [main.rs:1527](../../crates/dat/src/main.rs#L1527) `start_peers` (`:rw` refused for a light package), [main.rs:1510](../../crates/dat/src/main.rs#L1510) `gate_peers` (`dat stack gate --peer <repo>=<worktree>`).
-- Workers: [executor.rs:90](../../crates/dat/src/executor.rs#L90) `PeerCheckout`, [executor.rs:773](../../crates/dat/src/executor.rs#L773) `prepare_peer_worktrees`, [executor.rs:898](../../crates/dat/src/executor.rs#L898) `refresh_peer`; daemon ops [daemon.rs:1725](../../crates/dat/src/worker/daemon.rs#L1725) `refresh_peer`, [daemon.rs:1735](../../crates/dat/src/worker/daemon.rs#L1735) `prepare_peer_worktrees`, gate peer checks [daemon.rs:1884](../../crates/dat/src/worker/daemon.rs#L1884), peer worktree ownership [daemon.rs:1457](../../crates/dat/src/worker/daemon.rs#L1457); `VERSION = 6` [proto.rs:17](../../crates/dat/src/worker/proto.rs#L17).
-- Review: [review.rs:281](../../crates/dat/src/review.rs#L281) `self_review` (refresh point, one labelled diff per writable repo); `crates/api/src/review.rs` returns per-repo diffs for the app's repo switcher.
+- [cli/mod.rs:120](../../crates/dat/src/cli/mod.rs#L120) `dat start --peer/--no-peers`, [cli/mod.rs:766](../../crates/dat/src/cli/mod.rs#L766) `start_peers` (`:rw` refused for a light package), [cli/mod.rs:749](../../crates/dat/src/cli/mod.rs#L749) `gate_peers` (`dat stack gate --peer <repo>=<worktree>`).
+- Workers: [executor/mod.rs:101](../../crates/dat/src/executor/mod.rs#L101) `PeerCheckout`, [executor/local.rs:233](../../crates/dat/src/executor/local.rs#L233) `prepare_peer_worktrees`, [executor/local.rs:358](../../crates/dat/src/executor/local.rs#L358) `refresh_peer`; daemon ops [daemon/run_op.rs:194](../../crates/dat/src/worker/daemon/run_op.rs#L194) `refresh_peer`, [daemon/run_op.rs:204](../../crates/dat/src/worker/daemon/run_op.rs#L204) `prepare_peer_worktrees`, gate peer checks [daemon/run_op.rs:353](../../crates/dat/src/worker/daemon/run_op.rs#L353), peer worktree ownership [daemon/worktrees.rs:20](../../crates/dat/src/worker/daemon/worktrees.rs#L20); `VERSION = 6` [proto.rs:17](../../crates/dat/src/worker/proto.rs#L17).
+- Review: [review/self_review.rs:6](../../crates/dat/src/review/self_review.rs#L6) `self_review` (refresh point, one labelled diff per writable repo); `crates/api/src/review.rs` returns per-repo diffs for the app's repo switcher.
 
 ## Sandboxing and isolation
 
@@ -172,13 +172,13 @@ flowchart LR
 
 | Who | Primary | Read-only peer | Writable peer | Enforced by |
 |---|---|---|---|---|
-| Job in a primary chunk (rw role) | `/work` rw, the role's read-only layout paths mounted ro or put back | `/peers/<repo>` ro | `/peers/<repo>` ro | mounts ([runner.rs:187](../../crates/dat/src/runner.rs#L187), [runner.rs:208](../../crates/dat/src/runner.rs#L208)) |
-| Job in a peer chunk (rw role) | not mounted as a checkout; read at its run branch through `/refs/<primary>` | `/peers/<repo>` ro | its own worktree is `/work` rw; other writable peers `/peers/<repo>` ro | mounts; `work` errs for a repo without state ([flow.rs:1023](../../crates/dat/src/flow.rs#L1023)) |
+| Job in a primary chunk (rw role) | `/work` rw, the role's read-only layout paths mounted ro or put back | `/peers/<repo>` ro | `/peers/<repo>` ro | mounts ([runner/command.rs:94](../../crates/dat/src/runner/command.rs#L94), [runner/command.rs:115](../../crates/dat/src/runner/command.rs#L115)) |
+| Job in a peer chunk (rw role) | not mounted as a checkout; read at its run branch through `/refs/<primary>` | `/peers/<repo>` ro | its own worktree is `/work` rw; other writable peers `/peers/<repo>` ro | mounts; `work` errs for a repo without state ([flow/store.rs:230](../../crates/dat/src/flow/store.rs#L230)) |
 | Read-only roles (scout, manager, reviewers) | `/work` ro | `/peers/<repo>` ro | `/peers/<repo>` ro | mounts |
 | Every job with a workspace | `/refs/<repo>` ro: every configured repo's git data | same | same | mounts |
-| Commands through `dat-box` (in the box) | `/work` rw | `/peers/<repo>` rw | `/peers/<repo>` rw | the box mounts every checkout read-write ([stack.rs:264](../../crates/dat/src/stack.rs#L264)); the gateway guards the target's read-only paths and puts every other checkout back whole after each call and at the close ([boxshell/mod.rs:597](../../crates/dat/src/boxshell/mod.rs#L597)) |
+| Commands through `dat-box` (in the box) | `/work` rw | `/peers/<repo>` rw | `/peers/<repo>` rw | the box mounts every checkout read-write ([stack/commands.rs:97](../../crates/dat/src/stack/commands.rs#L97)); the gateway guards the target's read-only paths and puts every other checkout back whole after each call and at the close ([boxshell/close.rs:72](../../crates/dat/src/boxshell/close.rs#L72)) |
 | Box services (compose) | rw | rw | rw | the same restore while a job's shell is open; between jobs nothing per repo |
-| Gates | run the target repo's `commands` in its checkout and project | health-checked before each gate | own Setup/Tests/Green gates | `GateSpec.target` ([stack.rs:934](../../crates/dat/src/stack.rs#L934)) |
+| Gates | run the target repo's `commands` in its checkout and project | health-checked before each gate | own Setup/Tests/Green gates | `GateSpec.target` ([stack/mod.rs:163](../../crates/dat/src/stack/mod.rs#L163)) |
 | Commits and push | the run branch | never | its run branch | flow: `checkpoint` commits only the job's worktree, `publish_*` pushes only repos with `RepoState` |
 | Agent terminal (`dat term`) | yes | refused | allowed | [agent_term.rs:112](../../crates/dat/src/agent_term.rs#L112) |
 
@@ -188,13 +188,13 @@ Details:
   (`<worktrees>/peers/*/<key>`, excluding the job's own), so the same rule works on a laptop and a
   worker. A run's jobs name their peers (`JobSpec.peers`, protocol 6), and only those are mounted:
   a checkout a dropped peer left on disk is not. From a peer's worktree it lists the other peers; the
-  primary is never under `/peers` ([runner.rs:122](../../crates/dat/src/runner.rs#L122)).
+  primary is never under `/peers` ([runner/workspace.rs:35](../../crates/dat/src/runner/workspace.rs#L35)).
 - The job input of a peered run lists the other repos: each peer with its `path` (`/peers/<repo>`,
   the normal way to read it, also for roles without Bash) and a `read` command
   (`git -C /refs/<repo> show <at>:<path>`) for the committed revision: read-only peers at their
   `sha`, writable peers at their run branch, or on a worker at their last fetched-back commit
   (`synced_sha`). In a peer chunk the primary is listed too, with only `read`, at its run branch: it
-  has no `/peers` checkout ([flow.rs:4505](../../crates/dat/src/flow.rs#L4505)). `prompts/_common.md` and
+  has no `/peers` checkout ([flow/peer_checkouts.rs:10](../../crates/dat/src/flow/peer_checkouts.rs#L10)). `prompts/_common.md` and
   `prompts/manager.md` say the same.
 - The box shell's gateway guards the target's read-only paths (`Target::job_wt`) and, at its
   start, takes a whole-tree snapshot of every other checkout the box mounts (the primary in a peer
@@ -202,8 +202,8 @@ Details:
   to the job's start, tracked and untracked files; the call's `reverted` names them as
   `<repo>:<path>`. Each guarded checkout gets the shell marker, so after a crash the next gateway
   (or `settle_worktree` before a gate or git work) stops the box and resets it to HEAD; a failed
-  close resets them all ([boxshell/mod.rs:212](../../crates/dat/src/boxshell/mod.rs#L212),
-  [boxshell/mod.rs:332](../../crates/dat/src/boxshell/mod.rs#L332)). So a job's commands can't change another
+  close resets them all ([boxshell/mod.rs:135](../../crates/dat/src/boxshell/mod.rs#L135),
+  [boxshell/gateway.rs:29](../../crates/dat/src/boxshell/gateway.rs#L29)). So a job's commands can't change another
   repo through the box, and a writable peer's next `commit_all` never adopts such a change. Box services writing a
   checkout between jobs are not covered; a read-only peer that is dirty is still reset at the next
   refresh point.
@@ -211,7 +211,7 @@ Details:
   naming a repo not in the run, a peer kept `readonly` by request, or a frozen repo; `refuse_writable`
   rejects a peer chunk for a light package or a run continuing an existing MR. Both run on every
   manager plan (one retry with the reason as feedback, then the step fails) and again at the switch
-  ([flow.rs:2286](../../crates/dat/src/flow.rs#L2286), [flow.rs:2413](../../crates/dat/src/flow.rs#L2413)).
+  ([flow/planning.rs:172](../../crates/dat/src/flow/planning.rs#L172), [flow/chunks.rs:197](../../crates/dat/src/flow/chunks.rs#L197)).
   A chunk naming an ordinary read-only peer is not rejected: it is how a peer becomes writable,
   after the requester approved the plan that shows it.
 
@@ -256,11 +256,11 @@ flowchart TD
 
 A `peers:` answer works in `NEEDS_INFO`, `PLAN_REVIEW` and `ESCALATED`; it validates the set, goes
 through `set_peers`, sets `peers_fixed`, and returns to planning (plan review, escalated with a repo)
-or triage ([flow.rs:1825](../../crates/dat/src/flow.rs#L1825)). A writable peer can't be dropped or moved to
+or triage ([flow/peer_checkouts.rs:41](../../crates/dat/src/flow/peer_checkouts.rs#L41)). A writable peer can't be dropped or moved to
 another branch; the refusal says to answer `readonly: <repo>` before approval or stop the run.
 `readonly: <repo>` works in `PLAN_REVIEW` and `ESCALATED`; on a writable peer with no commits yet
 (a red Setup at the switch) it detaches the worktree and drops `state`
-([flow.rs:1848](../../crates/dat/src/flow.rs#L1848)).
+([flow/peer_checkouts.rs:64](../../crates/dat/src/flow/peer_checkouts.rs#L64)).
 
 ### A peered run, refiner to MR
 
@@ -323,46 +323,46 @@ stateDiagram-v2
 
 - `chunk` enters the chunk's repo at its first sub-step (`enter_chunk_repo`), then every job of the
   chunk gets that repo's worktree at `/work`, its layout and guard, and chunk gates run there
-  ([flow.rs:3384](../../crates/dat/src/flow.rs#L3384)). Changing repo clears the put-back note.
+  ([flow/chunks.rs:269](../../crates/dat/src/flow/chunks.rs#L269)). Changing repo clears the put-back note.
   Planning, the scout and the manager always work in the primary.
 - Refresh points: chunk start, a light round, self-review and after a rebase (pinned by
-  `peers_refresh_only_at_the_refresh_points`, [flow.rs:7228](../../crates/dat/src/flow.rs#L7228)). A
+  `peers_refresh_only_at_the_refresh_points`, [flow/tests/writable_peers.rs:429](../../crates/dat/src/flow/tests/writable_peers.rs#L429)). A
   refresh moves each read-only peer whose branch moved or whose checkout isn't clean; writable peers
-  are skipped ([flow.rs:2026](../../crates/dat/src/flow.rs#L2026)). A failed fetch keeps the commit and logs
+  are skipped ([flow/peer_checkouts.rs:242](../../crates/dat/src/flow/peer_checkouts.rs#L242)). A failed fetch keeps the commit and logs
   `peer_fetch_failed`; a failed refresh forgets `sha`, so the next point redoes the checkout.
 - Before each gate the box checks every peer project; a down service gets one `up -d`, still down
   fails as a box failure naming the peer, never as the chunk's code.
 - Every `gate` event of a peered run carries `peers: {repo: sha}`, and `repo` when there are
   writable peers. A green primary gate records `peers_green`; a failing gate after a peer moved since
   then starts with `<repo> moved <from>→<to> since the last green gate`
-  ([flow.rs:2903](../../crates/dat/src/flow.rs#L2903)).
+  ([flow/gates.rs:98](../../crates/dat/src/flow/gates.rs#L98)).
 - With writable peers, every active repo's Green gate runs before code review, after a rebase and
   before the push; red sends the run to planning with `[<repo>]` feedback
-  ([flow.rs:3577](../../crates/dat/src/flow.rs#L3577)).
+  ([flow/review_loop.rs:191](../../crates/dat/src/flow/review_loop.rs#L191)).
 
 ### Push, MRs and cleanup
 
 - `rebase` moves each active writable repo onto its newest MR target (the primary's base or
   continued PR branch, a peer's `ref`); a gone peer target escalates before anything moves; a
-  conflict names the repo's worktree ([flow.rs:3599](../../crates/dat/src/flow.rs#L3599)).
+  conflict names the repo's worktree ([flow/chunks.rs:420](../../crates/dat/src/flow/chunks.rs#L420)).
 - Without writable peers `pr_draft` is the single-repo path, plus "Tested with" in the MR body and
-  the tracker comment ([flow.rs:3684](../../crates/dat/src/flow.rs#L3684), [flow.rs:4078](../../crates/dat/src/flow.rs#L4078)).
+  the tracker comment ([flow/pr.rs:72](../../crates/dat/src/flow/pr.rs#L72), [flow/pr.rs:477](../../crates/dat/src/flow/pr.rs#L477)).
 - With writable peers `publish_all` handles each active repo whose head moved past `base_sha`
   (a repo with no commits gets no MR), primary first: `pr_writer` in that repo, squash and push with
   its own lease, then an open MR found by source branch or a new one onto its target. Each step is
   saved, so a retry resumes. Last, every MR not `linked` gets its body with **Related MRs**,
   **Merge order** (from the plan) and **Tested with** (read-only peers only)
-  ([flow.rs:3730](../../crates/dat/src/flow.rs#L3730), [flow.rs:3784](../../crates/dat/src/flow.rs#L3784)).
+  ([flow/pr.rs:127](../../crates/dat/src/flow/pr.rs#L127), [flow/pr.rs:181](../../crates/dat/src/flow/pr.rs#L181)).
 - `pr_ready_all` marks each MR ready and posts one tracker comment listing every MR, the merge order
-  and the read-only peers it was tested with ([flow.rs:4036](../../crates/dat/src/flow.rs#L4036)).
+  and the read-only peers it was tested with ([flow/pr.rs:434](../../crates/dat/src/flow/pr.rs#L434)).
   `pr_monitor_all` freezes a repo whose MR merged or closed and replans on new comments, naming the
-  repo; DONE once no MR is open ([flow.rs:4125](../../crates/dat/src/flow.rs#L4125)).
+  repo; DONE once no MR is open ([flow/pr.rs:526](../../crates/dat/src/flow/pr.rs#L526)).
 - Branches: after DONE, and when a finished key is enqueued again, each writable peer's local run
   branch is deleted if the remote has it (head at `pushed_sha`/`remote_tip`) or its MR merged or
   closed, after detaching a worktree still on it; one with unpushed work is kept with a
-  `peer_branch_kept` event ([flow.rs:520](../../crates/dat/src/flow.rs#L520)). A worker run's branches live on
+  `peer_branch_kept` event ([flow/cleanup.rs:52](../../crates/dat/src/flow/cleanup.rs#L52)). A worker run's branches live on
   the worker and go with its worktrees. Peer worktrees are removed with the run's worktree
-  (`forget`, [executor.rs:824](../../crates/dat/src/executor.rs#L824)).
+  (`forget`, [executor/local.rs:284](../../crates/dat/src/executor/local.rs#L284)).
 
 ## Data
 
@@ -391,9 +391,9 @@ stateDiagram-v2
 ## Tests
 
 - `peers.rs` unit tests: parsing, validation, `from_refiner`, `tested_with`, `peer_down`.
-- Flow: `chunk_repos_are_checked` [flow.rs:5794](../../crates/dat/src/flow.rs#L5794), `agents_are_told_where_to_read_each_peer` [flow.rs:5764](../../crates/dat/src/flow.rs#L5764), `gates_record_their_peers_and_a_failure_after_a_move_says_so` [flow.rs:5712](../../crates/dat/src/flow.rs#L5712), `refresh_skips_a_writable_peer` [flow.rs:6104](../../crates/dat/src/flow.rs#L6104), `approving_a_plan_with_a_peer_chunk_makes_it_writable` [flow.rs:6135](../../crates/dat/src/flow.rs#L6135), `rebase_moves_every_writable_repo_then_runs_every_gate` [flow.rs:6287](../../crates/dat/src/flow.rs#L6287), `publish_opens_one_linked_mr_per_repo` [flow.rs:6370](../../crates/dat/src/flow.rs#L6370), `publish_resumes_after_the_first_mr_without_a_duplicate` [flow.rs:6403](../../crates/dat/src/flow.rs#L6403), `readonly_answer_replans_without_the_repo` [flow.rs:6845](../../crates/dat/src/flow.rs#L6845), `an_existing_pr_run_cannot_make_a_peer_writable` [flow.rs:6970](../../crates/dat/src/flow.rs#L6970), `peers_go_to_a_worker_like_any_run` [flow.rs:5492](../../crates/dat/src/flow.rs#L5492).
-- Flow: `dropping_a_peer_prunes_its_worktree_on_the_worker` [flow.rs:6073](../../crates/dat/src/flow.rs#L6073) (also `peers: none` at a refresh point).
-- Mounts: `docker_args_mount_the_runs_peer_checkouts_read_only` (only the run's named peers) [runner.rs:1464](../../crates/dat/src/runner.rs#L1464); box shell: `a_call_cannot_change_another_checkout` [boxshell/mod.rs:1595](../../crates/dat/src/boxshell/mod.rs#L1595), `a_crashed_shell_leaves_no_change_in_another_checkout` [boxshell/mod.rs:1631](../../crates/dat/src/boxshell/mod.rs#L1631); box: `box_run_args_mount_each_peer_and_its_files_read_only` [stack.rs:3173](../../crates/dat/src/stack.rs#L3173).
+- Flow: `chunk_repos_are_checked` [flow/tests/peer_chunks.rs:4](../../crates/dat/src/flow/tests/peer_chunks.rs#L4), `agents_are_told_where_to_read_each_peer` [flow/tests/peers.rs:298](../../crates/dat/src/flow/tests/peers.rs#L298), `gates_record_their_peers_and_a_failure_after_a_move_says_so` [flow/tests/peers.rs:246](../../crates/dat/src/flow/tests/peers.rs#L246), `refresh_skips_a_writable_peer` [flow/tests/peer_chunks.rs:266](../../crates/dat/src/flow/tests/peer_chunks.rs#L266), `approving_a_plan_with_a_peer_chunk_makes_it_writable` [flow/tests/peer_chunks.rs:282](../../crates/dat/src/flow/tests/peer_chunks.rs#L282), `rebase_moves_every_writable_repo_then_runs_every_gate` [flow/tests/peer_chunks.rs:424](../../crates/dat/src/flow/tests/peer_chunks.rs#L424), `publish_opens_one_linked_mr_per_repo` [flow/tests/pr.rs:31](../../crates/dat/src/flow/tests/pr.rs#L31), `publish_resumes_after_the_first_mr_without_a_duplicate` [flow/tests/pr.rs:64](../../crates/dat/src/flow/tests/pr.rs#L64), `readonly_answer_replans_without_the_repo` [flow/tests/writable_peers.rs:46](../../crates/dat/src/flow/tests/writable_peers.rs#L46), `an_existing_pr_run_cannot_make_a_peer_writable` [flow/tests/writable_peers.rs:171](../../crates/dat/src/flow/tests/writable_peers.rs#L171), `peers_go_to_a_worker_like_any_run` [flow/tests/peers.rs:19](../../crates/dat/src/flow/tests/peers.rs#L19).
+- Flow: `dropping_a_peer_prunes_its_worktree_on_the_worker` [flow/tests/peer_chunks.rs:243](../../crates/dat/src/flow/tests/peer_chunks.rs#L243) (also `peers: none` at a refresh point).
+- Mounts: `docker_args_mount_the_runs_peer_checkouts_read_only` (only the run's named peers) [runner/tests/command.rs:82](../../crates/dat/src/runner/tests/command.rs#L82); box shell: `a_call_cannot_change_another_checkout` [boxshell/tests/peers.rs:52](../../crates/dat/src/boxshell/tests/peers.rs#L52), `a_crashed_shell_leaves_no_change_in_another_checkout` [boxshell/tests/peers.rs:88](../../crates/dat/src/boxshell/tests/peers.rs#L88); box: `box_run_args_mount_each_peer_and_its_files_read_only` [stack/tests/peers.rs:150](../../crates/dat/src/stack/tests/peers.rs#L150).
 - Worker: a peered run on a worker in process and in `scripts/worker-loopback-e2e.sh`; sandbox e2e with a writable peer on Haiku (`dat-sandbox-e2e`).
 
 ## Doc drift

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { checkWorker, endpointsText, relayTokenDay, removalFeedback, transport } from "../.check/workers.mjs";
 
-// The cases Rust's profile::Worker::check runs too (crates/dat/src/profile.rs).
+// The cases Rust's profile::Worker::check runs too (crates/dat/src/profile/worker.rs).
 const cases = JSON.parse(readFileSync(new URL("../../crates/dat/tests/fixtures/workers/cases.json", import.meta.url), "utf8"));
 for (const c of cases) {
   const w = { ssh: null, command: null, jobs: 3, drain: false, ...c.worker };

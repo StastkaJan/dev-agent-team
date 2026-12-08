@@ -1,4 +1,4 @@
-// Mirrors profile::Worker::check (paired: entries included) and parse_ssh in crates/dat/src/profile.rs. Both run the cases
+// Mirrors profile::Worker::check (paired: entries included) and parse_ssh in crates/dat/src/profile/worker.rs. Both run the cases
 // in crates/dat/tests/fixtures/workers/cases.json (app/scripts/workers-check.mjs, and the Rust
 // test worker_validation_cases_shared_with_the_app); the save checks again in dat.
 export interface PairedEntry {

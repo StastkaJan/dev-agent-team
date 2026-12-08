@@ -55,6 +55,6 @@ orchestrator link to this machine's gateway with the job's key. The forwarder st
 never retries, and answers `not sent` or `outcome unknown` on link failures.
 
 ## Port from `main`
-`crates/mcp-gateway`, `crates/dat/src/mcp.rs`, `crates/core/src/mcp.rs`,
+`crates/mcp-gateway`, `crates/dat/src/mcp/`, `crates/core/src/mcp.rs`,
 `worker/mcp_fwd.rs`, `worker/mcp_relay.rs`, `prompts/log_checker.md`, `schemas/log_checker.json`,
 `scripts/mcp-e2e.sh`, `tests/fixtures/loki`.

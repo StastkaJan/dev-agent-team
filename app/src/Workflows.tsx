@@ -13,7 +13,7 @@ interface Step {
   planned?: boolean;
 }
 
-// ponytail: hand-kept in sync with flow.rs / review.rs and ARCHITECTURE.md §3, §3.5.
+// ponytail: hand-kept in sync with flow/ / review/ and ARCHITECTURE.md §3, §3.5.
 const ISSUE: Step[] = [
   { states: ["DETECTED"], title: "Detected", actor: "code", what: "Trigger comment on the ticket or “Send to dev team”." },
   { states: ["TRIAGE", "NEEDS_INFO"], title: "Triage", actor: "agents",

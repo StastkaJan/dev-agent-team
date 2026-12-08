@@ -47,7 +47,7 @@ with the orchestrator; no flow logic.
 How work becomes a change: roles, order, bounds, and which user checks apply. Versioned packages
 (`team`, `light`, installed, chat-made); a deterministic state machine runs them; agents
 return intents, code executes them.
-- Today: `flow.rs`, `review.rs`, `packages.rs`, `prompts/`, `schemas/`, `IssueState` in `crates/core`.
+- Today: `flow/`, `review/`, `packages.rs`, `prompts/`, `schemas/`, `IssueState` in `crates/core`.
 - Missing: issue/review tracks split; one suspend/resume for quota/host/escalation; a route per
   run (picked at triage, promoted on evidence); explicit transition table; user checks declared
   by the package, not hard-coded.
@@ -79,7 +79,7 @@ member's confirm.
 ### 5. Sandboxed runtimes
 Isolated places where agents work: own files, tools, egress allowlist, limits. Each kind declares
 what it provides so a workflow asks for capabilities, not mechanics.
-- Repository: worktree + docker compose box + gates. Today: `stack.rs`, `boxshell/`, `runner.rs`,
+- Repository: worktree + docker compose box + gates. Today: `stack/`, `boxshell/`, `runner/`,
   `gates.rs`, `crates/proxy`, `crates/mcp-gateway`.
 - Own-site crawl and web crawl: sandboxed browser, allowlisted. Missing entirely.
 
@@ -97,7 +97,7 @@ runtime needs, never tracker/VC credentials.
 Take results out (push, PRs, review comments, CI status, review feedback) and feed the review
 track (PRs where the member is reviewer). Named, tested accounts; repos find their connector from
 the git remote.
-- Today: `vcs.rs` (Bitbucket, local), `hosted_vcs.rs` (GitHub, GitLab), `executor.rs`,
+- Today: `vcs.rs` (Bitbucket, local), `hosted_vcs.rs` (GitHub, GitLab), `executor/`,
   `config::provider_token`.
 - Missing: Bitbucket inside `Hosted`; one auth resolution (secret → vendor CLI → actionable
   error); `connections:` in the profile; whoami + scope test before runs; repo picker in the GUI.

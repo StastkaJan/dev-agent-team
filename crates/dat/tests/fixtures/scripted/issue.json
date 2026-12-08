@@ -1,5 +1,5 @@
 {
-  "_comment": "Canned role outputs for the scripted issue-track e2e (flow_e2e.rs). A role not listed answers done + approve.",
+  "_comment": "Canned role outputs for the scripted issue-track e2e (flow_e2e/). A role not listed answers done + approve.",
   "refiner": {
     "status": "done",
     "summary": "ready",

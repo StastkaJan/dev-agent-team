@@ -37,7 +37,7 @@ Done (2026-10-15, window 2):
   checkpoint reset, squash, push). Gates in containers behind the proxy.
 - Prompts + schemas for refiner, scout, manager, manager_tiebreak, test_author,
   test_reviewer, implementer, chunk_reviewer, pr_writer (+ `_common.md`).
-- `flow.rs` state machine + `dat serve` loop; `dat status|inbox|answer`.
+- `flow/` state machine + `dat serve` loop; `dat status|inbox|answer`.
   Tests-first chunk loop with red check, debate caps → tiebreak, gate fix
   rounds, nit deferral, WAITING_QUOTA on no credential, escalation inbox.
 - `cargo test`: 17 passing.
@@ -95,7 +95,7 @@ Phase 1 remaining — blocked on the user:
 
 ## Review track (§3.5) — 2026-10-19
 Someone else's PR where I'm a reviewer: REVIEW_CONTEXT → REVIEW_LOOP → MY_REVIEW
-→ REVIEW_WATCH → DONE, on the same state table/inbox/jobs (`crates/dat/src/review.rs`).
+→ REVIEW_WATCH → DONE, on the same state table/inbox/jobs (`crates/dat/src/review/`).
 - Start: app Reviews tab "Review with team", `dat review <repo> <id>`, or
   profile `review.auto: true` (poller). `dat review-requests` lists open PRs where
   I'm a reviewer (Bitbucket `reviewers.uuid`, local: `"reviewers": ["me"]`).
