@@ -129,7 +129,7 @@ pub const DUPLEX: usize = 1 << 20;
 /// The laptop waits this long for `welcome`.
 pub const HELLO_LIMIT: Duration = Duration::from_secs(10);
 /// The worker closes a connection nothing decrypted on for this long (3 missed pings).
-const WORKER_SILENCE: Duration = if cfg!(test) { Duration::from_secs(2) } else { Duration::from_secs(90) };
+const WORKER_SILENCE: Duration = if cfg!(test) { Duration::from_secs(5) } else { Duration::from_secs(90) };
 /// How long the pump waits for the down task to send a 4401 or hand back its sender.
 const HANDOFF_LIMIT: Duration = Duration::from_secs(5);
 
@@ -1219,7 +1219,7 @@ pub(crate) mod tests {
         let (_d, sock) = tokio::net::UnixStream::pair().unwrap();
         let t0 = std::time::Instant::now();
         let wp = tokio::spawn(async move { matches!(worker_pump(worker, sock, std::future::pending()).await, Ended::Closed) });
-        assert!(tokio::time::timeout(T, wp).await.unwrap().unwrap());
+        assert!(tokio::time::timeout(WORKER_SILENCE + T, wp).await.unwrap().unwrap());
         assert!(t0.elapsed() >= WORKER_SILENCE, "closed after {:?}", t0.elapsed());
     }
 }

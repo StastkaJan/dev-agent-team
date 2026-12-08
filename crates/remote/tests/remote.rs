@@ -741,8 +741,14 @@ async fn a_replayed_handshake_is_refused() {
         Some("replayed handshake")
     );
     logged(&t, "replayed handshake", Duration::from_secs(2)).await;
-    let dev = &store::devices(&remote_dir(&t.host.root)).unwrap()[0];
-    assert!(dev.last_hs.is_some(), "the stamp is persisted");
+    // The first connection writes its stamp off the handshake path; give it time to land.
+    let persisted = tokio::time::timeout(Duration::from_secs(2), async {
+        while store::devices(&remote_dir(&t.host.root)).unwrap()[0].last_hs.is_none() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(persisted.is_ok(), "the stamp is persisted");
     // The phone itself still gets in.
     let cl = Client::connect(&addr, &phone, &key).await.unwrap();
     assert_eq!(cl.call("inbox", json!({})).await.unwrap(), json!([]));
