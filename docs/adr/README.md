@@ -46,3 +46,4 @@ say who accepted them. On 2026-12-05 Jan Šťástka accepted every ADR still pro
 | [0037](0037-review-runs-the-repo.md) | A PR review runs the repo's checks once per pass; reviewers read the result (amends 0030) | accepted |
 | [0038](0038-reviews-test-the-change.md) | A PR review tests the change locally: a browser for in-page video, HTTP calls for APIs | accepted |
 | [0039](0039-guided-review-steps-function-snippets.md) | Guided review: safe changes filtered out, function snippets, step by step (amends 0018) | accepted |
+| [0040](0040-implementer-opens-the-site.md) | The implementer can open the ticket's site in a browser (amends 0030) | accepted |
