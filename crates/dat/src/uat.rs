@@ -212,6 +212,23 @@ impl Uat {
         })
     }
 
+    /// The ticket's site for the roles that write code (ADR 0040): `testing_url` and every URL in
+    /// `texts` (the ticket's summary and description) whose host passes `hosts` and isn't blocked.
+    pub fn site_pages<'a>(&self, testing_url: Option<&str>, texts: impl IntoIterator<Item = &'a str>) -> Vec<String> {
+        let url = regex::Regex::new(r#"https?://[^\s)<>\]|`'"]+"#).expect("valid");
+        let found: Vec<String> = texts.into_iter()
+            .flat_map(|t| url.find_iter(t).map(|m| m.as_str().trim_end_matches(['.', ',', ';']).to_string()).collect::<Vec<_>>())
+            .collect();
+        let mut out: Vec<String> = vec![];
+        for u in testing_url.map(str::to_string).into_iter().chain(found) {
+            let ok = host(&u).is_some_and(|h| self.host_ok(&h) && !self.block_hosts.iter().any(|b| b.eq_ignore_ascii_case(&h)));
+            if ok && !out.contains(&u) {
+                out.push(u);
+            }
+        }
+        out
+    }
+
     /// The hosts a job may reach: the pages' hosts plus `allow_hosts`, minus `block_hosts`.
     pub fn egress(&self, pages: &[String]) -> Vec<String> {
         let mut hosts: Vec<String> = pages.iter().filter_map(|p| host(p)).chain(self.allow_hosts.iter().cloned()).collect();
@@ -378,5 +395,15 @@ mod tests {
         assert_eq!(u.with_debug("https://showcase.caroda.io/p?x=1#top"),
             "https://showcase.caroda.io/p?x=1&carodaDebug=%7B%22debugIntegrationUriBase%22%3A%22https%3A%2F%2Fuat-local.invalid%2F%22%7D#top");
         assert_eq!(u.egress(&["https://showcase.caroda.io/p".into()]), ["ads.caroda.io", "showcase.caroda.io"]);
+    }
+
+    /// ADR 0040: the implementer's site is the ticket's testing URL and the URLs it names, on `hosts` only.
+    #[test]
+    fn the_ticket_names_the_site_and_only_trusted_hosts_count() {
+        let u = cfg();
+        let desc = "Sticky covers the bar.\nWebsite: https://showcase.caroda.io/home.\nSee https://evil.example/x and https://showcase.caroda.io/a";
+        assert_eq!(u.site_pages(Some("https://showcase.caroda.io/home"), ["Title", desc]),
+            ["https://showcase.caroda.io/home", "https://showcase.caroda.io/a"]);
+        assert!(u.site_pages(None, ["no links here"]).is_empty());
     }
 }

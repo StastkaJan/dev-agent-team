@@ -175,8 +175,15 @@ pub(crate) fn base_args(name: &str, uid_gid: &str, token_var: &str, proxy_key: &
     args
 }
 
-/// The role whose job gets the browser MCP (`images/agent-playwright/browser.mjs`).
+/// The browser check's role (ADR 0030): its output gets the browser's `_checks`.
 pub const BROWSER_ROLE: &str = "uat";
+/// The image with the browser MCP (`images/agent-playwright/browser.mjs`); every job in it gets
+/// the browser (the `uat` role, and code-writing roles on the ticket's site, ADR 0040).
+pub const BROWSER_IMAGE: &str = "dat/agent-playwright";
+
+fn has_browser(a: &Agent) -> bool {
+    a.role == BROWSER_ROLE || a.image == BROWSER_IMAGE
+}
 
 /// The browser job's two directories in its job dir: `uat-out` (empty; the browser writes its
 /// `checks.jsonl` there) and `built`, a link to the build output named by `browser.built` in
@@ -223,7 +230,7 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     }
 
     args.extend(mount(job.job_dir, "/job", "ro"));
-    if a.role == BROWSER_ROLE {
+    if has_browser(a) {
         // `prepare_browser` made both: the browser's checks out, the build output in (ADR 0030).
         args.extend(mount(&job.job_dir.join("uat-out"), "/uat-out", "rw"));
         args.extend(mount(&job.job_dir.join("built"), "/built", "ro"));
@@ -308,7 +315,7 @@ pub fn docker_args(job: &Job, uid_gid: &str, schema: &str, role_prompt: &str) ->
     let mut servers: serde_json::Map<String, serde_json::Value> = job.mcp.iter().flat_map(|m| m.servers.iter().map(|s| (s.clone(), serde_json::json!({
         "type": "http", "url": format!("{}/{s}", m.base()),
         "headers": {"Authorization": "Bearer ${DAT_MCP_KEY}"}})))).collect();
-    if a.role == BROWSER_ROLE {
+    if has_browser(a) {
         servers.insert("browser".into(), serde_json::json!({"type": "stdio", "command": "node", "args": ["/opt/dat-uat/browser.mjs"]}));
     }
     if !servers.is_empty() {
@@ -925,7 +932,7 @@ fn start_session(docker: &str, job: &Job<'_>, host: &crate::worker::tmux::Host, 
     let mut env = vec![(job.token.0.as_str(), job.token.1.as_str())];
     env.extend(job.mcp.map(|m| ("DAT_MCP_KEY", m.key.as_str())));
     let session = SessionJob::start(host.tmux.clone(), &name, job.job_dir, spool, &text, &env)?;
-    if host.adoptable && job.mcp.is_none() && !codex && job.agent.role != BROWSER_ROLE {
+    if host.adoptable && job.mcp.is_none() && !codex && !has_browser(job.agent) {
         let a = Adopt { token_var: job.token.0.clone(), deadline: crate::db::now() + job.agent.timeout_secs as i64 };
         std::fs::write(Spool::of(job.job_dir).adopt(), serde_json::to_string(&a)?)?;
     }
@@ -955,8 +962,8 @@ async fn run_with_docker(docker: &str, limits: FreezeLimits, job: &Job<'_>, sche
     if codex {
         std::fs::write(job.job_dir.join("schema.json"), strict_schema(&serde_json::from_str(schema)?).to_string())?;
     }
-    if a.role == BROWSER_ROLE {
-        anyhow::ensure!(!codex, "{model}: the browser check needs a Claude model (its browser is an MCP server)");
+    if has_browser(a) {
+        anyhow::ensure!(!codex, "{model}: the browser needs a Claude model (its browser is an MCP server)");
         prepare_browser(job)?;
     }
     let allow = allow_dir(job.job_dir).join(job.proxy_key);
@@ -1720,6 +1727,11 @@ mod tests {
         assert!(s.contains(r#""browser":{"args":["/opt/dat-uat/browser.mjs"],"command":"node","type":"stdio"}"#) && s.contains("--strict-mcp-config"), "{s}");
         let other = agent("none", &[], &[]);
         assert!(!docker_args(&Job { agent: &other, ..job }, "1000:1000", "{}", "role").join(" ").contains("browser"));
+        // ADR 0040: an implementer in the browser image gets the browser and keeps /work writable.
+        let mut implementer = agent("rw", &[], &[]);
+        implementer.image = BROWSER_IMAGE.into();
+        let s = docker_args(&Job { agent: &implementer, ..job }, "1000:1000", "{}", "role").join(" ");
+        assert!(s.contains(r#""browser":{"args":["/opt/dat-uat/browser.mjs"]"#) && s.contains(":/work:rw"), "{s}");
 
         for (built, ok) in [(Some("dist"), true), (Some("../"), false), (None, true)] {
             std::fs::write(jd.join("input.json"), serde_json::json!({"browser": {"built": built}}).to_string()).unwrap();
