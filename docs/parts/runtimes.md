@@ -31,7 +31,8 @@ struct RuntimeSpec {
 | `chat` | Read-only repos, scratch dir | Model API | Repos ro, scratch rw |
 
 `web-crawl` never has private code: it reads untrusted pages, so it must not also hold private
-data (threat model #2). Results come back as JSON for another job to use. The `uat` role's
+data (threat model #2). Exception: the roles that write code may open the ticket's own site with a
+writable worktree ([ADR 0040](../adr/0040-implementer-opens-the-site.md)), an accepted risk. Results come back as JSON for another job to use. The `uat` role's
 staging mode runs here with an allowlist and the repo skill's text in the job input, never a
 mount ([ADR 0030](../adr/0030-browser-check-both-tracks.md)).
 

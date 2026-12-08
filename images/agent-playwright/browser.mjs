@@ -2,7 +2,7 @@
 // script sets up from code's config (`/job/input.json` → `browser`). The agent only gets the MCP
 // tools; the safety rules are here, not in its prompt:
 // - main-frame navigations only to the listed pages (code already appended the debug param),
-//   and to redirects that started from one;
+//   and to redirects that started from one; with `any_page` (ADR 0040), to any allowed host;
 // - requests only to the allowed hosts; blocked hosts aborted first;
 // - `serve_at` answered from /built (canonicalised, `..` and encoded slashes refused), and
 //   `rewrite` rules answered with a file from /built;
@@ -99,7 +99,7 @@ async function context() {
     // `*` in hosts: any subresource host (allow_hosts: ['*']); blocked hosts and the navigation rule below still hold.
     if (isBlocked(h) || !(hosts.has(h) || hosts.has('*'))) return route.abort('blockedbyclient');
     if (req.isNavigationRequest() && req.frame().parentFrame() === null) {
-      const from = listedOrigin(req);
+      const from = listedOrigin(req) ?? (cfg.any_page ? req.url() : null);
       if (!from) return route.abort('blockedbyclient');
       origin.set(req.frame().page(), from);
     }

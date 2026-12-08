@@ -65,6 +65,18 @@ try {
   assert.match(text(r), /ERR_BLOCKED_BY_CLIENT|blocked/i, `an unlisted page is refused: ${text(r)}`);
   assert.ok(checks().slice(before).every(c => !c.url.includes('elsewhere')));
 
+  // ADR 0040: with `any_page`, any page on an allowed host opens; other hosts stay refused.
+  fs.writeFileSync(path.join(tmp, 'any.json'), JSON.stringify({ browser: { pages: [listed], hosts: ['127.0.0.1'], any_page: true } }));
+  const free = new Client({ name: 'selftest-any', version: '1' });
+  await free.connect(new StdioClientTransport({ command: process.execPath, args: [path.join(here, 'browser.mjs')],
+    env: { ...process.env, DAT_UAT_INPUT: path.join(tmp, 'any.json'), DAT_UAT_OUT: path.join(tmp, 'out-any'), DAT_UAT_BUILT: built, HTTPS_PROXY: '' } }));
+  try {
+    const open = await free.callTool({ name: 'browser_navigate', arguments: { url: `${base}/elsewhere.html` } });
+    assert.doesNotMatch(text(open), /ERR_BLOCKED_BY_CLIENT/i, `any page on an allowed host opens: ${text(open)}`);
+    const off = await free.callTool({ name: 'browser_navigate', arguments: { url: 'http://localhost:9/x' } });
+    assert.match(text(off), /ERR_BLOCKED_BY_CLIENT|blocked/i, `another host is refused: ${text(off)}`);
+  } finally { await free.close(); }
+
   const { inBuilt } = await import(path.join(here, 'browser.mjs') + '?selftest');
   assert.ok(inBuilt('app.js', built));
   for (const bad of ['../secret.txt', '..%2fsecret.txt', '%2e%2e/secret.txt', 'nope.js']) assert.equal(inBuilt(bad, built), null, bad);
