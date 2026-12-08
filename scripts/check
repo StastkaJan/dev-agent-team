@@ -1,12 +1,14 @@
 #!/usr/bin/env bash
 # Full check (roadmap E1): run before claiming done; CI runs it on PRs and pushes to main/refactor.
 # 1. tests of the default workspace members (not --workspace: that adds the Tauri app) (builds target/debug/dat, which flow tests need);
-# 2. scripts' self-checks; 3. clippy on dat as a report, never a gate (don't `clippy --fix`
+# 2. scripts' self-checks (file_lines first: line budget, ADR 0041); 3. clippy on dat as a report, never a gate (don't `clippy --fix`
 # blindly: its cmp_owned fix in hosted_vcs.rs changes the GitLab approver comparison).
 # No rustfmt on existing crates. Tests that need Docker/Sysbox/real models are gated by their own
 # env vars (DAT_WORKER_E2E, DAT_WORKER_REVIEW_E2E, ...) and skip here.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+python3 scripts/file_lines.py --selftest
+python3 scripts/file_lines.py
 cargo build --locked -q -p dat
 cargo test --locked
 python3 scripts/eval_summary.py --selftest

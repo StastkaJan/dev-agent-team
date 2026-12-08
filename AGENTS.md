@@ -86,6 +86,11 @@ Detail and reasons: the `code-design` skill. These are the rules agents break mo
 - Newtypes for ids and units (`RunKey`, `JobId`, `Usd`); no bare `String` ids across crate boundaries.
 - Tests: red first, then green; property tests for parsers and the transition table; tests name the
   behaviour, not the function.
+- File size: no source file over 1,000 lines; over-budget files may only shrink (ADR 0041).
+  (enforced: `scripts/file_lines.py` in `scripts/check`, baseline `checks/baseline/file-lines.txt`)
+  To add to a listed file, split it first in a refactor commit: `foo.rs` becomes `foo/mod.rs`
+  (public API only) plus submodules by reason to change, tests in `foo/tests.rs`. No `part2.rs`,
+  `misc.rs`, `helpers.rs`. After shrinking a file, run `scripts/file_lines.py --ratchet`.
 - Refactors go in their own commit, separate from behaviour changes, with tests green before and after.
 - Minimal diffs; never rewrite a file to change a few lines.
 

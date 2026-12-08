@@ -11,5 +11,9 @@ jobs:
       - uses: actions/checkout@v5
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: Swatinem/rust-cache@v2
       - run: scripts/check
+        env:
+          # ADR 0041: the line-budget baseline is compared with the PR base or the previous push
+          FILE_LINES_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
