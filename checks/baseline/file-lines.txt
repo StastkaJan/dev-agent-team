@@ -7,7 +7,6 @@
 1912 crates/dat/src/git.rs
 1798 crates/dat/src/main.rs
 1771 crates/dat/src/profile.rs
-1725 crates/dat/src/update/local.rs
 1710 crates/relay/src/lib.rs
 1685 crates/dat/src/review.rs
 1681 crates/dat/src/executor.rs
