@@ -334,7 +334,7 @@ fn prepare(root: &Path, conn: &rusqlite::Connection, cwd: &Path, command: &str, 
     let agents = config::load_agents(root)?;
     let template = agents.get(TEMPLATE).with_context(|| format!("role {TEMPLATE} is missing in config/agents.yaml"))?.clone();
     let cred = pick(conn, &config::load_credentials(root)?, codex, credential)?;
-    // Not `token`: it may refresh a ChatGPT login, and `--check` may be killed (term.rs).
+    // Not `token`: it may refresh a ChatGPT login, and `--check` may be killed (remote server/term/mod.rs).
     runner::check_token_var(cred.token_var(root)?)?;
     Ok(Prepared { codex, cwd, template, cred })
 }

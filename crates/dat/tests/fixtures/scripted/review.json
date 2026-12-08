@@ -1,5 +1,5 @@
 {
-  "_comment": "Canned role outputs for the scripted review-track e2e (flow_e2e.rs). A role not listed answers done + approve with no findings.",
+  "_comment": "Canned role outputs for the scripted review-track e2e (flow_e2e/). A role not listed answers done + approve with no findings.",
   "uat": {
     "status": "done",
     "summary": "checked",

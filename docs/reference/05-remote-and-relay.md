@@ -30,21 +30,21 @@ flowchart LR
 
 ## Concepts
 
-- **Host key**: the host's static X25519 keypair, `data/remote/host.key` (JSON, base64, 0600). Loaded or created by `Keypair::load_or_create` ([noise.rs:60](../../crates/remote/src/noise.rs#L60)).
+- **Host key**: the host's static X25519 keypair, `data/remote/host.key` (JSON, base64, 0600). Loaded or created by `Keypair::load_or_create` ([noise/mod.rs:60](../../crates/remote/src/noise/mod.rs#L60)).
 - **Phone key**: the phone's static keypair, `phone.key` in the Android app data dir ([phone_core.rs:25](../../app/src-tauri/src/phone_core.rs#L25)). Its public half identifies the device on the host.
 - **Device**: an entry in `data/remote/devices.json`: name, base64 pubkey, `paired_at`, `last_seen`, `last_hs` ([store.rs:13](../../crates/remote/src/server/store.rs#L13)).
-- **Fingerprint**: first 8 bytes of a public key as hex, `ab12-cd34-...` ([noise.rs:137](../../crates/remote/src/noise.rs#L137)).
+- **Fingerprint**: first 8 bytes of a public key as hex, `ab12-cd34-...` ([noise/mod.rs:137](../../crates/remote/src/noise/mod.rs#L137)).
 - **Pairing code**: `dat-pair:v1:` + base64(JSON `{addr, host_pubkey, secret, exp, relay?, room?}`) ([pair.rs:6](../../crates/remote/src/pair.rs#L6)). Valid 300 s, single use.
 - **Pairing secret**: 32 random bytes; the Noise PSK of the pairing handshake. Pending copy in `data/remote/pairing.json`.
-- **Noise patterns**: `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` for pairing, `Noise_IK_25519_ChaChaPoly_BLAKE2s` for every later connection ([noise.rs:9](../../crates/remote/src/noise.rs#L9)). The first handshake byte selects the mode: `P` pairing, `I` device.
-- **Stamp**: 12 bytes, unix seconds (u64 BE) + nanos (u32 BE), sent as the IK msg1 payload. Byte order is time order; the host refuses a stamp not newer than the last accepted one for that key (replay guard) ([noise.rs:17](../../crates/remote/src/noise.rs#L17)).
-- **Link**: one binary message pipe (WebSocket or length-prefixed unix stream) ([noise.rs:156](../../crates/remote/src/noise.rs#L156)).
-- **Secure**: a `Link` in Noise transport mode plus frame reassembly ([noise.rs:174](../../crates/remote/src/noise.rs#L174)).
+- **Noise patterns**: `Noise_XXpsk3_25519_ChaChaPoly_BLAKE2s` for pairing, `Noise_IK_25519_ChaChaPoly_BLAKE2s` for every later connection ([noise/mod.rs:9](../../crates/remote/src/noise/mod.rs#L9)). The first handshake byte selects the mode: `P` pairing, `I` device.
+- **Stamp**: 12 bytes, unix seconds (u64 BE) + nanos (u32 BE), sent as the IK msg1 payload. Byte order is time order; the host refuses a stamp not newer than the last accepted one for that key (replay guard) ([noise/mod.rs:17](../../crates/remote/src/noise/mod.rs#L17)).
+- **Link**: one binary message pipe (WebSocket or length-prefixed unix stream) ([noise/mod.rs:156](../../crates/remote/src/noise/mod.rs#L156)).
+- **Secure**: a `Link` in Noise transport mode plus frame reassembly ([noise/mod.rs:174](../../crates/remote/src/noise/mod.rs#L174)).
 - **Frame**: `Json(Value)` or `Term{session, data}`; split into plaintext parts that each fit one Noise message ([wire.rs:16](../../crates/remote/src/wire.rs#L16)).
 - **Msg**: untagged JSON message inside a JSON frame: `Call`, `Ok`, `Err`, `Event`, `Pair`, `Paired`, `Ping`, `Pong` ([msg.rs:7](../../crates/remote/src/msg.rs#L7)).
 - **Endpoints**: a host's direct `host:port` and/or `(relay_url, room)` ([endpoint.rs:12](../../crates/remote/src/endpoint.rs#L12)). `Via` says which one the live connection uses.
 - **Relay secret**: 32 random bytes, base64url (43 chars), in `config/local/<profile>/profile.yaml` under `remote.relay.secret`. Sent only in the `X-Dat-Relay-Secret` header.
-- **Room**: `base64url(SHA-256(secret)[..16])`, 22 chars ([relay lib.rs:548](../../crates/relay/src/lib.rs#L548)). Phones know only the room.
+- **Room**: `base64url(SHA-256(secret)[..16])`, 22 chars ([relay upgrade.rs:21](../../crates/relay/src/upgrade.rs#L21)). Phones know only the room.
 - **Control socket**: the host's `GET /v1/host` socket on the relay; carries only `{"incoming":"<id>"}` text messages and pings.
 - **Data socket**: `GET /v1/host/<id>`, which the host dials per announced phone; the relay splices it to the waiting phone.
 - **Generation**: per device, the newest admitted stamp; an older connection of the same key is closed ("newest wins").
@@ -63,7 +63,7 @@ flowchart TB
         RemoteRs["remote.rs (Remote supervisor)"]
         Client["client.rs (Client, pair)"]
         Endpoint["endpoint.rs (direct then relay)"]
-        Noise["noise.rs (IK, XXpsk3, Secure)"]
+        Noise["noise/ (IK, XXpsk3, Secure)"]
         Frames["frames.rs (FrameIo, Plain)"]
         Wire["wire.rs (Frame parts)"]
         Ws["ws.rs (WsLink, close codes)"]
@@ -74,7 +74,7 @@ flowchart TB
         Mod["mod.rs (Server, listeners, device loop)"]
         Dispatch["dispatch.rs (allowlist onto dat-api)"]
         Store["store.rs (devices.json, pairing.json)"]
-        Term["term.rs (tmux, roots, agent terminals)"]
+        Term["term/ (tmux, roots, agent terminals)"]
         Pty["pty.rs (Attachment)"]
     end
     subgraph relay["crates/relay"]
@@ -115,19 +115,19 @@ Crate root and protocol constants.
 - `TERM_COMMANDS`: term_roots, term_list, term_creds, term_new, term_kill, term_attach, term_resize, term_detach ([lib.rs:55](../../crates/remote/src/lib.rs#L55)).
 - `allowed(call)` ([lib.rs:67](../../crates/remote/src/lib.rs#L67)): union of both lists. Only tests call it; the server enforces the allowlist by routing (`TERM_COMMANDS` to `Terminals`, everything else to `dispatch`, whose fallback is "not allowed remotely").
 
-### crates/remote/src/noise.rs
+### crates/remote/src/noise/
 
 Keys, the two handshakes, the encrypted transport.
 
-- `IK`, `XX_PSK`, `MODE_DEVICE = b'I'`, `MODE_PAIR = b'P'` ([noise.rs:10](../../crates/remote/src/noise.rs#L10)).
-- `Stamp`, `stamp_now()` ([noise.rs:17](../../crates/remote/src/noise.rs#L17), [noise.rs:20](../../crates/remote/src/noise.rs#L20)).
-- `Keypair` ([noise.rs:32](../../crates/remote/src/noise.rs#L32)): `Debug` prints only the fingerprint. `load_or_create` ([noise.rs:60](../../crates/remote/src/noise.rs#L60)) writes a 0600 temp file then `hard_link`s it into place (first writer wins); on Android, where SELinux denies `link`, it falls back to `rename` if the target is absent. It refuses a file whose public key does not derive from the private key ("host.key is inconsistent").
-- `fingerprint`, `random32` ([noise.rs:137](../../crates/remote/src/noise.rs#L137)).
-- `Link` trait ([noise.rs:156](../../crates/remote/src/noise.rs#L156)): `send`, `recv` (None = closed), `refuse(reason)`, `last_heard`, `ping`.
-- `Secure<L>` ([noise.rs:175](../../crates/remote/src/noise.rs#L175)): `send` encodes a `Frame` into parts and encrypts each into one link message ([noise.rs:222](../../crates/remote/src/noise.rs#L222)); not cancel-safe. `recv` ([noise.rs:237](../../crates/remote/src/noise.rs#L237)) is cancel-safe between parts; any error marks the channel dead and every later call fails with "secure channel is closed after an error". `last_decrypted` is the time of the last message that decrypted.
-- `connect_ik` / `connect_ik_at` ([noise.rs:440](../../crates/remote/src/noise.rs#L440)): initiator; msg1 = `I` + Noise msg carrying the stamp.
-- `connect_pair` ([noise.rs:474](../../crates/remote/src/noise.rs#L474)): XXpsk3 initiator with the code's secret as PSK at position 3; after msg2 it checks the responder's static key equals the code's `host_pubkey` before sending msg3 (which reveals the phone key).
-- `Accepted::{Device(Secure, Stamp), Pairing(Secure)}` and `accept` ([noise.rs:506](../../crates/remote/src/noise.rs#L506), [noise.rs:515](../../crates/remote/src/noise.rs#L515)): host side. For `I`, reads msg1, calls `check(key, stamp)` before answering; on refusal calls `link.refuse(reason)`. For `P`, calls `psk()`; None yields "no pairing open".
+- `IK`, `XX_PSK`, `MODE_DEVICE = b'I'`, `MODE_PAIR = b'P'` ([noise/mod.rs:10](../../crates/remote/src/noise/mod.rs#L10)).
+- `Stamp`, `stamp_now()` ([noise/mod.rs:17](../../crates/remote/src/noise/mod.rs#L17), [noise/mod.rs:20](../../crates/remote/src/noise/mod.rs#L20)).
+- `Keypair` ([noise/mod.rs:32](../../crates/remote/src/noise/mod.rs#L32)): `Debug` prints only the fingerprint. `load_or_create` ([noise/mod.rs:60](../../crates/remote/src/noise/mod.rs#L60)) writes a 0600 temp file then `hard_link`s it into place (first writer wins); on Android, where SELinux denies `link`, it falls back to `rename` if the target is absent. It refuses a file whose public key does not derive from the private key ("host.key is inconsistent").
+- `fingerprint`, `random32` ([noise/mod.rs:137](../../crates/remote/src/noise/mod.rs#L137)).
+- `Link` trait ([noise/mod.rs:156](../../crates/remote/src/noise/mod.rs#L156)): `send`, `recv` (None = closed), `refuse(reason)`, `last_heard`, `ping`.
+- `Secure<L>` ([noise/mod.rs:175](../../crates/remote/src/noise/mod.rs#L175)): `send` encodes a `Frame` into parts and encrypts each into one link message ([noise/mod.rs:222](../../crates/remote/src/noise/mod.rs#L222)); not cancel-safe. `recv` ([noise/mod.rs:237](../../crates/remote/src/noise/mod.rs#L237)) is cancel-safe between parts; any error marks the channel dead and every later call fails with "secure channel is closed after an error". `last_decrypted` is the time of the last message that decrypted.
+- `connect_ik` / `connect_ik_at` ([noise/mod.rs:440](../../crates/remote/src/noise/mod.rs#L440)): initiator; msg1 = `I` + Noise msg carrying the stamp.
+- `connect_pair` ([noise/mod.rs:474](../../crates/remote/src/noise/mod.rs#L474)): XXpsk3 initiator with the code's secret as PSK at position 3; after msg2 it checks the responder's static key equals the code's `host_pubkey` before sending msg3 (which reveals the phone key).
+- `Accepted::{Device(Secure, Stamp), Pairing(Secure)}` and `accept` ([noise/mod.rs:506](../../crates/remote/src/noise/mod.rs#L506), [noise/mod.rs:515](../../crates/remote/src/noise/mod.rs#L515)): host side. For `I`, reads msg1, calls `check(key, stamp)` before answering; on refusal calls `link.refuse(reason)`. For `P`, calls `psk()`; None yields "no pairing open".
 
 ### crates/remote/src/wire.rs
 
@@ -208,7 +208,7 @@ The self-healing connection the phone uses.
 
 Host listeners, relay client, per-connection loop.
 
-Constants ([mod.rs:34](../../crates/remote/src/server/mod.rs#L34)-[mod.rs:64](../../crates/remote/src/server/mod.rs#L64)):
+Constants ([mod.rs:41](../../crates/remote/src/server/mod.rs#L41)-[mod.rs:71](../../crates/remote/src/server/mod.rs#L71)):
 
 | name | value | meaning |
 |---|---|---|
@@ -224,22 +224,22 @@ Constants ([mod.rs:34](../../crates/remote/src/server/mod.rs#L34)-[mod.rs:64](..
 | `MAX_TERM_FRAME` | 64 KiB | coalesced terminal output per frame |
 | `ATTACH_TIMEOUT` | 10 s | `tmux attach` start |
 
-Tuning defaults in `Server::bind` ([mod.rs:128](../../crates/remote/src/server/mod.rs#L128)): inbox/devices poll 3 s, write timeout 15 s, ping every 30 s, idle after 90 s.
+Tuning defaults in `Server::bind` ([mod.rs:135](../../crates/remote/src/server/mod.rs#L135)): inbox/devices poll 3 s, write timeout 15 s, ping every 30 s, idle after 90 s.
 
-- `remote_dir(root)` = `root/data/remote` ([mod.rs:67](../../crates/remote/src/server/mod.rs#L67)); `host_name()` from `/proc/sys/kernel/hostname`, else "dat host" ([mod.rs:72](../../crates/remote/src/server/mod.rs#L72)).
-- `Server` builder ([mod.rs:88](../../crates/remote/src/server/mod.rs#L88)): `bind` (TCP listeners, `SO_REUSEADDR`, host key), `bind_local` ([mod.rs:185](../../crates/remote/src/server/mod.rs#L185); stale socket replaced, a live one is an error, socket 0600, dir 0700), `terminals(TermConfig)` ([mod.rs:212](../../crates/remote/src/server/mod.rs#L212)), `relay(url, secret)` ([mod.rs:220](../../crates/remote/src/server/mod.rs#L220)), `poll_every`, `write_timeout`, `keepalive`.
-- `Server::run` ([mod.rs:248](../../crates/remote/src/server/mod.rs#L248)): loads allowed keys and stored stamps, builds `Ctx`, spawns `accept_loop` per listener, `relay_loop`, `local_accept_loop`, `inbox_loop`, `devices_loop`, then spawns one task per arrival.
-- `Ctx` ([mod.rs:320](../../crates/remote/src/server/mod.rs#L320)): allowed key set (watch), event broadcast, handshake semaphore, per-origin counts, `stamps`, `generations`, global `sessions` counter.
-- `Ctx::check` ([mod.rs:393](../../crates/remote/src/server/mod.rs#L393)): key must be allowed; stamp must be newer than the stored one; records the stamp and bumps the device's generation under one lock.
-- `Ctx::admit` ([mod.rs:421](../../crates/remote/src/server/mod.rs#L421)) returns a `Gate` (semaphore permit + per-origin count, released on drop) ([mod.rs:369](../../crates/remote/src/server/mod.rs#L369)).
-- `inbox_loop` ([mod.rs:575](../../crates/remote/src/server/mod.rs#L575)): polls `dat_api::InboxWatch`; on change broadcasts event `inbox-changed` with the open count.
-- `devices_loop` ([mod.rs:593](../../crates/remote/src/server/mod.rs#L593)): reloads `devices.json` into the allowed set every poll (separate from the inbox poll so a slow `dat` cannot delay revocation).
-- `relay_loop` ([mod.rs:661](../../crates/remote/src/server/mod.rs#L661)), `Owner::run` ([room.rs:123](../../crates/remote/src/room.rs#L123)), `offer` ([mod.rs:669](../../crates/remote/src/server/mod.rs#L669)), `relayed` ([mod.rs:805](../../crates/remote/src/server/mod.rs#L805)): see the relay flows.
-- `check_path` ([mod.rs:685](../../crates/remote/src/server/mod.rs#L685)): any path but `/v1` gets HTTP 426 "update the app".
-- `connection` ([mod.rs:785](../../crates/remote/src/server/mod.rs#L785)) direct; `serve_ws` ([mod.rs:827](../../crates/remote/src/server/mod.rs#L827)) shared by direct and relayed phones; `local` ([mod.rs:878](../../crates/remote/src/server/mod.rs#L878)) for the unix socket; `pairing` ([mod.rs:884](../../crates/remote/src/server/mod.rs#L884)).
-- `Terminals` ([mod.rs:930](../../crates/remote/src/server/mod.rs#L930)): per-connection attachments and their output channel; `call`, `attach`, `output`, `input`.
-- `device` ([mod.rs:1105](../../crates/remote/src/server/mod.rs#L1105)): the call loop, see the dispatch flow.
-- `log` ([mod.rs:510](../../crates/remote/src/server/mod.rs#L510)): appends a timestamped line to `data/remote/remote.log` (0600).
+- `remote_dir(root)` = `root/data/remote` ([mod.rs:74](../../crates/remote/src/server/mod.rs#L74)); `host_name()` from `/proc/sys/kernel/hostname`, else "dat host" ([mod.rs:79](../../crates/remote/src/server/mod.rs#L79)).
+- `Server` builder ([mod.rs:95](../../crates/remote/src/server/mod.rs#L95)): `bind` (TCP listeners, `SO_REUSEADDR`, host key), `bind_local` ([mod.rs:192](../../crates/remote/src/server/mod.rs#L192); stale socket replaced, a live one is an error, socket 0600, dir 0700), `terminals(TermConfig)` ([mod.rs:219](../../crates/remote/src/server/mod.rs#L219)), `relay(url, secret)` ([mod.rs:227](../../crates/remote/src/server/mod.rs#L227)), `poll_every`, `write_timeout`, `keepalive`.
+- `Server::run` ([mod.rs:255](../../crates/remote/src/server/mod.rs#L255)): loads allowed keys and stored stamps, builds `Ctx`, spawns `accept_loop` per listener, `relay_loop`, `local_accept_loop`, `inbox_loop`, `devices_loop`, then spawns one task per arrival.
+- `Ctx` ([mod.rs:327](../../crates/remote/src/server/mod.rs#L327)): allowed key set (watch), event broadcast, handshake semaphore, per-origin counts, `stamps`, `generations`, global `sessions` counter.
+- `Ctx::check` ([mod.rs:400](../../crates/remote/src/server/mod.rs#L400)): key must be allowed; stamp must be newer than the stored one; records the stamp and bumps the device's generation under one lock.
+- `Ctx::admit` ([mod.rs:428](../../crates/remote/src/server/mod.rs#L428)) returns a `Gate` (semaphore permit + per-origin count, released on drop) ([mod.rs:376](../../crates/remote/src/server/mod.rs#L376)).
+- `inbox_loop` ([listen.rs:55](../../crates/remote/src/server/listen.rs#L55)): polls `dat_api::InboxWatch`; on change broadcasts event `inbox-changed` with the open count.
+- `devices_loop` ([listen.rs:73](../../crates/remote/src/server/listen.rs#L73)): reloads `devices.json` into the allowed set every poll (separate from the inbox poll so a slow `dat` cannot delay revocation).
+- `relay_loop` ([listen.rs:141](../../crates/remote/src/server/listen.rs#L141)), `Owner::run` ([room.rs:123](../../crates/remote/src/room.rs#L123)), `offer` ([listen.rs:149](../../crates/remote/src/server/listen.rs#L149)), `relayed` ([connection.rs:86](../../crates/remote/src/server/connection.rs#L86)): see the relay flows.
+- `check_path` ([connection.rs:6](../../crates/remote/src/server/connection.rs#L6)): any path but `/v1` gets HTTP 426 "update the app".
+- `connection` ([connection.rs:66](../../crates/remote/src/server/connection.rs#L66)) direct; `serve_ws` ([connection.rs:108](../../crates/remote/src/server/connection.rs#L108)) shared by direct and relayed phones; `local` ([connection.rs:159](../../crates/remote/src/server/connection.rs#L159)) for the unix socket; `pairing` ([connection.rs:165](../../crates/remote/src/server/connection.rs#L165)).
+- `Terminals` ([attachments.rs:44](../../crates/remote/src/server/attachments.rs#L44)): per-connection attachments and their output channel; `call`, `attach`, `output`, `input`.
+- `device` ([connection.rs:212](../../crates/remote/src/server/connection.rs#L212)): the call loop, see the dispatch flow.
+- `log` ([mod.rs:517](../../crates/remote/src/server/mod.rs#L517)): appends a timestamped line to `data/remote/remote.log` (0600).
 
 ### crates/remote/src/server/dispatch.rs
 
@@ -254,17 +254,17 @@ Files under `data/remote/`. All mutations hold an exclusive `flock` on `store.lo
 - `sanitize_name` ([store.rs:165](../../crates/remote/src/server/store.rs#L165)): common Czech/Western diacritics to ASCII, other chars outside `[A-Za-z0-9 ._-]` to `-`, max 64 chars, empty becomes `phone`; `unique_name` adds ` 2`, ` 3` for a name another key holds.
 - `open_pairing` ([store.rs:312](../../crates/remote/src/server/store.rs#L312)) replaces any pending pairing; `pending_secret` ([store.rs:337](../../crates/remote/src/server/store.rs#L337)); `close_pairing`; `consume_pairing` ([store.rs:360](../../crates/remote/src/server/store.rs#L360)) checks the secret is still the pending unexpired one, adds the device and deletes `pairing.json` under one lock.
 
-### crates/remote/src/server/term.rs
+### crates/remote/src/server/term/
 
 tmux-backed terminals.
 
-- tmux runs as `tmux -L <socket> -f <dir>/tmux.conf` without `TMUX`/`TMUX_PANE`; `CONF` turns off status, prefix and all key bindings, history 20000, mouse on ([term.rs:13](../../crates/remote/src/server/term.rs#L13)). `cmd` puts the running dat binary's dir first on `PATH` ([term.rs:133](../../crates/remote/src/server/term.rs#L133)).
-- Ids must match `dat-<digits>` ([term.rs:30](../../crates/remote/src/server/term.rs#L30)); targets use `=id` for exact match.
-- `Tmux::available` needs tmux >= 2.9 ([term.rs:117](../../crates/remote/src/server/term.rs#L117)). `list` reads `@title`, `@cwd`, `@created` user options ([term.rs:166](../../crates/remote/src/server/term.rs#L166)). `create`/`create_raw` ([term.rs:193](../../crates/remote/src/server/term.rs#L193), [term.rs:206](../../crates/remote/src/server/term.rs#L206)) allocate the next id (5 tries), run a command through a login shell and then `exec` the user's shell (`command_line`, [term.rs:65](../../crates/remote/src/server/term.rs#L65)). `tmux_arg`/`tmux_fmt` escape a trailing `;` and `#`.
-- `TermRoots::check` ([term.rs:341](../../crates/remote/src/server/term.rs#L341)): canonicalized cwd must be under a root.
-- `TermConfig{socket, roots, max, agent}` ([term.rs:350](../../crates/remote/src/server/term.rs#L350)).
-- Agent terminals: a command whose first word is `claude` or `codex` ([term.rs:360](../../crates/remote/src/server/term.rs#L360)) runs `exec <agent argv> --cwd <dir> [--credential <id>] -- <command>` ([term.rs:369](../../crates/remote/src/server/term.rs#L369)), after the launcher's `--check` succeeds within 20 s ([term.rs:387](../../crates/remote/src/server/term.rs#L387)). `term_creds` runs the launcher's `--list` ([term.rs:434](../../crates/remote/src/server/term.rs#L434)). The launcher is `dat agent-term` (02-agent-runtime.md).
-- `Terms::call` ([term.rs:496](../../crates/remote/src/server/term.rs#L496)): term_roots, term_list, term_creds, term_new (serialized by `creating`; `max` sessions), term_kill. `max_attached = 2 * max` per connection ([term.rs:487](../../crates/remote/src/server/term.rs#L487)). `dims` clamps cols/rows to 1..=1000 ([term.rs:464](../../crates/remote/src/server/term.rs#L464)).
+- tmux runs as `tmux -L <socket> -f <dir>/tmux.conf` without `TMUX`/`TMUX_PANE`; `CONF` turns off status, prefix and all key bindings, history 20000, mouse on ([term/mod.rs:15](../../crates/remote/src/server/term/mod.rs#L15)). `cmd` puts the running dat binary's dir first on `PATH` ([term/mod.rs:166](../../crates/remote/src/server/term/mod.rs#L166)).
+- Ids must match `dat-<digits>` ([term/mod.rs:39](../../crates/remote/src/server/term/mod.rs#L39)); targets use `=id` for exact match.
+- `Tmux::available` needs tmux >= 2.9 ([term/mod.rs:145](../../crates/remote/src/server/term/mod.rs#L145)). `list` reads `@title`, `@cwd`, `@created` user options ([term/mod.rs:199](../../crates/remote/src/server/term/mod.rs#L199)). `create`/`create_raw` ([term/mod.rs:252](../../crates/remote/src/server/term/mod.rs#L252), [term/mod.rs:265](../../crates/remote/src/server/term/mod.rs#L265)) allocate the next id (5 tries), run a command through a login shell and then `exec` the user's shell (`command_line`, [term/mod.rs:86](../../crates/remote/src/server/term/mod.rs#L86)). `tmux_arg`/`tmux_fmt` escape a trailing `;` and `#`.
+- `TermRoots::check` ([term/mod.rs:409](../../crates/remote/src/server/term/mod.rs#L409)): canonicalized cwd must be under a root.
+- `TermConfig{socket, roots, max, agent}` ([term/mod.rs:418](../../crates/remote/src/server/term/mod.rs#L418)).
+- Agent terminals: a command whose first word is `claude` or `codex` ([term/mod.rs:428](../../crates/remote/src/server/term/mod.rs#L428)) runs `exec <agent argv> --cwd <dir> [--credential <id>] -- <command>` ([term/mod.rs:437](../../crates/remote/src/server/term/mod.rs#L437)), after the launcher's `--check` succeeds within 20 s ([term/mod.rs:455](../../crates/remote/src/server/term/mod.rs#L455)). `term_creds` runs the launcher's `--list` ([term/mod.rs:502](../../crates/remote/src/server/term/mod.rs#L502)). The launcher is `dat agent-term` (02-agent-runtime.md).
+- `Terms::call` ([term/mod.rs:564](../../crates/remote/src/server/term/mod.rs#L564)): term_roots, term_list, term_creds, term_new (serialized by `creating`; `max` sessions), term_kill. `max_attached = 2 * max` per connection ([term/mod.rs:555](../../crates/remote/src/server/term/mod.rs#L555)). `dims` clamps cols/rows to 1..=1000 ([term/mod.rs:532](../../crates/remote/src/server/term/mod.rs#L532)).
 
 ### crates/remote/src/server/pty.rs
 
@@ -274,14 +274,14 @@ tmux-backed terminals.
 ### crates/relay/src/lib.rs
 
 - Endpoints and rules in the module doc ([lib.rs:1](../../crates/relay/src/lib.rs#L1)).
-- Close codes ([lib.rs:71](../../crates/relay/src/lib.rs#L71)): 1003 unsupported (text), 1008 policy, 4400 bad room/secret, 4403 room not allowed, 4404 offline / unknown connection, 4408 timeout or idle, 4409 replaced, 4429 busy.
-- Constants: `UPGRADE_TIMEOUT` 10 s, `MAX_UPGRADES` 256, `MAX_UPGRADES_PER_IP` 4, `WRITE_TIMEOUT` 10 s, `MAX_EARLY_MSGS` 4 / `MAX_EARLY_BYTES` 16 KiB, `CONTROL_QUEUE` 16 ([lib.rs:87](../../crates/relay/src/lib.rs#L87)-[lib.rs:101](../../crates/relay/src/lib.rs#L101)).
-- `Limits` ([lib.rs:104](../../crates/relay/src/lib.rs#L104)), defaults max_rooms 1000, max_pending 8, max_per_ip 32, splice_timeout 10 s, idle 180 s.
+- Close codes ([lib.rs:82](../../crates/relay/src/lib.rs#L82)): 1003 unsupported (text), 1008 policy, 4400 bad room/secret, 4403 room not allowed, 4404 offline / unknown connection, 4408 timeout or idle, 4409 replaced, 4429 busy.
+- Constants: `UPGRADE_TIMEOUT` 10 s, `MAX_UPGRADES` 256, `MAX_UPGRADES_PER_IP` 4, `WRITE_TIMEOUT` 10 s, `MAX_EARLY_MSGS` 4 / `MAX_EARLY_BYTES` 16 KiB, `CONTROL_QUEUE` 16 ([lib.rs:98](../../crates/relay/src/lib.rs#L98)-[lib.rs:112](../../crates/relay/src/lib.rs#L112)).
+- `Limits` ([lib.rs:115](../../crates/relay/src/lib.rs#L115)), defaults max_rooms 1000, max_pending 8, max_per_ip 32, splice_timeout 10 s, idle 180 s.
 - `AllowList` ([admission.rs:31](../../crates/relay/src/admission.rs#L31)) shared, replaceable; `parse_rooms` ([admission.rs:79](../../crates/relay/src/admission.rs#L79)).
-- `State`, `Room{gen, control, pending}`, `IpGuard` ([lib.rs:185](../../crates/relay/src/lib.rs#L185)-[lib.rs:267](../../crates/relay/src/lib.rs#L267)).
-- `room_of_secret` ([lib.rs:548](../../crates/relay/src/lib.rs#L548)), `route` ([lib.rs:563](../../crates/relay/src/lib.rs#L563)), `forwarded_ip` (last `X-Forwarded-For` entry, [lib.rs:585](../../crates/relay/src/lib.rs#L585)), `ip_key` (IPv4-mapped to IPv4, IPv6 to its /64, [lib.rs:591](../../crates/relay/src/lib.rs#L591)).
-- `connection` ([lib.rs:621](../../crates/relay/src/lib.rs#L621)), `control` ([lib.rs:875](../../crates/relay/src/lib.rs#L875)), `phone` ([lib.rs:1062](../../crates/relay/src/lib.rs#L1062)), `pump` ([lib.rs:1321](../../crates/relay/src/lib.rs#L1321)), `splice` ([lib.rs:1421](../../crates/relay/src/lib.rs#L1421)).
-- `log` prints only a 6-char room prefix ([lib.rs:611](../../crates/relay/src/lib.rs#L611)); payloads are never parsed or logged.
+- `State`, `Room{gen, control, pending}`, `IpGuard` ([state.rs:25](../../crates/relay/src/state.rs#L25)-[state.rs:107](../../crates/relay/src/state.rs#L107)).
+- `room_of_secret` ([upgrade.rs:21](../../crates/relay/src/upgrade.rs#L21)), `route` ([upgrade.rs:36](../../crates/relay/src/upgrade.rs#L36)), `forwarded_ip` (last `X-Forwarded-For` entry, [upgrade.rs:58](../../crates/relay/src/upgrade.rs#L58)), `ip_key` (IPv4-mapped to IPv4, IPv6 to its /64, [upgrade.rs:64](../../crates/relay/src/upgrade.rs#L64)).
+- `connection` ([upgrade.rs:94](../../crates/relay/src/upgrade.rs#L94)), `control` ([control.rs:3](../../crates/relay/src/control.rs#L3)), `phone` ([dial.rs:19](../../crates/relay/src/dial.rs#L19)), `pump` ([splice.rs:66](../../crates/relay/src/splice.rs#L66)), `splice` ([splice.rs:166](../../crates/relay/src/splice.rs#L166)).
+- `log` prints only a 6-char room prefix ([upgrade.rs:84](../../crates/relay/src/upgrade.rs#L84)); payloads are never parsed or logged.
 
 ### crates/relay/src/main.rs
 
@@ -347,7 +347,7 @@ flowchart TB
     G --> I["TCP direct, or TLS wss via relay"]
 ```
 
-Over the relay the WS message is forwarded byte for byte; the relay never decodes it ([relay lib.rs:1321](../../crates/relay/src/lib.rs#L1321)). The handshake's first message carries one extra mode byte, hence the `MAX_NOISE + 1` WS cap ([ws.rs:60](../../crates/remote/src/ws.rs#L60)). On the local socket `Plain` sends the same parts without encryption ([frames.rs:71](../../crates/remote/src/frames.rs#L71)).
+Over the relay the WS message is forwarded byte for byte; the relay never decodes it ([relay splice.rs:66](../../crates/relay/src/splice.rs#L66)). The handshake's first message carries one extra mode byte, hence the `MAX_NOISE + 1` WS cap ([ws.rs:60](../../crates/remote/src/ws.rs#L60)). On the local socket `Plain` sends the same parts without encryption ([frames.rs:71](../../crates/remote/src/frames.rs#L71)).
 
 ### Pairing
 
@@ -375,7 +375,7 @@ sequenceDiagram
     P->>P: add to hosts.json (0600) as active, start Remote
 ```
 
-The host only reads the pending secret during the handshake and consumes it after the `Pair` message, under the store lock, so two handshakes on one code pair one device ([mod.rs:905](../../crates/remote/src/server/mod.rs#L905), [store.rs:360](../../crates/remote/src/server/store.rs#L360)). A wrong secret fails msg3 decryption; no pending pairing is "no pairing open". The phone maps "refused the pairing" and closing-handshake errors to "this pairing code has expired or was already used" ([phone_core.rs:318](../../app/src-tauri/src/phone_core.rs#L318)). The phone does not check `exp` itself; the host decides.
+The host only reads the pending secret during the handshake and consumes it after the `Pair` message, under the store lock, so two handshakes on one code pair one device ([connection.rs:186](../../crates/remote/src/server/connection.rs#L186), [store.rs:360](../../crates/remote/src/server/store.rs#L360)). A wrong secret fails msg3 decryption; no pending pairing is "no pairing open". The phone maps "refused the pairing" and closing-handshake errors to "this pairing code has expired or was already used" ([phone_core.rs:318](../../app/src-tauri/src/phone_core.rs#L318)). The phone does not check `exp` itself; the host decides.
 
 ### Noise IK device handshake
 
@@ -400,7 +400,7 @@ sequenceDiagram
     end
 ```
 
-The phone already knows the host key (from the pairing code), so IK finishes in one round trip and the host answers nothing to an unknown key ([noise.rs:515](../../crates/remote/src/noise.rs#L515), [mod.rs:393](../../crates/remote/src/server/mod.rs#L393)). A device whose clock went back is refused until its clock passes the stored stamp. The whole WS upgrade plus handshake must fit in `HANDSHAKE_TIMEOUT` while holding a `Gate`.
+The phone already knows the host key (from the pairing code), so IK finishes in one round trip and the host answers nothing to an unknown key ([noise/mod.rs:515](../../crates/remote/src/noise/mod.rs#L515), [mod.rs:400](../../crates/remote/src/server/mod.rs#L400)). A device whose clock went back is refused until its clock passes the stored stamp. The whole WS upgrade plus handshake must fit in `HANDSHAKE_TIMEOUT` while holding a `Gate`.
 
 ### Request dispatch on the server
 
@@ -421,7 +421,7 @@ flowchart TB
     TC --> Done
 ```
 
-The loop ([mod.rs:1105](../../crates/remote/src/server/mod.rs#L1105)) is a biased `select!` over: allowed-set changes (revocation), generation changes (newest wins), incoming frames, terminal output, finished calls, broadcast events, the ping tick. Sends happen only in arm bodies (a send is not cancel-safe), each within the 15 s write timeout. After each wake, lower arms get a bounded non-blocking turn (terminal output burst, up to 32 finished calls, 16 events, a due ping), so no source starves the others. Calls answer out of order, matched by `id`.
+The loop ([connection.rs:212](../../crates/remote/src/server/connection.rs#L212)) is a biased `select!` over: allowed-set changes (revocation), generation changes (newest wins), incoming frames, terminal output, finished calls, broadcast events, the ping tick. Sends happen only in arm bodies (a send is not cancel-safe), each within the 15 s write timeout. After each wake, lower arms get a bounded non-blocking turn (terminal output burst, up to 32 finished calls, 16 events, a due ping), so no source starves the others. Calls answer out of order, matched by `id`.
 
 ### Terminal / PTY streaming
 
@@ -452,7 +452,7 @@ sequenceDiagram
     C->>C: end stream
 ```
 
-Session numbers come from a server-wide counter (never 0) so a stale number from an older connection maps to nothing ([mod.rs:1005](../../crates/remote/src/server/mod.rs#L1005)). Attachments belong to one connection and are dropped with it; the tmux sessions live on in the tmux server (and survive `systemctl --user restart dat-remote` via `KillMode=process`). Detaching via `term_detach` ends the client stream without a `term-detached` event ([client.rs:180](../../crates/remote/src/client.rs#L180)). An agent command (`claude`, `codex`) is checked by `dat agent-term --check` first and then runs in the agent container ([term.rs:516](../../crates/remote/src/server/term.rs#L516)).
+Session numbers come from a server-wide counter (never 0) so a stale number from an older connection maps to nothing ([attachments.rs:119](../../crates/remote/src/server/attachments.rs#L119)). Attachments belong to one connection and are dropped with it; the tmux sessions live on in the tmux server (and survive `systemctl --user restart dat-remote` via `KillMode=process`). Detaching via `term_detach` ends the client stream without a `term-detached` event ([client.rs:180](../../crates/remote/src/client.rs#L180)). An agent command (`claude`, `codex`) is checked by `dat agent-term --check` first and then runs in the agent container ([term/mod.rs:584](../../crates/remote/src/server/term/mod.rs#L584)).
 
 ### Relay: host registration (control socket)
 
@@ -479,7 +479,7 @@ sequenceDiagram
     end
 ```
 
-The host treats the first relay Ping as "registered" ([room.rs:217](../../crates/remote/src/room.rs#L217)). Backoff 1 s doubling to 30 s; it resets only after a session that registered and lasted one ping period. 4409, 4400 and 4403 set the pause to 30 s and log one hint ([mod.rs:119](../../crates/remote/src/server/mod.rs#L119)). `RelayState` logs a line only when the state text changes. The host also pings the relay every 30 s and leaves after 90 s of silence. Text from the host on the control socket makes the relay close it with 1008 ([relay lib.rs:1013](../../crates/relay/src/lib.rs#L1013)).
+The host treats the first relay Ping as "registered" ([room.rs:217](../../crates/remote/src/room.rs#L217)). Backoff 1 s doubling to 30 s; it resets only after a session that registered and lasted one ping period. 4409, 4400 and 4403 set the pause to 30 s and log one hint ([mod.rs:126](../../crates/remote/src/server/mod.rs#L126)). `RelayState` logs a line only when the state text changes. The host also pings the relay every 30 s and leaves after 90 s of silence. Text from the host on the control socket makes the relay close it with 1008 ([relay control.rs:141](../../crates/relay/src/control.rs#L141)).
 
 ### Relay: rendezvous and forwarding
 
@@ -506,7 +506,7 @@ sequenceDiagram
     end
 ```
 
-If the host does not dial in within `splice_timeout` the phone gets 4408 ([relay lib.rs:1245](../../crates/relay/src/lib.rs#L1245)). If the host leaves, waiting phones get 4404. A data socket for an unknown id gets 4404. During the splice ([relay lib.rs:732](../../crates/relay/src/lib.rs#L732)) Ping/Pong are per hop and not forwarded; the relay pings each leg every `idle/3`, closes both with 4408 "idle" when either leg is silent for `idle`, 4408 "peer stalled" toward the healthy side when a write stalls 10 s, 1003 on a text frame, 1009 for an oversize message; a normal close code is passed to the other side. On the host the relayed socket goes through the same `serve_ws` as a direct one ([mod.rs:805](../../crates/remote/src/server/mod.rs#L805)).
+If the host does not dial in within `splice_timeout` the phone gets 4408 ([relay dial.rs:202](../../crates/relay/src/dial.rs#L202)). If the host leaves, waiting phones get 4404. A data socket for an unknown id gets 4404. During the splice ([relay upgrade.rs:205](../../crates/relay/src/upgrade.rs#L205)) Ping/Pong are per hop and not forwarded; the relay pings each leg every `idle/3`, closes both with 4408 "idle" when either leg is silent for `idle`, 4408 "peer stalled" toward the healthy side when a write stalls 10 s, 1003 on a text frame, 1009 for an oversize message; a normal close code is passed to the other side. On the host the relayed socket goes through the same `serve_ws` as a direct one ([connection.rs:86](../../crates/remote/src/server/connection.rs#L86)).
 
 ### LAN discovery vs relay fallback
 
@@ -546,9 +546,9 @@ stateDiagram-v2
     Incompatible --> Connected: retry every 30 s succeeds
 ```
 
-`supervise` ([remote.rs:209](../../crates/remote/src/remote.rs#L209)) owns this loop; a kick skips the wait. Liveness is end to end: the host sends a WS ping plus an encrypted `Msg::Ping` every 30 s and closes a phone it has decrypted nothing from for 90 s ([mod.rs:722](../../crates/remote/src/server/mod.rs#L722)); the phone answers with `Pong` and closes after 75 s without a decrypted message ([client.rs:37](../../crates/remote/src/client.rs#L37)). WS pongs from a relay do not count. Calls in flight at a drop fail "disconnected" and are not replayed; terminal streams end and the UI reattaches after `Connected`. "Session store" on the host is per device only: `last_seen` and `last_hs` in `devices.json`; there is no resumable session.
+`supervise` ([remote.rs:209](../../crates/remote/src/remote.rs#L209)) owns this loop; a kick skips the wait. Liveness is end to end: the host sends a WS ping plus an encrypted `Msg::Ping` every 30 s and closes a phone it has decrypted nothing from for 90 s ([connection.rs:43](../../crates/remote/src/server/connection.rs#L43)); the phone answers with `Pong` and closes after 75 s without a decrypted message ([client.rs:37](../../crates/remote/src/client.rs#L37)). WS pongs from a relay do not count. Calls in flight at a drop fail "disconnected" and are not replayed; terminal streams end and the UI reattaches after `Connected`. "Session store" on the host is per device only: `last_seen` and `last_hs` in `devices.json`; there is no resumable session.
 
-Newest wins: each admitted IK handshake bumps the device's generation; an older connection of the same key sees the change and closes with "replaced by a newer connection" ([mod.rs:1157](../../crates/remote/src/server/mod.rs#L1157)).
+Newest wins: each admitted IK handshake bumps the device's generation; an older connection of the same key sees the change and closes with "replaced by a newer connection" ([connection.rs:264](../../crates/remote/src/server/connection.rs#L264)).
 
 ### Auth and revocation
 
@@ -571,7 +571,7 @@ sequenceDiagram
     P->>P: Status Refused, Connect screen shows pair again
 ```
 
-Revocation takes effect within one poll period without restarting the server ([mod.rs:593](../../crates/remote/src/server/mod.rs#L593), [mod.rs:1148](../../crates/remote/src/server/mod.rs#L1148)). The local socket connection has no key and is never revoked; its access check is the 0600 socket in the 0700 directory.
+Revocation takes effect within one poll period without restarting the server ([listen.rs:73](../../crates/remote/src/server/listen.rs#L73), [connection.rs:255](../../crates/remote/src/server/connection.rs#L255)). The local socket connection has no key and is never revoked; its access check is the 0600 socket in the 0700 directory.
 
 ### dat remote CLI
 
@@ -593,12 +593,12 @@ flowchart LR
     RS --> R2["url, room, allow-room hint"]
 ```
 
-Commands are defined in `RemoteCmd` ([main.rs:634](../../crates/dat/src/main.rs#L634)) and routed at [main.rs:883](../../crates/dat/src/main.rs#L883) for the active profile. `serve` with neither `remote.listen` nor a relay still runs device management and the local socket. The desktop app runs `pair --json`, `devices --json` and `devices rm` through `dat-api` (06-desktop-app.md).
+Commands are defined in `RemoteCmd` ([cli/mod.rs:646](../../crates/dat/src/cli/mod.rs#L646)) and routed at [main.rs:218](../../crates/dat/src/main.rs#L218) for the active profile. `serve` with neither `remote.listen` nor a relay still runs device management and the local socket. The desktop app runs `pair --json`, `devices --json` and `devices rm` through `dat-api` (06-desktop-app.md).
 
 ## Security model
 
 - **Phone to host confidentiality and integrity**: Noise ChaChaPoly over every message, direct or relayed. The relay and any proxy see only ciphertext and WS framing.
-- **Host authentication**: the phone pins the host static key from the pairing code. IK fails against any other key; pairing checks the XX responder key against the code before revealing the phone key ([noise.rs:474](../../crates/remote/src/noise.rs#L474)).
+- **Host authentication**: the phone pins the host static key from the pairing code. IK fails against any other key; pairing checks the XX responder key against the code before revealing the phone key ([noise/mod.rs:474](../../crates/remote/src/noise/mod.rs#L474)).
 - **Device authentication**: IK with the phone's static key; the host admits only keys in `devices.json` and answers nothing (beyond a 4401 close) to others.
 - **Pairing secret**: one-time, 300 s, PSK in XXpsk3, consumed atomically. Anyone holding a valid unused code within its window can pair. The pairing code text is redacted in `Debug`.
 - **Replay**: the IK msg1 carries an encrypted stamp; a stamp not newer than the stored `last_hs` is refused. Re-pairing keeps the floor.
@@ -653,15 +653,15 @@ The relay keeps all state in memory.
 
 ## Tests
 
-- Unit tests in each module: `noise.rs` (both handshakes, refusals, replay, tamper kills the channel, key file races and consistency), `wire.rs` (boundaries, interleaving, caps), `frames.rs`, `msg.rs`, `pair.rs` (old codes, relay codes, redaction), `endpoint.rs` (URLs, wss TLS stack present), `ws.rs`, `local.rs`, `client.rs` (detach semantics, foreign sessions), `remote.rs` (fixed refusal set, 426 pacing), `server/mod.rs` (event fairness, generation order, refusal rate limit), `dispatch.rs` (every `REMOTE_COMMANDS` entry has an arm), `store.rs`, `term.rs`, `pty.rs` (echo, resize, backpressure, drop), `remote_cli.rs` (unit, pairing address, QR, roots, relay init/show, codes never carry the secret), `phone_core.rs`.
-- [crates/remote/tests/remote.rs](../../crates/remote/tests/remote.rs) (feature `server`): end to end over real sockets with `dat-api` testing hosts: pairing and calls, revocation, expired code and wrong path, write-timeout and idle drops, two handshakes on one code, restart recovery, replay refusal, newest wins, unknown messages, local socket (no key, stale socket, live socket), busy at 33 calls, terminals (attach, reattach, shared output, kill, limits, roots, flooding fairness, abandoned attach, old session numbers).
-- [crates/remote/tests/relay.rs](../../crates/remote/tests/relay.rs): host plus in-process `dat-relay`: pair/call/events via relay, refusal and revocation via relay, relay restart, per-room cap, terminals via relay, backoff behaviour for refused room/secret/allow-list, direct-to-relay fallback (unreachable, hanging 3 s, wrong machine, both failing), relay-only codes, relay close statuses, frozen host leg detection and kick probe.
-- [crates/relay/tests/relay.rs](../../crates/relay/tests/relay.rs): splice ordering, early messages, close-code forwarding, every close code (4400/4403/4404/4408/4409/4429/1003/1008/1009), idle and per-hop pings, per-IP and upgrade caps, forwarded IPs, allow-list including runtime change.
+- Unit tests in each module: `noise/` (both handshakes, refusals, replay, tamper kills the channel, key file races and consistency), `wire.rs` (boundaries, interleaving, caps), `frames.rs`, `msg.rs`, `pair.rs` (old codes, relay codes, redaction), `endpoint.rs` (URLs, wss TLS stack present), `ws.rs`, `local.rs`, `client.rs` (detach semantics, foreign sessions), `remote.rs` (fixed refusal set, 426 pacing), `server/mod.rs` (event fairness, generation order, refusal rate limit), `dispatch.rs` (every `REMOTE_COMMANDS` entry has an arm), `store.rs`, `term/`, `pty.rs` (echo, resize, backpressure, drop), `remote_cli.rs` (unit, pairing address, QR, roots, relay init/show, codes never carry the secret), `phone_core.rs`.
+- [crates/remote/tests/remote/](../../crates/remote/tests/remote/) (feature `server`): end to end over real sockets with `dat-api` testing hosts: pairing and calls, revocation, expired code and wrong path, write-timeout and idle drops, two handshakes on one code, restart recovery, replay refusal, newest wins, unknown messages, local socket (no key, stale socket, live socket), busy at 33 calls, terminals (attach, reattach, shared output, kill, limits, roots, flooding fairness, abandoned attach, old session numbers).
+- [crates/remote/tests/relay/](../../crates/remote/tests/relay/): host plus in-process `dat-relay`: pair/call/events via relay, refusal and revocation via relay, relay restart, per-room cap, terminals via relay, backoff behaviour for refused room/secret/allow-list, direct-to-relay fallback (unreachable, hanging 3 s, wrong machine, both failing), relay-only codes, relay close statuses, frozen host leg detection and kick probe.
+- [crates/relay/tests/relay/](../../crates/relay/tests/relay/): splice ordering, early messages, close-code forwarding, every close code (4400/4403/4404/4408/4409/4429/1003/1008/1009), idle and per-hop pings, per-IP and upgrade caps, forwarded IPs, allow-list including runtime change.
 - `scripts/android-check.sh` guards the Android dependency tree.
 
 ## Doc drift
 
-- `docs/relay.md` says "the host and phone ping each other end to end (encrypted, every 30 s)". In code only the host pings every 30 s ([mod.rs:1220](../../crates/remote/src/server/mod.rs#L1220)); the phone sends an encrypted `Ping` only when kicked (`Remote::kick` probe, e.g. app resumed) and otherwise just answers.
+- `docs/relay.md` says "the host and phone ping each other end to end (encrypted, every 30 s)". In code only the host pings every 30 s ([connection.rs:327](../../crates/remote/src/server/connection.rs#L327)); the phone sends an encrypted `Ping` only when kicked (`Remote::kick` probe, e.g. app resumed) and otherwise just answers.
 - `docs/MANUAL.md` §9 describes reaching the host via `remote.listen` and the relay; the desktop Settings -> Remote panel (`RemoteSettings.tsx`) mentions only `remote.listen` and has no relay setup or status; relay setup is CLI only (`dat remote relay init/show`).
 - `dat_remote::allowed()` is documented as the gate for "a call a remote peer may make", but the server never calls it; the allowlist is enforced by `dispatch` and the `TERM_COMMANDS` routing.
 - The doc comment on `Server::relay` says the URL is `ws://host:port`; `wss://` works as well (`check_relay_url`, `ws::dial_url` with TLS).

@@ -110,7 +110,7 @@ wrote the hunk, and the hunk itself. Read-only, like all chat runtimes.
   approval's list, not per click).
 
 ## Port from `main`
-`review.rs` (fresh reviewer rounds, per-finding verification), `ReviewView.tsx`, `Findings.tsx`,
+`review/` (fresh reviewer rounds, per-finding verification), `ReviewView.tsx`, `Findings.tsx`,
 `diff.ts`, `highlight.ts`, `findings.nit_batch_threshold` in profiles.
 
 ## Open questions

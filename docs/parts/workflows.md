@@ -390,7 +390,7 @@ numbers. Out of turns in a single-agent run continues next round from committed 
 against planning rounds.
 
 ## Port from `main`
-`flow.rs` (handlers per state), `review.rs`, `review_snapshot.rs`, `gates.rs`, `packages.rs`,
+`flow/` (handlers per state), `review/`, `review_snapshot.rs`, `gates.rs`, `packages.rs`,
 `prompts/`, `schemas/`, `config/agents.yaml` roles, `profiles/*/templates/`. Scaffolding
 (`package new`) and the `create-package` GitHub workflow that shares a package as a draft PR. Order: [roadmap](../roadmap.md).
 
