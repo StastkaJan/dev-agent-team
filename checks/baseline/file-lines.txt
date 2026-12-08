@@ -1,5 +1,4 @@
 # ADR 0041: over-budget files; entries may only go down (scripts/file_lines.py --ratchet)
-1634 crates/remote/tests/remote.rs
 1394 crates/remote/src/server/mod.rs
 1246 crates/remote/src/noise.rs
 1129 scripts/worker-selfupdate-e2e.sh
