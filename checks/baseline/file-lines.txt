@@ -1,2 +1,2 @@
 # ADR 0041: over-budget files; entries may only go down (scripts/file_lines.py --ratchet)
-1129 scripts/worker-selfupdate-e2e.sh
+
