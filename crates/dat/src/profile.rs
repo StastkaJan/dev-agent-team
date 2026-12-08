@@ -1189,12 +1189,13 @@ fn set_helper(checkout: &Path, helper: &str) -> Result<()> {
     Ok(())
 }
 
-/// Remotes a first clone tries, in order: SSH with the user's keys, then HTTPS with the
-/// managed token's credential helper when there is one. An API token may lack Git scopes, and
-/// SSH needs nothing from dat.
+/// Remotes a first clone tries, in order: HTTPS with the managed token's credential helper
+/// when there is one, then SSH with the user's keys. SSH goes first no more: every background
+/// fetch through a passphrase-protected agent key pops a desktop passphrase prompt.
 fn clone_attempts(host: &str, path: &str, helper: Option<String>) -> Vec<(String, Option<String>)> {
-    let mut attempts = vec![(format!("git@{host}:{path}.git"), None)];
+    let mut attempts = Vec::new();
     if let Some(helper) = helper { attempts.push((format!("https://{host}/{path}.git"), Some(helper))); }
+    attempts.push((format!("git@{host}:{path}.git"), None));
     attempts
 }
 
@@ -1358,11 +1359,11 @@ mod tests {
     }
 
     #[test]
-    fn clone_tries_ssh_before_the_managed_token() {
+    fn clone_tries_the_managed_token_before_ssh() {
         assert_eq!(clone_attempts("gitlab.example", "g/r", None), [("git@gitlab.example:g/r.git".to_string(), None)]);
         assert_eq!(clone_attempts("gitlab.example", "g/r", Some("!h".into())), [
-            ("git@gitlab.example:g/r.git".to_string(), None),
             ("https://gitlab.example/g/r.git".to_string(), Some("!h".to_string())),
+            ("git@gitlab.example:g/r.git".to_string(), None),
         ]);
     }
 
