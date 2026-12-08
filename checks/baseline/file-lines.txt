@@ -24,7 +24,6 @@
 1130 crates/dat/src/worker/status.rs
 1129 scripts/worker-selfupdate-e2e.sh
 1119 crates/dat/src/worker/paired.rs
-1072 crates/dat/src/worker/connector/cli.rs
 1064 crates/dat/src/worker/testing.rs
 1054 crates/remote/tests/relay.rs
 1020 crates/relay/tests/relay.rs
