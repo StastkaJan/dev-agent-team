@@ -5,7 +5,6 @@
 1627 crates/relay/tests/admission.rs
 1394 crates/remote/src/server/mod.rs
 1246 crates/remote/src/noise.rs
-1130 crates/dat/src/worker/status.rs
 1129 scripts/worker-selfupdate-e2e.sh
 1119 crates/dat/src/worker/paired.rs
 1054 crates/remote/tests/relay.rs
