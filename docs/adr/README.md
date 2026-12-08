@@ -47,3 +47,4 @@ say who accepted them. On 2026-12-05 Jan Šťástka accepted every ADR still pro
 | [0038](0038-reviews-test-the-change.md) | A PR review tests the change locally: a browser for in-page video, HTTP calls for APIs | accepted |
 | [0039](0039-guided-review-steps-function-snippets.md) | Guided review: safe changes filtered out, function snippets, step by step (amends 0018) | accepted |
 | [0040](0040-implementer-opens-the-site.md) | The implementer can open the ticket's site in a browser (amends 0030) | accepted |
+| [0041](0041-file-size-budget.md) | Source files have a line budget, held by a ratchet | accepted |
