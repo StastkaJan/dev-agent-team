@@ -123,7 +123,7 @@ impl Drop for ClearOnDrop<'_> {
 }
 
 #[cfg(test)]
-#[path = "../flow_e2e.rs"]
+#[path = "../flow_e2e/mod.rs"]
 mod scripted_e2e;
 
 #[cfg(test)]
