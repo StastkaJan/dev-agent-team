@@ -391,7 +391,7 @@ impl App {
                 Err(e) => {
                     let stuck = match (e.downcast_ref::<Stuck>(), e.downcast_ref::<Blocked>()) {
                         (Some(s), _) => s.clone(),
-                        (None, Some(b)) if b.role == "implementer" => Stuck { point: "blocked".into(), failure: b.to_string(), gate_output: String::new() },
+                        (None, Some(b)) if matches!(b.role.as_str(), "implementer" | "test_author") => Stuck { point: "blocked".into(), failure: b.to_string(), gate_output: String::new() },
                         _ => return Err(e),
                     };
                     if !self.chunk_lead_on(ctx) {

@@ -150,3 +150,31 @@ async fn a_restart_after_a_stored_action_does_not_call_the_lead_again() {
     assert_eq!(author.1["lead_note"], "assert add's result");
     assert!(inputs.iter().filter(|(r, _)| r == "chunk_reviewer").all(|(_, i)| i.get("lead_note").is_none()), "the note is the retried step's only");
 }
+
+/// EX-119: a re-plan turned a review comment with a false premise into a chunk; the test author
+/// returns `blocked`. The chunk lead (not a person) sees it and asks for a `revise` re-plan: the
+/// manager gets the block reason and keeps the finished chunks.
+#[tokio::test]
+async fn a_test_author_blocked_by_a_wrong_chunk_goes_back_to_the_manager() {
+    let (tmp, mut app, _, _) = root();
+    let chunk = |id: &str| json!({"id": id, "title": "t", "spec": "s", "acceptance": ["a"], "files": ["calc.js"], "tests": true});
+    let done = json!({"status": "done", "summary": "s", "payload": {}});
+    let blocked = json!({"status": "blocked", "summary": "chunk needs re-planning: blob_path is unique, there is never a second version", "payload": {}});
+    let exec = Scripted::with("issue", None, json!({
+        "manager": [plan(json!([chunk("c11"), chunk("c12")])), plan(json!([chunk("c13")]))],
+        "test_author": [done, blocked, done],
+        "chunk_lead": chunk_lead(json!({"action": "request_replan", "kind": "revise", "reason": "c12's premise is false"}))}));
+    app.local = Some(exec.clone());
+    start_team(&app, tmp.path(), "TB-1");
+    run_until(&app, "TB-1", IssueState::CodeReview, 80, approve_plan).await;
+    let inputs = exec.inputs.lock().unwrap().clone();
+    let leads: Vec<&Value> = inputs.iter().filter(|(r, _)| r == "chunk_lead").map(|(_, i)| i).collect();
+    assert_eq!(leads.len(), 1);
+    assert_eq!(leads[0]["point"], "blocked");
+    let managers: Vec<&Value> = inputs.iter().filter(|(r, _)| r == "manager").map(|(_, i)| i).collect();
+    assert_eq!(managers.len(), 2);
+    let feedback = managers[1]["feedback"].to_string();
+    assert!(feedback.contains("revise") && feedback.contains("blob_path is unique"), "{feedback}");
+    assert_eq!(managers[1]["done_chunks"][0]["id"], "c11", "the finished chunk is kept");
+    assert_eq!(app.load("TB-1").unwrap().2.plan.unwrap()["chunks"][0]["id"], "c13");
+}

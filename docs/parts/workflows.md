@@ -158,14 +158,16 @@ per run than `main`'s single self-review pass; the eval set measures it.
 
 ### Plan review (team engine)
 The plan is the cheapest place to catch a wrong decomposition: no code is written yet. After the
-`manager` returns its chunk list, a `plan_reviewer` job (mode `ro`, fresh context) reviews it.
+`manager` returns its chunk list, a `plan_reviewer` job (mode `ro`, fresh context) reviews it:
+every plan, re-plans after code review, a chunk lead or a rebase included.
 It gets the ticket with its acceptance criteria, the scout report and the plan. It doesn't get
 the manager's reasoning.
 - Findings use their own schema (`schemas/plan_reviewer.json`) with a fixed category list: `criteria-gap` (a criterion no
   chunk covers), `chunk-kind` (a `refactor` chunk that changes behaviour, or the reverse; the
   red check depends on it), `chunk-order`, `chunk-size`, `scope` (work the ticket doesn't ask
   for), `missing-context` (a module the change must reach that the plan doesn't name), `risk`
-  (a `must-read` path with no test chunk). Each finding is `blocking` or `nit`; nits never block.
+  (a `must-read` path with no test chunk), `premise` (a chunk built on a claim about the code
+  that the code contradicts, e.g. one taken from a review comment). Each finding is `blocking` or `nit`; nits never block.
   They are about the plan, not code: no `rule_key`, not counted for guardrails, never in the nit
   backlog. Nits are shown on the `plan_approve` item, or dropped if it doesn't run.
 - Blocking findings go back to the `manager`, which revises or rejects each with a reason. Up to
@@ -198,10 +200,10 @@ Per chunk, saved after every sub-step so a restart resumes inside the chunk:
 General rules, no model: replans get `done_chunks`; findings go to the role that owns the fix
 (`fix_by`, so a missing test goes to `test_author`); a tiebreak's instruction is re-reviewed; a
 member's answer buys one more planning round; setup failure blocks only before the baseline.
-Where the loop would escalate (red/guard check, implementer `dispute` or `blocked`, gate fixes,
+Where the loop would escalate (red/guard check, implementer `dispute`, implementer or `test_author` `blocked`, gate fixes,
 review after the tiebreak), a `chunk_lead` (package `chunk_lead`, on for `team` unless `false`)
 picks one of `retry` (`write_tests`/`implement`, once each), `route`, `reclassify` (refactor →
-behaviour), `request_replan` (the manager decides) or `escalate` (the answer goes back to the lead).
+behaviour), `request_replan` (`merge_next`/`split`/`reorder`/`revise`; the manager decides, with the stuck point's failure as feedback) or `escalate` (the answer goes back to the lead).
 It can unblock a chunk but never pass one: a chunk still ends only on a head both green and
 approved by `chunk_reviewer`, and tests-first stays hard. 3 lead calls per chunk, then a plain
 escalation with the history. The stuck point, the chosen action and the loops' round counters are

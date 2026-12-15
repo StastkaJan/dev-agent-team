@@ -226,3 +226,35 @@ fn a_plan_answer_with_comments_or_accepted_suggestions_asks_for_changes() {
     assert!(p.text.contains("- chunk 2: split it") && p.text.contains("on chunk 1: add a chunk for errors"), "{}", p.text);
     assert!(super::plan_answer("approve").is_none(), "a typed answer stays as it is");
 }
+
+/// Plan review (workflows.md): every plan on the full route is reviewed, a re-plan that goes
+/// straight to the chunks too (EX-119's re-plan after code review had none). Blocking findings
+/// the manager doesn't resolve can't proceed silently: with no plan card they escalate.
+#[tokio::test]
+async fn a_plan_without_a_plan_card_is_reviewed_and_open_blocking_findings_escalate() {
+    let (tmp, mut app, _, _) = root();
+    let exec = Scripted::with("issue", None, json!({
+        "manager": {"status": "done", "summary": "plan", "payload": {"approach": "a", "size": "small",
+            "chunks": [{"id": "c12", "title": "order", "spec": "add ORDER BY so the newest of several versions per blob_path wins",
+                "acceptance": ["newest wins"], "files": ["calc.js"], "tests": true}]}},
+        "plan_reviewer": {"status": "done", "summary": "s", "payload": {"findings": [
+            {"id": "f1", "chunk": "c12", "category": "premise", "severity": "blocking",
+             "claim": "blob_path is unique, so there are never several versions", "suggestion": "drop c12"}]}}}));
+    app.local = Some(exec.clone());
+    let issue: Issue = serde_json::from_value(json!({"key": "PN-1", "summary": "Add add(a, b)"})).unwrap();
+    let selection = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
+    start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+        |c| { enqueue_with_package(c, &issue, "manual", Some(selection), None, &HostChoice::Default, None)?; Ok("PN-1".to_string()) }).unwrap();
+    let mut state = IssueState::Detected;
+    for _ in 0..30 {
+        app.step("PN-1").await.unwrap();
+        state = app.load("PN-1").unwrap().0;
+        assert_ne!(state, IssueState::PlanReview, "a small plan has no plan card");
+        if matches!(state, IssueState::Escalated | IssueState::Chunks) { break; }
+    }
+    assert_eq!(state, IssueState::Escalated);
+    let roles = exec.roles.lock().unwrap().clone();
+    assert_eq!(roles.iter().filter(|r| *r == "plan_reviewer").count(), 2, "{roles:?}");
+    let note = app.load("PN-1").unwrap().2.note.unwrap_or_default();
+    assert!(note.contains("blob_path is unique"), "{note}");
+}
