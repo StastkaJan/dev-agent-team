@@ -110,10 +110,10 @@ impl App {
         input["feedback"] = json!(ctx.feedback);
         self.checks(ctx)?;
         let mut plan = self.manager_plan(key, ctx, &mut input).await?;
-        // Plan review (workflows.md): before a plan the member approves, a fresh plan_reviewer;
+        // Plan review (workflows.md): every plan, re-plans included, gets a fresh plan_reviewer;
         // blocking findings go back to the manager up to PLAN_REVIEW_ROUNDS times.
         let mut suggestions: Vec<Value> = vec![];
-        if self.plan_review_card(ctx, &plan).is_some() && self.agents.contains_key("plan_reviewer") {
+        if self.agents.contains_key("plan_reviewer") {
             let mut responses = Value::Null;
             let mut rejected: Vec<Value> = vec![];
             for round in 1..=PLAN_REVIEW_ROUNDS {
@@ -144,6 +144,13 @@ impl App {
             self.event(key, "plan_review", json!({"suggestions": suggestions.len(),
                 "blocking": suggestions.iter().filter(|f| f["severity"] == "blocking").count()}))?;
         }
+        let card = self.plan_review_card(ctx, &plan);
+        let open: Vec<String> = suggestions.iter().filter(|f| f["severity"] == "blocking")
+            .map(|f| format!("- [{}] chunk {}: {}", f["category"].as_str().unwrap_or("?"), f["chunk"].as_str().unwrap_or("?"),
+                f["claim"].as_str().unwrap_or_default())).collect();
+        if card.is_none() && !open.is_empty() {
+            bail!("plan review: blocking findings remain and no plan approval runs for this plan:\n{}", open.join("\n"));
+        }
         ctx.plan = Some(plan.clone());
         ctx.done_chunks = done;
         ctx.feedback.clear();
@@ -151,7 +158,7 @@ impl App {
         ctx.chunk_step.clear();
         ctx.chunk_lead = ChunkLead::default();
         ctx.chunk_rounds.clear();
-        if let Some(mut card) = self.plan_review_card(ctx, &plan) {
+        if let Some(mut card) = card {
             if !suggestions.is_empty() { card["suggestions"] = json!(suggestions); }
             if let Some(q) = plan["questions"].as_array().filter(|q| !q.is_empty()) { card["questions"] = json!(q); }
             ctx.inbox = Some(self.inbox_add(key, "plan_review", &format!("{key}: plan ready for review"), card)?);

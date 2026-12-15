@@ -158,14 +158,16 @@ per run than `main`'s single self-review pass; the eval set measures it.
 
 ### Plan review (team engine)
 The plan is the cheapest place to catch a wrong decomposition: no code is written yet. After the
-`manager` returns its chunk list, a `plan_reviewer` job (mode `ro`, fresh context) reviews it.
+`manager` returns its chunk list, a `plan_reviewer` job (mode `ro`, fresh context) reviews it:
+every plan, re-plans after code review, a chunk lead or a rebase included.
 It gets the ticket with its acceptance criteria, the scout report and the plan. It doesn't get
 the manager's reasoning.
 - Findings use their own schema (`schemas/plan_reviewer.json`) with a fixed category list: `criteria-gap` (a criterion no
   chunk covers), `chunk-kind` (a `refactor` chunk that changes behaviour, or the reverse; the
   red check depends on it), `chunk-order`, `chunk-size`, `scope` (work the ticket doesn't ask
   for), `missing-context` (a module the change must reach that the plan doesn't name), `risk`
-  (a `must-read` path with no test chunk). Each finding is `blocking` or `nit`; nits never block.
+  (a `must-read` path with no test chunk), `premise` (a chunk built on a claim about the code
+  that the code contradicts, e.g. one taken from a review comment). Each finding is `blocking` or `nit`; nits never block.
   They are about the plan, not code: no `rule_key`, not counted for guardrails, never in the nit
   backlog. Nits are shown on the `plan_approve` item, or dropped if it doesn't run.
 - Blocking findings go back to the `manager`, which revises or rejects each with a reason. Up to

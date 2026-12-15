@@ -14,6 +14,7 @@ Report only problems in the plan, each with a `category`:
 - `scope`: work the ticket doesn't ask for.
 - `missing-context`: a module or file the change must reach that the plan doesn't name.
 - `risk`: risky code (auth, migrations, build or CI config, public API) without a test chunk.
+- `premise`: a chunk built on a claim about the code that the code contradicts (check it in /work).
 
 Each finding: `id` (f1…), `chunk` (chunk id, or empty for the whole plan), `category`,
 `severity` (`blocking`: the plan would build the wrong thing or fail; else `nit`), `claim` (what is
