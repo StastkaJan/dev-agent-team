@@ -44,7 +44,7 @@ impl AuthorRole {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ReplanKind { MergeNext, Split, Reorder }
+pub enum ReplanKind { MergeNext, Split, Reorder, Revise }
 
 /// The chunk lead's one action (ADR 0021 › The chunk lead). There is no `done`: a chunk ends only
 /// through the loop's own checks.
@@ -179,8 +179,8 @@ impl App {
                 let (name, _, wt) = self.work(ctx)?;
                 let since = ctx.repo_state(&name).and_then(|s| s.chunk_base.clone()).context("chunk_base")?;
                 let diff = self.executor(ctx)?.diff(&wt, &since, false).await?;
-                ctx.feedback.push(format!("The chunk lead asks for a replan ({}) at chunk {}: {reason}\nThis chunk's partial diff since its base:\n{}",
-                    serde_json::to_value(kind)?.as_str().unwrap_or_default(), chunk_id(chunk), crate::gates::tail(&diff)));
+                ctx.feedback.push(format!("The chunk lead asks for a replan ({}) at chunk {}: {reason}\nWhere the chunk stopped: {}\nThis chunk's partial diff since its base:\n{}",
+                    serde_json::to_value(kind)?.as_str().unwrap_or_default(), chunk_id(chunk), stuck.failure, crate::gates::tail(&diff)));
                 Some(IssueState::Planning)
             }
             LeadAction::Escalate { reason } => {

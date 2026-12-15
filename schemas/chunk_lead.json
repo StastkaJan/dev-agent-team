@@ -71,7 +71,8 @@
      "enum": [
       "merge_next",
       "split",
-      "reorder"
+      "reorder",
+      "revise"
      ]
     },
     "reason": {

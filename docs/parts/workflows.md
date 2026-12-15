@@ -198,10 +198,10 @@ Per chunk, saved after every sub-step so a restart resumes inside the chunk:
 General rules, no model: replans get `done_chunks`; findings go to the role that owns the fix
 (`fix_by`, so a missing test goes to `test_author`); a tiebreak's instruction is re-reviewed; a
 member's answer buys one more planning round; setup failure blocks only before the baseline.
-Where the loop would escalate (red/guard check, implementer `dispute` or `blocked`, gate fixes,
+Where the loop would escalate (red/guard check, implementer `dispute`, implementer or `test_author` `blocked`, gate fixes,
 review after the tiebreak), a `chunk_lead` (package `chunk_lead`, on for `team` unless `false`)
 picks one of `retry` (`write_tests`/`implement`, once each), `route`, `reclassify` (refactor →
-behaviour), `request_replan` (the manager decides) or `escalate` (the answer goes back to the lead).
+behaviour), `request_replan` (`merge_next`/`split`/`reorder`/`revise`; the manager decides, with the stuck point's failure as feedback) or `escalate` (the answer goes back to the lead).
 It can unblock a chunk but never pass one: a chunk still ends only on a head both green and
 approved by `chunk_reviewer`, and tests-first stays hard. 3 lead calls per chunk, then a plain
 escalation with the history. The stuck point, the chosen action and the loops' round counters are
