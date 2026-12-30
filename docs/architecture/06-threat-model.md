@@ -24,8 +24,12 @@ way out as far as it can:
   model API requests that carry any other key (an attacker's account). **(confirm)** that the
   Claude/Codex CLIs run with a dummy token while the proxy injects a subscription OAuth token;
   if not, the token stays in the runtime ([ADR 0012](../adr/0012-accepted-risk-model-channel.md)).
+  **Not built (2026-12-30):** the token is an environment variable in the job's container, and the
+  proxy checks only host and port. The controls below that rely on injection (#1, #2, #17) don't
+  hold yet.
 - **Registries only through a read-only caching mirror**, so request paths can't carry data to
-  an attacker-controlled host.
+  an attacker-controlled host. **Built (2026-12-30)** for the private registries a repo declares,
+  in gates without `stack`, uncached; public registries are still reached directly by host.
 - **Outbound actions only as intents** executed by code after checks.
 
 What remains is the model API itself: the provider sees what the agent sends. That is inherent to

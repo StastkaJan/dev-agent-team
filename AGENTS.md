@@ -35,9 +35,10 @@ a direction, not a rule: don't build on one before it is accepted.
   an idempotency key (docs/adr/0013). Events are append-only.
 
 ## Security invariants (tests enforce them)
-- No tracker, VC, MCP or knowledge credential inside a runtime. The proxy injects the model
-  credential and refuses foreign keys; registries only through the read-only mirror. Box secrets
-  are dev/test only. Residual risk: docs/adr/0012.
+- No tracker, VC, MCP or knowledge credential inside a runtime. The model credential is in the
+  job's container (docs/adr/0012 accepts it). Private registries go through the proxy's read-only
+  mirror (docs/adr/0023); other traffic it checks by host and port only. Not built yet: the proxy
+  injecting the model credential and refusing foreign keys. Box secrets are dev/test only.
 - Packages never go below the team's check floor; edits to files gates execute are a review finding.
 - Secrets via stdin or files, never argv or logs; all captured output and
   every intent's text (PRs, comments) go through the redactor. (enforced: runner

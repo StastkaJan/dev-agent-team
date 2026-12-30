@@ -35,7 +35,7 @@
 | **Nit backlog** | Per-repo list of verified nits not fixed in their run; at a threshold the inbox proposes one cleanup issue. |
 | **Feature** | What a member's profile turns on: `coding`, `reviews`, `chat` (`main`'s app packages). |
 | **MCP gateway** | Process that gives agents MCP tools while holding the tools' credentials itself. |
-| **Egress proxy** | Per-job network allowlist for runtimes; injects the model credential and refuses foreign keys; read-only registry mirror. |
+| **Egress proxy** | Per-job network allowlist for runtimes, and a read-only mirror of the private registries a repo declares. Target, not built: injects the model credential and refuses foreign keys; every registry through the mirror, cached. |
 | **Knowledge server** | Team-level remote service with AI assets, code RAG and learned facts. Reached by agents only through the MCP gateway. |
 | **AI asset** | A skill, agent definition, prompt, hook, MCP config or workflow package, with a manifest and version. |
 | **Team server** | The shared services a team runs: org (members, tokens, audit), relay, knowledge server, catalogue. |
