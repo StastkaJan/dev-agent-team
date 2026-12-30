@@ -800,7 +800,7 @@ flowchart TD
   H -- no --> J["None, NoQuota, WAITING_QUOTA"]
 ```
 
-`select` [pool.rs:21](../../crates/dat/src/pool.rs#L21). Stream signals update state through `apply` ([pool.rs:82](../../crates/dat/src/pool.rs#L82)): a `rate_limit_event` stores both window utilizations and reset times and sets `available`, `saturating` (any window at or over 0.9) or `exhausted` with `until`; an API error classified `Auth` marks `invalid` (never comes back on its own); a `Quota` error without a prior `exhausted` sets `until = now + 5 h`. `WAITING_QUOTA` is re-checked on every tick with `quota_available` (any credential, either kind) and returns to `prev_state` ([flow/step.rs:286](../../crates/dat/src/flow/step.rs#L286), [flow/step.rs:289](../../crates/dat/src/flow/step.rs#L289)). Per-job quota estimates for the app come from `dat_core::quota::per_job`.
+`select` [pool.rs:21](../../crates/dat/src/pool.rs#L21). Stream signals update state through `apply` ([pool.rs:82](../../crates/dat/src/pool.rs#L82)): a `rate_limit_event` stores both window utilizations and reset times and sets `available`, `saturating` (any window at or over 0.9) or `exhausted` with `until`; an API error classified `Auth` marks `invalid` (never comes back on its own); a `Quota` error without a prior `exhausted` sets `until = now + 5 h`. `WAITING_QUOTA` is re-checked on every tick with `quota_available` (a credential of the provider the waiting role uses now) and returns to `prev_state` ([flow/step.rs:286](../../crates/dat/src/flow/step.rs#L286), [flow/step.rs:289](../../crates/dat/src/flow/step.rs#L289)). Per-job quota estimates for the app come from `dat_core::quota::per_job`.
 
 ### Tracker polling
 
