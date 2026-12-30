@@ -4,7 +4,7 @@
 
 ## What it does
 
-- Pool of Claude subscriptions (plus optional API key) with 5-hour and 7-day usage.
+- Pool of model logins: an API key (the default) or your own plans, those with 5-hour and 7-day usage.
 - Sticky credential per run, auto-switch on exhaustion, wait and resume when quota returns.
 - Add, replace, remove tokens and refresh quota in the app (**Subscriptions**) or `dat creds`.
 

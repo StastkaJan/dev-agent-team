@@ -242,6 +242,7 @@ pub fn load_agents(root: &Path) -> Result<BTreeMap<String, Agent>> {
 #[derive(Debug, Clone, Deserialize)]
 pub struct Credential {
     pub id: String,
+    /// `subscription` or `api_key`, read off the token on load.
     #[serde(default = "subscription")]
     pub kind: String,
     #[serde(default = "two")]
@@ -295,11 +296,11 @@ impl Credential {
         let flag = if self.codex { "--codex " } else { "" };
         let v = secrets(root)?.remove(&key).filter(|v| !v.is_empty())
             .with_context(|| format!("{key} missing in .env (scripts/credentials-add.sh {flag}{})", self.id))?;
-        let var = match (self.codex, v.starts_with(CHATGPT), v.starts_with("sk-ant-api")) {
-            (true, true, _) => "CODEX_AUTH_JSON",
-            (true, false, _) => "CODEX_API_KEY",
-            (false, _, true) => "ANTHROPIC_API_KEY",
-            (false, _, false) => "CLAUDE_CODE_OAUTH_TOKEN",
+        let var = match (self.codex, is_api_key(self.codex, &v)) {
+            (true, false) => "CODEX_AUTH_JSON",
+            (true, true) => "CODEX_API_KEY",
+            (false, true) => "ANTHROPIC_API_KEY",
+            (false, false) => "CLAUDE_CODE_OAUTH_TOKEN",
         };
         Ok((var, v))
     }
@@ -309,6 +310,11 @@ impl Credential {
 /// OpenAI API key.
 pub const CLAUDE_PREFIX: &str = "CLAUDE_TOKEN_";
 pub const CODEX_PREFIX: &str = "CODEX_TOKEN_";
+
+/// An API key, paid per use, and not the login of a plan.
+fn is_api_key(codex: bool, value: &str) -> bool {
+    if codex { !value.starts_with(CHATGPT) } else { value.starts_with("sk-ant-api") }
+}
 
 /// (credential id, codex) of a credential's .env key.
 pub fn token_id(key: &str) -> Option<(String, bool)> {
@@ -471,7 +477,7 @@ pub fn load_credentials(root: &Path) -> Result<Vec<Credential>> {
         let f: File = serde_yaml::from_str(&std::fs::read_to_string(&path)?)?;
         let env = secrets(root)?;
         return f.credentials.into_iter().filter(|c| c.enabled)
-            .map(|c| Ok(Credential { codex: codex_id(&env, &c.id)?, ..c }))
+            .map(|c| with_token(&env, c))
             .collect();
     }
     let env = secrets(root)?;
@@ -479,15 +485,24 @@ pub fn load_credentials(root: &Path) -> Result<Vec<Credential>> {
     ids.sort();
     ids.dedup();
     ids.into_iter()
-        .map(|id| Ok(Credential {
-            codex: codex_id(&env, &id)?,
+        .map(|id| with_token(&env, Credential {
             id,
             kind: subscription(),
             max_concurrent: two(),
             reserve_for_human: false,
             enabled: true,
+            codex: false,
         }))
         .collect()
+}
+
+/// What the saved token says about a credential: its provider, and whether it is an API key.
+fn with_token(env: &HashMap<String, String>, mut c: Credential) -> Result<Credential> {
+    c.codex = codex_id(env, &c.id)?;
+    if let Some(v) = env.get(&token_key(&c.id, c.codex)).filter(|v| !v.is_empty()) {
+        c.kind = if is_api_key(c.codex, v) { "api_key".into() } else { subscription() };
+    }
+    Ok(c)
 }
 
 #[cfg(test)]
@@ -521,8 +536,8 @@ mod secrets_tests {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".env"),
             "# c\nCLAUDE_TOKEN_SUB_A=sk-ant-oat-x\nCLAUDE_TOKEN_SUB_B=\"sk-ant-api-y\"\nCODEX_TOKEN_OAI=sk-proj-z\nJIRA_TOKEN=j\n\n").unwrap();
-        let creds: Vec<(String, bool)> = load_credentials(tmp.path()).unwrap().into_iter().map(|c| (c.id, c.codex)).collect();
-        assert_eq!(creds, [("oai".into(), true), ("sub-a".into(), false), ("sub-b".into(), false)]);
+        let creds: Vec<(String, bool, String)> = load_credentials(tmp.path()).unwrap().into_iter().map(|c| (c.id, c.codex, c.kind)).collect();
+        assert_eq!(creds, [("oai".into(), true, "api_key".into()), ("sub-a".into(), false, "subscription".into()), ("sub-b".into(), false, "api_key".into())]);
         let c = |id: &str| Credential { id: id.into(), kind: "subscription".into(), max_concurrent: 1,
             reserve_for_human: false, enabled: true, codex: false };
         assert_eq!(Credential { codex: true, ..c("oai") }.token(tmp.path()).unwrap().0, "CODEX_API_KEY");
