@@ -10,7 +10,7 @@ Run from the checkout whose `dat serve` / dat-proxy is live.
    `dat run log_checker --input '{}'` against it and asserts the result and audit file.
    (Re-seed with `scripts/loki-fixture.sh seed` if the fixture data is old.)
 
-## OAuth server (aym, `https://aym.r2b2.cz/api/mcp`)
+## OAuth server (aym, `https://aym.example.com/api/mcp`)
 
 4. Add `aym` to `config/local/<profile>/mcp.yaml` with `auth: {oauth: {scopes: [...]}}` and one read tool.
 5. `dat mcp login aym`: origins listed and confirmed, browser login, prints `aym: logged in`.

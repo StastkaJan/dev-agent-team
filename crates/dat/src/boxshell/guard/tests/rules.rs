@@ -92,7 +92,7 @@ fn an_implementers_gitignore_that_hides_a_test_file_goes_back() {
 fn only_an_implementers_un_ignoring_rule_edits_stay() {
     let cases: [(&str, &str, &str, &str, bool); 13] = [
         ("a rule no test file matches yet", "pkg/feat/.gitignore", "", "*_test.go\n", false),
-        ("S2S-102: a negation after the rule", ".gitignore", "vendor/\npbs.*\n", "vendor/\npbs.*\n!modules/r2b2/analytics/pbs.r2b2.yml\n", true),
+        ("S2S-102: a negation after the rule", ".gitignore", "vendor/\npbs.*\n", "vendor/\npbs.*\n!modules/r2b2/analytics/pbs.local.yml\n", true),
         ("a comment, a blank and a spaces-only line", ".gitignore", "vendor/\n", "vendor/\n# fixtures\n\n   \n!x.yml\r\n", true),
         ("a positive line removed", ".gitignore", "vendor/\n*.log\n", "vendor/\n", true),
         ("a file of positive lines deleted", "pkg/.gitignore", "*.log\n", "", true),

@@ -1,0 +1,39 @@
+# Template repo block for a project whose tests need its docker compose stack. Copy it, change
+# the values, then: `scripts/setup-stack.sh my-app my-app.yaml ~/src/my-app` (MANUAL.md §7).
+# $SOURCE, $UID and $GID are filled in by the script. Every key: docs/reference/07-config-chat-mcp.md.
+vcs: github
+workspace: my-org
+base: main
+stack:
+  compose: docker-compose.yml
+  service: app                     # where the commands below run
+  workdir: /var/www
+  user: "$UID"
+  memory: 4g
+  cpus: 2
+  # `open` only when a tool ignores HTTPS_PROXY: agent-written code could then send the source
+  # and every file below to any public host
+  network: proxy
+  # images the compose file uses that you build locally; `context` rebuilds one when a branch
+  # changes its Dockerfile
+  preload_images:
+    - my-app
+    - {image: my-app-queue, context: docker/queue}
+  # true: agents may run shell commands in the box (`dat-box`) and can read every file below,
+  # so give it box-only copies (mode 0600) with dev values and read-only tokens
+  agent_shell: false
+  files:
+    - {path: .env.local, from: ~/.config/dat/my-app/box.env.local}
+  # download caches, kept between runs in the box cache volume
+  cache: {app: [/root/.cache/composer]}
+  # anything the compose file expects to exist already, such as an external network
+  prepare: |
+    docker network inspect my-net >/dev/null 2>&1 || docker network create my-net
+# hosts the checks and the box may reach besides the defaults
+egress: [repo.packagist.org]
+commands:
+  # if the app container installs its dependencies on start, wait for them first
+  test: >-
+    i=0; until [ -f vendor/autoload.php ]; do i=$((i+1));
+    [ $i -lt 300 ] || { echo "dependencies still installing after 10 min" >&2; exit 1; }; sleep 2; done;
+    vendor/bin/phpunit

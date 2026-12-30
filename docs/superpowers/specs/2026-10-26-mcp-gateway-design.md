@@ -75,7 +75,7 @@ servers:
             max: 6h
             default: 1h                        # span used when start is missing
   aym:
-    url: https://aym.r2b2.cz/api/mcp
+    url: https://aym.example.com/api/mcp
     auth:
       oauth:
         scopes: [read]
@@ -477,7 +477,7 @@ and when the server rotates refresh tokens it persists the new one before using 
 access token. A login that arrives during a refresh wins: the refresh result is discarded.
 When refresh fails with `invalid_grant` or similar, the server becomes `needs_login` (§7).
 
-The manual OAuth acceptance target is `https://aym.r2b2.cz/api/mcp`.
+The manual OAuth acceptance target is `https://aym.example.com/api/mcp`.
 
 ## 9. The seam for remote workers (#6)
 
@@ -659,7 +659,7 @@ This spec doesn't build the remote path, but it must not block it:
   This checks the plumbing, not model behaviour. The security properties are covered by the
   deterministic tests above.
 - **Manual acceptance:**
-  - `dat mcp login aym` against `https://aym.r2b2.cz/api/mcp`, including origin
+  - `dat mcp login aym` against `https://aym.example.com/api/mcp`, including origin
     confirmation;
   - one granted read call from an agent job;
   - token refresh after expiry;

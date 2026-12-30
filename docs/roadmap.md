@@ -180,9 +180,7 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   unchanged build isn't checked twice. Deviations: the browser MCP runs in the job's container
   (the gateway has no browser), not from the gateway; the review-track check still holds its
   round while it runs; `UAT_LOCAL` serves only the build gate's output (a different
-  `uat.local.build` is "not run"). r2b2 profile: CI bot `Secondary Automation Officer`,
-  `caroda-debug` skill, debug check, both tracks; `uat.hosts` empty until decided (the links point
-  at each PR's publisher sites); local mode needs the debug code and showcase host.
+  `uat.local.build` is "not run").
 - **Every proposed ADR accepted** (2026-12-05). Built: **0018** slice 1 (`f7a3ba2`): rule-based
   tiers at `LOCAL_REVIEW` (`tiers.rs`), the Must-read panel, approvals refused until every
   must-read hunk is opened, `local_review_answered` (review time). Not built: trace, mutation

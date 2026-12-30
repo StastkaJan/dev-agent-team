@@ -271,14 +271,6 @@ a local dependency overlay does not verify the packages CI installs from the loc
 - `run_host`: `sh -c` in the worktree, provider token as `GITHUB_TOKEN`/`GITLAB_TOKEN`, git hooks and fsmonitor off, 900 s timeout [:146](../../crates/dat/src/gates.rs#L146).
 - `setup` [:176](../../crates/dat/src/gates.rs#L176), `tests` [:199](../../crates/dat/src/gates.rs#L199), `green` (lint, typecheck, test, build; stop at first failure) [:210](../../crates/dat/src/gates.rs#L210).
 
-For the local AYM ui11 migration, append `bash /absolute/dat/scripts/aym-ui-overlay.sh /absolute/ui-checkout /absolute/aym-worktree`
-to `commands.setup_host` after dependency installation in `config/local/<profile>/repos.yaml`.
-The script builds the configured UI checkout and overlays its packed packages into that worktree's
-`frontend_v2/node_modules`, preserves nested dependencies, and clears build/typecheck caches.
-Use a frozen dependency install to keep the migration's manifest and lockfile unchanged. Remove
-the temporary override when the matching UI packages are published. This needs the UI checkout
-and its build dependencies on the laptop; it does not use the shared AYM Docker stack.
-
 ### crates/dat/src/pool.rs
 
 Credential choice and quota bookkeeping from stream signals.

@@ -13,7 +13,7 @@ those steps don't catch.
 
 ## Order
 1. Get the project running by hand on the machine, as its README says.
-2. Write the repo block from the template `docs/stacks/aym.yaml`. Apply it with
+2. Write the repo block from the template `docs/stacks/example.yaml`. Apply it with
    `scripts/setup-stack.sh <repo> <block.yaml> <checkout>`, which merges into
    `config/local/<profile>/repos.yaml` and prints the sudo commands for a missing `nosuid,nodev`
    worktrees mount. Ask before changing the config of a dat app that's running.
@@ -36,7 +36,7 @@ those steps don't catch.
 | The app's log and debug output stays out of the worktree, or debug is off (Tracy `backend/log`, Laravel `storage/logs` with `APP_DEBUG`) | error pages dump the environment where agents can Read it |
 | `network: open` only when tools ignore `HTTPS_PROXY` | open boxes bypass the egress allowlist |
 | `layout` matches where the tests are: directories (`{src: src, tests: tests}`) or tests beside the code (`{src: '.', tests: '**/*_test.go'}`, MANUAL §3) | with the wrong layout a role's changes are put back after every job |
-| With a glob layout, check whether the tests need fixtures that don't match the glob (`testdata/`, a config file `init()` reads, like prebid-server's `pbs.r2b2.yml`) | the test author can't write them; the manager must give them to the implementer, and a fixture that `.gitignore` covers needs a negation the implementer adds |
+| With a glob layout, check whether the tests need fixtures that don't match the glob (`testdata/`, a config file `init()` reads, like prebid-server's `pbs.local.yml`) | the test author can't write them; the manager must give them to the implementer, and a fixture that `.gitignore` covers needs a negation the implementer adds |
 
 ## Peer repos
 A ticket can run another repo's stack next to the primary's in the same box (chosen by the refiner, `dat start --peer <repo>` / `--no-peers`, a `peers:` answer, or the app start dialog). A plan chunk may also name a peer `repo`: approving the plan makes that peer writable (own run branch, MR, state), see below. Peers, read-only and writable, run on workers too (wire protocol 6; a worker on protocol 4 shows as incompatible until `dat worker setup` updates it). To serve as a peer, a repo needs nothing beyond a working `stack:` block with `compose`:

@@ -299,9 +299,9 @@ mod tests {
         parse(&json!({
             "testing_url": {"pr_comment": {"marker": "Use the following links for testing:",
                 "url_regex": "https?://\\S+carodaCustomParams\\S*", "author": "ci-bot", "requires_section": "## Sample URLs"}},
-            "hosts": ["showcase.caroda.io"], "debug_param": "carodaDebug={\"debugIntegrationUriBase\":\"{serve_at}\"}",
-            "block_hosts": ["data.caroda.io"], "allow_hosts": ["ads.caroda.io", "data.caroda.io"],
-            "local": {"serve_at": "https://uat-local.invalid/", "page_hosts": ["showcase.caroda.io"]},
+            "hosts": ["showcase.example.com"], "debug_param": "carodaDebug={\"debugIntegrationUriBase\":\"{serve_at}\"}",
+            "block_hosts": ["data.example.com"], "allow_hosts": ["ads.example.com", "data.example.com"],
+            "local": {"serve_at": "https://uat-local.invalid/", "page_hosts": ["showcase.example.com"]},
             "tracks": ["issue", "review"]})).unwrap().unwrap()
     }
 
@@ -313,15 +313,15 @@ mod tests {
         assert!(parse(&json!({"local": {"serve_at": "x"}, "tracks": ["nightly"]})).is_err());
         // The r2b2 profile's existing block still parses.
         let old = parse(&json!({"deploy": "pr_pipeline", "testing_url": {"pr_comment": {"marker": "Preview environment is live",
-            "url_regex": "https://test-\\d+-buy\\.r2b2\\.io/\\S*"}}, "retry_when_comment": "No free preview slot"})).unwrap().unwrap();
+            "url_regex": "https://test-\\d+-buy\\.example\\.com/\\S*"}}, "retry_when_comment": "No free preview slot"})).unwrap().unwrap();
         assert!(old.on_track("issue") && !old.on_track("review"));
     }
 
     #[test]
     fn only_the_ci_bots_url_on_an_allowed_host_is_trusted() {
         let u = cfg();
-        let good = "Use the following links for testing: https://showcase.caroda.io/p?carodaCustomParams=1";
-        assert_eq!(u.testing_url(&[comment("ci-bot", good)]).unwrap(), "https://showcase.caroda.io/p?carodaCustomParams=1");
+        let good = "Use the following links for testing: https://showcase.example.com/p?carodaCustomParams=1";
+        assert_eq!(u.testing_url(&[comment("ci-bot", good)]).unwrap(), "https://showcase.example.com/p?carodaCustomParams=1");
         assert_eq!(u.testing_url(&[comment("someone", good)]).unwrap_err(), "no testing URL from ci-bot yet");
         let elsewhere = "Use the following links for testing: https://evil.example/p?carodaCustomParams=1";
         assert!(u.testing_url(&[comment("ci-bot", elsewhere)]).unwrap_err().contains("not on uat.hosts"));
@@ -354,30 +354,30 @@ mod tests {
     fn a_star_host_trusts_any_link_of_the_ci_bots_comment_only() {
         let mut u = cfg();
         u.hosts = vec!["*".into()];
-        let body = "Use the following links for testing:\n- https://new.hrot24.cz/?carodaCustomParams=1\n- https://ostravska.drbna.cz/a?carodaCustomParams=2";
+        let body = "Use the following links for testing:\n- https://news.example.com/?carodaCustomParams=1\n- https://local.example.com/a?carodaCustomParams=2";
         assert_eq!(u.testing_urls(&[comment("ci-bot", body)]).unwrap(),
-            ["https://new.hrot24.cz/?carodaCustomParams=1", "https://ostravska.drbna.cz/a?carodaCustomParams=2"]);
+            ["https://news.example.com/?carodaCustomParams=1", "https://local.example.com/a?carodaCustomParams=2"]);
         assert!(u.testing_urls(&[comment("someone", body)]).is_err(), "still only the bot's comment");
-        assert!(u.egress(&["https://new.hrot24.cz/".into()]).iter().all(|h| h != "*"), "the egress lists real hosts");
+        assert!(u.egress(&["https://news.example.com/".into()]).iter().all(|h| h != "*"), "the egress lists real hosts");
     }
 
     #[test]
     fn every_trusted_link_of_the_comment_is_a_page() {
         let u = cfg();
-        let body = "Use the following links for testing:\n- https://showcase.caroda.io/a?carodaCustomParams=1\n\
-            - https://evil.example/b?carodaCustomParams=1\n- https://showcase.caroda.io/c?carodaCustomParams=2";
+        let body = "Use the following links for testing:\n- https://showcase.example.com/a?carodaCustomParams=1\n\
+            - https://evil.example/b?carodaCustomParams=1\n- https://showcase.example.com/c?carodaCustomParams=2";
         assert_eq!(u.testing_urls(&[comment("ci-bot", body)]).unwrap(),
-            ["https://showcase.caroda.io/a?carodaCustomParams=1", "https://showcase.caroda.io/c?carodaCustomParams=2"]);
+            ["https://showcase.example.com/a?carodaCustomParams=1", "https://showcase.example.com/c?carodaCustomParams=2"]);
     }
 
     #[test]
     fn local_pages_are_the_sample_urls_on_page_hosts_and_the_build_hash_follows_its_bytes() {
         let l = cfg().local.unwrap();
-        let ticket = "Intro https://showcase.caroda.io/intro\n\n### Sample URLs\n- https://showcase.caroda.io/a.\n\
-            - <https://evil.example/b>\n- https://showcase.caroda.io/a\n## Other\nhttps://showcase.caroda.io/c";
-        let plan = "## Sample URLs\n* https://showcase.caroda.io/d";
-        assert_eq!(l.pages([ticket, plan]), ["https://showcase.caroda.io/a", "https://showcase.caroda.io/d"]);
-        assert_eq!(l.pages([strings(&json!({"chunks": [{"goal": plan}], "n": 1})).as_str()]), ["https://showcase.caroda.io/d"]);
+        let ticket = "Intro https://showcase.example.com/intro\n\n### Sample URLs\n- https://showcase.example.com/a.\n\
+            - <https://evil.example/b>\n- https://showcase.example.com/a\n## Other\nhttps://showcase.example.com/c";
+        let plan = "## Sample URLs\n* https://showcase.example.com/d";
+        assert_eq!(l.pages([ticket, plan]), ["https://showcase.example.com/a", "https://showcase.example.com/d"]);
+        assert_eq!(l.pages([strings(&json!({"chunks": [{"goal": plan}], "n": 1})).as_str()]), ["https://showcase.example.com/d"]);
         assert_eq!(l.output_dir(), "dist");
         let d = tempfile::tempdir().unwrap();
         assert_eq!(dir_hash(&d.path().join("missing")), None);
@@ -392,18 +392,18 @@ mod tests {
     #[test]
     fn pages_get_the_debug_param_and_egress_never_has_a_blocked_host() {
         let u = cfg();
-        assert_eq!(u.with_debug("https://showcase.caroda.io/p?x=1#top"),
-            "https://showcase.caroda.io/p?x=1&carodaDebug=%7B%22debugIntegrationUriBase%22%3A%22https%3A%2F%2Fuat-local.invalid%2F%22%7D#top");
-        assert_eq!(u.egress(&["https://showcase.caroda.io/p".into()]), ["ads.caroda.io", "showcase.caroda.io"]);
+        assert_eq!(u.with_debug("https://showcase.example.com/p?x=1#top"),
+            "https://showcase.example.com/p?x=1&carodaDebug=%7B%22debugIntegrationUriBase%22%3A%22https%3A%2F%2Fuat-local.invalid%2F%22%7D#top");
+        assert_eq!(u.egress(&["https://showcase.example.com/p".into()]), ["ads.example.com", "showcase.example.com"]);
     }
 
     /// ADR 0040: the implementer's site is the ticket's testing URL and the URLs it names, on `hosts` only.
     #[test]
     fn the_ticket_names_the_site_and_only_trusted_hosts_count() {
         let u = cfg();
-        let desc = "Sticky covers the bar.\nWebsite: https://showcase.caroda.io/home.\nSee https://evil.example/x and https://showcase.caroda.io/a";
-        assert_eq!(u.site_pages(Some("https://showcase.caroda.io/home"), ["Title", desc]),
-            ["https://showcase.caroda.io/home", "https://showcase.caroda.io/a"]);
+        let desc = "Sticky covers the bar.\nWebsite: https://showcase.example.com/home.\nSee https://evil.example/x and https://showcase.example.com/a";
+        assert_eq!(u.site_pages(Some("https://showcase.example.com/home"), ["Title", desc]),
+            ["https://showcase.example.com/home", "https://showcase.example.com/a"]);
         assert!(u.site_pages(None, ["no links here"]).is_empty());
     }
 }

@@ -276,71 +276,6 @@ finding: then nothing is posted and check 7 fails (rerun). After pass 2 the run 
 `MY_REVIEW`, which doesn't poll the PR: the merge is seen only once that card is answered. The
 agent jobs add and remove their allowlist file in `<app root>/data/proxy/allow`.
 
-## LAN worker aym acceptance
-A real aym run on a worker over real ssh (spec 2026-10-27-lan-workers-design.md §6, §10, §11a):
-`files:` shipping, a worker-built host image, a plain preload image, `/refs` and the push from
-the laptop side. Costs Haiku jobs and ~10 GB of box cache.
-1. The worker is the `dat-poc-worker` container (made once, not by the script): sshd on
-   127.0.0.1:2222 for your user with the key `/tmp/dat-poc/id_poc` and host key in
-   `/tmp/dat-poc/known_hosts` (nothing goes to `~/.ssh`); this checkout's `target/debug` at
-   `/opt/dat` (`dat` on PATH, so `cargo build` updates it); the Docker socket and CLI; the worker
-   root `/tmp/dat-poc-worker` (tmpfs, so `nosuid,nodev`) and this checkout's `data/proxy` at the
-   same paths inside and out, with `/tmp/dat-poc-worker/data/proxy` a link to the latter (one
-   Docker, one dat-proxy). Override with `DAT_POC_DIR`, `DAT_WORKER_SSH_HOST`,
-   `DAT_WORKER_SSH_PORT`; another `DAT_WORKER_ROOT` is refused unless
-   `DAT_WORKER_AYM_FORCE_ROOT=1`.
-2. `DAT_WORKER_AYM=1 scripts/worker-aym-acceptance.sh` (without the variable it only prints
-   `skipped`). The laptop side is a temp root `/tmp/dat-aymw-laptop.*` (links to the bundle and
-   `.env`, its own DB) holding a clone of `~/Projects/r2b2/aym` (`AYM_SRC`) with the ignored files
-   `files:` names copied by `cp`, plus a canary `docker.sh.log`; its `config/local/e2e/` has worker
-   `poc` (`command: [ssh, -i, …, dat, --root, <W>, worker, rpc]`) and repository `aymw`. This
-   checkout's `config/` is never edited; the app's `dat serve` can keep running.
-3. Pass:
-   - the run reaches `CI_WAIT` or later; `e2e-<key>` = `refs/dat/run/<key>` = `ctx.synced_sha`
-     in the laptop's clone, with a local PR record;
-   - the box carries the worker's `dat.root` and `dat.root-id`; every agent job has its
-     transcript under the worker root;
-   - shipped files sit in `data/boxes/<key>/files` (0700, files within 0755), staging 0700;
-     each is a bind mount with `RW: false` (`docker inspect`) whose bytes (by hash, never shown)
-     and exec bit match the clone's; they are absent from the agents' worktree;
-   - `ssp-app` comes from the host store; `ssp-assets` has `source: worker-build`, with an image
-     made during this run and labelled `dat.context=<master:_docker/assets>`;
-   - the worker's `/refs` copy is shallow at master; its code repository has no remote; no
-     `.env`, credential file or Claude token is under the worker root;
-   - the canary is in no op store, daemon log, transcript, serve log or DB before teardown, and
-     nowhere in either root's `data/` (except the clone) after it; an unreadable path fails the
-     scan;
-   - box, files and staging go at teardown;
-   - `ssp-*:latest`, the aym checkout, this checkout's `config/` and the host's `intranet`
-     network are unchanged (the box's `prepare` makes `intranet` in its own dockerd). If the
-     `aym-*` containers or the host networks change, that is only a warning, unless one carries
-     this run's labels.
-4. At exit it removes only this run's things:
-   - the temp root and its containers;
-   - the containers with this run's box, egress, job or fixer names;
-   - the box's network and allowlist;
-   - new `dat-boxcache-aymw-*` volumes;
-   - new `ssp-*:dat-*` tags and the base images the builds pulled;
-   - the lock;
-   - in the worker's `data/`, only the paths the run created (a snapshot to depth 3). A
-     top-level dir goes only with `rmdir`.
-
-   The leftover check also looks for `*<key>*` under `data/`. `KEEP=1` keeps everything,
-   including the lock file and the allowlist in this checkout. On failure, the serve and daemon
-   logs and the events go to `/tmp/dat-aymw-<key>` (0700). Gate and job output there, like
-   `FAIL: escalated: <note>`, is the repo's own and could hold secrets: delete it when you are
-   done.
-Gotchas: aym's ignored files hold real tokens (`GITLAB_NPM_TOKEN`); never print them. The app
-container runs `composer install` itself in the box (`network: open`), so the first `test` gate
-waits for `vendor/autoload.php`. GitHub serves `phpstan`'s 108 MB zip slowly (~150-400 KiB/s
-here) and composer gives a download 300 s, so the app container may restart a few times
-before `vendor/` is complete. Each restart kills the running `test` gate (it fails with empty
-output) and the lead gets another turn, so expect 2-4 lead jobs. An open box's egress lists the
-Docker host's addresses with `ip` in a short-lived `dat/egress` container on the host network,
-so the worker itself needs no iproute2. The canary is not in `backend/log`: the app's `command.sh`
-chowns and chmods that dir recursively, which a read-only file breaks. The script holds this
-checkout's `data/boxes/<key>.lock`, as the loopback does, against an older serve's reaper.
-
 ## LAN worker setup acceptance
 
 `DAT_WORKER_SETUP=1 scripts/worker-setup-acceptance.sh`: `dat worker check`, `setup` (twice) and
@@ -378,27 +313,7 @@ lead's transcript; `box_up`; `box_shell_closed` with `stopped: true`; no leftove
 `images/agent-base/dat-box`, `docker build -t dat/agent-base images/agent-base`. That retags the
 image the app's running serve uses too. The change is additive (`dat-box` only acts with a
 socket), but tell the user.
-
-## Agent box shell on a LAN worker (aym)
-The real stack on a real worker over ssh, without touching that worker's live dat:
-`DAT_WORKER_AYM_SHELL=1 DAT_WORKER_SSH=user@host scripts/worker-aym-shell-acceptance.sh`
-(optional `AYM_SRC`, `DAT_WORKER_BIN_DIR`, `DAT_WORKER_TMP_ROOT`, `AGENT_IMAGE_TAG`, `KEEP=1`).
-It copies the fresh binary to `DAT_WORKER_BIN_DIR` on the worker (the worker's own `dat` on PATH
-stays), builds the agent image there under its own tag, uses a temp worker root in the worker's
-`/tmp` (nosuid,nodev) and a temp laptop root with a local clone of aym (local tracker and VCS:
-nothing reaches Jira or GitLab). Team package on Haiku, about 30-40 minutes, Haiku quota only.
-Pass: in one implementer job, exit-0 `box_exec` for codecept unit, a backend command and
-`SELECT 1` in `db`; a write to `backend/tests/unit.suite.yml` comes back in `reverted` and the
-commits change nothing under `backend/tests`; `box_shell_closed` with `stopped: true`; the
-worker's live image ids unchanged.
 Gotchas:
 - Package agents (opus-light, team) always use `dat/agent-base` (`Package::agent`), not
-  `agents.yaml`'s `image:`; the script's own tag only reaches roles from `agents.yaml`. For
-  package jobs the worker's `dat/agent-base` must have `dat-box` (`dat worker setup` rebuilds it).
-- aym's error pages (Tracy) dump the environment, `.env.local` included, into `backend/log` in the
-  worktree, which agents can Read unredacted. Real aym runs want the box-only `{path, from}` file
-  with a read-only token.
-- A temp root on the worker makes its own `dat-proxy` and `dat-agents` when the live root has none
-  running; the script removes them only if this run made them. If a run dies before cleanup,
-  remove them by hand, or the live root's next job is refused (another root's `dat-proxy`).
+  `agents.yaml`'s `image:`; a tag of your own only reaches roles from `agents.yaml`.
 - `cmd | head` hides `cmd`'s exit: a `box_exec` exit 0 is not proof; read the transcript.

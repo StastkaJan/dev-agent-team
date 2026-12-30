@@ -301,9 +301,9 @@ it, and the gates (`setup`, `test`, ...) run through `compose exec`. Repositorie
 without `stack:` behave as before.
 
 ```yaml
-aym:
+my-app:
   vcs: gitlab
-  project: r2b2/aym
+  project: my-org/my-app
   stack:
     compose: docker-compose.yml        # or `dockerfile: path/Dockerfile`
     service: app                       # where gate commands run
@@ -352,8 +352,8 @@ aym:
   on the allowlist, so agent-written code can't ship your `.env` or the source to an
   arbitrary server. In `open` mode they can, to any public host: choose it only for a
   project whose tools fight proxies, and treat everything in its box as reachable by
-  anything a gate runs. aym is such a project: `pecl install` ignores the proxy, composer
-  falls back to `git clone` over ssh, and its npm registry is a GitLab host. Setting
+  anything a gate runs. Tools that need it: `pecl install` ignores the proxy, and composer can
+  fall back to `git clone` over ssh. Setting
   `network: open` with an `egress:` list is fine: `egress:` still limits that repo's
   agent containers.
 
@@ -439,7 +439,7 @@ dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'
 they write; with `network: open` that code can send them to any public host. Put only dev
 values and scoped tokens there. Two helps:
 
-- A `files:` entry can be `{path: .env.local, from: ~/.config/dat/aym/box.env.local}`: the
+- A `files:` entry can be `{path: .env.local, from: ~/.config/dat/my-app/box.env.local}`: the
   box mounts the file `from` (on this machine, a regular file, mode 0600 or 0400) at `path`
   instead of the checkout's one. Make it a copy of `.env.local` holding only box-safe
   values, e.g. a read-only deploy token instead of your personal one. `path` must be
@@ -491,7 +491,7 @@ dat (or the worker daemon) starts.
 
 1. Clone the project and get it running on this machine as its README says: build its images,
    and put its git-ignored config (`.env.local`, local config files, ...) in place.
-2. Write its repo block in a YAML file, like [`docs/stacks/aym.yaml`](stacks/aym.yaml):
+2. Write its repo block in a YAML file, like [`docs/stacks/example.yaml`](stacks/example.yaml):
    - `compose`, `service` (where tests run) and `workdir` from the project's compose file;
    - `preload_images`: every image the compose file uses that is built locally, not pulled;
      give one a `context` when the branch may change its Dockerfile;
@@ -1027,7 +1027,7 @@ only in a dat worktree or in a folder you grant it, in `config/local/<profile>/p
 ```yaml
 remote:
   agent_terminal_dirs:
-    - ~/Projects/r2b2/aym
+    - ~/src/my-app
 ```
 
 A grant gives the agent read and write access to that folder and everything below it, `.env`
@@ -1123,7 +1123,7 @@ log_checker:
   mcp_max_calls: 30                    # default 30
 ```
 
-Or **per repository** in `repos.yaml` (`mcp: ["AYM:*"]`): every agent of a run on that repo
+Or **per repository** in `repos.yaml` (`mcp: ["my-server:*"]`): every agent of a run on that repo
 gets those tools, workflow packages included.
 
 **OAuth servers**: `dat mcp login <server>` lists the origins it will contact

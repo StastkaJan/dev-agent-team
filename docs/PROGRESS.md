@@ -1,6 +1,6 @@
 # Progress
 
-## Phase 0 — done (see spike-phase0.md)
+## Phase 0 — done
 Open: `sub-b` second account (postponed by user).
 
 ## Phase 1 — in progress
@@ -124,8 +124,7 @@ Someone else's PR where I'm a reviewer: REVIEW_CONTEXT → REVIEW_LOOP → MY_RE
 - Active profile `r2b2`. Bitbucket without `secrets/bitbucket.env` goes through
   `bkt api` (the CLI's own login); token file still wins when present.
 - `vcs_defaults.workspace` / `source_dir` fill each repo's workspace and checkout
-  (r2b2: carodaio, ~/PhpstormProjects/caroda/<repo>); sales-agent and
-  ad-buyer-gateway base `main`.
+  (its own per profile).
 - `dat serve` starts without `secrets/jira.env`: issue track paused (logged),
   reviews run without the Jira ticket. Live check: `dat review-requests` → 6 PRs.
 - Sandbox leftovers CALC-2/3 set to DONE (repo `calc` isn't in r2b2).

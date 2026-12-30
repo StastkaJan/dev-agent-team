@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Usage: scripts/setup-stack.sh <repo> [block.yaml] [checkout]
 # Sets this machine up to run a docker compose repository in boxes (MANUAL.md §7). With
-# block.yaml (a repo block, e.g. docs/stacks/aym.yaml; $SOURCE, $UID and $GID are filled in),
+# block.yaml (a repo block, e.g. docs/stacks/example.yaml; $SOURCE, $UID and $GID are filled in),
 # merges it into config/local/<active profile>/repos.yaml as <repo>, with `source` set to
 # checkout when given. Then checks the `files:` (patterns: in the checkout; `{path, from}`: the
 # `from` file, a regular file with mode 0600 or 0400), builds the box images and the preload

@@ -312,7 +312,7 @@ servers:
           args: { limit: { max: 500, default: 100 } }
           time_range: { start: start, end: end, unit: ns, max: 6h, default: 1h }
   aym:
-    url: https://aym.r2b2.cz/api/mcp
+    url: https://aym.example.com/api/mcp
     auth: { oauth: { scopes: [read] } }
     tools: { some_read_tool: {} }
 prefetch:
@@ -391,7 +391,7 @@ servers:
           args: { limit: { max: 500, default: 100 } }
           time_range: { start: start, end: end, unit: ns, max: 6h, default: 1h }
   aym:
-    url: https://aym.r2b2.cz/api/mcp
+    url: https://aym.example.com/api/mcp
     auth: { oauth: { scopes: [read] } }
     tools: { some_read_tool: {} }
 prefetch:

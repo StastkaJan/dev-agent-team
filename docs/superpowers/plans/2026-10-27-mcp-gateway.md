@@ -404,7 +404,7 @@ servers:
           args: { limit: { max: 500, default: 100 } }
           time_range: { start: start, end: end, unit: ns, max: 6h, default: 1h }
   aym:
-    url: https://aym.r2b2.cz/api/mcp
+    url: https://aym.example.com/api/mcp
     auth: { oauth: { scopes: [read] } }
     tools: { some_read_tool: {} }
 prefetch:
@@ -3369,7 +3369,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - **`HOW_IT_WORKS.md`**: one paragraph on the gateway and prefetch, linking the spec.
 
 - [ ] **Step 2: Manual acceptance checklist** (`scripts/mcp-acceptance.md`), run against
-  `https://aym.r2b2.cz/api/mcp`:
+  `https://aym.example.com/api/mcp`:
 
 ```markdown
 # MCP gateway manual acceptance (spec §11)
