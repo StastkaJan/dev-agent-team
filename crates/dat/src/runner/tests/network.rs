@@ -7,6 +7,22 @@ fn docker_28_or_newer_is_supported() {
 }
 
 #[test]
+fn a_docker_that_is_missing_silent_or_old_is_named() {
+    use std::os::unix::process::ExitStatusExt;
+    let said = |code: i32, out: &str, err: &str| Ok(std::process::Output {
+        status: std::process::ExitStatus::from_raw(code << 8), stdout: out.into(), stderr: err.into() });
+    let problem = |out| check_docker_version(out).unwrap_err().to_string();
+
+    check_docker_version(said(0, "28.0.0\n", "")).unwrap();
+    let missing = problem(Err(std::io::ErrorKind::NotFound.into()));
+    assert!(missing.contains("Docker is not installed"), "{missing}");
+    let silent = problem(said(1, "", "permission denied on docker.sock\n"));
+    assert!(silent.contains("doesn't answer") && silent.contains("permission denied on docker.sock"), "{silent}");
+    let old = problem(said(0, "27.5.1\n", ""));
+    assert!(old.contains("28 or newer") && old.contains("27.5.1"), "{old}");
+}
+
+#[test]
 fn internal_networks_isolate_the_gateway() {
     let a = internal_network_args("dat-box-K", &["dat.box=K".into()]).join(" ");
     assert_eq!(a, "network create --internal -o com.docker.network.bridge.gateway_mode_ipv4=isolated \
