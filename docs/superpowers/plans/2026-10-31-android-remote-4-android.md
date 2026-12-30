@@ -201,7 +201,7 @@ Commit: `feat: phone commands forward to the host`.
 ### Task 4: the Android project and the APK build
 
 - Run `cd app && pnpm tauri android init` (with the env from Global Constraints).
-  - Set the app id `io.r2b2.dat` (from tauri.conf.json `identifier`).
+  - Set the app id `io.github.stastkajan.dat` (from tauri.conf.json `identifier`).
   - The manifest gets the INTERNET permission (and CAMERA via the barcode-scanner plugin's setup).
   - Plain-text WebSocket: `android:usesCleartextTraffic="true"` is needed for `ws://`. This is acceptable because Noise encrypts above it; add a comment saying so.
 - Run `pnpm tauri add barcode-scanner` (or the manual equivalent), mobile-only.

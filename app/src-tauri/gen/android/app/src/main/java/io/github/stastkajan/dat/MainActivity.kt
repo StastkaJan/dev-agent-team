@@ -1,4 +1,4 @@
-package io.r2b2.dat
+package io.github.stastkajan.dat
 
 import android.content.pm.PackageManager
 import android.os.Build

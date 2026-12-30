@@ -327,7 +327,7 @@ Android entry point ([phone.rs:142](../../app/src-tauri/src/phone.rs#L142)): plu
 
 - `android-env.sh`: `ANDROID_HOME` (default `~/Android/Sdk`), `NDK_HOME` (NDK 30.0.16248370), pnpm, Rust target `aarch64-linux-android`, NDK clang for ring, `need_jdk` (JDK 21+ with javac).
 - `android-build.sh [debug|release|unsigned]`: `pnpm tauri android build --apk`; arm64 unless `DAT_ANDROID_TARGETS` adds x86_64; release signs with `$DAT_ANDROID_KEYSTORE` or `~/.config/dat/android/release.jks` and `DAT_ANDROID_KEYSTORE_PASSWORD`; debug strips DWARF. Prints `android-build: <apk> (<size>)`.
-- `android-install.sh [debug|release]`: builds for the ABIs of the connected `adb` devices, `adb install -r` (never uninstalls, so pairing survives), starts `io.r2b2.dat`.
+- `android-install.sh [debug|release]`: builds for the ABIs of the connected `adb` devices, `adb install -r` (never uninstalls, so pairing survives), starts `io.github.stastkajan.dat`.
 - `android-check.sh`: `cargo check` and `clippy -D warnings` for aarch64-linux-android, and fails if desktop-only crates or the `server` feature leak into the tree.
 
 ## Flows

@@ -221,7 +221,7 @@ The `term_*` commands and `Terms`, written once for desktop and phone.
 
 ### app/src-tauri config: tauri.conf.json, Cargo.toml, capabilities
 
-- `tauri.conf.json`: product `dev-agent-team`, identifier `io.r2b2.dat`. One window `main`, 1000x720. Dev URL `http://localhost:1420` (`pnpm dev`), dist `../dist`. CSP `default-src 'self'`, `connect-src ipc: http://ipc.localhost`. Bundle target `deb`.
+- `tauri.conf.json`: product `dev-agent-team`, identifier `io.github.stastkajan.dat`. One window `main`, 1000x720. Dev URL `http://localhost:1420` (`pnpm dev`), dist `../dist`. CSP `default-src 'self'`, `connect-src ipc: http://ipc.localhost`. Bundle target `deb`.
 - `tauri.packages.conf.json`: release overlay. `deb` and `rpm`, `dat` as `externalBin`, and as resources `profiles/`, `prompts/`, `schemas/`, `packages/`, `images/`, `scripts/`, `config/agents.yaml`, `dat-proxy`, `dat-mcp`. Also installs `packaging/dat-serve.service` as a systemd user unit.
 - `Cargo.toml`: crate `dat-app`, lib `dat_app_lib`. Non-Android targets also get `tray-icon`, `tauri-plugin-autostart`, `dat-api` and `dat-remote` with `server`. Android gets `tauri-plugin-barcode-scanner`. Feature `test-support`.
 - `capabilities/default.json`: Linux, macOS and Windows; `core:default`, `notification:default`, `opener:default`. `capabilities/android.json`: `core:default`, `barcode-scanner:default`.
