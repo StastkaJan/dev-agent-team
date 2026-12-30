@@ -374,7 +374,7 @@ assets: [skills/repo-conventions@^1]
 | `asset_approve` | chat | chat drafted a package/asset | install · discard | nothing installed |
 
 Interruptions (unplanned): `needs_info`, `escalation`, `ci_failure`, `host_wait`; not tied to one
-run: `relogin` (a subscription turned invalid, [subscriptions.md](subscriptions.md)),
+run: `relogin` (no usable login for a model provider, [subscriptions.md](subscriptions.md)),
 `mcp_login` / `mcp_down` ([gateway.md](gateway.md)), `cleanup_proposal` (nit backlog, baseline),
 `guardrail_proposal` (repeated finding). Each new
 item also raises a desktop notification ([ui.md](ui.md#tray-and-notifications)).

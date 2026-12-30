@@ -45,6 +45,22 @@ pub fn select(
         .map(|c| c.id.clone())
 }
 
+/// Why waiting brings no login for this provider: none is connected, or every saved one was
+/// refused. `None`: one exists and only its quota or a free slot is missing.
+pub fn login_problem(creds: &[Credential], codex: bool, states: &HashMap<String, CredState>) -> Option<String> {
+    let provider = provider(codex);
+    let mine: Vec<&str> = creds.iter().filter(|c| c.codex == codex).map(|c| c.id.as_str()).collect();
+    if mine.is_empty() {
+        return Some(format!("no {provider} login is connected"));
+    }
+    mine.iter().all(|id| states.get(*id).is_some_and(|s| s.state == "invalid"))
+        .then(|| format!("the saved {provider} login was refused ({})", mine.join(", ")))
+}
+
+pub fn provider(codex: bool) -> &'static str {
+    if codex { "Codex" } else { "Claude" }
+}
+
 /// Utilization as of `now`: a window whose reset has passed is empty again.
 pub fn window_now(util: Option<f64>, reset: Option<i64>, now: i64) -> Option<f64> {
     match reset {
@@ -151,6 +167,19 @@ mod tests {
         let creds = [cred("a", 2, false), Credential { codex: true, ..cred("oai", 1, false) }];
         assert_eq!(select(&creds, Some(true), &none, &idle, Some("a"), 0).as_deref(), Some("oai"));
         assert_eq!(select(&creds, Some(false), &none, &HashMap::from([("a".to_string(), 2)]), None, 0), None);
+    }
+
+    #[test]
+    fn a_login_problem_is_one_that_waiting_does_not_solve() {
+        let creds = [cred("a", 2, false), cred("b", 2, false)];
+        let none: HashMap<String, CredState> = HashMap::new();
+        assert_eq!(login_problem(&[], false, &none).as_deref(), Some("no Claude login is connected"));
+        assert_eq!(login_problem(&creds, true, &none).as_deref(), Some("no Codex login is connected"));
+        assert_eq!(login_problem(&creds, false, &none), None, "never used yet");
+        let states = HashMap::from([st("a", "invalid", None), st("b", "exhausted", Some(100))]);
+        assert_eq!(login_problem(&creds, false, &states), None, "b's quota comes back");
+        let states = HashMap::from([st("a", "invalid", None), st("b", "invalid", None)]);
+        assert_eq!(login_problem(&creds, false, &states).as_deref(), Some("the saved Claude login was refused (a, b)"));
     }
 
     #[test]

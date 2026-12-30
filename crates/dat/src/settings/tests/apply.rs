@@ -237,21 +237,21 @@ async fn gitlab_repository_urls_set_the_instance_and_project() {
     let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
     let data = read(tmp.path()).unwrap();
     let mut input = json!({"profile": data["profile"], "app_packages": data["app_packages"], "tracker": data["tracker"], "review_auto": data["review_auto"],
-        "repos": [{"vcs": "gitlab", "project": "https://gitlab.r2b2.cz/r2b2/ui"},
-            {"vcs": "gitlab", "project": " https://gitlab.r2b2.cz/group/subgroup/other.git/ "}]});
+        "repos": [{"vcs": "gitlab", "project": "https://gitlab.example.com/r2b2/ui"},
+            {"vcs": "gitlab", "project": " https://gitlab.example.com/group/subgroup/other.git/ "}]});
     apply(tmp.path(), &conn, "save", input.clone()).await.unwrap();
     let p = profile::load(tmp.path(), "default").unwrap();
     assert_eq!(p.repos["ui"].project, "r2b2/ui");
-    assert_eq!(p.repos["ui"].api_url, "https://gitlab.r2b2.cz/api/v4");
+    assert_eq!(p.repos["ui"].api_url, "https://gitlab.example.com/api/v4");
     assert_eq!(p.repos["other"].project, "group/subgroup/other");
-    for bad in ["http://gitlab.r2b2.cz/r2b2/ui", "https://user:secret@gitlab.r2b2.cz/r2b2/ui", "https://gitlab.r2b2.cz/r2b2/ui?token=secret", "https://gitlab.r2b2.cz/r2b2/ui/-/tree/main", "https://gitlab.r2b2.cz/r2b2/../ui"] {
+    for bad in ["http://gitlab.example.com/r2b2/ui", "https://user:secret@gitlab.example.com/r2b2/ui", "https://gitlab.example.com/r2b2/ui?token=secret", "https://gitlab.example.com/r2b2/ui/-/tree/main", "https://gitlab.example.com/r2b2/../ui"] {
         input["repos"][0]["project"] = bad.into();
         assert!(apply(tmp.path(), &conn, "save", input.clone()).await.is_err(), "{bad}");
     }
-    input["repos"][0]["project"] = "https://gitlab.r2b2.cz/r2b2/ui".into();
+    input["repos"][0]["project"] = "https://gitlab.example.com/r2b2/ui".into();
     input["repos"][0]["api_url"] = "https://gitlab.com/api/v4".into();
     assert!(apply(tmp.path(), &conn, "save", input).await.is_err());
-    assert_eq!(profile::load(tmp.path(), "default").unwrap().repos["ui"].api_url, "https://gitlab.r2b2.cz/api/v4");
+    assert_eq!(profile::load(tmp.path(), "default").unwrap().repos["ui"].api_url, "https://gitlab.example.com/api/v4");
 }
 
 #[tokio::test]
@@ -342,6 +342,21 @@ bb: {vcs: bitbucket, project: w/bb}
     assert!(!config::secrets(tmp.path()).unwrap().contains_key("REPO_WEB_APP_TOKEN"));
     assert!(apply(tmp.path(), &conn, "repo-token", json!({"repo": "nope", "token": "x"})).await.is_err());
     assert!(apply(tmp.path(), &conn, "secret", json!({"key": "REPO_BB_TOKEN", "value": "x"})).await.is_err(), "repo keys only via repo-token");
+}
+
+#[tokio::test]
+async fn a_new_token_clears_the_refusal_of_the_old_one() {
+    let tmp = fixture();
+    let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
+    let state = |id: &str, s: &str| crate::db::save_cred_state(&conn, &crate::db::CredState { id: id.into(), state: s.into(), until: Some(9), ..Default::default() }).unwrap();
+    state("work", "invalid");
+    state("home", "exhausted");
+    for key in ["CLAUDE_TOKEN_WORK", "CLAUDE_TOKEN_HOME"] {
+        apply(tmp.path(), &conn, "secret", json!({"key": key, "value": "sk-ant-new"})).await.unwrap();
+    }
+    let now = |id: &str| { let s = crate::db::cred_state(&conn, id).unwrap(); (s.state, s.until) };
+    assert_eq!(now("work"), ("available".into(), None));
+    assert_eq!(now("home"), ("exhausted".into(), Some(9)), "the plan's quota is the same with a new token");
 }
 
 #[tokio::test]

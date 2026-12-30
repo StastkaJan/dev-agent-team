@@ -1,11 +1,11 @@
 use super::*;
 
-/// Job could not get a credential: the issue waits for quota (§8.4).
+/// `role`'s job could not get a credential: the issue waits for its provider's quota (§8.4) or login.
 #[derive(Debug)]
-pub struct NoQuota;
+pub struct NoQuota { pub role: String, pub why: String }
 impl std::fmt::Display for NoQuota {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        write!(f, "no credential available")
+        write!(f, "{}", self.why)
     }
 }
 impl std::error::Error for NoQuota {}
@@ -109,11 +109,26 @@ pub(super) fn site_browser(ctx: &Ctx, repo: &profile::Repo, agent: &mut Agent, i
     Ok(())
 }
 
+fn login_key(codex: bool) -> &'static str {
+    if codex { "login:codex" } else { "login:claude" }
+}
+
 impl App {
     /// Run one agent job with credential selection, quota bookkeeping,
     /// auto-switch and the commit-per-rw-job rule. Returns the structured output.
     pub async fn agent(&self, key: &str, ctx: &mut Ctx, role: &str, input: Value) -> Result<Value> {
         self.agent_job(key, ctx, role, input, false).await
+    }
+
+    /// `role`'s settings as the run's package or agents.yaml have them now.
+    pub(super) fn role_agent(&self, ctx: &Ctx, role: &str) -> Result<Agent> {
+        let mut agent = match ctx.package.as_ref().map(|s| s.package(&self.root)).transpose()? {
+            Some(p) if p.engine == crate::packages::Engine::SingleAgent =>
+                p.agent(&self.root, role, ctx.package.as_ref().is_some_and(|s| s.subagents))?,
+            _ => self.agents.get(role).with_context(|| format!("role {role} not configured"))?.clone(),
+        };
+        if let Some(model) = &self.model_override { agent.model = model.clone(); }
+        Ok(agent)
     }
 
     /// `finalize`: tool-less follow-up that only turns a finished run's final
@@ -129,12 +144,7 @@ impl App {
         if let (Some(n), Some(obj), false) = (ctx.put_back.get(role), input.as_object_mut(), finalize) {
             obj.insert("put_back".into(), json!(put_back_note(*n, ctx.put_back_paths.get(role).map_or(&[], Vec::as_slice))));
         }
-        let mut agent = match ctx.package.as_ref().map(|s| s.package(&self.root)).transpose()? {
-            Some(p) if p.engine == crate::packages::Engine::SingleAgent =>
-                p.agent(&self.root, role, ctx.package.as_ref().is_some_and(|s| s.subagents))?,
-            _ => self.agents.get(role).with_context(|| format!("role {role} not configured"))?.clone(),
-        };
-        if let Some(model) = &self.model_override { agent.model = model.clone(); }
+        let mut agent = self.role_agent(ctx, role)?;
         // A job whose reachable hosts code decided (the browser check, ADR 0030): only those and the model's API.
         let mut input = input;
         if let Some(hosts) = input.as_object_mut().and_then(|o| o.remove("_egress")) {
@@ -239,6 +249,7 @@ impl App {
         if !stack_note.is_empty() { prompt = format!("{prompt}\n\n{stack_note}"); }
         if !has_bash(&agent) && !crate::config::is_codex(&agent.model) { prompt = format!("{prompt}\n\n{NO_SHELL}"); }
 
+        let codex = crate::config::is_codex(&agent.model);
         let mut transient_left: u64 = 3;
         for _ in 0..=self.creds.len() + transient_left as usize {
             let checkpoint = match (&wt, writes) {
@@ -291,13 +302,12 @@ impl App {
                         _ => None,
                     };
                     let cred_id = {
-                        let states: HashMap<_, _> = self.db(|c| {
-                            self.creds.iter().map(|cr| Ok((cr.id.clone(), db::cred_state(c, &cr.id)?))).collect()
-                        })?;
+                        let states = self.cred_states()?;
                         let mut running = self.running.lock().unwrap();
-                        let Some(id) = pool::select(&self.creds, Some(crate::config::is_codex(&agent.model)), &states, &running, ctx.sticky.as_deref(), db::now())
+                        let Some(id) = pool::select(&self.creds, Some(codex), &states, &running, ctx.sticky.as_deref(), db::now())
                         else {
-                            return Err(NoQuota.into());
+                            drop(running);
+                            return Err(self.no_quota(role, codex)?.into());
                         };
                         *running.entry(id.clone()).or_default() += 1;
                         id
@@ -470,7 +480,39 @@ impl App {
                 _ => bail!("{role} failed (timed_out={}): {}", out.timed_out, out.text.unwrap_or_default()),
             }
         }
-        Err(NoQuota.into())
+        Err(self.no_quota(role, codex)?.into())
+    }
+
+    pub(super) fn cred_states(&self) -> Result<HashMap<String, db::CredState>> {
+        self.db(|c| self.creds.iter().map(|cr| Ok((cr.id.clone(), db::cred_state(c, &cr.id)?))).collect())
+    }
+
+    /// The wait of `role`'s job for its provider.
+    fn no_quota(&self, role: &str, codex: bool) -> Result<NoQuota> {
+        let why = match pool::login_problem(&self.creds, codex, &self.cred_states()?) {
+            Some(why) => { self.ask_login(codex, &why)?; why }
+            None => "waiting for quota".into(),
+        };
+        Ok(NoQuota { role: role.into(), why })
+    }
+
+    /// A missing or refused login doesn't come back by waiting: it gets one Inbox item for every
+    /// run it stops, closed by `login_recheck`.
+    pub(super) fn ask_login(&self, codex: bool, why: &str) -> Result<()> {
+        self.db(|c| db::inbox_once(c, login_key(codex), "relogin", &format!("Connect a {} login", pool::provider(codex)),
+            &json!({"reason": format!("{why}. Runs that need it wait; they go on by themselves once you add it in \
+                Settings → Subscriptions, or with `scripts/credentials-add.sh <name>`.")})))
+    }
+
+    /// Closes the login item of each provider that has a login again.
+    pub(crate) fn login_recheck(&self) -> Result<()> {
+        let states = self.cred_states()?;
+        for codex in [false, true] {
+            if pool::login_problem(&self.creds, codex, &states).is_none() {
+                self.db(|c| db::inbox_close(c, login_key(codex), "relogin"))?;
+            }
+        }
+        Ok(())
     }
 
     /// `mcp::prepare` on this app's gateway, with one deduplicated Inbox item per needed server

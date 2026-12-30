@@ -204,10 +204,13 @@ impl App {
             Ok(next) => workflow::Outcome::Next(next),
             // A worker's own outage is `WAITING_HOST`'s, below.
             Err(e) if offline(&e) && crate::host::wait_cause(&e).is_none() => workflow::Outcome::Offline(format!("{e:#}")),
-            Err(e) if e.downcast_ref::<NoQuota>().is_some() => workflow::Outcome::NoQuota,
-            Err(e) => match crate::host::wait_cause(&e) {
-                Some((host, why)) => workflow::Outcome::HostWait { host: host.to_string(), why },
-                None => workflow::Outcome::Failed(format!("{e:#}")),
+            Err(e) => match (e.downcast_ref::<NoQuota>(), crate::host::wait_cause(&e)) {
+                (Some(q), _) => {
+                    ctx.quota_role = Some(q.role.clone());
+                    workflow::Outcome::NoQuota(q.why.clone())
+                }
+                (None, Some((host, why))) => workflow::Outcome::HostWait { host: host.to_string(), why },
+                (None, None) => workflow::Outcome::Failed(format!("{e:#}")),
             },
         };
         let now = db::now();
@@ -283,7 +286,7 @@ impl App {
             WaitingQuota => {
                 let (_, prev, _) = self.load(key)?;
                 let fallback = if ctx.review.is_some() { ReviewContext } else { Triage };
-                if self.quota_available()? { prev.unwrap_or(fallback) } else { WaitingQuota }
+                if self.quota_available(ctx)? { prev.unwrap_or(fallback) } else { WaitingQuota }
             }
             WaitingHost => WaitingHost, // `waiting_host`, above
             Done => Done,
@@ -512,12 +515,23 @@ impl App {
         if !ctx.peers.is_empty() { ctx.tiers_missing.push("risk tiers: only the primary repo's hunks are tiered".into()); }
     }
 
-    fn quota_available(&self) -> Result<bool> {
-        let states: HashMap<_, _> = self.db(|c| {
-            self.creds.iter().map(|cr| Ok((cr.id.clone(), db::cred_state(c, &cr.id)?))).collect()
-        })?;
-        let running = self.running.lock().unwrap();
-        Ok(pool::select(&self.creds, None, &states, &running, None, db::now()).is_some())
+    /// Whether the job a run waits with could start now, on the model its role has now.
+    fn quota_available(&self, ctx: &mut Ctx) -> Result<bool> {
+        // A wait stored without its role, or a role that can't be read: the job itself says what it needs.
+        let Some(agent) = ctx.quota_role.as_deref().and_then(|r| self.role_agent(ctx, r).ok()) else { return Ok(true) };
+        let codex = crate::config::is_codex(&agent.model);
+        let states = self.cred_states()?;
+        if pool::select(&self.creds, Some(codex), &states, &self.running.lock().unwrap(), None, db::now()).is_some() {
+            return Ok(true);
+        }
+        // The login went, or the role's provider changed, while the run waited: asked for once.
+        if let (Some(why), Some(s)) = (pool::login_problem(&self.creds, codex, &states), ctx.suspension.as_mut()) {
+            if s.reason != why {
+                self.ask_login(codex, &why)?;
+                s.reason = why;
+            }
+        }
+        Ok(false)
     }
 
     pub(super) async fn waiting_for_me(&self, key: &str, state: IssueState, ctx: &mut Ctx) -> Result<IssueState> {

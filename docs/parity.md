@@ -60,7 +60,7 @@ rows above ("M8") read as "later" ([roadmap](roadmap.md#superseded-milestones)).
 | States `WAITING_QUOTA`, `WAITING_HOST`, `ESCALATED` | one suspension with the state to resume (ADR 0004) | later |
 | Outbound writes made inline, each with its own crash guard | effects outbox with idempotency keys (ADR 0013) | later |
 | Auth resolved in eight files; Bitbucket outside the hosted VC path | one resolution, whoami + scope test, status chip (ADR 0006) | later |
-| An invalid subscription only flips to `invalid` | `relogin` inbox item (new; `main` has no such item) | later |
+| An invalid or missing subscription only parked the run in `WAITING_QUOTA` | one `relogin` inbox item per model provider without a usable login | done |
 
 ## Proposed changes, not scheduled
 Each needs its entry condition from the [roadmap](roadmap.md#later-each-needing-evidence-first).

@@ -52,6 +52,9 @@ pub struct Ctx {
     pub next_check: i64,
     pub inbox: Option<String>,
     pub sticky: Option<String>,
+    /// The role whose job last waited for quota or a login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_role: Option<String>,
     pub note: Option<String>,
     /// Set for the review track (someone else's PR), §3.5.
     pub review: Option<crate::review::Review>,

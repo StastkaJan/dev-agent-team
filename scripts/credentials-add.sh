@@ -16,6 +16,11 @@ save() {
     touch "$env" && chmod 600 "$env"
     { grep -v "^$key=" "$env" || true; printf '%s=%s\n' "$key" "$1"; } > "$env.tmp" && mv "$env.tmp" "$env"
     echo "saved $key in .env (${#1} chars)"
+    # A login the provider refused stays unused until a check of the new token succeeds.
+    local dat=$root/bin/dat
+    [[ -x $dat ]] || dat=$root/target/release/dat
+    [[ ! -x $dat ]] || "$dat" --root "$root" creds --refresh ||
+        echo "couldn't check it: run \`dat creds --refresh\` once dat is set up" >&2
 }
 
 if [[ -n $codex ]]; then

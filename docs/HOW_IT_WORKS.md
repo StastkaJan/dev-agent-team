@@ -75,7 +75,7 @@ comments in your inbox. Nothing is posted until you submit. New commits on the
 PR start an incremental pass.
 
 Any state can move to **ESCALATED** (needs your direction) or **WAITING_QUOTA**
-(no subscription left). Both resume where they left off. The **Workflows** tab
+(no subscription left, or none connected). Both resume where they left off. The **Workflows** tab
 draws both lifecycles and shows which runs are at each step.
 
 ## Workflow packages
@@ -266,7 +266,8 @@ respects each subscription's concurrency limit. Every agent run streams usage
 signals back, which update the subscription's 5-hour and weekly utilization and
 reset times (`credentials`, `quota_samples` tables). An exhausted subscription
 is skipped until its reset. When none is left, runs wait in `WAITING_QUOTA` and
-resume automatically.
+resume automatically. When no login exists for the model's provider, or every saved one was
+refused, waiting doesn't help: an inbox item asks you to connect one.
 
 Subscriptions are `CLAUDE_TOKEN_<NAME>` entries in `.env`. An optional
 `config/credentials.yaml` sets per-subscription limits such as `max_concurrent`

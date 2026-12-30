@@ -24,7 +24,7 @@ await build({
         : path.includes("/event") ? 'export const listen = async () => () => {};'
         : `export default () => null;
            export const HostSelect = () => null, Link = () => null, ModelUsage = () => null, QuotaUsed = () => null;
-           export const POLL_MS = 1000, ago = () => "now";
+           export const MOBILE = false, POLL_MS = 1000, ago = () => "now";
            export const codeSpans = (text) => [{ text, code: false }], viaText = () => "";`,
     }));
   } }],
@@ -108,4 +108,11 @@ let submitted;
 globalThis.request = async (command, args) => { submitted = { command, args }; };
 await find(ciCard(), "button").props.onClick();
 assert.deepEqual(submitted, { command: "answer", args: { id: "a", text: "retry" } });
+// A missing login is fixed in Settings, not answered: no text box, and Dismiss closes the card.
+const loginCard = renderer(() => InboxCard({ item: { ...items[0], kind: "relogin" }, resolving: false,
+  onResolve: (_, action) => action(), onOpen() {} }));
+assert.equal(find(loginCard(), "textarea"), undefined);
+await find(loginCard(), "button").props.onClick();
+assert.deepEqual(submitted, { command: "answer", args: { id: "a", text: "seen" } });
+assert.match(JSON.stringify(loginCard()), /Open Subscriptions/);
 console.log("inbox ok");

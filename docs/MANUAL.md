@@ -1179,7 +1179,7 @@ of those and the ones beside dat, and refuses a binary that needs a newer glibc 
 | `… has no user.name or user.email for commits` | dat's clone (or your checkout) has no git identity: run the `git -C <path> config` the message shows, or `git config --global user.name/user.email`. Workers take it from this machine |
 | `Jira not connected` | `acli jira auth login --web`, or set JIRA_EMAIL + JIRA_TOKEN |
 | `PR provider returned 401/403` | Token lacks access to that repository; check its scopes |
-| Run stuck in WAITING_QUOTA | All subscriptions are exhausted; it resumes when quota returns, or add a subscription |
+| Run stuck in WAITING_QUOTA | The run says which: "waiting for quota" resumes when quota returns, or add a subscription; "no Claude login is connected" or "the saved Claude login was refused" needs a login in Settings → Subscriptions |
 | Settings changes not picked up | `dat serve` reloads after the current steps finish |
 
 Logs: `dat serve` prints to its terminal. Agent transcripts are in
