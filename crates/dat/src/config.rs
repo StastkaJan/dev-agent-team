@@ -475,7 +475,8 @@ pub fn load_credentials(root: &Path) -> Result<Vec<Credential>> {
             .collect();
     }
     let env = secrets(root)?;
-    let mut ids: Vec<String> = env.keys().filter_map(|k| token_id(k)).map(|(id, _)| id).collect();
+    // `.env.example` ships `CLAUDE_TOKEN_MAIN=` empty: not a login yet.
+    let mut ids: Vec<String> = env.iter().filter(|(_, v)| !v.is_empty()).filter_map(|(k, _)| token_id(k)).map(|(id, _)| id).collect();
     ids.sort();
     ids.dedup();
     ids.into_iter()
@@ -534,6 +535,15 @@ mod secrets_tests {
         assert!(c("sub-c").token(tmp.path()).is_err());
         std::fs::write(tmp.path().join(".env"), "CLAUDE_TOKEN_X=a\nCODEX_TOKEN_X=b\n").unwrap();
         assert!(load_credentials(tmp.path()).is_err(), "one id, two kinds");
+    }
+
+    #[test]
+    fn the_unfilled_env_example_holds_no_login() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".env"), include_str!("../../../.env.example")).unwrap();
+        assert!(load_credentials(tmp.path()).unwrap().is_empty());
+        std::fs::write(tmp.path().join(".env"), "CLAUDE_TOKEN_MAIN=\nCLAUDE_TOKEN_WORK=sk-ant-api-x\n").unwrap();
+        assert_eq!(load_credentials(tmp.path()).unwrap().iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["work"]);
     }
 
     #[test]
