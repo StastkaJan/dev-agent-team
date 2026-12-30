@@ -31,7 +31,7 @@ PR records `data/local/prs/calc/<id>.json`.
 1. Colleague branch with partial work (as in review track step 1), PR record
    `data/local/prs/calc/<id>.json` (`branch`, `body`, `state: OPEN`), optional
    review notes in `<id>.comments.yaml` (list of `{by_me, author, body}`).
-2. Ticket `CALC-<n>.yaml` saying "continue PR local://calc/pr/<id>", comment `@claude go`.
+2. Ticket `CALC-<n>.yaml` saying "continue PR local://calc/pr/<id>", comment `@dat go`.
 3. `DAT_PROFILE=e2e target/release/dat start CALC-<n> --package opus-light`, serve with `--model haiku`.
 4. Expect `existing_pr` event, PR record keeps its `body`, worktree `git log` = PR
    commits + one squashed commit. Local VCS never pushes; push refspec is `local:pr-branch`.
