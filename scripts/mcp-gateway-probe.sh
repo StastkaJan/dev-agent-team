@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # R14 probe: real Claude CLI <-> real dat/mcp gateway <-> Loki fixture (needs scripts/loki-fixture.sh up+seed).
-# Env: DAT_PROXY_ALLOW_DIR must be the RUNNING dat-proxy's allow dir (e.g. the live checkout's data/proxy/allow; default data/proxy/allow), DAT_ENV_FILE (default .env; reads CLAUDE_TOKEN_CLAUDE_CEPI)
+# Env: DAT_PROXY_ALLOW_DIR must be the RUNNING dat-proxy's allow dir (e.g. the live checkout's data/proxy/allow; default data/proxy/allow), DAT_ENV_FILE (default .env; reads CLAUDE_TOKEN_MAIN)
 set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 allow_dir=${DAT_PROXY_ALLOW_DIR:-$root/data/proxy/allow}
@@ -11,7 +11,7 @@ tmp=$(mktemp -d)
 key=probe-$(head -c8 /dev/urandom | od -An -tx1 | tr -d ' \n')
 cleanup() { rm -f "$allow_dir/$key"; docker rm -f "$gw" "$gw-agent" >/dev/null 2>&1 || true; rm -rf "$tmp"; }
 trap cleanup EXIT
-CLAUDE_CODE_OAUTH_TOKEN=$(grep '^CLAUDE_TOKEN_CLAUDE_CEPI=' "$env_file" | cut -d= -f2- | tr -d "\"'")
+CLAUDE_CODE_OAUTH_TOKEN=$(grep '^CLAUDE_TOKEN_MAIN=' "$env_file" | cut -d= -f2- | tr -d "\"'")
 export CLAUDE_CODE_OAUTH_TOKEN
 
 mkdir -m 700 "$tmp"/{etc,grants,oauth,audit}
