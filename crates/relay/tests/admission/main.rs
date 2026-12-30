@@ -153,7 +153,12 @@ async fn hosted_every(
     let file = cfg.state_file.clone();
     dat_relay::hosted::load_state(&t, &cfg.state_file).unwrap(); // once, as main does
     let j = tokio::spawn(run_tokens(t.clone(), cfg));
-    wait_until(|| t.loaded().is_some() && file.exists()).await;
+    // The file alone doesn't tell: the usage loop may have saved it before the first snapshot.
+    let saved = || {
+        let bytes = std::fs::read(&file).unwrap_or_default();
+        serde_json::from_slice::<dat_relay::hosted::StateFile>(&bytes).is_ok_and(|f| f.snapshot.is_some())
+    };
+    wait_until(|| t.loaded().is_some() && saved()).await;
     (hosted(t.clone()).await, t, j)
 }
 
