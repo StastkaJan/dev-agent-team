@@ -3,7 +3,7 @@
 //! `data/worker/files/<key>` (0700, named by index, never by a path the laptop sent), copies
 //! them into `data/boxes/<key>/files` (0700) for a new box, and mounts each one read-only at its
 //! worktree path. Each file keeps its source's mode masked with 0755: a box's non-root services
-//! (atlas's `www-data`) read it, and an `injector.sh` stays executable; the 0700 dirs keep it
+//! (the app container's own user) read it, and an `entrypoint.sh` stays executable; the 0700 dirs keep it
 //! from other users of the worker host. Names, sizes and modes may be logged; contents never are.
 
 use crate::executor::ShippedFile;
@@ -295,7 +295,7 @@ mod tests {
 
     #[test]
     fn names_are_plain_relative_paths() {
-        for ok in [".env.local", "backend/src/a/config/config.local.neon", "_docker/app/injector.sh", "-odd.txt"] {
+        for ok in [".env.local", "backend/src/a/config/config.local.yaml", "docker/app/entrypoint.sh", "-odd.txt"] {
             assert!(check_rel(ok).is_ok(), "{ok}");
         }
         for bad in ["", "/etc/passwd", "../x", "a/../../x", "a/./b", "a//b", "a/", ":(exclude)x", "a:b", "a,ro", "a\nb"] {
@@ -356,7 +356,7 @@ mod tests {
 
     #[test]
     fn manifests_are_capped_and_never_overlap() {
-        assert!(check_manifest(&[f(".env", 3), f("conf/a.neon", MAX_FILE_BYTES)]).is_ok());
+        assert!(check_manifest(&[f(".env", 3), f("conf/a.yaml", MAX_FILE_BYTES)]).is_ok());
         assert!(check_manifest(&[f("a", MAX_FILE_BYTES + 1)]).unwrap_err().to_string().contains("per file"));
         let many: Vec<ShippedFile> = (0..=MAX_FILES).map(|i| f(&format!("f{i}"), 1)).collect();
         assert!(check_manifest(&many).unwrap_err().to_string().contains("per box"));
@@ -370,7 +370,7 @@ mod tests {
     #[test]
     fn a_shipment_is_staged_privately_and_replaced_whole() {
         let tmp = tempfile::tempdir().unwrap();
-        let files = [f(".env.local", 6), f("conf/a.neon", 3)];
+        let files = [f(".env.local", 6), f("conf/a.yaml", 3)];
         stage(tmp.path(), "K-1", &files, b"A=1\nB=xyz").unwrap();
         let dir = staged_dir(tmp.path(), "K-1").unwrap();
         assert_eq!(dir, tmp.path().join("data/worker/files/K-1"));
@@ -378,11 +378,11 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("1")).unwrap(), b"xyz");
         assert_eq!((mode(&dir), mode(&dir.join("0")), mode(&dir.join("1"))), (0o700, 0o600, 0o600));
         let manifest = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
-        assert!(manifest.contains("conf/a.neon") && !manifest.contains("xyz"), "names and sizes only: {manifest}");
+        assert!(manifest.contains("conf/a.yaml") && !manifest.contains("xyz"), "names and sizes only: {manifest}");
         assert_eq!(verify_staged(&dir, &files).unwrap(),
-            [(dir.join("0"), ".env.local".to_string()), (dir.join("1"), "conf/a.neon".to_string())]);
+            [(dir.join("0"), ".env.local".to_string()), (dir.join("1"), "conf/a.yaml".to_string())]);
         assert_eq!(staged_pairs(&dir, &files), verify_staged(&dir, &files).unwrap());
-        let e = verify_staged(&dir, &[f(".env.local", 7), f("conf/a.neon", 3)]).unwrap_err().to_string();
+        let e = verify_staged(&dir, &[f(".env.local", 7), f("conf/a.yaml", 3)]).unwrap_err().to_string();
         assert!(e.contains("not the ones this gate names"), "{e}");
         assert!(stage(tmp.path(), "K-1", &files, b"short").is_err(), "the bytes must match the manifest");
         stage(tmp.path(), "K-1", &[f(".env.local", 2)], b"Z=").unwrap();
@@ -456,7 +456,7 @@ mod tests {
             std::fs::set_permissions(&p, std::fs::Permissions::from_mode(m)).unwrap();
             ShippedFile { rel: n.into(), size: 0, mode: 0, src: p }
         };
-        let all = [src("plain.env", 0o644), src("injector.sh", 0o755), src("setuid.sh", 0o4755), src("shared.env", 0o666)];
+        let all = [src("plain.env", 0o644), src("entrypoint.sh", 0o755), src("setuid.sh", 0o4755), src("shared.env", 0o666)];
         let (manifest, data) = read_for_shipping(&all).unwrap();
         assert_eq!(manifest.iter().map(|f| f.mode).collect::<Vec<_>>(), [0o644, 0o755, 0o755, 0o644]);
         stage(tmp.path(), "K-1", &manifest, &data).unwrap();

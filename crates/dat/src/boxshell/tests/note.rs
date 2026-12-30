@@ -21,8 +21,8 @@ fn shell_allowed_table() {
 fn note_with_and_without_shell() {
     let services = ["app".to_string(), "db".into()];
     let on = stack_note(&atlas(true), Some(&services), true, false, &[]);
-    for want in ["dat-box", "codecept", "`app`", "/var/www/backend", "db", "--service", "--timeout",
-        "ONE quoted argument", "`dat-box -- 'composer install && vendor/bin/phpunit'`", "`dat-box -- 'vendor/bin/codecept run unit'`",
+    for want in ["dat-box", "npm run test:unit", "`app`", "/var/www/backend", "db", "--service", "--timeout",
+        "ONE quoted argument", "`dat-box -- 'npm ci && npm test'`", "`dat-box -- 'npm run test:unit'`",
         "cold box can take minutes to start", "(N+120)*1000", "1800000", "480 s", "1680 s"] {
         assert!(on.contains(want), "{want}: {on}");
     }
@@ -56,13 +56,13 @@ fn the_note_names_the_peers() {
     assert_eq!(one, "This repository's stack runs in a box next to this container, which has no project runtime \
         (don't install one). Run commands in the stack with `dat-box`:\n\
         `dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'`\n\
-        Pass the shell command as ONE quoted argument, e.g. `dat-box -- 'composer install && vendor/bin/phpunit'` \
+        Pass the shell command as ONE quoted argument, e.g. `dat-box -- 'npm ci && npm test'` \
         (unquoted, `&&` and the rest would run here). It runs `sh -c <shell command>` in service `app` (workdir `/var/www/backend`), \
         or in the one `--service` names. Output streams back and it exits with the command's exit code (124: timed out; 125: dat's error). \
         `--timeout` defaults to 480 s, at most 1680 s. Calls run one at a time, and a cold box can take minutes to start \
         on the first call: for `--timeout N`, set your Bash tool timeout to at least (N+120)*1000 ms (at most 1800000). \
         Files you may not edit are put back after each call. \
-        Run the checks dat runs after your job the same way: `dat-box -- 'vendor/bin/codecept run unit'`, `dat-box -- 'composer lint'`.");
+        Run the checks dat runs after your job the same way: `dat-box -- 'npm run test:unit'`, `dat-box -- 'npm run lint'`.");
 }
 
 /// Grill X-5: a compose file that is a fifo (or a symlink, or huge) gives no service list,

@@ -6,15 +6,15 @@
     "payload": {
       "pages": [
         {
-          "url": "https://showcase.test/p1",
+          "url": "https://preview.test/p1",
           "ran": true
         }
       ],
       "findings": [
         {
-          "url": "https://showcase.test/p1",
-          "check": "slot filled",
-          "expected": "an ad",
+          "url": "https://preview.test/p1",
+          "check": "cart total",
+          "expected": "42.00",
           "observed": "empty",
           "severity": "major"
         }
@@ -22,8 +22,8 @@
     },
     "_checks": [
       {
-        "page": "https://showcase.test/p1",
-        "url": "https://showcase.test/p1",
+        "page": "https://preview.test/p1",
+        "url": "https://preview.test/p1",
         "debug_ok": true
       }
     ]

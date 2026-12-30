@@ -6,26 +6,26 @@ subagent on the approach; a second Claude on this spec against the code).
 
 ## 1. Why
 
-Some features span repos that talk to each other at runtime. "Automatic keys" changes atlas (PHP,
-enqueues jobs) and browser-runner (Node + Chrome, consumes them). On the laptop both compose
-projects share one Docker and the external `intranet` network; puppeteer reaches atlas's RabbitMQ
-as `atlas-rabbit` (`RABBIT_HOSTS` in its `.env.defaults`). adtrack joins the same network with
-fixed `172.21.4.x` addresses after `up` (`docker.sh`); atlas uses `172.21.7.x`.
+Some features span repos that talk to each other at runtime. Say "scheduled reports" changes
+`atlas` (a web backend that enqueues jobs) and `report-worker` (Node + Chrome, consumes them). On
+the laptop both compose projects share one Docker and an external network `shared`; the worker
+reaches atlas's queue as `atlas-queue`. Some projects also give their services fixed addresses on
+such a network.
 
 In dat today a run has one repo (`Ctx.repo`, flow.rs) and one box, and boxes cannot reach each
-other (`BLOCKED`, stack.rs). So an atlas run cannot test against a running browser-runner, and
+other (`BLOCKED`, stack.rs). So an atlas run cannot test against a running report-worker, and
 one ticket cannot produce MRs in two repos.
 
 ## 2. The whole effort, and where this spec sits
 
-1. **browser-runner stack.** A `stack:` block for browser-runner: headless Chrome (no X11
+1. **report-worker stack.** A `stack:` block for report-worker: headless Chrome (no X11
    mount, no `DISPLAY`), egress for the outside APIs it calls. Config work (`dat-stack-setup`).
 2. **Peer repos (this spec).** A run brings other repos' stacks up beside its own, in its own
    box, on this machine. Only the primary repo is changed and gets an MR.
 3. **Writable peers.** Each repo of the run gets a worktree, branch, gates and MR; plan chunks
    name their repo; MRs cross-reference each other.
 
-Later, each its own spec: peers on workers (§11), a post-`up` hook (adtrack), shared-service
+Later, each its own spec: peers on workers (§11), a post-`up` hook, shared-service
 dedupe (§12).
 
 ### Rejected: linked boxes
@@ -40,10 +40,10 @@ One box per repo, joined by a host "link network". Rejected after an adversarial
 - Admission takes one box at a time; two pairs can each hold one box and wait forever.
 - The box firewall forbids reaching other containers on purpose; a link network is a
   cross-run hole, and inner published ports bind every box interface.
-- Peer IP changes on box restart; no Docker DNS in boxes; fixed `172.21/16` inner subnets
+- Peer IP changes on box restart; no Docker DNS in boxes; fixed inner subnets
   collide with host-assigned bridges; the reaper either reaps or leaks link networks.
 
-One box per run with several checkouts has none of these: one inner Docker, one `intranet`,
+One box per run with several checkouts has none of these: one inner Docker, one `shared` network,
 one admission, one lifecycle, one trust domain (the ticket).
 
 Out of scope for the whole effort: repos of one run on different machines.
@@ -66,7 +66,7 @@ Non-goals (this spec):
 - Changing peers; peer gates; peer MRs (step 3).
 - Runs with peers on a worker (§11). `--on <worker>` with peers is refused with a clear
   message; a profile whose `run_on` sends the primary to a worker runs a peered run here.
-- Peers that join networks after `up` (adtrack). Needs a post-`up` hook; later.
+- Peers that join networks after `up`. Needs a post-`up` hook; later.
 - Changing the peer set after the run started. The start flag and plan review cover a wrong
   refiner pick.
 - Shared-service dedupe (§12).
@@ -145,7 +145,7 @@ first, then each peer in `peers` order:
 4. up: every checkout's `compose up -d`.
 
 All `prepare`s run before any `up`, so it doesn't matter which repo creates a shared network
-(atlas's prepare creates `intranet`; with browser-runner as primary and atlas as peer, puppeteer's
+(atlas's prepare creates `shared`; with report-worker as primary and atlas as peer, the worker's
 `up` still finds it).
 
 Per checkout:
@@ -153,10 +153,9 @@ Per checkout:
   cache mounts). The primary keeps `/dat/override.yml`.
 - Cache dirs: primary `dat-cache/<svc>/<i>` (unchanged); peers `dat-cache/<repo>/<svc>/<i>`.
   `prepare` gets `DAT_CACHE=<that repo's cache root>`, so a prepare that creates cache dirs
-  works as primary and as peer once it uses `$DAT_CACHE` (bid-server's prepare hard-codes
-  the path today and is updated in the same change).
+  works as primary and as peer once it uses `$DAT_CACHE`.
 - A failing peer step (preload, build, prepare, up) is a box failure naming the peer
-  ("peer browser-runner: compose up failed: …"), never a `branch_caused` step of the
+  ("peer report-worker: compose up failed: …"), never a `branch_caused` step of the
   primary. A port clash between projects surfaces as compose's own "port is already
   allocated", tagged with the peer's name.
 
@@ -169,7 +168,7 @@ Per checkout:
 - Network mode is the primary's. In `proxy` mode the egress allowlist is the union of all
   repos' `egress`. `NO_PROXY` (overrides and the one `docker-config.json`) is built once from
   every project's service names, network aliases and `container_name`s, since projects reach
-  each other by alias (`atlas-rabbit`, `browser-runner`).
+  each other by alias (`atlas-queue`, `report-worker`).
 
 ### 6.5 Following the peer branch
 
@@ -252,8 +251,8 @@ service over a network the peer's prepare creates (so the order rule of §6.3 is
 Green with the peer; a peer whose compose up fails escalates naming the peer, and the
 implementer isn't called. One single-repo run checks nothing changed.
 
-Acceptance (after step 1): an atlas run with browser-runner as peer; a codecept test, or a
-manual `dat-box` check, enqueues an automatic-keys job and sees puppeteer consume it.
+Acceptance (after step 1): an atlas run with report-worker as peer; a functional test, or a
+manual `dat-box` check, enqueues a report job and sees the worker consume it.
 
 ## 11. Later: peers on workers
 
@@ -268,9 +267,8 @@ spec once local peers are proven.
 
 ## 12. Later: shared services
 
-When several repos would each start the same kind of service (RabbitMQ, Redis, a database),
-the box should run it once. A peer's `stack:` could say `shared: {rabbit: atlas-rabbit}`: dat
-scales the peer's `rabbit` to zero in its override and adds the alias `rabbit` for
-`atlas-rabbit` on their shared network. browser-runner has no broker of its own; adtrack (own
-rabbit, mariadb, redis, keydb, four ClickHouse servers) is the case that needs it, together
-with the post-`up` hook.
+When several repos would each start the same kind of service (a queue, Redis, a database),
+the box should run it once. A peer's `stack:` could say `shared: {queue: atlas-queue}`: dat
+scales the peer's `queue` to zero in its override and adds the alias `queue` for
+`atlas-queue` on their shared network. A project that brings its own queue, cache and databases
+is the case that needs it, together with the post-`up` hook.

@@ -252,7 +252,7 @@ checkouts are removed by a `cleanup` effect at Done.
 
 ## Browser check
 [ADR 0030](../adr/0030-browser-check-both-tracks.md). For repos where only a browser shows whether
-a change works (e.g. scripts that run on publisher pages). The `uat` role follows the repo's own
+a change works (e.g. a frontend, or a script other sites embed). The `uat` role follows the repo's own
 skill (`uat.skill`, read by code from the repo's `.claude/skills` on the base branch and put in
 the job input) against a list of pages, driving a Playwright MCP from the gateway. It returns
 structured findings (URL, check, expected and observed value, screenshot and console refs; no free
@@ -265,14 +265,14 @@ text from a page); the `verifier` checks them like any finding (one pass on `sta
 
 Code, not the model, sets up the browser context before the role gets it:
 - appends `uat.debug_param` to every page URL before the first request;
-- aborts `uat.block_hosts` (e.g. tracking endpoints) and allows only the page hosts plus
+- aborts `uat.block_hosts` (e.g. analytics) and allows only the page hosts plus
   `uat.allow_hosts`;
 - after load evaluates `uat.debug_check` (a JS expression); `false` → "not run", never a pass;
 - in `local`, serves `uat.local.serve_at` (a fixed non-resolving URL) from the build output only
   (path canonicalised; `..` and encoded slashes refused). The build is `uat.local.build`, default
   the repo's `commands.build`.
 - in `local`, answers requests matching a `uat.local.rewrite` rule with the named build output
-  file instead of the network response (e.g. `video-player`'s config with the preload inlined).
+  file instead of the network response (for a page that inlines its script).
 
 `UatLocal` edges: build fails → gate fix round; no pages, "not run" or every page refused → on to
 `CodeReview`, the result shown in `local_review`; after a `CodeReview → Planning` round it runs

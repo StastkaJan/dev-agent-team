@@ -396,7 +396,7 @@ async fn gate_files_and_images_are_checked_before_the_executor() {
     }
     // The same gate with a good manifest and good entries reaches the executor.
     let good = "vcs: local\nstack: {dockerfile: Dockerfile, files: [.env], \
-        preload_images: [atlas-app, {image: atlas-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}";
+        preload_images: [atlas-app, {image: atlas-assets, context: docker/assets, build_args: {DOCKER_UID: '1000'}}]}";
     let mut g = with(good, json!([file(".env", 1, 0o640)]));
     g["spec"]["base_sha"] = json!("a".repeat(40));
     c.send(&start("ok", "gate", g)).await;

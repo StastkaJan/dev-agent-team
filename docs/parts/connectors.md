@@ -80,16 +80,16 @@ trait Vc {
 ## Repos
 ```yaml
 repos:
-  api-data: { remote: git@bitbucket.org:acme/api-data.git, base: master }
+  orders-api: { remote: git@bitbucket.org:acme/orders-api.git, base: master }
 ```
 Everything else (commands, layout, stack, UAT, variables) is optional per repo. Variables
 ([ADR 0028](../adr/0028-per-repo-env-variables.md)):
 ```yaml
 repos:
-  api-data:
+  orders-api:
     env: { NODE_ENV: test, DATABASE_URL: "postgres://app@db:5432/app_test" }   # plain, shown in UI
     secret_env:                                                                 # gates + box only
-      STRIPE_KEY: { secret: api-data/stripe-test, dev_only: true }
+      STRIPE_KEY: { secret: orders-api/stripe-test, dev_only: true }
 ```
 `env` reaches gates, the box and agent jobs; `secret_env` reaches gates and the box only, never
 an agent job's env. Reserved names (dat, model, proxy and registry variables) are refused. The GUI repo picker lists

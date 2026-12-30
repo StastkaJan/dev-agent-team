@@ -6,7 +6,7 @@
 
 ## Context
 On a re-review (new commits after my last review), the review track drafts comments that are
-already on the PR. Seen on `billing-api-pr186` (2026-12-02, main `ba13e6d`): 4 of 6 drafted
+already on the PR. Seen in a real review: 4 of 6 drafted
 comments restated comments posted in the previous review that the author had not addressed yet.
 The member had to find and delete them by hand.
 

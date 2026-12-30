@@ -300,7 +300,7 @@ pub fn classify(diff: &str, rules: &Rules, facts: &BTreeMap<String, FileFacts>) 
             reasons.push(format!("structure: file crosses {} lines", rules.max_file_lines));
         }
         let fact = facts.get(&r.file);
-        // A lockfile alone is skim (user, 2026-12-07): the manifest beside it stays must-read.
+        // A lockfile alone is skim: the manifest beside it stays must-read.
         let lock_only = !reasons.is_empty() && reasons.iter().all(|r| r.starts_with("lockfile"));
         let (tier, rule) = if lock_only { (Tier::Skim, None) }
             else if !reasons.is_empty() { (Tier::MustRead, None) }

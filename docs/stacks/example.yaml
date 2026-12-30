@@ -7,7 +7,7 @@ base: main
 stack:
   compose: docker-compose.yml
   service: app                     # where the commands below run
-  workdir: /var/www
+  workdir: /srv/app
   user: "$UID"
   memory: 4g
   cpus: 2
@@ -25,15 +25,15 @@ stack:
   files:
     - {path: .env.local, from: ~/.config/dat/my-app/box.env.local}
   # download caches, kept between runs in the box cache volume
-  cache: {app: [/root/.cache/composer]}
+  cache: {app: [/root/.npm]}
   # anything the compose file expects to exist already, such as an external network
   prepare: |
     docker network inspect my-net >/dev/null 2>&1 || docker network create my-net
 # hosts the checks and the box may reach besides the defaults
-egress: [repo.packagist.org]
+egress: [downloads.example.com]
 commands:
   # if the app container installs its dependencies on start, wait for them first
   test: >-
-    i=0; until [ -f vendor/autoload.php ]; do i=$((i+1));
+    i=0; until [ -d node_modules/.bin ]; do i=$((i+1));
     [ $i -lt 300 ] || { echo "dependencies still installing after 10 min" >&2; exit 1; }; sleep 2; done;
-    vendor/bin/phpunit
+    npm test
