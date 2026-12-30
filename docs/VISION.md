@@ -37,7 +37,7 @@ everything is an event; bounded everything.
 ## Parts
 
 ### 1. Ticket connectors
-Bring work in (assigned or `@claude`-tagged tickets → one normalized issue) and write back
+Bring work in (assigned or `@dat`-tagged tickets → one normalized issue) and write back
 (comments, questions, status, PR link). One named, tested account per tracker; credentials stay
 with the orchestrator; no flow logic.
 - Today: `crates/dat/src/tracker.rs` (Jira via token or `acli`, local sandbox).

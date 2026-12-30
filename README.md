@@ -18,7 +18,7 @@ keep the last word. **Not for you if** you are on macOS or Windows, or want a ho
 ```mermaid
 flowchart LR
     R[Review request<br/>GitHub · GitLab · Bitbucket] --> O
-    T[Ticket<br/>Jira / @claude comment] --> O
+    T[Ticket<br/>Jira / @dat comment] --> O
     C[Chat] --> O
     O[dat serve<br/>orchestrator] --> A[Agents in sandboxes<br/>plan · code · test · review]
     A --> O
@@ -62,7 +62,7 @@ cheaper; a workflow package sets the model of each role.
 | | |
 |---|---|
 | **Reviews** | PRs waiting for your review. The team drafts inline comments; you edit and submit. |
-| **My tickets** (beta) | Your backlog. *Send to dev team* (or comment `@claude` on the ticket) starts a run. |
+| **My tickets** (beta) | Your backlog. *Send to dev team* (or comment `@dat` on the ticket) starts a run. |
 | **Inbox** | Everything that needs you: questions, plan approval, escalations, ready PRs. |
 | **Chat** | Ask about code, start runs, or debug why a run got stuck. |
 | **Workflow packages** | Roles, prompts and bounds per workflow (`packages/team`, `packages/opus-light`). Write your own. |

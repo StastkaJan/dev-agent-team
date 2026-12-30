@@ -74,7 +74,7 @@ stateDiagram-v2
   [*] --> DETECTED
   DETECTED --> TRIAGE
   TRIAGE --> NEEDS_INFO: missing criteria / IDs / testing URL
-  NEEDS_INFO --> TRIAGE: I answer (UI inbox / Jira @claude)
+  NEEDS_INFO --> TRIAGE: I answer (UI inbox / Jira @dat)
   TRIAGE --> PLANNING
   PLANNING --> PLAN_REVIEW: big ticket
   PLAN_REVIEW --> PLANNING: I correct
@@ -419,7 +419,7 @@ projection kept in the same transaction as the event insert.
 **Issue poller** (every 5 min, code only): JQL from the profile, default
 `assignee = currentUser() AND status = "In Development"`. Per issue compute
 `hash(summary, description, comments by me)`; unchanged hash → skip. A comment
-counts as a trigger only if it contains the trigger keyword (default `@claude`)
+counts as a trigger only if it contains the trigger keyword (default `@dat`)
 **and its author is me**.
 Others' comments are passed along as data, never as instructions.
 
@@ -613,7 +613,7 @@ tracker:
   kind: jira
   base_url: https://example.atlassian.net
   jql: assignee = currentUser() AND status = "In Development"
-  trigger_keyword: "@claude"
+  trigger_keyword: "@dat"
   comment_on_pr: true
 vcs_defaults:
   branch: "feature-{{issue_key}}"

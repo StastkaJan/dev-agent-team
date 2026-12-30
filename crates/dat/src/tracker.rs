@@ -52,8 +52,10 @@ pub struct Issue {
 }
 
 impl Issue {
+    /// One of my comments has the keyword as a whole word: `@dat`, not `@data`.
     pub fn triggered(&self, keyword: &str) -> bool {
-        self.comments.iter().any(|c| c.by_me && c.body.contains(keyword))
+        self.comments.iter().filter(|c| c.by_me).any(|c| c.body.match_indices(keyword)
+            .any(|(i, k)| !c.body[i + k.len()..].starts_with(|n: char| n.is_alphanumeric() || n == '_')))
     }
 
     /// Changes when the issue text or my comments change; others' comments
@@ -374,11 +376,16 @@ mod tests {
 
     #[test]
     fn only_my_comments_trigger_and_change_hash() {
-        assert!(!issue(vec![(false, "@claude do it")]).triggered("@claude"));
-        assert!(issue(vec![(true, "@claude do it")]).triggered("@claude"));
-        let base = issue(vec![(true, "@claude do it")]).content_hash();
-        assert_eq!(base, issue(vec![(true, "@claude do it"), (false, "lgtm")]).content_hash());
-        assert_ne!(base, issue(vec![(true, "@claude do it"), (true, "also X")]).content_hash());
+        assert!(!issue(vec![(false, "@dat do it")]).triggered("@dat"));
+        for mine in ["@dat do it", "please @dat", "@data first, then @dat: go", "@dat\ndo it"] {
+            assert!(issue(vec![(true, mine)]).triggered("@dat"), "{mine}");
+        }
+        for other in ["ask @data", "@dat_team", "@dať", "dat"] {
+            assert!(!issue(vec![(true, other)]).triggered("@dat"), "{other}");
+        }
+        let base = issue(vec![(true, "@dat do it")]).content_hash();
+        assert_eq!(base, issue(vec![(true, "@dat do it"), (false, "lgtm")]).content_hash());
+        assert_ne!(base, issue(vec![(true, "@dat do it"), (true, "also X")]).content_hash());
         assert_eq!(base.len(), 16);
     }
 

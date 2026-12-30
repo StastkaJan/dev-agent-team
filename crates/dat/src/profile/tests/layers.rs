@@ -91,7 +91,7 @@ fn merge_and_render() {
 fn loads_repo_profiles() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let d = load(&root, "default").unwrap();
-    assert_eq!(d.tracker.trigger_keyword, "@claude");
+    assert_eq!(d.tracker.trigger_keyword, "@dat");
     assert!(d.features().coding && d.features().reviews);
     assert!(!load(&root, "e2e").unwrap().repos.is_empty());
 }

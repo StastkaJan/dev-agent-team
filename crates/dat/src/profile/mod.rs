@@ -170,7 +170,7 @@ pub struct ReviewRules {
 
 impl Default for ReviewRules {
     fn default() -> Self {
-        Self { auto: false, min_rounds: 2, max_rounds: 4, max_nits: 2, comment_prefix: "🤖 Claude: ".into(), self_review: true }
+        Self { auto: false, min_rounds: 2, max_rounds: 4, max_nits: 2, comment_prefix: "🤖 dat: ".into(), self_review: true }
     }
 }
 
@@ -377,7 +377,7 @@ pub fn render(template: &str, vars: &[(&str, &str)]) -> String {
 pub(crate) fn test_bundle(root: &Path, local: &str, repos: &str) {
     std::fs::create_dir_all(root.join("profiles/default")).unwrap();
     std::fs::write(root.join("profiles/default/profile.yaml"),
-        "tracker: {kind: local, trigger_keyword: '@claude'}\nvcs_defaults: {branch: 'w-{{issue_key}}'}\nplan_review: {max_chunks: 3}\n").unwrap();
+        "tracker: {kind: local, trigger_keyword: '@dat'}\nvcs_defaults: {branch: 'w-{{issue_key}}'}\nplan_review: {max_chunks: 3}\n").unwrap();
     std::fs::create_dir_all(root.join("profiles/t")).unwrap();
     std::fs::write(root.join("profiles/t/repos.yaml"), repos).unwrap();
     std::fs::create_dir_all(root.join("config/local/t")).unwrap();

@@ -155,7 +155,7 @@ fn laptop(dir: &Path, local: &str) -> std::path::PathBuf {
     let l = dir.join("laptop");
     std::fs::create_dir_all(l.join("profiles/default")).unwrap();
     std::fs::write(l.join("profiles/default/profile.yaml"),
-        "tracker: {kind: local, trigger_keyword: '@claude'}\nvcs_defaults: {branch: 'w-{{issue_key}}'}\nplan_review: {max_chunks: 3}\n").unwrap();
+        "tracker: {kind: local, trigger_keyword: '@dat'}\nvcs_defaults: {branch: 'w-{{issue_key}}'}\nplan_review: {max_chunks: 3}\n").unwrap();
     std::fs::create_dir_all(l.join("config/local/t")).unwrap();
     std::fs::write(l.join("config/active_profile"), "t").unwrap();
     std::fs::write(l.join("config/local/t/profile.yaml"), local).unwrap();

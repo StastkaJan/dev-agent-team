@@ -235,8 +235,9 @@ the top.
 
 - **Send to dev team** starts a run. Choose a workflow package, then optionally
   turn on helpers and add instructions.
-- Or comment the trigger keyword (default `@claude`) on the ticket in Jira.
-  Only your own comments count.
+- Or comment the trigger keyword (default `@dat`) on the ticket in Jira.
+  Only your own comments count. To use another word, set `tracker.trigger_keyword`
+  in the profile.
 - Click a ticket for its description and comments. Click the team state to
   follow the run.
 
