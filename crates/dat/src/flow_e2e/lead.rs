@@ -20,7 +20,7 @@ fn chunk_lead(payload: Value) -> Value { json!({"status": "done", "summary": "s"
 
 const DISPUTE: &str = r#"{"status": "dispute", "summary": "s", "payload": {"dispute": {"test": "test/add.test.js", "reason": "asserts the wrong value"}}}"#;
 
-/// ADR 0021 (INI-403 c3): a refactor chunk whose acceptance needs new behaviour can never pass
+/// ADR 0021: a refactor chunk whose acceptance needs new behaviour can never pass
 /// its guard tests; the lead reclassifies it, its tests then fail first, and it ends normally.
 #[tokio::test]
 async fn a_refactor_chunk_that_changes_behaviour_ends_through_reclassify() {
@@ -42,7 +42,7 @@ async fn a_refactor_chunk_that_changes_behaviour_ends_through_reclassify() {
     assert!(!roles[lead_at..reviewed].contains(&"implementer".to_string()), "{roles:?}");
 }
 
-/// ADR 0021 (INI-403 c12b): a chunk that can't finish before the next one lands; the lead asks
+/// ADR 0021: a chunk that can't finish before the next one lands; the lead asks
 /// for `merge_next` and the manager plans the rest with the finished chunks and the partial diff.
 #[tokio::test]
 async fn a_chunk_blocked_by_the_next_one_ends_through_request_replan() {

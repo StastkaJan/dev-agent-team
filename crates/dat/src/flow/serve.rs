@@ -314,6 +314,9 @@ impl App {
                 if let Err(e) = self.mcp_recheck().await {
                     eprintln!("mcp health check failed: {e:#}");
                 }
+                if let Err(e) = self.login_recheck() {
+                    eprintln!("login check failed: {e:#}");
+                }
             }
             let keys: Vec<String> = self.db(|c| {
                 let mut s = c.prepare("SELECT key FROM issues WHERE state != 'DONE' ORDER BY created_at")?;

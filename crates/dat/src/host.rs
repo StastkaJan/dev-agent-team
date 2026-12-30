@@ -1,5 +1,5 @@
 //! Which machine a Flow run is on: this one or a LAN worker
-//! (docs/superpowers/specs/2026-11-02-run-host-selection-design.md §3).
+//! (docs/specs/2026-11-02-run-host-selection-design.md §3).
 
 use crate::flow::Ctx;
 use anyhow::Result;

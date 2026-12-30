@@ -318,7 +318,7 @@ fn setup_image_builds_from_stdin_and_streams_the_build() {
     let out = run("dat/proxy", &d, "1");
     assert!(!out.status.success());
     assert!(String::from_utf8_lossy(&out.stderr).contains("docker build of dat/proxy failed"), "{}", String::from_utf8_lossy(&out.stderr));
-    let out = run("ssp-app", &d, "0");
+    let out = run("atlas-app", &d, "0");
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("not one of dat's images"));
     let out = run("dat/proxy", "0123456789abcdef", "0");
     assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("doesn't match its digest"));

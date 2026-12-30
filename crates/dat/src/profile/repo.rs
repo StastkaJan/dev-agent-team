@@ -74,7 +74,7 @@ pub struct Repo {
     /// Optional self-hosted REST API base URL.
     #[serde(default)]
     pub api_url: String,
-    /// Bitbucket workspace, e.g. carodaio.
+    /// Bitbucket workspace, e.g. acme.
     #[serde(default)]
     pub workspace: String,
     /// Local checkout worktrees are created from.

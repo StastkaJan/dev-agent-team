@@ -1,4 +1,4 @@
-//! LAN workers (docs/superpowers/specs/2026-10-27-lan-workers-design.md): the RPC between the
+//! LAN workers (docs/specs/2026-10-27-lan-workers-design.md): the RPC between the
 //! laptop's `dat serve` and `dat worker daemon` on another machine.
 
 pub mod ops;

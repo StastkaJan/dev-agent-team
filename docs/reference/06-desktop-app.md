@@ -221,7 +221,7 @@ The `term_*` commands and `Terms`, written once for desktop and phone.
 
 ### app/src-tauri config: tauri.conf.json, Cargo.toml, capabilities
 
-- `tauri.conf.json`: product `dev-agent-team`, identifier `io.r2b2.dat`. One window `main`, 1000x720. Dev URL `http://localhost:1420` (`pnpm dev`), dist `../dist`. CSP `default-src 'self'`, `connect-src ipc: http://ipc.localhost`. Bundle target `deb`.
+- `tauri.conf.json`: product `dev-agent-team`, identifier `io.github.stastkajan.dat`. One window `main`, 1000x720. Dev URL `http://localhost:1420` (`pnpm dev`), dist `../dist`. CSP `default-src 'self'`, `connect-src ipc: http://ipc.localhost`. Bundle target `deb`.
 - `tauri.packages.conf.json`: release overlay. `deb` and `rpm`, `dat` as `externalBin`, and as resources `profiles/`, `prompts/`, `schemas/`, `packages/`, `images/`, `scripts/`, `config/agents.yaml`, `dat-proxy`, `dat-mcp`. Also installs `packaging/dat-serve.service` as a systemd user unit.
 - `Cargo.toml`: crate `dat-app`, lib `dat_app_lib`. Non-Android targets also get `tray-icon`, `tauri-plugin-autostart`, `dat-api` and `dat-remote` with `server`. Android gets `tauri-plugin-barcode-scanner`. Feature `test-support`.
 - `capabilities/default.json`: Linux, macOS and Windows; `core:default`, `notification:default`, `opener:default`. `capabilities/android.json`: `core:default`, `barcode-scanner:default`.
@@ -386,7 +386,7 @@ The `dat` CLI wrappers, and the app's own files. All caller values reach argv as
 - `useFeatures`: `app_packages`, reloaded on `settings-changed` ([`App.tsx:31`](../../app/src/App.tsx#L31)).
 - `useWorkspace(features, withCreds)`: `inbox`, `issues` (only with `coding` or `reviews`) and `creds`, every `POLL_MS` and on `inbox-changed`. Drops issues and inbox items of disabled features. Sets `document.title` to `(n) dev-agent-team` ([`App.tsx:55`](../../app/src/App.tsx#L55)).
 - `Workspace`: nav and screen switch ([`App.tsx:121`](../../app/src/App.tsx#L121)).
-- `InboxCard`: renders body fields (`summary`, `questions`, `plan`, `reason`, `url`, `models`, `findings`). Buttons send fixed answers: `approve`, `retry`, `stop`, `seen`, `skip`, `post`, or the typed text ([`App.tsx:180`](../../app/src/App.tsx#L180)). A `host_wait` item (the run's worker is not answering) shows how long it waited and offers Retry, Stop, and, when `body.can_move`, a `HostSelect` plus Move that calls `move_run`. Otherwise it shows `body.move_blocked` ([`App.tsx:271`](../../app/src/App.tsx#L271)).
+- `InboxCard`: renders body fields (`summary`, `questions`, `plan`, `reason`, `url`, `models`, `findings`). Buttons send fixed answers: `approve`, `retry`, `stop`, `seen`, `skip`, `post`, or the typed text ([`App.tsx:180`](../../app/src/App.tsx#L180)). A `host_wait` item (the run's worker is not answering) shows how long it waited and offers Retry, Stop, and, when `body.can_move`, a `HostSelect` plus Move that calls `move_run`. Otherwise it shows `body.move_blocked` ([`App.tsx:272`](../../app/src/App.tsx#L272)).
 
 ### app/src/Tickets.tsx, Reviews.tsx, Packages.tsx, Workflows.tsx
 
@@ -581,7 +581,7 @@ A move is offered only before the run has work: `IssueDetail` hides it once `ctx
 `ctx.worktree_intent` is set, and a `host_wait` inbox card shows it only with `body.can_move`.
 `dat move` itself decides whether the move is allowed. Refs: [`Packages.tsx:46`](../../app/src/Packages.tsx#L46),
 [`hosts.ts:7`](../../app/src/hosts.ts#L7), [`IssueDetail.tsx:16`](../../app/src/IssueDetail.tsx#L16),
-[`App.tsx:271`](../../app/src/App.tsx#L271), [`cli.rs:438`](../../crates/api/src/cli.rs#L438).
+[`App.tsx:272`](../../app/src/App.tsx#L272), [`cli.rs:438`](../../crates/api/src/cli.rs#L438).
 
 ### Answering an inbox item
 

@@ -44,7 +44,8 @@ say who accepted them. On 2026-12-05 Jan Šťástka accepted every ADR still pro
 | [0035](0035-structure-review-and-signals.md) | Structure gets its own reviewer and rule-based signals (amends 0018) | accepted |
 | [0036](0036-guardrails-baseline-then-ratchet.md) | Large guardrails land as a baseline, then ratchet down (amends 0024) | accepted |
 | [0037](0037-review-runs-the-repo.md) | A PR review runs the repo's checks once per pass; reviewers read the result (amends 0030) | accepted |
-| [0038](0038-reviews-test-the-change.md) | A PR review tests the change locally: a browser for in-page video, HTTP calls for APIs | accepted |
+| [0038](0038-reviews-test-the-change.md) | A PR review tests the change locally: a browser for frontends, HTTP calls for APIs | accepted |
 | [0039](0039-guided-review-steps-function-snippets.md) | Guided review: safe changes filtered out, function snippets, step by step (amends 0018) | accepted |
 | [0040](0040-implementer-opens-the-site.md) | The implementer can open the ticket's site in a browser (amends 0030) | accepted |
 | [0041](0041-file-size-budget.md) | Source files have a line budget, held by a ratchet | accepted |
+| [0042](0042-reviews-dont-run-host-setup.md) | A PR review doesn't run `setup_host` unless the repo allows it (would amend 0037) | proposed |

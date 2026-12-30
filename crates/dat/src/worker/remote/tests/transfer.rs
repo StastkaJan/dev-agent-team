@@ -275,9 +275,9 @@ async fn files_ship_as_chunks_and_only_names_reach_the_op_store() {
     std::fs::create_dir_all(src.join("conf")).unwrap();
     std::fs::write(src.join(".env.local"), "DB_PASSWORD=hunter2-sekrit").unwrap();
     let big: Vec<u8> = (0..700_000u32).map(|i| (i % 251) as u8).collect(); // three chunks
-    std::fs::write(src.join("conf/big.neon"), &big).unwrap();
+    std::fs::write(src.join("conf/big.yaml"), &big).unwrap();
     let file = |rel: &str| crate::executor::ShippedFile { rel: rel.into(), size: 0, mode: 0, src: src.join(rel) };
-    let (manifest, data) = crate::worker::files::read_for_shipping(&[file(".env.local"), file("conf/big.neon")]).unwrap();
+    let (manifest, data) = crate::worker::files::read_for_shipping(&[file(".env.local"), file("conf/big.yaml")]).unwrap();
     r.ship_files("K-1", &manifest, Arc::new(data)).await.unwrap();
     let staged = worker.path().join("data/worker/files/K-1");
     assert_eq!(std::fs::read(staged.join("0")).unwrap(), b"DB_PASSWORD=hunter2-sekrit");
@@ -428,8 +428,8 @@ async fn a_gate_ships_its_files_first() {
     std::fs::create_dir_all(&wt).unwrap();
     std::fs::write(laptop.path().join(".env.local"), "A=1\n").unwrap();
     let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local], \
-        preload_images: [ssp-app, {image: ssp-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
-    let mut spec = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some("a".repeat(40)), managed: true,
+        preload_images: [atlas-app, {image: atlas-assets, context: docker/assets, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
+    let mut spec = GateSpec { target: None, key: "K-1".into(), repo_name: "atlas".into(), repo, wt, base_sha: Some("a".repeat(40)), managed: true,
         files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: laptop.path().join(".env.local") }], peers: vec![] };
     let exec: &dyn Executor = &r;
     let results = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap();
@@ -483,7 +483,7 @@ async fn remote_ships_files_before_shell_job() {
 }
 
 /// A docker for `a_worker_box_mounts_the_files_a_gate_shipped`: logs its arguments, has no
-/// box or egress container yet, a host `ssp-app:latest`, a loopback address for the
+/// box or egress container yet, a host `atlas-app:latest`, a loopback address for the
 /// egress's address lister, and answers every `exec` with success and no output.
 const BOX_DOCKER: &str = r#"#!/bin/sh
 [ "$1" = noop ] && exit 0
@@ -518,7 +518,7 @@ async fn a_worker_box_mounts_the_files_a_gate_shipped() {
         dat.display().to_string(), "--root".into(), worker.path().display().to_string(), "worker".into(), "rpc".into()];
     let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_pipe_exe(dat);
     let exec: &dyn Executor = &r;
-    let src = laptop.path().join("aym");
+    let src = laptop.path().join("atlas");
     repo_with_commits(&src, 1);
     std::fs::write(src.join(".gitignore"), ".env.local\n").unwrap();
     git(&src, &["add", ".gitignore"]);
@@ -526,13 +526,13 @@ async fn a_worker_box_mounts_the_files_a_gate_shipped() {
     let base = git(&src, &["rev-parse", "HEAD"]);
     std::fs::write(src.join(".env.local"), "DB_PASSWORD=hunter2-sekrit\n").unwrap();
     std::fs::set_permissions(src.join(".env.local"), std::fs::Permissions::from_mode(0o640)).unwrap();
-    exec.sync_code(&SyncSpec { repo: "aym".into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
+    exec.sync_code(&SyncSpec { repo: "atlas".into(), wants: vec![base.clone()], depth: 20, author_name: None, author_email: None,
         export: String::new(), source: src.clone(), branches: None, extra: vec![] }).await.unwrap();
-    let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
+    let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "atlas".into(), branch: "dat-K-1".into(),
         start: base.clone(), source: None, detached: false }).await.unwrap();
     let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\n\
-        stack: {dockerfile: Dockerfile, network: open, files: [.env.local], preload_images: [ssp-app]}").unwrap();
-    let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: Some(base), managed: true,
+        stack: {dockerfile: Dockerfile, network: open, files: [.env.local], preload_images: [atlas-app]}").unwrap();
+    let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "atlas".into(), repo, wt: wt.clone(), base_sha: Some(base), managed: true,
         files: vec![ShippedFile { rel: ".env.local".into(), size: 0, mode: 0, src: src.join(".env.local") }], peers: vec![] };
     let events = Arc::new(Mutex::new(vec![]));
     let ev = events.clone();
@@ -540,7 +540,7 @@ async fn a_worker_box_mounts_the_files_a_gate_shipped() {
     let results = exec.gate(&spec, GateKind::Tests, sink).await.unwrap();
     assert_eq!(results.iter().map(|g| (g.name.as_str(), g.ok)).collect::<Vec<_>>(), [("test", true)], "{results:?}");
     let up = events.lock().unwrap().iter().find(|(k, _)| k == "box_up").map(|(_, d)| d.clone()).expect("box_up");
-    assert_eq!(up["images"][0]["image"], "ssp-app", "the preload entry was loaded: {up}");
+    assert_eq!(up["images"][0]["image"], "atlas-app", "the preload entry was loaded: {up}");
 
     let staged = worker.path().join("data/worker/files/K-1/0");
     let copy = worker.path().join("data/boxes/K-1/files/0");
@@ -584,15 +584,15 @@ async fn a_worker_box_mounts_the_files_a_peers_gate_shipped() {
     let r = RemoteExecutor::new("loop", laptop.path(), Transport::Command(argv), 1).unwrap().with_timing(fast()).with_pipe_exe(dat);
     let exec: &dyn Executor = &r;
     let mut shas = BTreeMap::new();
-    for name in ["aym", "pr"] {
+    for name in ["atlas", "pr"] {
         let src = laptop.path().join(name);
         repo_with_commits(&src, 1);
         std::fs::write(src.join(".gitignore"), ".env\n").unwrap();
         std::fs::write(src.join("c.yml"), "services: {app: {image: x}}\n").unwrap();
         if name == "pr" {
             // Only the peer's repository has this build context.
-            std::fs::create_dir_all(src.join("_docker/app")).unwrap();
-            std::fs::write(src.join("_docker/app/Dockerfile"), "FROM scratch\n").unwrap();
+            std::fs::create_dir_all(src.join("docker/app")).unwrap();
+            std::fs::write(src.join("docker/app/Dockerfile"), "FROM scratch\n").unwrap();
         }
         git(&src, &["add", "."]);
         git(&src, &["commit", "-qm", "ignore"]);
@@ -602,15 +602,15 @@ async fn a_worker_box_mounts_the_files_a_peers_gate_shipped() {
         shas.insert(name, sha);
     }
     std::fs::write(laptop.path().join("pr/.env"), "PEER_SECRET=hunter2-peer\n").unwrap();
-    let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
-        start: shas["aym"].clone(), source: None, detached: false }).await.unwrap();
+    let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "atlas".into(), branch: "dat-K-1".into(),
+        start: shas["atlas"].clone(), source: None, detached: false }).await.unwrap();
     let peer_wt = exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: "K-1".into(),
         peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: shas["pr"].clone(), branch: None, reset: false }], keep: vec![] }).await.unwrap().remove(0).1;
     let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\nstack: {compose: c.yml, service: app, network: open, memory: 2g}").unwrap();
-    let peer_repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, network: open, files: [.env], preload_images: [{image: pr-app, context: _docker/app}]}").unwrap();
+    let peer_repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, network: open, files: [.env], preload_images: [{image: pr-app, context: docker/app}]}").unwrap();
     let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: peer_repo, wt: peer_wt, sha: Some(shas["pr"].clone()),
         files: vec![ShippedFile { rel: ".env".into(), size: 0, mode: 0, src: laptop.path().join("pr/.env") }] };
-    let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some(shas["aym"].clone()), managed: true,
+    let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "atlas".into(), repo, wt, base_sha: Some(shas["atlas"].clone()), managed: true,
         files: vec![], peers: vec![peer] };
     let events = Arc::new(Mutex::new(vec![]));
     let ev = events.clone();
@@ -619,7 +619,7 @@ async fn a_worker_box_mounts_the_files_a_peers_gate_shipped() {
     assert_eq!(results.iter().map(|g| (g.name.as_str(), g.ok)).collect::<Vec<_>>(), [("test", true)], "{results:?}");
 
     // The peer's host image was built from the peer's own bare clone at the peer's commit: the
-    // primary's repository has no `_docker/app`.
+    // primary's repository has no `docker/app`.
     let up = events.lock().unwrap().iter().find(|(k, _)| k == "box_up").map(|(_, d)| d.clone()).expect("box_up");
     assert_eq!(up["images"][0]["image"], "pr-app", "{up}");
     assert_eq!(up["images"][0]["source"], "worker-build", "{up}");
@@ -670,7 +670,7 @@ async fn a_worker_refreshes_a_peer_from_its_bare_clone() {
         }
     };
     let mut shas = BTreeMap::new();
-    for name in ["aym", "pr"] {
+    for name in ["atlas", "pr"] {
         let src = laptop.path().join(name);
         repo_with_commits(&src, 1);
         std::fs::write(src.join("c.yml"), "services: {app: {image: x}}\n").unwrap();
@@ -680,14 +680,14 @@ async fn a_worker_refreshes_a_peer_from_its_bare_clone() {
         sync(name, sha.clone()).await.unwrap();
         shas.insert(name, sha);
     }
-    let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "aym".into(), branch: "dat-K-1".into(),
-        start: shas["aym"].clone(), source: None, detached: false }).await.unwrap();
+    let wt = exec.prepare_worktree(&WorktreeSpec { key: "K-1".into(), repo_name: "atlas".into(), branch: "dat-K-1".into(),
+        start: shas["atlas"].clone(), source: None, detached: false }).await.unwrap();
     let peer_wt = exec.prepare_peer_worktrees(&crate::executor::PeerWorktreeSpec { key: "K-1".into(),
         peers: vec![crate::executor::PeerCheckout { repo: "pr".into(), sha: shas["pr"].clone(), branch: None, reset: false }], keep: vec![] }).await.unwrap().remove(0).1;
     let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\ncommands: {test: 'true'}\nstack: {compose: c.yml, service: app, network: open, memory: 2g}").unwrap();
     let peer_repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, network: open}").unwrap();
     let peer = crate::stack::PeerTarget { repo_name: "pr".into(), repo: peer_repo, wt: peer_wt.clone(), sha: Some(shas["pr"].clone()), files: vec![] };
-    let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: Some(shas["aym"].clone()), managed: true,
+    let spec = GateSpec { target: None, key: "K-1".into(), repo_name: "atlas".into(), repo, wt, base_sha: Some(shas["atlas"].clone()), managed: true,
         files: vec![], peers: vec![peer] };
     let results = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap();
     assert!(results.iter().all(|g| g.ok), "{results:?}");
@@ -707,5 +707,5 @@ async fn a_worker_refreshes_a_peer_from_its_bare_clone() {
     // Names and ids are checked on the worker.
     assert!(exec.refresh_peer(&spec, "../x", &moved, crate::stack::noop_sink()).await.is_err());
     assert!(exec.refresh_peer(&spec, "pr", "--output=x", crate::stack::noop_sink()).await.is_err());
-    assert!(exec.refresh_peer(&spec, "aym", &moved, crate::stack::noop_sink()).await.is_err(), "the primary is no peer");
+    assert!(exec.refresh_peer(&spec, "atlas", &moved, crate::stack::noop_sink()).await.is_err(), "the primary is no peer");
 }

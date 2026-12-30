@@ -778,8 +778,8 @@ mod tests {
         t.host.start_ticket("T-1".into(), None, None, None, Some(" desk ".into()), None, None, None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--on=desk", "--", "T-1"]);
         // Peers: comma-separated, trimmed, empties dropped; one `--peer=` each.
-        t.host.start_ticket("T-1".into(), None, None, None, None, Some(" pr@feat/x , aym ,, ".into()), None, None).await.unwrap();
-        assert_eq!(t.argv(), ["start", "--package=team", "--peer=pr@feat/x", "--peer=aym", "--", "T-1"]);
+        t.host.start_ticket("T-1".into(), None, None, None, None, Some(" pr@feat/x , atlas ,, ".into()), None, None).await.unwrap();
+        assert_eq!(t.argv(), ["start", "--package=team", "--peer=pr@feat/x", "--peer=atlas", "--", "T-1"]);
         t.host.start_ticket("T-1".into(), None, None, None, None, Some(" , ".into()), Some(false), None).await.unwrap();
         assert_eq!(t.argv(), ["start", "--package=team", "--", "T-1"]);
         t.host.start_ticket("T-1".into(), None, None, None, None, Some("pr".into()), Some(true), None).await.unwrap();

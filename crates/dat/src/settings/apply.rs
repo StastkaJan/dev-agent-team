@@ -281,6 +281,10 @@ pub async fn apply(root: &Path, conn: &Connection, action: &str, input: Value) -
             let value = input["value"].as_str().context("secret value")?;
             ensure!(!key.starts_with(REPO_PREFIX), "set a repository's own token with repo-token");
             save_secret(root, key, value)?;
+            // A new token starts clean: its predecessor's `invalid` would keep it unused.
+            if let Some((id, _)) = config::token_id(key) {
+                conn.execute("UPDATE credentials SET state='available', exhausted_until=NULL WHERE id=?1 AND state='invalid'", [id])?;
+            }
             Ok(json!({"saved": true}))
         }
         // Settings › Repos › Set token: the repo's own token (and Bitbucket email) in .env under

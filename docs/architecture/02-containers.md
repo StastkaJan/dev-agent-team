@@ -49,8 +49,8 @@ flowchart TB
 | `dat-app` / mobile | Show state, collect decisions (inbox answers, reviews, starts) | No. Never opens `state.db`; every read, decision and credentialed read (ticket lists) goes through `api` | `dat serve` `api`: local socket (desktop, across into WSL2 on Windows) or relay (phone) |
 | `state.db` | Source of truth for one member: runs, events, inbox, usage | Not tokens (those are in the secret store) | — |
 | MCP gateway | Expose MCP tools to jobs per grant; audit calls | External MCP and knowledge credentials | Runtimes, MCP servers, knowledge server (MCP), `api` debug tools |
-| Egress proxy | Allowlist per job key; injects the model credential and refuses foreign keys; read-only caching registry mirror | Model subscriptions (in memory, per job) | Runtimes, model API, registries |
-| Runtime | Where one job works | None (the proxy injects the model credential; ADR 0012); boxes get dev-only box secrets | Gateway, proxy |
+| Egress proxy | Allowlist per job key; read-only mirror of the private registries a repo declares. Not built yet: injects the model credential and refuses foreign keys; every registry through the mirror, cached | Private registry tokens (per job). Target: model subscriptions too (in memory, per job) | Runtimes, model API, registries |
+| Runtime | Where one job works | Target: none (the proxy injects the model credential). Today: the model credential (ADR 0012); boxes get dev-only box secrets | Gateway, proxy |
 | Compute daemon | Own tmux sessions on one machine; start runtimes; report results | Machine token | Orchestrator (LAN/relay) |
 | Team server | Org, relay, knowledge, catalogue, indexer | Its own keys; read-only indexing credential (ADR 0014) | Members' orchestrators, machines, VC host (read-only: indexing, access checks) |
 

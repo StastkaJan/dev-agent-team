@@ -203,14 +203,14 @@ fn linked_worktree_git_dir_is_mounted_at_its_host_path() {
     let tmp = tempfile::tempdir().unwrap();
     let wt = tmp.path().join("K-1");
     std::fs::create_dir(&wt).unwrap();
-    std::fs::write(crate::git::pin_path(&wt), "/src/aym/.git/worktrees/K-1").unwrap();
+    std::fs::write(crate::git::pin_path(&wt), "/src/atlas/.git/worktrees/K-1").unwrap();
     // The agent-writable .git file is never read for the mount.
     std::fs::write(wt.join(".git"), "gitdir: /etc/worktrees/K-1\n").unwrap();
     let a = agent("rw", &[], &[]);
     let s = args_for(&a, Some(&wt));
-    assert!(s.contains("-v /src/aym/.git:/src/aym/.git:ro") && !s.contains("/etc"), "{s}");
+    assert!(s.contains("-v /src/atlas/.git:/src/atlas/.git:ro") && !s.contains("/etc"), "{s}");
     let a = agent("none", &[], &[]);
-    assert!(!args_for(&a, Some(&wt)).contains("/src/aym/.git"));
+    assert!(!args_for(&a, Some(&wt)).contains("/src/atlas/.git"));
 }
 
 #[test]

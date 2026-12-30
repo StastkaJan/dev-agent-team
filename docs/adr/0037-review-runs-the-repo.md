@@ -5,7 +5,7 @@
 - Deciders: Jan Šťástka (agent-drafted from a chat on 2026-12-07, revised after two fresh reviews)
 - Amends: [0030](0030-browser-check-both-tracks.md) decision 1 ("the review track does not run
   gates"), [workflows.md](../parts/workflows.md) (review track `ReviewContext`), the
-  [run host spec](../superpowers/specs/2026-11-02-run-host-selection-design.md) "No gates for
+  [run host spec](../specs/2026-11-02-run-host-selection-design.md) "No gates for
   review runs", the [threat model](../architecture/06-threat-model.md), [parity.md](../parity.md).
 
 ## Context
@@ -15,14 +15,13 @@ dependencies installed and runs no gates. The review roles `code_reviewer`, `gap
 `verifier` have the default tools `[Read, Grep, Glob]` (`config/agents.yaml`). The only test
 signal is the PR's CI status (`rv.ci`, passed to reviewers as `"ci"`).
 
-**Reviewers try to run things anyway.** On 2026-12-07, about one in four `code_reviewer` jobs on
-`video-player`, `sales-agent` and the iframe repos called `Bash`: to run tests, to read `git log`,
-or to check a peer repo. Every call failed with `No such tool available: Bash`. Nothing in the
+**Reviewers try to run things anyway.** In the runs read on 2026-12-07, about one in four
+`code_reviewer` jobs called `Bash`: to run tests, to read `git log`, or to check a peer repo. Every call failed with `No such tool available: Bash`. Nothing in the
 prompt says the reviewer has no shell, so those turns are wasted, and a finding that a test run
 would settle stays a guess.
 
 **What a shell could do here is narrow.** The box shell implementers use (`dat-box`) runs only a
-repo's *named* checks when the repo has no `stack:`. That is every r2b2 repo. A call runs the whole
+repo's *named* checks when the repo has no `stack:`. A call runs the whole
 `lint`, `typecheck`, `test` or `build` command, never a single test or an arbitrary command
 (`stack_note`, `gates::check`). So a reviewer with a shell could only rerun the same whole checks.
 Running them once per pass and handing every reviewer the result gives the same evidence. It needs
@@ -35,13 +34,8 @@ the `<wt>.setup-done` stamp matches the lockfiles. Check containers get the publ
 plus `repo.egress`, and with `registries:` set, read access to the private registry through the
 proxy mirror (`gates.rs`).
 
-**Which r2b2 repos have checks** (`profiles/r2b2/repos.yaml`):
-- `video-player`: `setup`, `lint`, `test`, `build`.
-- `sales-agent`: `setup_host` (frontend dependencies), `setup`, `lint`, `typecheck`, `test`.
-- `api-campaigns`: `setup_host`, `lint`, `test`.
-- `aym`: `setup_host`, `lint`, `typecheck`.
-
-None has `stack:`. Every other r2b2 repo has no checks.
+**Which repos have checks** differs: some configure all of `setup`, `lint`, `typecheck`, `test` and
+`build`, some only a few, some none. A repo with private packages also has `setup_host`.
 
 ## Decision
 1. **`ReviewContext` runs the `Green` gate once per pass.** It runs on repos with any check
@@ -85,8 +79,8 @@ None has `stack:`. Every other r2b2 repo has no checks.
 ## Consequences
 - Reviewers see red checks before they read the diff, and the verifier can keep a finding that
   a failing test backs.
-- `ReviewContext` takes as long as the checks before round 0 starts (`yarn install` plus the
-  suite on `video-player`). This costs no tokens.
+- `ReviewContext` takes as long as the checks before round 0 starts (installing
+  dependencies plus the whole suite). This costs no tokens.
 - A review checkout holds its dependencies (`node_modules`, `.venv`) until the run's `cleanup`
   effect at Done, including while in `ReviewWatch`. The worktree sweep covers it.
 - Several review runs can run checks at once, with the same limits as issue-run gates. A cap
@@ -107,6 +101,5 @@ None has `stack:`. Every other r2b2 repo has no checks.
   - a role without `Bash` gets the no-shell line and no `stack_note`;
   - the threat row's fixture test.
 - Real reviews, run locally:
-  - `video-player` and `sales-agent`: `checks` holds every configured check, and `MyReview`
-    shows them;
-  - an iframe repo (no checks): no reviewer job calls `Bash`.
+  - a repo with checks: `checks` holds every configured check, and `MyReview` shows them;
+  - a repo without checks: no reviewer job calls `Bash`.

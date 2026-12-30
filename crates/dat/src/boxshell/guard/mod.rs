@@ -212,7 +212,7 @@ impl Snapshot {
         })
     }
 
-    /// Whether the role's own `.gitignore` edits may stay (glob layouts spec §5.3, S2S-102): a
+    /// Whether the role's own `.gitignore` edits may stay (glob layouts spec §5.3): a
     /// scope of read-only globs only (the implementer). Its rule files aren't its protected
     /// files, they only decide what git sees of them; a role whose read-only paths include a
     /// directory, or whose scope is the whole tree (the test author), keeps none.

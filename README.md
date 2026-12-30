@@ -24,12 +24,15 @@ flowchart LR
   outside systems.
 - **Cheap checks before expensive ones.** Builds, linters and tests from your profile gate the work
   before any AI reviewer looks at it.
-- **No secrets in the sandbox.** Agents never hold tracker, VC or MCP credentials. A proxy injects
-  the model credential, the network is allowlisted and agents reach MCP tools only through a gateway.
-- **You stay the author.** Plans, local diffs and drafted PR reviews wait in your inbox. Nothing is
-  posted under your name until you approve it.
-- **Everything is bounded and recorded.** Turns, rounds and cost have limits. Every step is an event,
-  and usage is tracked per subscription.
+- **No tracker or Git logins in the sandbox.** Agents never hold tracker, VC or MCP credentials. The
+  network is allowlisted and agents reach MCP tools only through a gateway. The one login a job's
+  container does hold is the model's ([isolation and secrets](docs/HOW_IT_WORKS.md#isolation-and-secrets)).
+- **You stay the author.** Local diffs and drafted PR reviews wait in your inbox: by default no code
+  is pushed and no review is posted until you approve it. After you approve the diff, dat writes the
+  PR's title and text, marks it ready and can comment on the ticket without asking again.
+- **Everything is bounded and recorded.** Turns and rounds have limits. Cost has none yet: it is
+  recorded per run and shown in the app. Every step is an event, and usage is tracked per
+  subscription.
 
 ## What you get
 
@@ -74,7 +77,7 @@ and send your first ticket. Full walkthrough: [docs/MANUAL.md](docs/MANUAL.md).
 | `crates/dat` | The `dat` CLI and `dat serve`: orchestrator, connectors, runner, wiring |
 | `crates/core` | Shared domain types, no I/O |
 | `crates/api` | The API the app and phone call |
-| `crates/proxy`, `crates/mcp-gateway` | Model-credential proxy and MCP gateway for sandboxes |
+| `crates/proxy`, `crates/mcp-gateway` | Network allowlist proxy and MCP gateway for sandboxes |
 | `crates/remote`, `crates/relay`, `crates/org` | Workers, remote access, team tokens |
 | `crates/knowledge` | Knowledge connector |
 | `app/` | Desktop and mobile UI (Tauri + React) |
@@ -85,10 +88,9 @@ and send your first ticket. Full walkthrough: [docs/MANUAL.md](docs/MANUAL.md).
 
 ## Status
 
-Used daily on real tickets, and mid-refactor. This `refactor` branch is `main`'s code plus the
-target design in `docs/`. The code moves toward that design in steps with pass/fail exit checks
-([roadmap](docs/roadmap.md), [ADR 0025](docs/adr/0025-refactor-main-in-place.md),
-[ADR 0033](docs/adr/0033-build-on-refactor-branch.md)).
+Alpha, and mid-refactor. `docs/` also describes a target design that isn't all built; the code moves
+toward it in steps with pass/fail exit checks ([roadmap](docs/roadmap.md),
+[ADR 0025](docs/adr/0025-refactor-main-in-place.md)).
 
 ## Read next
 

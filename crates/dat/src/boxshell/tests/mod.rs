@@ -105,8 +105,8 @@ fn agent(tools: &[&str], mode: &str, egress: &[&str]) -> crate::config::Agent {
     }
 }
 
-fn aym(shell: bool) -> crate::profile::Repo {
-    serde_yaml::from_str(&format!("vcs: local\ncommands: {{test: vendor/bin/codecept run unit, lint: composer lint}}\n\
+fn atlas(shell: bool) -> crate::profile::Repo {
+    serde_yaml::from_str(&format!("vcs: local\ncommands: {{test: npm run test:unit, lint: npm run lint}}\n\
         stack: {{compose: docker-compose.yml, service: app, workdir: /var/www/backend, agent_shell: {shell}}}")).unwrap()
 }
 

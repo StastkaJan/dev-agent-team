@@ -155,7 +155,7 @@ fn a_fifo_gitattributes_hangs_nothing() {
 }
 
 /// A review fetch while the background refs fetch holds `origin/main`'s lock waits for it
-/// instead of escalating the review (sales-agent-pr144, 2026-11-06).
+/// instead of escalating the review.
 #[test]
 fn fetch_waits_out_a_concurrent_ref_lock() {
     let tmp = tempfile::tempdir().unwrap();

@@ -222,7 +222,7 @@ Each outbound step is an effect with an idempotency key ([ADR 0013](../adr/0013-
 | `CiWait` | Poll CI of the pushed commit every 60 s. Failure with a new, readable log → fix round (Chunks / Planning) with the log; unreadable log or a failure already attempted → `ci_failure` interruption (paste output · `retry` · `stop`) while polling continues; CI green closes it | Last attempted commit + execution stored, so a restart doesn't repeat a fix |
 | `Uat` (only when the repo has `uat.testing_url`) | Resolve the testing URL (from the CI bot's PR comment or a command; unresolvable → `needs_info`); optional `ready_check` probe; [browser check](#browser-check) in `web-crawl`; findings verified like review findings | URL + head SHA |
 | leaving `CiWait`/`Uat` | Mark the PR ready (PRs stay draft until UAT when `draft_until_uat`); tracker comment from the profile template once if `comment_on_pr` (not for chat runs); open the `remote_review` check | `pr.commented`; comment marker |
-| `RemoteReview` | Poll PR state and comments every 10 min; new non-empty comments → Planning with them; merged → Done; closed → Done | Seen comment ids |
+| `RemoteReview` | Poll PR state and comments every 10 min (on GitHub also people's inline comments and review texts, not a review bot's: it answers every push); new non-empty comments → Planning with them; merged → Done; closed → Done | Seen comment ids |
 
 **Push lease** (from `main`, 2026-11-11): the lease is what the run knows the remote branch
 holds: a continued PR's tip it built on or rebased onto, then its own last push; `None` for a new
@@ -252,7 +252,7 @@ checkouts are removed by a `cleanup` effect at Done.
 
 ## Browser check
 [ADR 0030](../adr/0030-browser-check-both-tracks.md). For repos where only a browser shows whether
-a change works (e.g. scripts that run on publisher pages). The `uat` role follows the repo's own
+a change works (e.g. a frontend, or a script other sites embed). The `uat` role follows the repo's own
 skill (`uat.skill`, read by code from the repo's `.claude/skills` on the base branch and put in
 the job input) against a list of pages, driving a Playwright MCP from the gateway. It returns
 structured findings (URL, check, expected and observed value, screenshot and console refs; no free
@@ -265,14 +265,14 @@ text from a page); the `verifier` checks them like any finding (one pass on `sta
 
 Code, not the model, sets up the browser context before the role gets it:
 - appends `uat.debug_param` to every page URL before the first request;
-- aborts `uat.block_hosts` (e.g. tracking endpoints) and allows only the page hosts plus
+- aborts `uat.block_hosts` (e.g. analytics) and allows only the page hosts plus
   `uat.allow_hosts`;
 - after load evaluates `uat.debug_check` (a JS expression); `false` → "not run", never a pass;
 - in `local`, serves `uat.local.serve_at` (a fixed non-resolving URL) from the build output only
   (path canonicalised; `..` and encoded slashes refused). The build is `uat.local.build`, default
   the repo's `commands.build`.
 - in `local`, answers requests matching a `uat.local.rewrite` rule with the named build output
-  file instead of the network response (e.g. `video-player`'s config with the preload inlined).
+  file instead of the network response (for a page that inlines its script).
 
 `UatLocal` edges: build fails → gate fix round; no pages, "not run" or every page refused → on to
 `CodeReview`, the result shown in `local_review`; after a `CodeReview → Planning` round it runs
@@ -374,7 +374,7 @@ assets: [skills/repo-conventions@^1]
 | `asset_approve` | chat | chat drafted a package/asset | install · discard | nothing installed |
 
 Interruptions (unplanned): `needs_info`, `escalation`, `ci_failure`, `host_wait`; not tied to one
-run: `relogin` (a subscription turned invalid, [subscriptions.md](subscriptions.md)),
+run: `relogin` (no usable login for a model provider, [subscriptions.md](subscriptions.md)),
 `mcp_login` / `mcp_down` ([gateway.md](gateway.md)), `cleanup_proposal` (nit backlog, baseline),
 `guardrail_proposal` (repeated finding). Each new
 item also raises a desktop notification ([ui.md](ui.md#tray-and-notifications)).

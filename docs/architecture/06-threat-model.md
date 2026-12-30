@@ -24,8 +24,12 @@ way out as far as it can:
   model API requests that carry any other key (an attacker's account). **(confirm)** that the
   Claude/Codex CLIs run with a dummy token while the proxy injects a subscription OAuth token;
   if not, the token stays in the runtime ([ADR 0012](../adr/0012-accepted-risk-model-channel.md)).
+  **Not built (2026-12-30):** the token is an environment variable in the job's container, and the
+  proxy checks only host and port. The controls below that rely on injection (#1, #2, #17) don't
+  hold yet.
 - **Registries only through a read-only caching mirror**, so request paths can't carry data to
-  an attacker-controlled host.
+  an attacker-controlled host. **Built (2026-12-30)** for the private registries a repo declares,
+  in gates without `stack`, uncached; public registries are still reached directly by host.
 - **Outbound actions only as intents** executed by code after checks.
 
 What remains is the model API itself: the provider sees what the agent sends. That is inherent to
@@ -71,7 +75,7 @@ using a hosted model and is an accepted risk ([ADR 0012](../adr/0012-accepted-ri
 | 24 | Box in `open` network mode: code in the worktree (agent-edited) reaches the whole internet from the box | Mitigate | `open` only from the profile's repo entry, never the worktree; egress container drops private ranges and host addresses; no agent session gets `open` egress itself; the review evidence states the box ran `open` | Tests: `open` in a worktree file is ignored; box in `open` can't reach a private address; evidence lists the mode |
 | 25 | Private registry token leaks from a runtime, or a job pulls another repo's private packages | Mitigate | Token only in the mirror, read from the member's secret store; upstreams from the profile's repo entry only; mirror serves a private upstream only to jobs of repos that declare it; mirror refuses writes (ADR 0023). Residual: the agent can send packages it may read to the model provider (ADR 0012) | Tests: no registry token in runtime env or mounts; other repo's job gets 403; publish refused; `registries:` in a worktree file ignored |
 | 26 | A repo entry's variables steer traffic or credentials (`HTTPS_PROXY`, `ANTHROPIC_BASE_URL`, `NPM_CONFIG_REGISTRY`, `LD_PRELOAD`) | Eliminate | Reserved names refused when the profile is parsed; variables only from the profile, never the worktree (ADR 0028) | Tests: each reserved name refused with its reason; `env:` in a worktree file ignored |
-| 27 | Browser check (`uat`) on third-party pages: real tracking events or ad requests (inflated stats, invalid traffic); a hostile testing URL or page steers the role | Mitigate | Code appends `uat.debug_param` before the first request, aborts `uat.block_hosts`, allows only profile hosts, and turns a failed `uat.debug_check` into "not run"; testing URL only from `pr_comment.author` with host on `uat.hosts`; `local` pages only on `uat.local.page_hosts`, never hosts from the spec; findings structured, no free page text; `local` mount is the build output only (ADR 0030) | Tests: blocked host aborted; failed debug check is "not run"; a comment by another author or on another host is ignored; a Sample URL on an unlisted host widens nothing; `serve_at/../x` refused; a `rewrite` body outside the build output refused |
+| 27 | Browser check (`uat`) on third-party pages: real analytics events or third-party requests (distorted numbers, traffic that looks like abuse); a hostile testing URL or page steers the role | Mitigate | Code appends `uat.debug_param` before the first request, aborts `uat.block_hosts`, allows only profile hosts, and turns a failed `uat.debug_check` into "not run"; testing URL only from `pr_comment.author` with host on `uat.hosts`; `local` pages only on `uat.local.page_hosts`, never hosts from the spec; findings structured, no free page text; `local` mount is the build output only (ADR 0030) | Tests: blocked host aborted; failed debug check is "not run"; a comment by another author or on another host is ignored; a Sample URL on an unlisted host widens nothing; `serve_at/../x` refused; a `rewrite` body outside the build output refused |
 
 ## 4. Did we do a good job?
 - [x] Every trust boundary has rows.

@@ -47,14 +47,14 @@ failed=0
 for s in "${serials[@]}"; do
   name="$s ($("$adb" -s "$s" shell getprop ro.product.model | tr -d '\r'))"
   if res=$("$adb" -s "$s" install -r "$apk" 2>&1); then
-    "$adb" -s "$s" shell monkey -p io.r2b2.dat -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
+    "$adb" -s "$s" shell monkey -p io.github.stastkajan.dat -c android.intent.category.LAUNCHER 1 >/dev/null 2>&1 || true
     echo "android-install: installed and started on $name"
   else
     failed=1
     echo "android-install: $name: $(tail -1 <<<"$res")" >&2
     if grep -q UPDATE_INCOMPATIBLE <<<"$res"; then
       echo "  the installed app is signed with another key (debug vs release, or another machine's debug key)." >&2
-      echo "  Uninstalling it (adb -s $s uninstall io.r2b2.dat) deletes its pairing: pair again afterwards." >&2
+      echo "  Uninstalling it (adb -s $s uninstall io.github.stastkajan.dat) deletes its pairing: pair again afterwards." >&2
     fi
   fi
 done

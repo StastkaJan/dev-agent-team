@@ -60,8 +60,8 @@ pub(super) async fn check_peers(t: &Target) -> Result<()> {
             Ok((false, out)) => Some(scrub(&t.root, &t.key, out.trim())),
             Err(e) => Some(scrub(&t.root, &t.key, &format!("{e:#}"))),
         };
-        // `up -d` leaves a service Docker is restarting alone (aym's nginx exits until ch-1
-        // resolves): give a restart loop PEER_SETTLE to end before calling it down.
+        // `up -d` leaves a service Docker is restarting alone (an nginx exits until its
+        // upstream resolves): give a restart loop PEER_SETTLE to end before calling it down.
         let mut after = peer_down(t, c, compose).await?;
         let settle = Instant::now();
         while up.is_none() && after.is_some() && settle.elapsed() < PEER_SETTLE {

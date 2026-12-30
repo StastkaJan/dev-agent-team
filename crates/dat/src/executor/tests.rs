@@ -229,7 +229,7 @@ async fn forget_tries_every_peer_worktree_and_reports_the_first_failure() {
     let wt = e.worktree("K-1");
     std::fs::create_dir_all(wt.parent().unwrap()).unwrap();
     std::fs::write(gates::marker(&wt), "x").unwrap();
-    let (stuck, pr) = (crate::peers::worktree(tmp.path(), "aym", "K-1"), crate::peers::worktree(tmp.path(), "pr", "K-1"));
+    let (stuck, pr) = (crate::peers::worktree(tmp.path(), "atlas", "K-1"), crate::peers::worktree(tmp.path(), "pr", "K-1"));
     std::fs::create_dir_all(stuck.join("d")).unwrap();
     std::fs::create_dir_all(&pr).unwrap();
     let locked = stuck.parent().unwrap().to_path_buf();
@@ -237,7 +237,7 @@ async fn forget_tries_every_peer_worktree_and_reports_the_first_failure() {
     let r = e.forget("K-1").await;
     std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
     let err = format!("{:#}", r.unwrap_err());
-    assert!(err.contains("removing peer worktree") && err.contains("aym"), "{err}");
+    assert!(err.contains("removing peer worktree") && err.contains("atlas"), "{err}");
     assert!(!pr.exists(), "the next peer worktree is still removed");
     assert!(!gates::marker(&wt).exists(), "the markers are still cleaned up");
 }
@@ -390,7 +390,7 @@ async fn a_glob_job_without_a_shell_is_guarded_from_the_filesystem() {
     assert!(GlobGuard::take(tmp.path(), "K-1-implementer-2", &dirs, &wt).unwrap().is_none());
 }
 
-/// S2S-102 (glob layouts spec §5.3), without a box shell as with one: the implementer's own
+/// Glob layouts spec §5.3, without a box shell as with one: the implementer's own
 /// `.gitignore` edit stays when it hides no test file (a fixture it un-ignores); one that
 /// hides a test file goes back, with the test file.
 #[tokio::test]
@@ -414,7 +414,7 @@ async fn an_implementers_gitignore_edit_stays_unless_it_hides_a_test_file() {
     assert_eq!(std::fs::read_to_string(wt.join(".gitignore")).unwrap(), "vendor/\n!some/fixture.yml\n");
 }
 
-/// S2S-102: on an `agent_shell` repo the box shell's put-backs (each call's and the close's)
+/// On an `agent_shell` repo the box shell's put-backs (each call's and the close's)
 /// are counted for a glob role, with their (redacted) names, so its next job gets the
 /// `put_back` note; a directory role's aren't (its mounts keep its read-only paths).
 #[tokio::test]
@@ -702,7 +702,7 @@ async fn settled_before_use() {
 fn long_roots_get_a_shorter_socket_path_or_a_clear_error() {
     use std::os::unix::fs::PermissionsExt;
     let tmp = tempfile::tempdir().unwrap();
-    let id = "AYM-12345-test_author-0123abcd";
+    let id = "ATLAS-12345-test_author-0123abcd";
     let short = box_socket_dir(tmp.path(), id).unwrap();
     assert_eq!(short, tmp.path().join(format!("data/jobs/{id}.box")));
     // Too long for <root>/data/jobs/<id>.box/box.sock, short enough for <root>/data/b/<8>/box.sock.
@@ -734,7 +734,7 @@ async fn a_worker_executors_boxes_take_the_shipped_files() {
     let repo: crate::profile::Repo = serde_yaml::from_str(
         "vcs: local\ncommands: {setup: 'true'}\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
     let files = vec![ShippedFile { rel: ".env.local".into(), size: 3, mode: 0o644, src: PathBuf::new() }];
-    let spec = GateSpec { target: None, key: key.clone(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true, files: files.clone(), peers: vec![] };
+    let spec = GateSpec { target: None, key: key.clone(), repo_name: "atlas".into(), repo, wt, base_sha: None, managed: true, files: files.clone(), peers: vec![] };
     let gate = |owned_only| {
         let exec = LocalExecutor { root: tmp.path().to_path_buf(), boxes: Default::default(), owned_only };
         let spec = spec.clone();

@@ -22,10 +22,10 @@ fn worker_gates_carry_file_names_and_sizes_never_contents() {
     std::fs::write(src.join(".gitignore"), ".env.local\n").unwrap();
     std::fs::write(src.join(".env.local"), "TOKEN=sekrit").unwrap();
     profile::test_bundle(tmp.path(), "workers:\n  w: {root: /unused, command: ['true']}\n",
-        &format!("aym: {{vcs: local, source: '{}', base: master, stack: {{dockerfile: Dockerfile, files: [.env.local]}}}}\n", src.display()));
+        &format!("atlas: {{vcs: local, source: '{}', base: master, stack: {{dockerfile: Dockerfile, files: [.env.local]}}}}\n", src.display()));
     let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
     let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
-    let mut ctx = Ctx { repo: Some("aym".into()), main: RepoState { worktree: Some(tmp.path().join("wt")), ..Default::default() }, ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), main: RepoState { worktree: Some(tmp.path().join("wt")), ..Default::default() }, ..Default::default() };
     assert!(app.gate_spec("A-1", &ctx).unwrap().files.is_empty(), "a run here resolves its own files");
     ctx.worker = Some("w".into());
     let spec = app.gate_spec("A-1", &ctx).unwrap();
@@ -46,10 +46,10 @@ fn worker_gates_ship_the_from_file_not_the_checkout_copy() {
     std::fs::write(&from, "T=scoped").unwrap();
     std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600)).unwrap();
     profile::test_bundle(tmp.path(), "workers:\n  w: {root: /unused, command: ['true']}\n",
-        &format!("aym: {{vcs: local, source: '{}', base: master, stack: {{dockerfile: Dockerfile, files: [{{path: .env.local, from: '{}'}}]}}}}\n", src.display(), from.display()));
+        &format!("atlas: {{vcs: local, source: '{}', base: master, stack: {{dockerfile: Dockerfile, files: [{{path: .env.local, from: '{}'}}]}}}}\n", src.display(), from.display()));
     let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
     let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
-    let ctx = Ctx { repo: Some("aym".into()), worker: Some("w".into()), main: RepoState { worktree: Some(tmp.path().join("wt")), ..Default::default() }, ..Default::default() };
+    let ctx = Ctx { repo: Some("atlas".into()), worker: Some("w".into()), main: RepoState { worktree: Some(tmp.path().join("wt")), ..Default::default() }, ..Default::default() };
     let spec = app.gate_spec("A-1", &ctx).unwrap();
     assert_eq!(spec.files.iter().map(|f| (f.rel.as_str(), f.size)).collect::<Vec<_>>(), [(".env.local", 8)]);
 }

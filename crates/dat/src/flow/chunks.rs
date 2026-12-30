@@ -28,7 +28,7 @@ pub(super) fn layout_json(repo: &profile::Repo) -> Value {
 }
 
 /// Records how many of `role`'s changes its job's put-back undid, and the names the guard
-/// gave (redacted; S2S-102); true when that changed `ctx`.
+/// gave (redacted); true when that changed `ctx`.
 pub(super) fn note_put_back(ctx: &mut Ctx, role: &str, back: usize, names: &[String]) -> bool {
     let named = match names.is_empty() || back == 0 {
         true => ctx.put_back_paths.remove(role).is_some(),
@@ -114,7 +114,7 @@ fn red_baseline_note(repo: &str) -> String {
 
 /// What a role whose last job changed read-only files is told in its next job's input: the
 /// count, and the names the guard gave. The guard put them back, not git, and dat (not the
-/// role) stages and commits: S2S-102's implementer took the reverts for a read-only git index.
+/// role) stages and commits: an implementer took the reverts for a read-only git index.
 pub(super) fn put_back_note(n: usize, names: &[String]) -> String {
     // The count may include the git put-back's files, which come without names (Round 6, M2).
     let lead = if names.len() < n { ", including: " } else { ": " };

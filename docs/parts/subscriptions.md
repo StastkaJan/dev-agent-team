@@ -23,14 +23,16 @@ job at a time, so the member keeps headroom for their own use).
 2. The run's sticky credential if it is in the free set.
 3. Else the non-reserve credential with most free slots, then least recently used.
 4. Else the first free reserve credential.
-5. Else none: the run suspends `quota` and resumes when any credential becomes usable.
+5. Else none: the run suspends `quota` and resumes when a credential of the model's provider
+   becomes usable. With no credential of that provider, or only `invalid` ones, one inbox
+   `relogin` item per provider asks for a login; it closes when one is there.
 
 ## State from stream signals
 | Signal | Effect |
 |---|---|
 | `rate_limit_event` | Store both window utilizations and reset times; `available`, `saturating` (any window ≥ 0.9) or `exhausted` until the reset |
 | Quota error without a prior `exhausted` | `exhausted` until now + 5 h |
-| Auth error | `invalid`; never comes back by itself; inbox `relogin` |
+| Auth error | `invalid`; never comes back by itself; a new token clears it |
 
 A job that fails on quota or auth is not a failed attempt: its worktree resets to the checkpoint
 taken before the job, the job is queued again on another credential (or the run suspends), and

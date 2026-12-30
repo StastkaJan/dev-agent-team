@@ -2,7 +2,7 @@
 
 - Status: accepted (2026-12-05, Jan Šťástka in chat, with every other proposed ADR)
 - Date: 2026-11-13
-- Deciders: Jan Šťástka (agent-drafted, from INI-403's escalations on `main`; reviewed by two
+- Deciders: Jan Šťástka (agent-drafted, from one run's escalations on `main`; reviewed by two
   fresh reviewers, design and codebase fit, whose findings are folded in)
 
 ## Context
@@ -11,8 +11,7 @@ implement → gates → chunk review ([workflows.md](../parts/workflows.md#chunk
 Each step has one hard-coded next step, and each role writes only its own files. When a case
 doesn't fit, the only way out is an escalation to the member.
 
-One multi-chunk ticket (INI-403, sales-agent, 17 chunks, 2026-11-12/13) escalated seven times in
-two days, and two more problems turned up on the way. None was a real problem with the code:
+One multi-chunk ticket (17 chunks) escalated seven times in two days, and two more problems turned up on the way. None was a real problem with the code:
 
 | What happened | Rule that broke | What fixes it |
 |---|---|---|
@@ -122,7 +121,7 @@ there (or on the run's package selection).
 - Transition tests without a model: each lead action allowed and refused (no chunk ends without
   invariant 1; `implement` before approved tests is refused; an approved test file changed later
   blocks the end until re-reviewed; a restart after a stored action doesn't call the lead).
-- Replays of INI-403's escalation points with a scripted lead: c3 ends through `reclassify`, c12b
+- Replays of that run's escalation points with a scripted lead: c3 ends through `reclassify`, c12b
   through `request_replan(merge_next)`, the frontend gap through `escalate` naming the config.
 - Eval set ([roadmap](../roadmap.md)): the 5 multi-chunk tickets, 3 runs each, with and without the
   lead. Default on when escalations drop by half, escapes don't rise, and cost rises at most 10%.

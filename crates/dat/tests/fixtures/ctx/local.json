@@ -16,7 +16,7 @@
   "priority_rank": null,
   "updated": ""
  },
- "repo": "aym",
+ "repo": "atlas",
  "acceptance": [
   "it works"
  ],
@@ -30,7 +30,7 @@
  "chunk_step": "review",
  "chunk_base": "cccccccccccccccccccccccccccccccccccccccc",
  "worktree": "/data/worktrees/A-1",
- "source": "/data/repos/aym.git",
+ "source": "/data/repos/atlas.git",
  "branch": "feat/A-1",
  "base_sha": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
  "baseline_ok": true,

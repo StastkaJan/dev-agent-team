@@ -100,13 +100,13 @@ fn clone_error_keeps_gits_reason() {
 fn repos_round_trip_as_json_for_workers() {
     let repo: Repo = serde_yaml::from_str(r#"
 vcs: gitlab
-source: /src/aym
+source: /src/atlas
 uat: {url: "https://uat"}
 commands: {test: "npm test"}
 stack:
   compose: docker-compose.yml
   service: app
-  preload_images: [ssp-rabbit, {image: ssp-app, context: _docker/app, build_args: {UID: "1000"}}]
+  preload_images: [atlas-queue, {image: atlas-app, context: docker/app, build_args: {UID: "1000"}}]
   network: open
   history_depth: 50
 "#).unwrap();

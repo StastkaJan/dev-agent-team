@@ -12,7 +12,7 @@ import Chat from "./Chat";
 import Terminals from "./Terminals";
 import Runs from "./Runs";
 import { HostSelect } from "./Packages";
-import { ago, Link, ModelUsage, POLL_MS, QuotaUsed } from "./util";
+import { ago, Link, MOBILE, ModelUsage, POLL_MS, QuotaUsed } from "./util";
 import { codeSpans } from "./reasons";
 
 // Vite folds the constant, so the desktop bundle has no mobile chunk (nor the barcode scanner).
@@ -230,6 +230,7 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
   };
 
   const b = item.body ?? {};
+  const takesText = !["pr_ready", "pr_review", "host_wait", "relogin"].includes(item.kind);
   return (
     <section className={`card k-${item.kind}`} hidden={busy || resolving}>
       <header>
@@ -265,7 +266,7 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
         ))}</ul>
       )}
 
-      {item.kind !== "pr_ready" && item.kind !== "pr_review" && item.kind !== "host_wait" && (
+      {takesText && (
         <textarea
           value={text}
           onChange={(e) => setText(e.target.value)}
@@ -312,7 +313,8 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
               : <span className="muted">{b.move_blocked}</span>}
           </>
         )}
-        {item.kind === "pr_ready" && <button disabled={busy} onClick={() => send("seen")}>Dismiss</button>}
+        {(item.kind === "pr_ready" || item.kind === "relogin") && <button disabled={busy} onClick={() => send("seen")}>Dismiss</button>}
+        {item.kind === "relogin" && !MOBILE && <button className="primary" onClick={() => { location.hash = "/settings/subscriptions"; }}>Open Subscriptions</button>}
         {item.kind === "pr_review" && (
           <>
             <button disabled={busy} onClick={() => send("skip")}>Skip (post nothing)</button>
@@ -320,7 +322,7 @@ export function InboxCard({ item, resolving, onResolve, onOpen }: { item: InboxI
             <button className="primary" onClick={() => onOpen(item.issue, "review")}>Open review</button>
           </>
         )}
-        {item.kind !== "pr_ready" && item.kind !== "pr_review" && item.kind !== "host_wait" && (
+        {takesText && (
           <button className="primary" disabled={busy || !text.trim()} onClick={() => send(text)}>
             Send
           </button>

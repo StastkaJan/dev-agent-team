@@ -67,7 +67,7 @@ pub fn cant_drop(repo: &str) -> String {
     format!("{repo} has commits for this run (writable); it can't be dropped. Answer `readonly: {repo}` before the plan is approved, or stop the run")
 }
 
-/// The plan card's repos line: "MRs in: aym, pr · running only: web". `writable` are the repos
+/// The plan card's repos line: "MRs in: atlas, pr · running only: web". `writable` are the repos
 /// that get an MR; every other repo of the run (the primary too) is running only.
 pub fn plan_line(primary: &str, writable: &[String], peers: &[Peer]) -> String {
     let rest: Vec<&str> = std::iter::once(primary).chain(peers.iter().map(|p| p.repo.as_str()))
@@ -342,7 +342,7 @@ mod tests {
     fn profile() -> crate::profile::Profile {
         let tmp = tempfile::tempdir().unwrap();
         crate::profile::test_bundle(tmp.path(), "{}\n",
-            "aym: {vcs: local, stack: {compose: docker-compose.yml, service: app}}\n\
+            "atlas: {vcs: local, stack: {compose: docker-compose.yml, service: app}}\n\
              pr: {vcs: local, stack: {compose: c.yml, service: app}}\n\
              df: {vcs: local, stack: {dockerfile: Dockerfile}}\n\
              plain: {vcs: local}\n\
@@ -353,25 +353,25 @@ mod tests {
     #[test]
     fn the_refiners_pick_is_filtered_and_a_fixed_set_wins() {
         let p = profile();
-        let pick = serde_json::json!([{"repo": "pr", "ref": "feat/x"}, {"repo": "plain"}, {"repo": "aym"}]);
-        let c = from_refiner(&p, "aym", &pick, &[], false);
+        let pick = serde_json::json!([{"repo": "pr", "ref": "feat/x"}, {"repo": "plain"}, {"repo": "atlas"}]);
+        let c = from_refiner(&p, "atlas", &pick, &[], false);
         assert_eq!(c.peers, vec![Peer { repo: "pr".into(), r#ref: "feat/x".into(), sha: None, ..Default::default() }]);
-        assert_eq!(c.dropped.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["plain", "aym"]);
+        assert_eq!(c.dropped.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["plain", "atlas"]);
         assert!(c.question.is_none());
         let fixed = vec![Peer { repo: "pr".into(), ..Default::default() }];
-        assert_eq!(from_refiner(&p, "aym", &pick, &fixed, true).peers, fixed, "a fixed set ignores the refiner");
+        assert_eq!(from_refiner(&p, "atlas", &pick, &fixed, true).peers, fixed, "a fixed set ignores the refiner");
         let bad = vec![Peer { repo: "plain".into(), ..Default::default() }];
-        let q = from_refiner(&p, "aym", &serde_json::json!([]), &bad, true).question.unwrap();
+        let q = from_refiner(&p, "atlas", &serde_json::json!([]), &bad, true).question.unwrap();
         assert!(q.contains("plain has no compose `stack:`") && q.contains("peers:"), "{q}");
-        assert!(from_refiner(&p, "aym", &serde_json::Value::Null, &[], false).peers.is_empty());
+        assert!(from_refiner(&p, "atlas", &serde_json::Value::Null, &[], false).peers.is_empty());
     }
 
     #[test]
     fn a_refiner_pick_keeps_a_checked_out_peer_and_drops_junk() {
         let p = profile();
         let current = vec![Peer { repo: "pr".into(), r#ref: "x".into(), sha: Some("a".repeat(40)), ..Default::default() }];
-        let pick = serde_json::json!([{"repo": "pr", "ref": "x"}, {"repo": "pr"}, "pr", {"repo": "nope"}, {"repo": "aym", "ref": "-bad"}]);
-        let c = from_refiner(&p, "aym", &pick, &current, false);
+        let pick = serde_json::json!([{"repo": "pr", "ref": "x"}, {"repo": "pr"}, "pr", {"repo": "nope"}, {"repo": "atlas", "ref": "-bad"}]);
+        let c = from_refiner(&p, "atlas", &pick, &current, false);
         assert_eq!(c.peers, current, "the same peer and branch keeps its checkout");
         let why: Vec<&str> = c.dropped.iter().map(|(_, w)| w.as_str()).collect();
         assert_eq!(why.len(), 4, "{why:?}");
@@ -388,8 +388,8 @@ mod tests {
         for bad in ["", "@x", "pr@", "pr@-x", "pr@a b"] { assert!(parse_arg(bad).is_err(), "{bad:?}"); }
         assert!(parse_answer("approve").is_none());
         assert_eq!(parse_answer("peers: none").unwrap().unwrap(), vec![]);
-        assert_eq!(parse_answer("Peers:  pr@x , aym ").unwrap().unwrap(),
-            vec![PeerArg { repo: "pr".into(), r#ref: Some("x".into()), rw: false }, PeerArg { repo: "aym".into(), r#ref: None, rw: false }]);
+        assert_eq!(parse_answer("Peers:  pr@x , atlas ").unwrap().unwrap(),
+            vec![PeerArg { repo: "pr".into(), r#ref: Some("x".into()), rw: false }, PeerArg { repo: "atlas".into(), r#ref: None, rw: false }]);
         assert!(parse_answer("peers: pr@").unwrap().is_err());
     }
 
@@ -411,30 +411,30 @@ mod tests {
     #[test]
     fn plan_line_lists_writable_and_running_only() {
         let peers = [Peer { repo: "pr".into(), ..Default::default() }, Peer { repo: "web".into(), ..Default::default() }];
-        assert_eq!(plan_line("aym", &["aym".into(), "pr".into()], &peers), "MRs in: aym, pr · running only: web");
-        assert_eq!(plan_line("aym", &["pr".into()], &peers), "MRs in: pr · running only: aym, web");
-        assert_eq!(plan_line("aym", &["aym".into(), "pr".into(), "web".into()], &peers), "MRs in: aym, pr, web");
+        assert_eq!(plan_line("atlas", &["atlas".into(), "pr".into()], &peers), "MRs in: atlas, pr · running only: web");
+        assert_eq!(plan_line("atlas", &["pr".into()], &peers), "MRs in: pr · running only: atlas, web");
+        assert_eq!(plan_line("atlas", &["atlas".into(), "pr".into(), "web".into()], &peers), "MRs in: atlas, pr, web");
     }
 
     #[test]
     fn validation_names_what_is_wrong() {
         let p = profile();
         let a = |s: &str| parse_arg(s).unwrap();
-        assert!(validate(&p, "aym", &[a("pr")]).is_ok());
+        assert!(validate(&p, "atlas", &[a("pr")]).is_ok());
         assert!(validate(&p, "df", &[]).is_ok(), "no peers: nothing to check");
         for (primary, args, want) in [
-            ("aym", vec![a("nope")], "nope is not a configured repository"),
-            ("aym", vec![a("plain")], "plain has no compose `stack:`"),
-            ("aym", vec![a("df")], "df has no compose `stack:`"),
-            ("aym", vec![a("aym")], "aym is the run's own repository"),
-            ("aym", vec![a("pr"), a("pr@x")], "pr is listed twice"),
+            ("atlas", vec![a("nope")], "nope is not a configured repository"),
+            ("atlas", vec![a("plain")], "plain has no compose `stack:`"),
+            ("atlas", vec![a("df")], "df has no compose `stack:`"),
+            ("atlas", vec![a("atlas")], "atlas is the run's own repository"),
+            ("atlas", vec![a("pr"), a("pr@x")], "pr is listed twice"),
             ("df", vec![a("pr")], "df has no compose `stack:`, so it can't share networks with peers"),
-            ("aym", vec![a("Bad_Name")], "Bad_Name: peer names must be compose project names"),
+            ("atlas", vec![a("Bad_Name")], "Bad_Name: peer names must be compose project names"),
         ] {
             let e = validate(&p, primary, &args).unwrap_err().to_string();
             assert!(e.contains(want), "{e}");
         }
-        assert_eq!(candidates(&p), ["aym", "pr"]);
+        assert_eq!(candidates(&p), ["atlas", "pr"]);
     }
 
     #[test]
@@ -447,10 +447,10 @@ mod tests {
         assert_eq!(tested_with(&peers, &green), "### Tested with\n\n- pr @ master (aaaaaaaaaaaa)\n");
         assert_eq!(tested_with(&peers, &BTreeMap::new()), "### Tested with\n\n- pr @ master (bbbbbbbbbbbb)\n", "no green gate: current sha");
         assert_eq!(tested_with(&[], &green), "");
-        let unset = vec![Peer { repo: "aym".into(), sha: Some("cccccccccccccccc".into()), ..Default::default() }];
-        assert_eq!(tested_with(&unset, &BTreeMap::new()), "### Tested with\n\n- aym @ default branch (cccccccccccc)\n");
-        assert_eq!(describe(&[Peer { repo: "aym".into(), ..Default::default() }]), "aym @ default branch");
-        let old: crate::flow::Ctx = serde_json::from_str(r#"{"repo":"aym"}"#).unwrap();
+        let unset = vec![Peer { repo: "atlas".into(), sha: Some("cccccccccccccccc".into()), ..Default::default() }];
+        assert_eq!(tested_with(&unset, &BTreeMap::new()), "### Tested with\n\n- atlas @ default branch (cccccccccccc)\n");
+        assert_eq!(describe(&[Peer { repo: "atlas".into(), ..Default::default() }]), "atlas @ default branch");
+        let old: crate::flow::Ctx = serde_json::from_str(r#"{"repo":"atlas"}"#).unwrap();
         assert!(old.peers.is_empty() && !old.peers_fixed && old.peers_green.is_empty(), "old records load as single-repo");
         let raw = serde_json::to_string(&crate::flow::Ctx::default()).unwrap();
         assert!(!raw.contains("peers"), "single-repo records don't change: {raw}");
@@ -460,10 +460,10 @@ mod tests {
     #[test]
     fn stale_peer_worktrees_are_the_ones_no_longer_wanted() {
         let tmp = tempfile::tempdir().unwrap();
-        for (repo, key) in [("pr", "K-1"), ("aym", "K-1"), ("pr", "K-2")] {
+        for (repo, key) in [("pr", "K-1"), ("atlas", "K-1"), ("pr", "K-2")] {
             std::fs::create_dir_all(worktree(tmp.path(), repo, key)).unwrap();
         }
-        assert_eq!(stale_worktrees(tmp.path(), "K-1", &["pr".into()]), vec![worktree(tmp.path(), "aym", "K-1")]);
+        assert_eq!(stale_worktrees(tmp.path(), "K-1", &["pr".into()]), vec![worktree(tmp.path(), "atlas", "K-1")]);
         assert!(stale_worktrees(tmp.path(), "K-9", &[]).is_empty());
     }
 

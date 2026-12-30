@@ -114,12 +114,12 @@ mod tests {
         assert_eq!(text(tmp.path(), "t", "../calc"), None, "no path outside the facts folders");
         let team = tmp.path().join("profiles/t/facts");
         std::fs::create_dir_all(&team).unwrap();
-        std::fs::write(team.join("calc.md"), "- tests need `npm run pacing-test`\n").unwrap();
-        assert_eq!(text(tmp.path(), "t", "calc").as_deref(), Some("- tests need `npm run pacing-test`"));
+        std::fs::write(team.join("calc.md"), "- tests need `npm run test:db`\n").unwrap();
+        assert_eq!(text(tmp.path(), "t", "calc").as_deref(), Some("- tests need `npm run test:db`"));
         let local = local_file(tmp.path(), "t", "calc").unwrap();
         std::fs::create_dir_all(local.parent().unwrap()).unwrap();
         std::fs::write(&local, "- the db is slow to start\n").unwrap();
-        assert_eq!(text(tmp.path(), "t", "calc").unwrap(), "- tests need `npm run pacing-test`\n- the db is slow to start");
+        assert_eq!(text(tmp.path(), "t", "calc").unwrap(), "- tests need `npm run test:db`\n- the db is slow to start");
         std::fs::write(&local, "é".repeat(MAX_BYTES)).unwrap();
         let t = text(tmp.path(), "t", "calc").unwrap();
         assert!(t.len() < MAX_BYTES + 100 && t.ends_with("the facts files are longer)"), "{}", t.len());

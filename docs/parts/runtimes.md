@@ -21,6 +21,10 @@ struct RuntimeSpec {
 }
 ```
 
+Not built (2026-12-30): the proxy injecting the model credential (it is in the job's environment,
+[ADR 0012](../adr/0012-accepted-risk-model-channel.md)) and refusing foreign keys; the mirror
+serves only the private registries a repo declares.
+
 ## Kinds
 | Kind | Provides | Egress | Mounts |
 |---|---|---|---|

@@ -301,28 +301,28 @@ it, and the gates (`setup`, `test`, ...) run through `compose exec`. Repositorie
 without `stack:` behave as before.
 
 ```yaml
-aym:
+my-app:
   vcs: gitlab
-  project: r2b2/aym
+  project: my-org/my-app
   stack:
     compose: docker-compose.yml        # or `dockerfile: path/Dockerfile`
     service: app                       # where gate commands run
-    workdir: /var/docker/backend       # optional
+    workdir: /srv/app                  # optional
     user: "1000"                       # optional, uid[:gid]
     preload_images:                    # copied from this machine's image store
-      - ssp-rabbit
-      - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
-    files: [.env.local, "backend/src/*/config/config.local.neon"]
-    cache: {app: [/root/.cache/composer]}  # service dirs kept between runs (package caches)
+      - my-app-queue
+      - {image: my-app, context: docker/app, build_args: {APP_UID: "1000"}}
+    files: [.env.local, "services/*/config.local.yaml"]
+    cache: {app: [/root/.npm]}         # service dirs kept between runs (package caches)
     prepare: |                         # runs in the box before `compose up`
-      docker network inspect intranet >/dev/null 2>&1 || docker network create intranet
+      docker network inspect shared >/dev/null 2>&1 || docker network create shared
     memory: 10g                        # defaults 8g / 4 CPUs
     cpus: 8
     max_boxes: 2                       # per repository, default 2
     network: proxy                     # or `open`; default proxy (see below)
-  egress: [repo.packagist.org]         # agent containers; boxes too in `proxy` mode
+  egress: [downloads.example.com]      # agent containers; boxes too in `proxy` mode
   commands:
-    test: php vendor/bin/codecept run
+    test: npm test
 ```
 
 - `files:` are mounted read-only into the box from your source checkout. They never
@@ -352,8 +352,8 @@ aym:
   on the allowlist, so agent-written code can't ship your `.env` or the source to an
   arbitrary server. In `open` mode they can, to any public host: choose it only for a
   project whose tools fight proxies, and treat everything in its box as reachable by
-  anything a gate runs. aym is such a project: `pecl install` ignores the proxy, composer
-  falls back to `git clone` over ssh, and its npm registry is a GitLab host. Setting
+  anything a gate runs. Tools that need it: anything that
+  ignores `HTTPS_PROXY`, such as `git clone` over ssh or PHP's `pecl install`. Setting
   `network: open` with an `egress:` list is fine: `egress:` still limits that repo's
   agent containers.
 
@@ -439,7 +439,7 @@ dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'
 they write; with `network: open` that code can send them to any public host. Put only dev
 values and scoped tokens there. Two helps:
 
-- A `files:` entry can be `{path: .env.local, from: ~/.config/dat/aym/box.env.local}`: the
+- A `files:` entry can be `{path: .env.local, from: ~/.config/dat/my-app/box.env.local}`: the
   box mounts the file `from` (on this machine, a regular file, mode 0600 or 0400) at `path`
   instead of the checkout's one. Make it a copy of `.env.local` holding only box-safe
   values, e.g. a read-only deploy token instead of your personal one. `path` must be
@@ -491,7 +491,7 @@ dat (or the worker daemon) starts.
 
 1. Clone the project and get it running on this machine as its README says: build its images,
    and put its git-ignored config (`.env.local`, local config files, ...) in place.
-2. Write its repo block in a YAML file, like [`docs/stacks/aym.yaml`](stacks/aym.yaml):
+2. Write its repo block in a YAML file, like [`docs/stacks/example.yaml`](stacks/example.yaml):
    - `compose`, `service` (where tests run) and `workdir` from the project's compose file;
    - `preload_images`: every image the compose file uses that is built locally, not pulled;
      give one a `context` when the branch may change its Dockerfile;
@@ -562,8 +562,7 @@ root-owned or setuid files are still there after a fixer pass, it fails. During 
 gate that escalates the run. From the reaper it is logged, recorded as
 `box_teardown_failed` (once per distinct error; the last one is in
 `data/boxes/<key>/last_error`), and retried after 1, 2, 4 … minutes, at most every
-30 minutes. `scripts/box-acceptance.sh` runs a two-box
-acceptance test against an aym checkout.
+30 minutes.
 
 ## 8. LAN workers
 
@@ -871,6 +870,12 @@ from before version 2 can't take.
 A repository with `setup_host` runs on the laptop only, because `setup_host` uses your own
 git and npm credentials.
 
+**Careful with `setup_host` when other people open PRs.** It runs on your machine, outside any
+container, with your Git token. A PR review runs it too, in the PR's checkout, so an `npm ci` there
+also runs the install scripts the PR brings. Set it only for repositories where you trust everyone
+who can open a PR; otherwise use `setup`, which runs in a container
+([ADR 0042](adr/0042-reviews-dont-run-host-setup.md) proposes to switch it off in reviews).
+
 A worker with a `command:` instead of `ssh:` works too: setup runs its shell commands
 through the part of `command:` before `dat … worker rpc`. That command must never prompt on
 the terminal: dat runs it in its own process group, so a password or passphrase prompt stops
@@ -1021,7 +1026,7 @@ only in a dat worktree or in a folder you grant it, in `config/local/<profile>/p
 ```yaml
 remote:
   agent_terminal_dirs:
-    - ~/Projects/r2b2/aym
+    - ~/src/my-app
 ```
 
 A grant gives the agent read and write access to that folder and everything below it, `.env`
@@ -1117,7 +1122,7 @@ log_checker:
   mcp_max_calls: 30                    # default 30
 ```
 
-Or **per repository** in `repos.yaml` (`mcp: ["AYM:*"]`): every agent of a run on that repo
+Or **per repository** in `repos.yaml` (`mcp: ["my-server:*"]`): every agent of a run on that repo
 gets those tools, workflow packages included.
 
 **OAuth servers**: `dat mcp login <server>` lists the origins it will contact
@@ -1179,7 +1184,7 @@ of those and the ones beside dat, and refuses a binary that needs a newer glibc 
 | `… has no user.name or user.email for commits` | dat's clone (or your checkout) has no git identity: run the `git -C <path> config` the message shows, or `git config --global user.name/user.email`. Workers take it from this machine |
 | `Jira not connected` | `acli jira auth login --web`, or set JIRA_EMAIL + JIRA_TOKEN |
 | `PR provider returned 401/403` | Token lacks access to that repository; check its scopes |
-| Run stuck in WAITING_QUOTA | All subscriptions are exhausted; it resumes when quota returns, or add a subscription |
+| Run stuck in WAITING_QUOTA | The run says which: "waiting for quota" resumes when quota returns, or add a subscription; "no Claude login is connected" or "the saved Claude login was refused" needs a login in Settings → Subscriptions |
 | Settings changes not picked up | `dat serve` reloads after the current steps finish |
 
 Logs: `dat serve` prints to its terminal. Agent transcripts are in

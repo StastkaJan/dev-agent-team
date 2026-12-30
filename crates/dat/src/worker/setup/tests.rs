@@ -78,7 +78,7 @@ fn each_setup_image_has_a_context_from_this_checkout() {
     }
     let proxy = context_for(&root, "dat/proxy", bin.path()).unwrap();
     assert!(proxy.tar.windows(9).any(|w| w == b"dat-proxy"));
-    assert!(context_for(&root, "ssp-app", bin.path()).is_err());
+    assert!(context_for(&root, "atlas-app", bin.path()).is_err());
 }
 
 #[test]

@@ -90,9 +90,9 @@ fn doctor_wants_the_egress_image_only_for_open_boxes() {
 #[test]
 fn egress_routes_public_traffic_only() {
     let tmp = tempfile::tempdir().unwrap();
-    let a = egress_run_args(tmp.path(), "AYM-1", &["203.0.113.7".into()]);
+    let a = egress_run_args(tmp.path(), "ATLAS-1", &["203.0.113.7".into()]);
     let joined = a.join(" ");
-    for want in ["--name dat-egress-AYM-1", "--label dat.egress=AYM-1", "--network bridge", "--read-only", "--cap-drop ALL",
+    for want in ["--name dat-egress-ATLAS-1", "--label dat.egress=ATLAS-1", "--network bridge", "--read-only", "--cap-drop ALL",
         "--cap-add NET_ADMIN", "--cap-add NET_RAW", "--sysctl net.ipv4.ip_forward=1", "--entrypoint sh dat/egress -c"] {
         assert!(joined.contains(want), "missing {want:?} in {joined}");
     }
@@ -113,8 +113,8 @@ fn egress_routes_public_traffic_only() {
     assert!(script.contains("MASQUERADE") && script.contains("echo ready"), "{script}");
     assert_eq!(route_script("172.27.0.2"),
         "ip route replace default via 172.27.0.2 && printf 'nameserver 1.1.1.1\\nnameserver 8.8.8.8\\n' > /etc/resolv.conf");
-    let ip = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n3: wlp1s0    inet 192.168.88.15/24 brd 192.168.88.255 scope global\n";
-    assert_eq!(host_addrs(ip), ["127.0.0.1", "192.168.88.15"]);
+    let ip = "1: lo    inet 127.0.0.1/8 scope host lo\\       valid_lft forever\n3: wlp1s0    inet 192.168.1.15/24 brd 192.168.1.255 scope global\n";
+    assert_eq!(host_addrs(ip), ["127.0.0.1", "192.168.1.15"]);
     assert_eq!(cache_volume("my repo/x", 1), "dat-boxcache-my-repo-x-1");
 }
 
@@ -198,8 +198,8 @@ async fn box_reap_spares_another_roots_new_network() {
 fn box_networks_and_egress_carry_the_root() {
     let tmp = tempfile::tempdir().unwrap();
     let id = crate::runner::root_id(tmp.path()).unwrap();
-    let net = box_net_args(tmp.path(), "AYM-1", "open");
+    let net = box_net_args(tmp.path(), "ATLAS-1", "open");
     assert!(net.contains(&format!("dat.root-id={id}")), "{net:?}");
-    let eg = egress_run_args(tmp.path(), "AYM-1", &[]);
+    let eg = egress_run_args(tmp.path(), "ATLAS-1", &[]);
     assert!(eg.windows(2).any(|w| w[0] == "--label" && w[1] == format!("dat.root-id={id}")), "{eg:?}");
 }

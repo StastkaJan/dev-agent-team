@@ -187,7 +187,8 @@ pub enum Outcome {
     Next(IssueState),
     /// A lost connection (`net::is_offline`), with the error text.
     Offline(String),
-    NoQuota,
+    /// No quota, or no login, of the provider the job needs; the text says which.
+    NoQuota(String),
     /// The run's machine is unavailable.
     HostWait { host: String, why: String },
     Failed(String),
@@ -232,7 +233,7 @@ pub fn after(track: Track, state: IssueState, prev: Option<IssueState>, outcome:
             stay(format!("connection lost, retrying: {e}"), offline_since),
         Outcome::Next(next) => Decision { next, prev: if next == state { prev } else { resume(state) }, note: None,
             offline_since: None, suspend: None },
-        Outcome::NoQuota => suspend(WaitingQuota, SuspensionKind::Quota, "waiting for quota".into(), "waiting for quota".into()),
+        Outcome::NoQuota(why) => suspend(WaitingQuota, SuspensionKind::Quota, why.clone(), why),
         Outcome::HostWait { host, why } => {
             let note = format!("waiting for {host}: {why}");
             suspend(WaitingHost, SuspensionKind::Host, why, note)
@@ -377,9 +378,9 @@ mod tests {
         let d = after(t, Chunks, Some(Planning), Outcome::Offline("503".into()), &late);
         assert_eq!((d.next, d.prev, card(&d).as_deref(), d.offline_since), (Escalated, Some(Chunks), Some("503"), None));
         assert_eq!(after(t, CiWait, None, Outcome::Offline("503".into()), &late).next, CiWait, "a waiting state keeps waiting");
-        let d = after(t, Chunks, None, Outcome::NoQuota, &facts(1));
+        let d = after(t, Chunks, None, Outcome::NoQuota("waiting for quota".into()), &facts(1));
         assert_eq!((d.next, d.prev), (WaitingQuota, Some(Chunks)));
-        let d = after(t, WaitingQuota, Some(Chunks), Outcome::NoQuota, &facts(1));
+        let d = after(t, WaitingQuota, Some(Chunks), Outcome::NoQuota("waiting for quota".into()), &facts(1));
         assert_eq!(d.prev, Some(Chunks), "never a waiting state as prev");
         let d = after(t, Planning, None, Outcome::HostWait { host: "desk".into(), why: "down".into() }, &facts(1));
         let s = d.suspend.clone().unwrap();
@@ -504,7 +505,7 @@ mod tests {
     /// escalation, resume), answers, and the reviews taken before the handler.
     fn decided(track: Track, from: IssueState, to: IssueState) -> bool {
         let f = Facts { now: 1, ..Default::default() };
-        let outcomes = [Outcome::NoQuota, Outcome::Failed("x".into()), Outcome::HostWait { host: "h".into(), why: "w".into() }];
+        let outcomes = [Outcome::NoQuota("q".into()), Outcome::Failed("x".into()), Outcome::HostWait { host: "h".into(), why: "w".into() }];
         let by_outer = outcomes.into_iter().any(|o| after(track, from, None, o, &f).next == to);
         let answers = ["approve", "retry", "stop", "a direction", "more info"];
         let by_answer = [true, false].into_iter().any(|untouched| answers.iter().any(|a|

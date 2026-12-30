@@ -97,7 +97,7 @@ fn json_strings(v: &serde_json::Value, add: &mut impl FnMut(&str)) {
 
 /// Whether `v` is worth redacting. Besides the obvious non-secrets: a value of one character
 /// class (lower case, upper case, digits or symbols; `-`, `_` and `.` don't count) under 12
-/// characters is a plain word (`development`, `database`, `intranet`). Redacting those would
+/// characters is a plain word (`development`, `database`, `storefront`). Redacting those would
 /// hide what the agent needs to read; a token has digits, mixed case or symbols, or is longer.
 fn keep(v: &str) -> bool {
     let classes = [v.chars().any(|c| c.is_ascii_lowercase()), v.chars().any(|c| c.is_ascii_uppercase()),
@@ -202,7 +202,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collects_env_neon_and_json_values() {
+    fn collects_env_yaml_and_json_values() {
         let d = std::env::temp_dir().join(format!("dat-redact-{}", std::process::id()));
         std::fs::create_dir_all(&d).unwrap();
         let f = |n: &str, c: &str| {
@@ -211,7 +211,7 @@ mod tests {
         };
         let files = [
             f(".env", "GITLAB_NPM_TOKEN=glpat-abcdefgh12345\nPORT=8080\nDEBUG=true\n"),
-            f("a.neon", "password: s3cr3t-value\npath: /var/www\nhost: localhost\n"),
+            f("a.yaml", "password: s3cr3t-value\npath: /var/www\nhost: localhost\n"),
             f("c.json", "{\n  \"apiKey\": \"k-123456789\",\n}\n"),
         ];
         let got = ok_secrets(&files);
@@ -319,10 +319,10 @@ mod tests {
     #[test]
     fn plain_words_are_not_secrets() {
         let d = tempfile::tempdir().unwrap();
-        let env = file(&d, ".env.local", "APP_ENV=development\nDB_HOST=database\nDB_NAME=intranet\nAPP=MyApplication\n\
+        let env = file(&d, ".env.local", "APP_ENV=development\nDB_HOST=database\nDB_NAME=storefront\nAPP=MyApplication\n\
             T1=glpat-abcdefgh12345\nT2=deadbeefcafebabe\nT3=dGhpc2lzYXNlY3JldA==\nT4=correcthorsebattery\nT5=Hunter22\n");
         let got = ok_secrets(&[env]);
-        for word in ["development", "database", "intranet"] { assert!(!got.iter().any(|s| s == word), "{word}: {got:?}"); }
+        for word in ["development", "database", "storefront"] { assert!(!got.iter().any(|s| s == word), "{word}: {got:?}"); }
         for token in ["glpat-abcdefgh12345", "deadbeefcafebabe", "dGhpc2lzYXNlY3JldA==", "correcthorsebattery", "Hunter22", "MyApplication"] {
             assert!(got.iter().any(|s| s == token), "{token}: {got:?}");
         }

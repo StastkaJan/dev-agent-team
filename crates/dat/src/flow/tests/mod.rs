@@ -194,7 +194,7 @@ fn manager_inputs(rec: &Recording) -> Vec<Value> {
     rec.0.lock().unwrap().iter().filter_map(|e| e.strip_prefix("manager_input ")).map(|j| serde_json::from_str(j).unwrap()).collect()
 }
 
-/// A planning run on `aym` whose manager answers with `outputs` in turn.
+/// A planning run on `atlas` whose manager answers with `outputs` in turn.
 async fn plan_with(peers: Vec<crate::peers::Peer>, outputs: Vec<Value>) -> (Result<IssueState>, Ctx, Arc<Recording>, tempfile::TempDir) {
     plan_with_ctx(peers, outputs, |_| {}).await
 }
@@ -232,7 +232,7 @@ async fn writable_peered(tmp: &Path, app: &App) -> Ctx {
 }
 
 /// `peer_chunk_app` before the switch: `pr` checked out read-only, and a
-/// plan with a chunk in `aym` and one in `pr`.
+/// plan with a chunk in `atlas` and one in `pr`.
 async fn switch_app() -> (tempfile::TempDir, App, Arc<Recording>, Ctx) {
     let (tmp, app, rec, mut ctx) = peer_chunk_app().await;
     ctx.peers[0].state = None;
@@ -251,7 +251,7 @@ fn log_of(rec: &Recording, prefix: &str) -> Vec<String> {
 async fn rebase_app() -> (tempfile::TempDir, App, Arc<Recording>, Ctx) {
     let (tmp, app, rec, mut ctx) = switch_app().await;
     app.chunks("P-1", &mut ctx).await.unwrap();
-    for (name, st) in [("aym", &mut ctx.main), ("pr", ctx.peers[0].state.as_mut().unwrap())] {
+    for (name, st) in [("atlas", &mut ctx.main), ("pr", ctx.peers[0].state.as_mut().unwrap())] {
         let src = tmp.path().join(name);
         st.base_sha = Some(sh_git(&src, &["rev-parse", "HEAD~1"]));
         st.worktree.get_or_insert_with(|| tmp.path().join("data/worktrees").join(name));
@@ -267,16 +267,16 @@ fn answered(app: &App, key: &str, kind: &str, answer: &str) -> String {
     card
 }
 
-/// A root with primary `aym` and peer `pr` (both local VCS with commits and compose stacks);
+/// A root with primary `atlas` and peer `pr` (both local VCS with commits and compose stacks);
 /// this machine's executor is the recording fake.
 fn peered_app() -> (tempfile::TempDir, App, PathBuf, Arc<Recording>) {
     let tmp = tempfile::tempdir().unwrap();
-    let (aym, pr) = (tmp.path().join("aym"), tmp.path().join("pr"));
-    crate::worker::testing::repo_with_commits(&aym, 2);
+    let (atlas, pr) = (tmp.path().join("atlas"), tmp.path().join("pr"));
+    crate::worker::testing::repo_with_commits(&atlas, 2);
     crate::worker::testing::repo_with_commits(&pr, 2);
     profile::test_bundle(tmp.path(), "{}\n", &format!(
-        "aym: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n\
-         pr: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n", aym.display(), pr.display()));
+        "atlas: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n\
+         pr: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n", atlas.display(), pr.display()));
     let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
     let mut app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
     let rec = Arc::new(Recording(Mutex::new(vec![])));
@@ -284,9 +284,9 @@ fn peered_app() -> (tempfile::TempDir, App, PathBuf, Arc<Recording>) {
     (tmp, app, pr, rec)
 }
 
-/// A ctx of an `aym` run with `pr` as its (not yet checked out) peer.
+/// A ctx of an `atlas` run with `pr` as its (not yet checked out) peer.
 fn peered_ctx(root: &Path) -> Ctx {
-    Ctx { repo: Some("aym".into()), host: Some(Host::Local), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], main: RepoState { worktree: Some(root.join("data/worktrees/P-1")), ..Default::default() }, ..Default::default() }
+    Ctx { repo: Some("atlas".into()), host: Some(Host::Local), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], main: RepoState { worktree: Some(root.join("data/worktrees/P-1")), ..Default::default() }, ..Default::default() }
 }
 
 fn ctx_of(c: &Connection, key: &str) -> Ctx {

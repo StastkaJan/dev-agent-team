@@ -75,7 +75,7 @@ comments in your inbox. Nothing is posted until you submit. New commits on the
 PR start an incremental pass.
 
 Any state can move to **ESCALATED** (needs your direction) or **WAITING_QUOTA**
-(no subscription left). Both resume where they left off. The **Workflows** tab
+(no subscription left, or none connected). Both resume where they left off. The **Workflows** tab
 draws both lifecycles and shows which runs are at each step.
 
 ## Workflow packages
@@ -211,7 +211,7 @@ gate container (`stack/`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
 
 A run can be pinned to a worker (`ctx.worker`). Its executor is then a `RemoteExecutor`,
 which speaks JSON lines over `ssh <worker> dat worker rpc` to the worker's daemon (spec
-`docs/superpowers/specs/2026-10-27-lan-workers-design.md`).
+`docs/specs/2026-10-27-lan-workers-design.md`).
 
 The handshake carries the protocol version (`proto::VERSION`, now 4); laptop and worker must
 match, so update both sides together (`dat worker setup` copies this laptop's `dat`). Large
@@ -256,7 +256,7 @@ Two mechanisms use it: **prefetch** (dat runs a fixed set of queries before the
 job and puts the capped results in `/job/input.json` under `mcp_prefetch`) and **live calls** (the agent
 calls granted tools itself, up to `mcp_max_calls`). If a server is down or needs
 a login, the job escalates and an inbox item is raised. Design:
-[the MCP gateway spec](superpowers/specs/2026-10-26-mcp-gateway-design.md). Roles with MCP run
+[the MCP gateway spec](specs/2026-10-26-mcp-gateway-design.md). Roles with MCP run
 on LAN workers too: see **MCP on workers** under "LAN workers".
 
 ## Claude subscriptions and quota
@@ -266,7 +266,8 @@ respects each subscription's concurrency limit. Every agent run streams usage
 signals back, which update the subscription's 5-hour and weekly utilization and
 reset times (`credentials`, `quota_samples` tables). An exhausted subscription
 is skipped until its reset. When none is left, runs wait in `WAITING_QUOTA` and
-resume automatically.
+resume automatically. When no login exists for the model's provider, or every saved one was
+refused, waiting doesn't help: an inbox item asks you to connect one.
 
 Subscriptions are `CLAUDE_TOKEN_<NAME>` entries in `.env`. An optional
 `config/credentials.yaml` sets per-subscription limits such as `max_concurrent`

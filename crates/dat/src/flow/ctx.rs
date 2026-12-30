@@ -52,6 +52,9 @@ pub struct Ctx {
     pub next_check: i64,
     pub inbox: Option<String>,
     pub sticky: Option<String>,
+    /// The role whose job last waited for quota or a login.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_role: Option<String>,
     pub note: Option<String>,
     /// Set for the review track (someone else's PR), §3.5.
     pub review: Option<crate::review::Review>,
@@ -83,7 +86,7 @@ pub struct Ctx {
     /// (glob layouts spec §5.2): its next job is told, so it learns rather than repeats.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub put_back: BTreeMap<String, usize>,
-    /// Per role, the names of those files (redacted), when known (S2S-102).
+    /// Per role, the names of those files (redacted), when known.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub put_back_paths: BTreeMap<String, Vec<String>>,
     /// The primary repo's per-repo state; a writable peer's is `Peer.state`.

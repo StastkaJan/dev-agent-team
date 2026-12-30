@@ -311,8 +311,8 @@ servers:
         limits:
           args: { limit: { max: 500, default: 100 } }
           time_range: { start: start, end: end, unit: ns, max: 6h, default: 1h }
-  aym:
-    url: https://aym.r2b2.cz/api/mcp
+  atlas:
+    url: https://atlas.example.com/api/mcp
     auth: { oauth: { scopes: [read] } }
     tools: { some_read_tool: {} }
 prefetch:
@@ -331,7 +331,7 @@ prefetch:
         let ll = &loki.tools["list_labels"];
         assert!(!ll.read_only);
         assert!(ll.deny_args.is_empty());
-        assert!(matches!(&c.servers["aym"].auth, Auth::Oauth(o) if o.scopes == ["read"]));
+        assert!(matches!(&c.servers["atlas"].auth, Auth::Oauth(o) if o.scopes == ["read"]));
         assert_eq!(c.prefetch["log_snapshot"][0].name, "now");
         let none: ServerCfg = serde_yaml::from_str("url: http://x\ntools: {}").unwrap();
         assert_eq!(none.auth, Auth::None);
@@ -390,8 +390,8 @@ servers:
         limits:
           args: { limit: { max: 500, default: 100 } }
           time_range: { start: start, end: end, unit: ns, max: 6h, default: 1h }
-  aym:
-    url: https://aym.r2b2.cz/api/mcp
+  atlas:
+    url: https://atlas.example.com/api/mcp
     auth: { oauth: { scopes: [read] } }
     tools: { some_read_tool: {} }
 prefetch:

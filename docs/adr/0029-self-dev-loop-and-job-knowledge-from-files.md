@@ -35,7 +35,7 @@ itself from chat. Findings:
 
 **Self-change from chat rides the issue track and has never run.**
 - The route on `main`: Chat → `start_chat` → the coding pipeline → PR on the dat repo → merge →
-  Settings → "Update dat". Three `CHAT-*` runs exist, on `aym` and `integrations`; none on dat.
+  Settings → "Update dat". The `CHAT-*` runs so far were on other repos; none on dat.
 - The dat repo entry lives in a member's git-ignored personal overlay, so no teammate has the
   loop.
 - The issue track is the one at 1 of 11 runs without escalation. Nothing in the roadmap names

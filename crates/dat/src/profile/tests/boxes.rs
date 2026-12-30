@@ -65,12 +65,12 @@ vcs: gitlab
 stack:
   compose: docker-compose.yml
   service: app
-  workdir: /var/docker/backend
+  workdir: /srv/app
   user: "1000"
   preload_images:
-    - ssp-rabbit
-    - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
-  files: [.env, "backend/src/*/config/config.local.neon"]
+    - atlas-queue
+    - {image: atlas-app, context: docker/app, build_args: {DOCKER_UID: "1000"}}
+  files: [.env, "backend/src/*/config/config.local.yaml"]
   prepare: mkdir -p .worktrees.d
   memory: 10g
   cpus: 8
@@ -78,8 +78,8 @@ stack:
     repo.check_stack().unwrap();
     let s = repo.stack.as_ref().unwrap();
     assert_eq!(s.max_boxes, 2);
-    assert_eq!(s.preload_images[0], PreloadImage::Plain("ssp-rabbit".into()));
-    assert_eq!(s.preload_images[1].image(), "ssp-app");
+    assert_eq!(s.preload_images[0], PreloadImage::Plain("atlas-queue".into()));
+    assert_eq!(s.preload_images[1].image(), "atlas-app");
     assert_eq!(parse_bytes(&s.memory).unwrap(), 10 << 30);
     assert_eq!(s.network, NetworkMode::Proxy, "proxy is the default");
 
@@ -92,11 +92,11 @@ stack:
         let err = bad(&format!("vcs: local\nstack: {{dockerfile: Dockerfile, files: ['{magic}']}}"));
         assert!(err.contains("pathspec"), "{magic}: {err}");
     }
-    for ctx in ["../elsewhere", "_docker/../../x", "/etc", "/abs/context", ""] {
+    for ctx in ["../elsewhere", "docker/../../x", "/etc", "/abs/context", ""] {
         let err = bad(&format!("vcs: local\nstack: {{dockerfile: Dockerfile, preload_images: [{{image: i, context: '{ctx}'}}]}}"));
         assert!(err.contains("preload_images"), "{ctx:?}: {err}");
     }
-    serde_yaml::from_str::<Repo>("vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [{image: i, context: _docker/app}]}").unwrap().check_stack().unwrap();
+    serde_yaml::from_str::<Repo>("vcs: local\nstack: {dockerfile: Dockerfile, preload_images: [{image: i, context: docker/app}]}").unwrap().check_stack().unwrap();
     assert!(bad("vcs: local\nstack: {dockerfile: Dockerfile, memory: lots}").contains("memory"));
     assert!(serde_yaml::from_str::<Repo>("vcs: local\nstack: {dockerfile: D, typo: 1}").is_err());
     let plain: Repo = serde_yaml::from_str("vcs: local").unwrap();

@@ -185,7 +185,7 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()
         && r.commands.setup_host_why.as_deref().is_none_or(|w| w.trim().is_empty())) {
         out.push(warn(&format!("setup_host ({name})"),
-            "setup_host runs on the host in the agent-edited worktree; prefer setup (runs in a container)".into()));
+            "setup_host runs on the host with your Git token, in the agent-edited worktree and in the checkout of a PR you review (its install scripts included); prefer setup (runs in a container)".into()));
     }
     match mcp {
         None => {}

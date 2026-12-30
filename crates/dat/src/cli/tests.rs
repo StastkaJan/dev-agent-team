@@ -11,22 +11,22 @@ fn stack_gate_takes_peer_worktrees() {
 #[test]
 fn a_gate_peer_worktree_must_be_a_directory() {
     let tmp = tempfile::tempdir().unwrap();
-    profile::test_bundle(tmp.path(), "{}\n", "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+    profile::test_bundle(tmp.path(), "{}\n", "atlas: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
     let p = profile::load(tmp.path(), "t").unwrap();
     let file = tmp.path().join("not-a-dir");
     std::fs::write(&file, "x").unwrap();
-    let e = gate_peers(&p, "aym", &[format!("pr={}", file.display())]).unwrap_err().to_string();
+    let e = gate_peers(&p, "atlas", &[format!("pr={}", file.display())]).unwrap_err().to_string();
     assert!(e.contains("peer pr") && e.contains("is not a directory"), "{e}");
     let dir = tmp.path().join("wt");
     std::fs::create_dir(&dir).unwrap();
-    let t = gate_peers(&p, "aym", &[format!("pr={}", dir.display())]).unwrap();
+    let t = gate_peers(&p, "atlas", &[format!("pr={}", dir.display())]).unwrap();
     assert_eq!(t[0].wt, std::fs::canonicalize(&dir).unwrap());
 }
 
 #[test]
 fn start_peers_are_validated_at_start() {
     let tmp = tempfile::tempdir().unwrap();
-    profile::test_bundle(tmp.path(), "{}\n", "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+    profile::test_bundle(tmp.path(), "{}\n", "atlas: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
     let p = profile::load(tmp.path(), "t").unwrap();
     let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
     let err = |v: &[&str]| start_peers(&p, &s(v), false, false).unwrap_err().to_string();
@@ -46,9 +46,9 @@ fn start_peers_are_validated_at_start() {
 #[test]
 fn start_takes_peers_or_no_peers() {
     use clap::Parser;
-    let cli = Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr", "--peer", "aym@feat/x"]).unwrap();
+    let cli = Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr", "--peer", "atlas@feat/x"]).unwrap();
     let Cmd::Start { peer, no_peers, .. } = cli.cmd else { panic!() };
-    assert_eq!((peer, no_peers), (vec!["pr".to_string(), "aym@feat/x".into()], false));
+    assert_eq!((peer, no_peers), (vec!["pr".to_string(), "atlas@feat/x".into()], false));
     assert!(Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr", "--no-peers"]).is_err());
     assert!(Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr:rw", "--no-peers"]).is_err(), "`:rw` with --no-peers");
 }
@@ -129,8 +129,8 @@ fn move_takes_a_key_and_a_host() {
 
 #[test]
 fn mcp_login_origins_only_flag() {
-    let cli = Cli::try_parse_from(["dat", "mcp", "login", "aym", "--origins-only"]).unwrap();
+    let cli = Cli::try_parse_from(["dat", "mcp", "login", "atlas", "--origins-only"]).unwrap();
     assert!(matches!(cli.cmd, Cmd::Mcp { cmd: McpCmd::Login { origins_only: true, yes_origins: None, .. } }));
-    let cli = Cli::try_parse_from(["dat", "mcp", "login", "aym", "--yes-origins", "a,b"]).unwrap();
+    let cli = Cli::try_parse_from(["dat", "mcp", "login", "atlas", "--yes-origins", "a,b"]).unwrap();
     assert!(matches!(cli.cmd, Cmd::Mcp { cmd: McpCmd::Login { origins_only: false, yes_origins: Some(v), .. } } if v == ["a", "b"]));
 }

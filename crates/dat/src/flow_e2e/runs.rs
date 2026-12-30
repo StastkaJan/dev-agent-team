@@ -275,3 +275,97 @@ fn an_illegal_transition_in_a_release_run_escalates_with_a_card_and_retry_resume
     let n: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='illegal_transition'", [], |r| r.get(0))?)).unwrap();
     assert_eq!(n, 1);
 }
+
+/// Waiting doesn't bring back a login that was never there (or was revoked): the run says so and
+/// the member gets one card for all waiting runs, closed once a login for that model exists.
+#[tokio::test]
+async fn a_missing_model_login_opens_one_card_until_it_is_connected() {
+    let (tmp, mut app, exec, _src) = root();
+    app.local = Some(exec);
+    let logins = std::mem::take(&mut app.creds);
+    let enqueue = |key: &str| {
+        let issue: Issue = serde_json::from_value(json!({"key": key, "summary": "Add add(a, b)"})).unwrap();
+        start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+            |c| { enqueue_with_package(c, &issue, "manual", None, None, &HostChoice::Default, None)?; Ok(key.to_string()) }).unwrap();
+    };
+    let cards = |app: &App| app.db(|c| {
+        let mut q = c.prepare("SELECT team_id, kind, title, json_extract(body_json, '$.reason') FROM inbox WHERE state='open'")?;
+        let v = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }).unwrap();
+    for key in ["CALC-1", "CALC-2"] {
+        enqueue(key);
+        run_until(&app, key, IssueState::WaitingQuota, 5, |_| None).await;
+        let s = app.load(key).unwrap().2.suspension.unwrap();
+        assert_eq!((s.kind, s.reason.as_str()), (dat_core::model::SuspensionKind::Quota, "no Claude login is connected"));
+    }
+    let open = cards(&app);
+    assert_eq!(open.len(), 1, "one card for both runs: {open:?}");
+    assert_eq!((open[0].0.as_str(), open[0].1.as_str(), open[0].2.as_str()), ("login:claude", "relogin", "Connect a Claude login"));
+    assert!(open[0].3.starts_with("no Claude login is connected"), "{}", open[0].3);
+
+    // Still missing: the card stays, and the run doesn't bounce between waiting and working.
+    app.login_recheck().unwrap();
+    for _ in 0..3 { app.step("CALC-1").await.unwrap(); }
+    assert_eq!((cards(&app).len(), app.load("CALC-1").unwrap().0), (1, IssueState::WaitingQuota));
+
+    app.creds = logins;
+    app.login_recheck().unwrap();
+    assert_eq!(cards(&app), []);
+    app.step("CALC-1").await.unwrap();
+    assert_eq!(app.load("CALC-1").unwrap().0, IssueState::Triage);
+}
+
+/// A login of the other provider can't run the job: the run waits for its own provider's.
+#[tokio::test]
+async fn another_providers_login_does_not_wake_a_waiting_run() {
+    let (tmp, mut app, exec, _src) = root();
+    app.local = Some(exec);
+    app.model_override = Some("gpt-6.1-sol".into());
+    let issue: Issue = serde_json::from_value(json!({"key": "CALC-1", "summary": "Add add(a, b)"})).unwrap();
+    start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+        |c| { enqueue_with_package(c, &issue, "manual", None, None, &HostChoice::Default, None)?; Ok("CALC-1".to_string()) }).unwrap();
+    run_until(&app, "CALC-1", IssueState::WaitingQuota, 5, |_| None).await;
+    let moves = |app: &App| app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM events WHERE kind='state'", [], |r| r.get::<_, i64>(0))?)).unwrap();
+    let before = moves(&app);
+    for _ in 0..4 { app.step("CALC-1").await.unwrap(); }
+    assert_eq!((app.load("CALC-1").unwrap().0, moves(&app)), (IssueState::WaitingQuota, before));
+    let titles = |app: &App| app.db(|c| Ok(c.prepare("SELECT title FROM inbox WHERE state='open'")?
+        .query_map([], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?)).unwrap();
+    assert_eq!(titles(&app), ["Connect a Codex login"]);
+
+    // The role moves to a provider that has a login: the run goes on.
+    app.model_override = Some("claude-sonnet-5-6".into());
+    app.step("CALC-1").await.unwrap();
+    assert_eq!(app.load("CALC-1").unwrap().0, IssueState::Triage);
+}
+
+/// A run waiting for quota whose login is then removed asks for one, once; so does a wait
+/// stored before runs kept the role they wait with.
+#[tokio::test]
+async fn a_login_lost_during_the_wait_opens_the_card_once() {
+    let (tmp, mut app, exec, _src) = root();
+    app.local = Some(exec);
+    app.db(|c| { for cr in &app.creds {
+        db::save_cred_state(c, &db::CredState { id: cr.id.clone(), state: "exhausted".into(), until: Some(db::now() + 9000), ..Default::default() })?;
+    } Ok(()) }).unwrap();
+    let issue: Issue = serde_json::from_value(json!({"key": "CALC-1", "summary": "Add add(a, b)"})).unwrap();
+    start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+        |c| { enqueue_with_package(c, &issue, "manual", None, None, &HostChoice::Default, None)?; Ok("CALC-1".to_string()) }).unwrap();
+    run_until(&app, "CALC-1", IssueState::WaitingQuota, 5, |_| None).await;
+    let reason = |app: &App| app.load("CALC-1").unwrap().2.suspension.unwrap().reason;
+    let open = |app: &App| app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM inbox WHERE state='open'", [], |r| r.get::<_, i64>(0))?)).unwrap();
+    assert_eq!((reason(&app).as_str(), open(&app)), ("waiting for quota", 0));
+
+    app.creds.clear();
+    app.step("CALC-1").await.unwrap();
+    assert_eq!((reason(&app).as_str(), open(&app)), ("no Claude login is connected", 1));
+    app.db(|c| Ok(c.execute("UPDATE inbox SET state='closed'", [])?)).unwrap();
+    for _ in 0..3 { app.step("CALC-1").await.unwrap(); }
+    assert_eq!((app.load("CALC-1").unwrap().0, open(&app)), (IssueState::WaitingQuota, 0), "a dismissed card stays dismissed");
+
+    app.db(|c| Ok(c.execute("UPDATE issues SET ctx = json_remove(ctx, '$.quota_role')", [])?)).unwrap();
+    for _ in 0..4 { app.step("CALC-1").await.unwrap(); }
+    assert_eq!((app.load("CALC-1").unwrap().0, open(&app)), (IssueState::WaitingQuota, 1));
+}

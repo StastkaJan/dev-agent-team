@@ -147,8 +147,8 @@ fn worktree_commit_and_reset() {
     git(&src, &["commit", "-qm", "init"]).unwrap();
 
     let wt = tmp.path().join("wt/PL-1");
-    prepare(&src, &wt, "shelly-PL-1", "master").unwrap();
-    prepare(&src, &wt, "shelly-PL-1", "master").unwrap(); // idempotent
+    prepare(&src, &wt, "feature-PL-1", "master").unwrap();
+    prepare(&src, &wt, "feature-PL-1", "master").unwrap(); // idempotent
     let base = head(&wt).unwrap();
     assert_eq!(commit_all(&wt, "nothing").unwrap(), None);
 
@@ -198,23 +198,23 @@ fn context_tree_hash_and_changes() {
     git(wt, &["init", "-q", "-b", "main"]).unwrap();
     git(wt, &["config", "user.email", "test@example.invalid"]).unwrap();
     git(wt, &["config", "user.name", "Test"]).unwrap();
-    std::fs::create_dir_all(wt.join("_docker/app")).unwrap();
-    std::fs::write(wt.join("_docker/app/Dockerfile"), "FROM alpine\n").unwrap();
+    std::fs::create_dir_all(wt.join("docker/app")).unwrap();
+    std::fs::write(wt.join("docker/app/Dockerfile"), "FROM alpine\n").unwrap();
     std::fs::write(wt.join("README"), "x").unwrap();
     commit_all(wt, "base").unwrap();
     let base = head(wt).unwrap();
-    let tree = tree_hash(wt, "_docker/app").unwrap();
+    let tree = tree_hash(wt, "docker/app").unwrap();
     assert_eq!(tree.len(), 40);
     std::fs::write(wt.join("README"), "y").unwrap();
     commit_all(wt, "docs").unwrap();
-    assert!(!path_changed(wt, &base, "_docker/app").unwrap());
-    assert_eq!(tree_hash(wt, "_docker/app").unwrap(), tree);
-    std::fs::write(wt.join("_docker/app/Dockerfile"), "FROM alpine\nLABEL x=1\n").unwrap();
-    assert!(path_dirty(wt, "_docker/app").unwrap());
-    assert!(path_changed(wt, &base, "_docker/app").unwrap());
+    assert!(!path_changed(wt, &base, "docker/app").unwrap());
+    assert_eq!(tree_hash(wt, "docker/app").unwrap(), tree);
+    std::fs::write(wt.join("docker/app/Dockerfile"), "FROM alpine\nLABEL x=1\n").unwrap();
+    assert!(path_dirty(wt, "docker/app").unwrap());
+    assert!(path_changed(wt, &base, "docker/app").unwrap());
     commit_all(wt, "dockerfile").unwrap();
-    assert!(!path_dirty(wt, "_docker/app").unwrap());
-    assert_ne!(tree_hash(wt, "_docker/app").unwrap(), tree);
+    assert!(!path_dirty(wt, "docker/app").unwrap());
+    assert_ne!(tree_hash(wt, "docker/app").unwrap(), tree);
 }
 
 #[test]
