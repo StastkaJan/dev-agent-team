@@ -871,6 +871,12 @@ from before version 2 can't take.
 A repository with `setup_host` runs on the laptop only, because `setup_host` uses your own
 git and npm credentials.
 
+**Careful with `setup_host` when other people open PRs.** It runs on your machine, outside any
+container, with your Git token. A PR review runs it too, in the PR's checkout, so an `npm ci` there
+also runs the install scripts the PR brings. Set it only for repositories where you trust everyone
+who can open a PR; otherwise use `setup`, which runs in a container
+([ADR 0042](adr/0042-reviews-dont-run-host-setup.md) proposes to switch it off in reviews).
+
 A worker with a `command:` instead of `ssh:` works too: setup runs its shell commands
 through the part of `command:` before `dat … worker rpc`. That command must never prompt on
 the terminal: dat runs it in its own process group, so a password or passphrase prompt stops

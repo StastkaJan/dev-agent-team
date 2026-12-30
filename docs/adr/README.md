@@ -48,3 +48,4 @@ say who accepted them. On 2026-12-05 Jan Šťástka accepted every ADR still pro
 | [0039](0039-guided-review-steps-function-snippets.md) | Guided review: safe changes filtered out, function snippets, step by step (amends 0018) | accepted |
 | [0040](0040-implementer-opens-the-site.md) | The implementer can open the ticket's site in a browser (amends 0030) | accepted |
 | [0041](0041-file-size-budget.md) | Source files have a line budget, held by a ratchet | accepted |
+| [0042](0042-reviews-dont-run-host-setup.md) | A PR review doesn't run `setup_host` unless the repo allows it (would amend 0037) | proposed |
