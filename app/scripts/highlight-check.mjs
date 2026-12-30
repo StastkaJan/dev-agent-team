@@ -34,7 +34,7 @@ assert.match(html[1], /hljs-comment/);
 assert.match(html[2], /hljs-comment/);
 assert.match(html[3], /hljs-keyword/);
 assert.equal(html[4], "");
-// PR #461: a diff hunk ends before its enclosing JSX tags close.
+// A diff hunk ends before its enclosing JSX tags close.
 const jsx = [
   ["ctx", "return ("],
   ["ctx", "  <React.Fragment>"],
@@ -46,12 +46,12 @@ const jsx = [
   ["add", "        <Dropdown"],
   ["add", "          onChange={(value?: string) => {"],
   ["add", "            if (!value) return 'new'"],
-  ["add", "            this.props.onChange({ filler: true })"],
+  ["add", "            this.props.onChange({ enabled: true })"],
   ["add", "          }}"],
   ["add", "        />"],
-  ["add", "        <Toggle checked={!!campaign.filler} />"],
+  ["add", "        <Toggle checked={!!report.enabled} />"],
 ];
-for (const path of ["SourceForm.tsx", "SourceForm.jsx"]) {
+for (const path of ["ReportForm.tsx", "ReportForm.jsx"]) {
   const lines = jsx.map(([kind, text]) => ({ kind, text, old: null, new: null }));
   const highlighted = highlightDiff(lines, path);
   assert.match(highlighted[4], /hljs-keyword/); // Removed handler.

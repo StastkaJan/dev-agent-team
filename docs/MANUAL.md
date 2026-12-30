@@ -316,22 +316,22 @@ my-app:
   stack:
     compose: docker-compose.yml        # or `dockerfile: path/Dockerfile`
     service: app                       # where gate commands run
-    workdir: /var/docker/backend       # optional
+    workdir: /srv/app                  # optional
     user: "1000"                       # optional, uid[:gid]
     preload_images:                    # copied from this machine's image store
-      - atlas-rabbit
-      - {image: atlas-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
-    files: [.env.local, "backend/src/*/config/config.local.neon"]
-    cache: {app: [/root/.cache/composer]}  # service dirs kept between runs (package caches)
+      - my-app-queue
+      - {image: my-app, context: docker/app, build_args: {APP_UID: "1000"}}
+    files: [.env.local, "services/*/config.local.yaml"]
+    cache: {app: [/root/.npm]}         # service dirs kept between runs (package caches)
     prepare: |                         # runs in the box before `compose up`
-      docker network inspect intranet >/dev/null 2>&1 || docker network create intranet
+      docker network inspect shared >/dev/null 2>&1 || docker network create shared
     memory: 10g                        # defaults 8g / 4 CPUs
     cpus: 8
     max_boxes: 2                       # per repository, default 2
     network: proxy                     # or `open`; default proxy (see below)
-  egress: [repo.packagist.org]         # agent containers; boxes too in `proxy` mode
+  egress: [downloads.example.com]      # agent containers; boxes too in `proxy` mode
   commands:
-    test: php vendor/bin/codecept run
+    test: npm test
 ```
 
 - `files:` are mounted read-only into the box from your source checkout. They never
@@ -361,8 +361,8 @@ my-app:
   on the allowlist, so agent-written code can't ship your `.env` or the source to an
   arbitrary server. In `open` mode they can, to any public host: choose it only for a
   project whose tools fight proxies, and treat everything in its box as reachable by
-  anything a gate runs. Tools that need it: `pecl install` ignores the proxy, and composer can
-  fall back to `git clone` over ssh. Setting
+  anything a gate runs. Tools that need it: anything that
+  ignores `HTTPS_PROXY`, such as `git clone` over ssh or PHP's `pecl install`. Setting
   `network: open` with an `egress:` list is fine: `egress:` still limits that repo's
   agent containers.
 

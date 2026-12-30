@@ -171,7 +171,7 @@ fn a_repo_runs_where_its_images_and_box_needs_are() {
     assert!(why(needs(st(4 * GB, false, &[])), Facts { sysbox: false, ..facts() }).contains("Sysbox"));
     assert!(why(needs(st(GB, false, &[])), Facts { mount_ok: Some(false), ..facts() }).contains("nosuid"));
     assert!(why(needs(st(16 * GB, false, &[])), facts()).contains("budget"));
-    assert!(why(needs(st(GB, false, &["atlas-rabbit"])), facts()).contains("atlas-rabbit:latest"));
+    assert!(why(needs(st(GB, false, &["atlas-queue"])), facts()).contains("atlas-queue:latest"));
     let mut no_egress = facts();
     no_egress.tags.remove("dat/egress:latest");
     assert!(runnable(&needs(st(GB, false, &[])), &agents, &no_egress, 8 * GB).ok, "proxy boxes need no egress image");

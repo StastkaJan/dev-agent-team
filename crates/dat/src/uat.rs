@@ -11,8 +11,8 @@ use serde_json::Value;
 pub struct Uat {
     pub deploy: Option<String>,
     pub testing_url: Option<TestingUrl>,
-    /// Hosts a testing URL may point at; `*`: any host in the CI bot's comment (its links come
-    /// from the PR's Sample URLs, which point at a different publisher each time).
+    /// Hosts a testing URL may point at; `*`: any host in the CI bot's comment (for a script that
+    /// runs on many sites, the PR's Sample URLs name a different one each time).
     pub hosts: Vec<String>,
     /// A skill in the repo's `.claude/skills` on the base branch.
     pub skill: Option<String>,
@@ -297,11 +297,11 @@ mod tests {
 
     fn cfg() -> Uat {
         parse(&json!({
-            "testing_url": {"pr_comment": {"marker": "Use the following links for testing:",
-                "url_regex": "https?://\\S+playerCustomParams\\S*", "author": "ci-bot", "requires_section": "## Sample URLs"}},
-            "hosts": ["showcase.example.com"], "debug_param": "playerDebug={\"debugIntegrationUriBase\":\"{serve_at}\"}",
-            "block_hosts": ["data.example.com"], "allow_hosts": ["ads.example.com", "data.example.com"],
-            "local": {"serve_at": "https://uat-local.invalid/", "page_hosts": ["showcase.example.com"]},
+            "testing_url": {"pr_comment": {"marker": "Preview links:",
+                "url_regex": "https?://\\S+preview=\\S*", "author": "ci-bot", "requires_section": "## Sample URLs"}},
+            "hosts": ["preview.example.com"], "debug_param": "debug={\"assetBase\":\"{serve_at}\"}",
+            "block_hosts": ["analytics.example.com"], "allow_hosts": ["cdn.example.com", "analytics.example.com"],
+            "local": {"serve_at": "https://uat-local.invalid/", "page_hosts": ["preview.example.com"]},
             "tracks": ["issue", "review"]})).unwrap().unwrap()
     }
 
@@ -312,18 +312,18 @@ mod tests {
         assert!(parse(&json!({"deploy": "pr_pipeline"})).unwrap_err().to_string().contains("needs `testing_url` or `local`"));
         assert!(parse(&json!({"local": {"serve_at": "x"}, "tracks": ["nightly"]})).is_err());
         // A block with only these keys still parses.
-        let old = parse(&json!({"deploy": "pr_pipeline", "testing_url": {"pr_comment": {"marker": "Preview environment is live",
-            "url_regex": "https://test-\\d+-buy\\.example\\.com/\\S*"}}, "retry_when_comment": "No free preview slot"})).unwrap().unwrap();
+        let old = parse(&json!({"deploy": "pr_pipeline", "testing_url": {"pr_comment": {"marker": "Preview is ready",
+            "url_regex": "https://pr-\\d+\\.example\\.com/\\S*"}}, "retry_when_comment": "No preview available"})).unwrap().unwrap();
         assert!(old.on_track("issue") && !old.on_track("review"));
     }
 
     #[test]
     fn only_the_ci_bots_url_on_an_allowed_host_is_trusted() {
         let u = cfg();
-        let good = "Use the following links for testing: https://showcase.example.com/p?playerCustomParams=1";
-        assert_eq!(u.testing_url(&[comment("ci-bot", good)]).unwrap(), "https://showcase.example.com/p?playerCustomParams=1");
+        let good = "Preview links: https://preview.example.com/p?preview=1";
+        assert_eq!(u.testing_url(&[comment("ci-bot", good)]).unwrap(), "https://preview.example.com/p?preview=1");
         assert_eq!(u.testing_url(&[comment("someone", good)]).unwrap_err(), "no testing URL from ci-bot yet");
-        let elsewhere = "Use the following links for testing: https://evil.example/p?playerCustomParams=1";
+        let elsewhere = "Preview links: https://evil.example/p?preview=1";
         assert!(u.testing_url(&[comment("ci-bot", elsewhere)]).unwrap_err().contains("not on uat.hosts"));
         let mut no_author = u.clone();
         no_author.testing_url.as_mut().unwrap().pr_comment.author = None;
@@ -337,11 +337,11 @@ mod tests {
                 {"page": "https://a/2", "url": "https://a/2", "debug_ok": false}], "payload": {
             "pages": [{"url": "https://a/1", "ran": true, "debug_ok": true}, {"url": "https://a/2", "ran": true, "debug_ok": true}],
             "findings": [
-                {"url": "https://a/1", "check": "slot filled", "expected": "ad", "observed": "empty", "severity": "major", "screenshot": "/job/out/1.png"},
-                {"url": "https://a/2", "check": "slot filled", "expected": "ad", "observed": "empty", "severity": "blocker"}]}});
+                {"url": "https://a/1", "check": "cart total", "expected": "42.00", "observed": "empty", "severity": "major", "screenshot": "/job/out/1.png"},
+                {"url": "https://a/2", "check": "cart total", "expected": "42.00", "observed": "empty", "severity": "blocker"}]}});
         let (f, not_run) = judge(&out);
         assert_eq!((f.len(), not_run), (1, None));
-        assert_eq!(f[0]["claim"], "slot filled: expected ad, observed empty");
+        assert_eq!(f[0]["claim"], "cart total: expected 42.00, observed empty");
         assert_eq!((f[0]["severity"].as_str(), f[0]["source"].as_str()), (Some("major"), Some("uat")));
         let none = json!({"_checks": [{"page": "https://a/1", "url": "https://a/1", "debug_ok": false}],
             "payload": {"pages": [{"url": "https://a/1", "ran": true}], "findings": []}});
@@ -354,9 +354,9 @@ mod tests {
     fn a_star_host_trusts_any_link_of_the_ci_bots_comment_only() {
         let mut u = cfg();
         u.hosts = vec!["*".into()];
-        let body = "Use the following links for testing:\n- https://news.example.com/?playerCustomParams=1\n- https://local.example.com/a?playerCustomParams=2";
+        let body = "Preview links:\n- https://news.example.com/?preview=1\n- https://local.example.com/a?preview=2";
         assert_eq!(u.testing_urls(&[comment("ci-bot", body)]).unwrap(),
-            ["https://news.example.com/?playerCustomParams=1", "https://local.example.com/a?playerCustomParams=2"]);
+            ["https://news.example.com/?preview=1", "https://local.example.com/a?preview=2"]);
         assert!(u.testing_urls(&[comment("someone", body)]).is_err(), "still only the bot's comment");
         assert!(u.egress(&["https://news.example.com/".into()]).iter().all(|h| h != "*"), "the egress lists real hosts");
     }
@@ -364,20 +364,20 @@ mod tests {
     #[test]
     fn every_trusted_link_of_the_comment_is_a_page() {
         let u = cfg();
-        let body = "Use the following links for testing:\n- https://showcase.example.com/a?playerCustomParams=1\n\
-            - https://evil.example/b?playerCustomParams=1\n- https://showcase.example.com/c?playerCustomParams=2";
+        let body = "Preview links:\n- https://preview.example.com/a?preview=1\n\
+            - https://evil.example/b?preview=1\n- https://preview.example.com/c?preview=2";
         assert_eq!(u.testing_urls(&[comment("ci-bot", body)]).unwrap(),
-            ["https://showcase.example.com/a?playerCustomParams=1", "https://showcase.example.com/c?playerCustomParams=2"]);
+            ["https://preview.example.com/a?preview=1", "https://preview.example.com/c?preview=2"]);
     }
 
     #[test]
     fn local_pages_are_the_sample_urls_on_page_hosts_and_the_build_hash_follows_its_bytes() {
         let l = cfg().local.unwrap();
-        let ticket = "Intro https://showcase.example.com/intro\n\n### Sample URLs\n- https://showcase.example.com/a.\n\
-            - <https://evil.example/b>\n- https://showcase.example.com/a\n## Other\nhttps://showcase.example.com/c";
-        let plan = "## Sample URLs\n* https://showcase.example.com/d";
-        assert_eq!(l.pages([ticket, plan]), ["https://showcase.example.com/a", "https://showcase.example.com/d"]);
-        assert_eq!(l.pages([strings(&json!({"chunks": [{"goal": plan}], "n": 1})).as_str()]), ["https://showcase.example.com/d"]);
+        let ticket = "Intro https://preview.example.com/intro\n\n### Sample URLs\n- https://preview.example.com/a.\n\
+            - <https://evil.example/b>\n- https://preview.example.com/a\n## Other\nhttps://preview.example.com/c";
+        let plan = "## Sample URLs\n* https://preview.example.com/d";
+        assert_eq!(l.pages([ticket, plan]), ["https://preview.example.com/a", "https://preview.example.com/d"]);
+        assert_eq!(l.pages([strings(&json!({"chunks": [{"goal": plan}], "n": 1})).as_str()]), ["https://preview.example.com/d"]);
         assert_eq!(l.output_dir(), "dist");
         let d = tempfile::tempdir().unwrap();
         assert_eq!(dir_hash(&d.path().join("missing")), None);
@@ -392,18 +392,18 @@ mod tests {
     #[test]
     fn pages_get_the_debug_param_and_egress_never_has_a_blocked_host() {
         let u = cfg();
-        assert_eq!(u.with_debug("https://showcase.example.com/p?x=1#top"),
-            "https://showcase.example.com/p?x=1&playerDebug=%7B%22debugIntegrationUriBase%22%3A%22https%3A%2F%2Fuat-local.invalid%2F%22%7D#top");
-        assert_eq!(u.egress(&["https://showcase.example.com/p".into()]), ["ads.example.com", "showcase.example.com"]);
+        assert_eq!(u.with_debug("https://preview.example.com/p?x=1#top"),
+            "https://preview.example.com/p?x=1&debug=%7B%22assetBase%22%3A%22https%3A%2F%2Fuat-local.invalid%2F%22%7D#top");
+        assert_eq!(u.egress(&["https://preview.example.com/p".into()]), ["cdn.example.com", "preview.example.com"]);
     }
 
     /// ADR 0040: the implementer's site is the ticket's testing URL and the URLs it names, on `hosts` only.
     #[test]
     fn the_ticket_names_the_site_and_only_trusted_hosts_count() {
         let u = cfg();
-        let desc = "Sticky covers the bar.\nWebsite: https://showcase.example.com/home.\nSee https://evil.example/x and https://showcase.example.com/a";
-        assert_eq!(u.site_pages(Some("https://showcase.example.com/home"), ["Title", desc]),
-            ["https://showcase.example.com/home", "https://showcase.example.com/a"]);
+        let desc = "The chat button covers the footer.\nWebsite: https://preview.example.com/home.\nSee https://evil.example/x and https://preview.example.com/a";
+        assert_eq!(u.site_pages(Some("https://preview.example.com/home"), ["Title", desc]),
+            ["https://preview.example.com/home", "https://preview.example.com/a"]);
         assert!(u.site_pages(None, ["no links here"]).is_empty());
     }
 }

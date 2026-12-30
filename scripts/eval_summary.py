@@ -16,8 +16,6 @@ import argparse, datetime as dt, json, os, re, sqlite3, statistics, subprocess, 
 from collections import Counter, defaultdict
 
 CARD_SLACK = 5
-# 7a65a17 (30-minute offline retry) landed 2026-11-10; connection escalations are split at it.
-OFFLINE_RETRY_TS = int(dt.datetime(2026, 11, 10, tzinfo=dt.timezone.utc).timestamp())
 
 # (cause, regex) — first match wins; order matters.
 CAUSES = [
@@ -70,7 +68,7 @@ def summarize(c, start, end):
         runs[key]["jobs"].append((ts, e.get("role") or "?", e.get("cost_usd") or 0.0, e.get("models") or [],
                                   e.get("turns"), e.get("max_turns"), e.get("out_of_turns")))
 
-    out = {"runs": len(runs), "tracks": {}, "causes": Counter(), "cause_rules": Counter(), "conn_split": Counter(),
+    out = {"runs": len(runs), "tracks": {}, "causes": Counter(), "cause_rules": Counter(),
            "turns": Counter(), "cost_state": defaultdict(float), "cost_role": defaultdict(float), "sizes": Counter(),
            "turns_used": defaultdict(list)}
     per_track = defaultdict(lambda: {"runs": 0, "clean": 0, "escalations": 0, "costs": []})
@@ -92,8 +90,6 @@ def summarize(c, start, end):
             name, rx = cause(reason)
             out["causes"][(r["track"], name)] += 1
             out["cause_rules"][(name, rx)] += 1
-            if name.startswith("connection"):
-                out["conn_split"][(name, "before" if ts < OFFLINE_RETRY_TS else "after")] += 1
             if name == "ran out of turns":
                 m = ROLE_RE.match(reason or "")
                 role = m.group(1) if m else "?"
@@ -186,9 +182,6 @@ def report(o, start, end):
         i, r = o["causes"][("issue", name)], o["causes"][("review", name)]
         if i or r:
             p(f"| {name} | {i} | {r} |")
-    p("\n## Connection escalations before / after 7a65a17 (2026-11-10)")
-    for (name, when), n in sorted(o["conn_split"].items()):
-        p(f"- {name} {when}: {n}")
     p("\n## Ran out of turns (role, model of its last job)")
     for (role, model), n in sorted(o["turns"].items()):
         p(f"- {role} {model}: {n}")

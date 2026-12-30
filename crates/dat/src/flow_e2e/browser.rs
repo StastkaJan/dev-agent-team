@@ -1,14 +1,14 @@
 use super::*;
 
-/// A browser-check config on calc: the CI bot's links on showcase.test, a skill on master.
-const UAT: &str = "  uat:\n    testing_url: {pr_comment: {marker: 'Links for testing:', url_regex: 'https://\\S+', author: ci-bot}}\n    \
-    hosts: [showcase.test]\n    skill: check\n    debug_check: 'window.debugOn === true'\n    block_hosts: [data.test]\n    \
-    allow_hosts: [ads.test]\n    tracks: [issue, review]\n";
+/// A browser-check config on calc: the CI bot's links on preview.test, a skill on master.
+const UAT: &str = "  uat:\n    testing_url: {pr_comment: {marker: 'Preview links:', url_regex: 'https://\\S+', author: ci-bot}}\n    \
+    hosts: [preview.test]\n    skill: check\n    debug_check: 'window.debugOn === true'\n    block_hosts: [analytics.test]\n    \
+    allow_hosts: [cdn.test]\n    tracks: [issue, review]\n";
 
 fn add_skill(src: &Path) {
     let g = |a: &[&str]| crate::worker::testing::git(src, a);
     std::fs::create_dir_all(src.join(".claude/skills/check")).unwrap();
-    std::fs::write(src.join(".claude/skills/check/SKILL.md"), "Open each page; the ad slot must be filled.\n").unwrap();
+    std::fs::write(src.join(".claude/skills/check/SKILL.md"), "Open each page; the cart total must be shown.\n").unwrap();
     g(&["add", "."]);
     g(&["commit", "-qm", "browser skill"]);
 }
@@ -17,7 +17,7 @@ fn ci_bot_links(root: &Path, pr: u64) {
     let dir = root.join("data/local/prs/calc");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(format!("{pr}.comments.yaml")), "- {id: b1, by_me: false, author: ci-bot, created: '', \
-        body: 'Links for testing: https://showcase.test/p1 https://elsewhere.test/p2'}\n").unwrap();
+        body: 'Preview links: https://preview.test/p1 https://elsewhere.test/p2'}\n").unwrap();
 }
 
 /// The uat job's input as the scripted executor saw it.
@@ -41,13 +41,13 @@ async fn the_issue_track_checks_the_ci_bots_pages_in_the_browser_after_ci() {
     }).await;
     assert!(path.contains(&IssueState::Uat), "{path:?}");
     let input = uat_input(&exec);
-    assert_eq!(input["pages"], json!(["https://showcase.test/p1"]), "only the CI bot's links on uat.hosts");
-    assert_eq!(input["skill"], "Open each page; the ad slot must be filled.");
+    assert_eq!(input["pages"], json!(["https://preview.test/p1"]), "only the CI bot's links on uat.hosts");
+    assert_eq!(input["skill"], "Open each page; the cart total must be shown.");
     assert_eq!(input["browser"]["debug_check"], "window.debugOn === true");
     assert_eq!(input["browser"]["pages"], input["pages"]);
-    assert_eq!(input["browser"]["hosts"], json!(["ads.test", "showcase.test"]));
+    assert_eq!(input["browser"]["hosts"], json!(["cdn.test", "preview.test"]));
     assert!(input.get("_egress").is_none(), "consumed by code");
-    assert_eq!(exec.egress.lock().unwrap().get("uat").cloned().unwrap(), ["api.anthropic.com", "ads.test", "showcase.test"]);
+    assert_eq!(exec.egress.lock().unwrap().get("uat").cloned().unwrap(), ["api.anthropic.com", "cdn.test", "preview.test"]);
 }
 
 #[tokio::test]
@@ -71,10 +71,10 @@ async fn the_review_track_runs_the_browser_check_once_ci_is_green() {
     let info = Vcs::for_repo(&app.root, &repo).unwrap().pr_info(&repo, "calc", 1).await.unwrap();
     let key = app.db(|c| crate::review::enqueue_review(c, "calc", &info, "test")).unwrap();
     run_until(&app, &key, IssueState::MyReview, 30, |_| None).await;
-    assert_eq!(uat_input(&exec)["pages"], json!(["https://showcase.test/p1"]));
+    assert_eq!(uat_input(&exec)["pages"], json!(["https://preview.test/p1"]));
     let r = app.load(&key).unwrap().2.review.unwrap();
     assert_eq!(r.uat["done"], true);
-    // The scripted check found the slot empty on the one page that ran in debug mode: a candidate, verified.
+    // The scripted check found no cart total on the one page that ran in debug mode: a candidate, verified.
     assert!(r.findings.iter().chain(&r.rejected).any(|f| f["source"] == "uat"), "{:?}", r.findings);
 }
 
@@ -84,9 +84,9 @@ async fn a_major_browser_finding_sends_the_issue_run_back_to_planning() {
     add_skill(&src);
     ci_bot_links(tmp.path(), 1);
     let exec = Scripted::with("issue", None, json!({"uat": {"status": "done", "summary": "s",
-        "_checks": [{"page": "https://showcase.test/p1", "url": "https://showcase.test/p1", "debug_ok": true}], "payload": {
-        "pages": [{"url": "https://showcase.test/p1", "ran": true}],
-        "findings": [{"url": "https://showcase.test/p1", "check": "slot filled", "expected": "an ad", "observed": "empty", "severity": "major"}]}}}));
+        "_checks": [{"page": "https://preview.test/p1", "url": "https://preview.test/p1", "debug_ok": true}], "payload": {
+        "pages": [{"url": "https://preview.test/p1", "ran": true}],
+        "findings": [{"url": "https://preview.test/p1", "check": "cart total", "expected": "42.00", "observed": "empty", "severity": "major"}]}}}));
     app.local = Some(exec.clone());
     let issue: Issue = serde_json::from_value(json!({"key": "U-2", "summary": "Add add(a, b)"})).unwrap();
     let selection = crate::packages::Selection { id: "team".into(), version: 1, subagents: false, claude: true, codex: false };
@@ -99,7 +99,7 @@ async fn a_major_browser_finding_sends_the_issue_run_back_to_planning() {
     app.step("U-2").await.unwrap();
     let (state, _, ctx) = app.load("U-2").unwrap();
     assert_eq!(state, IssueState::Planning);
-    assert!(ctx.feedback.last().unwrap().contains("slot filled: expected an ad, observed empty"), "{:?}", ctx.feedback);
+    assert!(ctx.feedback.last().unwrap().contains("cart total: expected 42.00, observed empty"), "{:?}", ctx.feedback);
 }
 
 /// ADR 0030 local mode: after green gates the browser gets the build gate's output at `serve_at`
@@ -107,7 +107,7 @@ async fn a_major_browser_finding_sends_the_issue_run_back_to_planning() {
 /// finding plans again.
 #[tokio::test]
 async fn the_local_browser_check_serves_the_build_on_the_tickets_sample_urls() {
-    let local = format!("{UAT}    local: {{serve_at: 'https://uat-local.invalid/', page_hosts: [showcase.test], output: dist}}\n");
+    let local = format!("{UAT}    local: {{serve_at: 'https://uat-local.invalid/', page_hosts: [preview.test], output: dist}}\n");
     let (tmp, mut app, exec, src) = root_with(&local);
     add_skill(&src);
     app.local = Some(exec.clone());
@@ -116,14 +116,14 @@ async fn the_local_browser_check_serves_the_build_on_the_tickets_sample_urls() {
     std::fs::create_dir_all(wt.join("dist")).unwrap();
     std::fs::write(wt.join("dist/app.js"), "v1").unwrap();
     let issue: Issue = serde_json::from_value(json!({"key": "L-1", "summary": "s", "description":
-        "Fix the slot.\n\n## Sample URLs\n- https://showcase.test/p1?x\n- https://elsewhere.test/p2\n\n## Notes\nhttps://showcase.test/not-a-sample"})).unwrap();
+        "Show the cart total.\n\n## Sample URLs\n- https://preview.test/p1?x\n- https://elsewhere.test/p2\n\n## Notes\nhttps://preview.test/not-a-sample"})).unwrap();
     let mut ctx = Ctx { repo: Some("calc".into()), issue: Some(issue), ..Default::default() };
     ctx.main.worktree = Some(wt.clone());
     assert_eq!(app.after_gates(&ctx).unwrap(), IssueState::UatLocal);
 
     assert_eq!(app.uat_local("L-1", &mut ctx).await.unwrap(), IssueState::CodeReview);
     let input = uat_input(&exec);
-    assert_eq!(input["pages"], json!(["https://showcase.test/p1?x"]), "Sample URLs on page_hosts only");
+    assert_eq!(input["pages"], json!(["https://preview.test/p1?x"]), "Sample URLs on page_hosts only");
     assert_eq!((input["browser"]["built"].as_str(), input["browser"]["serve_at"].as_str()), (Some("dist"), Some("https://uat-local.invalid/")));
     let first = ctx.uat_local.clone().unwrap();
     assert!(first["hash"].is_string() && first["not_run"].is_null(), "{first}");
@@ -134,9 +134,9 @@ async fn the_local_browser_check_serves_the_build_on_the_tickets_sample_urls() {
 
     std::fs::write(wt.join("dist/app.js"), "v2").unwrap();
     app.local = Some(Scripted::with("issue", None, json!({"uat": {"status": "done", "summary": "s",
-        "_checks": [{"page": "https://showcase.test/p1?x", "url": "https://showcase.test/p1?x", "debug_ok": true}], "payload": {
-        "pages": [{"url": "https://showcase.test/p1?x", "ran": true}],
-        "findings": [{"url": "https://showcase.test/p1?x", "check": "slot filled", "expected": "an ad", "observed": "empty", "severity": "major"}]}}})));
+        "_checks": [{"page": "https://preview.test/p1?x", "url": "https://preview.test/p1?x", "debug_ok": true}], "payload": {
+        "pages": [{"url": "https://preview.test/p1?x", "ran": true}],
+        "findings": [{"url": "https://preview.test/p1?x", "check": "cart total", "expected": "42.00", "observed": "empty", "severity": "major"}]}}})));
     assert_eq!(app.uat_local("L-1", &mut ctx).await.unwrap(), IssueState::Planning, "a changed build is checked again");
     assert!(ctx.feedback.last().unwrap().contains("local build found"), "{:?}", ctx.feedback);
 

@@ -54,7 +54,7 @@ function serve(route, file) {
 /**
  * A rewrite rule's answer. `body` names a file in /built; `{file}` is the request's last path
  * segment. With `between: [start, end]` the live response is fetched and only the text between
- * the two markers is replaced by the file (video-player's config inlines its preload there);
+ * the two markers is replaced by the file (for a page that inlines its script);
  * markers not found: the live response, unchanged, so the page shows the live code, not a break.
  */
 async function rewrite(route, rule, url) {

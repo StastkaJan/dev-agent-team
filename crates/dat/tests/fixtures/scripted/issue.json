@@ -52,7 +52,7 @@
     "payload": {
       "pages": [
         {
-          "url": "https://showcase.test/p1?x",
+          "url": "https://preview.test/p1?x",
           "ran": true
         }
       ],
@@ -60,8 +60,8 @@
     },
     "_checks": [
       {
-        "page": "https://showcase.test/p1?x",
-        "url": "https://showcase.test/p1?x",
+        "page": "https://preview.test/p1?x",
+        "url": "https://preview.test/p1?x",
         "debug_ok": true
       }
     ]

@@ -58,7 +58,7 @@ created).
 5. Submit → VC connector posts; `REVIEW_WATCH` waits for new commits and offers a re-review.
 
 ## S3. Chat hands work to a workflow
-1. Member asks in chat for a change ("fix the flaky test in api-data").
+1. Member asks in chat for a change ("fix the flaky test in orders-api").
 2. Chat proposes a run: repo, package, short brief; the member confirms (one click).
 3. Code creates a run with source `chat`, linked to the conversation; S1 continues from TRIAGE
    (or PLANNING on the package's lightest allowed route if the brief is complete).
