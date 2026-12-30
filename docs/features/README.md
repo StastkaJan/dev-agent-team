@@ -8,7 +8,7 @@ One page per feature: list first, flow charts after. Deeper design: [ARCHITECTUR
 - [PR review](pr-review.md): Lists open PRs where you are a requested reviewer, across all repos.
 - [Chat](chat.md): Chat with Claude through the subscription pool, or OpenAI, Gemini, Mistral, Groq, xAI, DeepSeek, OpenRouter, Ollama.
 - [Inbox, runs and usage](inbox-and-runs.md): One list of everything waiting on you: needs info, plan review, escalation, PR ready, PR review, re-login.
-- [Subscriptions and quota](quota.md): Pool of Claude subscriptions (plus optional API key) with 5-hour and 7-day usage.
+- [Subscriptions and quota](quota.md): Pool of model logins: an API key (the default) or your own plans, those with 5-hour and 7-day usage.
 - [Isolation and agent calls](isolation.md): One Docker container per agent call, non-root, resource limits, no Docker socket.
 - [Gates and stack boxes](stack-boxes.md): Host runs the repo's test, lint, build as gates; failures go back to the implementer (bounded).
 - [LAN workers](workers.md): Pin a run to another PC over ssh; add, set up, check, drain, remove from the app or `dat worker`.
@@ -22,7 +22,7 @@ flowchart LR
   subgraph Ext[External]
     T[Tracker: Jira / local]
     H[PR hosts: GitHub, GitLab, Bitbucket]
-    C[Claude subscriptions]
+    C[Model providers]
   end
   subgraph Host[Your laptop]
     S[dat serve<br/>state machines, poll every 5 min]

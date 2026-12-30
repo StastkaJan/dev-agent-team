@@ -63,7 +63,7 @@ Everything can be set from the app. Nothing needs to be typed into YAML.
 
 | What | Option A: token in Settings → Secrets | Option B: CLI login (no token stored) |
 |---|---|---|
-| Claude | **Subscriptions** tab → Add subscription | `scripts/credentials-add.sh <name>` (browser login) |
+| Claude or OpenAI | **Subscriptions** tab → Add credential, with an API key | your own plan's login, see below |
 | Jira | `JIRA_EMAIL` + `JIRA_TOKEN` | `acli jira auth login --web` |
 | Bitbucket | `BITBUCKET_EMAIL` + `BITBUCKET_TOKEN` | `bkt auth login` |
 | GitHub | `GITHUB_TOKEN` | `gh auth login` |
@@ -78,17 +78,25 @@ and every repository for real.
 Tokens are stored in `.env` in this folder (gitignored, owner-only). The app
 never shows a saved value again.
 
-Claude subscription tokens come from `claude setup-token`. API keys
-(`sk-ant-api…`) work too. Add as many subscriptions as you have. The team spreads
-work across them and switches when one runs out of quota.
+**Models: use an API key.** Create one at
+[platform.claude.com/settings/keys](https://platform.claude.com/settings/keys)
+(`sk-ant-api…`) and paste it in. Set a monthly spend limit there too: dat shows
+what each run costs, but has no cost limit of its own yet.
 
-**Codex (OpenAI).** For a ChatGPT plan run `scripts/credentials-add.sh --codex
+**Your own Claude plan.** `scripts/credentials-add.sh <name>` logs in through the
+browser and saves the token from `claude setup-token` in `.env`. First check
+that your plan's terms allow it: Anthropic
+[asks](https://code.claude.com/docs/en/legal-and-compliance) developers of
+products to use API keys. Never add someone else's login. With several
+credentials, a run moves to another one when the first runs out
+([ADR 0043](adr/0043-api-key-is-the-default-model-access.md)).
+
+**Codex (OpenAI).** An OpenAI API key works the same way. For a ChatGPT plan run `scripts/credentials-add.sh --codex
 <name>` (device code login in the agent image; enable device code login in
 ChatGPT's security settings if it is refused). It is saved as
 `CODEX_TOKEN_<NAME>` in `.env` and shows as "(Codex)" under Subscriptions. It
 makes a login just for dat: don't paste your own `~/.codex/auth.json`, since
-your codex and dat would both refresh it and get logged out. An OpenAI API key
-goes into `.env` as `CODEX_TOKEN_<NAME>=sk-proj-…`. An agent
+your codex and dat would both refresh it and get logged out. An agent
 whose model starts with `gpt-` or contains `codex` (e.g. `model: gpt-6.1-sol` in
 `config/agents.yaml` or a package) runs `codex exec` in the same agent image, on
 OpenAI credentials only; Claude models never get one. dat refreshes a ChatGPT
@@ -227,8 +235,9 @@ the top.
 
 - **Send to dev team** starts a run. Choose a workflow package, then optionally
   turn on helpers and add instructions.
-- Or comment the trigger keyword (default `@claude`) on the ticket in Jira.
-  Only your own comments count.
+- Or comment the trigger keyword (default `@dat`) on the ticket in Jira.
+  Only your own comments count. To use another word, set `tracker.trigger_keyword`
+  in the profile.
 - Click a ticket for its description and comments. Click the team state to
   follow the run.
 

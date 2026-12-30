@@ -7,6 +7,8 @@ use std::collections::HashMap;
 
 pub const SATURATE_AT: f64 = 0.9;
 const FALLBACK_WAIT_SECS: i64 = 5 * 3600;
+/// A rate limit that isn't a used-up plan or budget: an API key's, counted per minute.
+const KEY_WAIT_SECS: i64 = 5 * 60;
 
 pub fn usable(s: &CredState, now: i64) -> bool {
     match s.state.as_str() {
@@ -112,7 +114,9 @@ pub fn apply(s: &mut CredState, signal: &Signal, now: i64) {
             // Usually preceded by a rejected rate_limit_event that set `until`.
             ErrorKind::Quota if s.state != "exhausted" => {
                 s.state = "exhausted".into();
-                s.until = Some(now + FALLBACK_WAIT_SECS);
+                // Only a plan login reports windows (`rate_limit_event`).
+                let used_up = s.five_hour.is_some() || s.seven_day.is_some() || text.to_lowercase().contains("usage limit");
+                s.until = Some(now + if used_up { FALLBACK_WAIT_SECS } else { KEY_WAIT_SECS });
             }
             _ => {}
         },
@@ -139,6 +143,18 @@ mod tests {
     fn st(id: &str, state: &str, until: Option<i64>) -> (String, CredState) {
         let s = CredState { id: id.into(), state: state.into(), until, ..Default::default() };
         (id.into(), s)
+    }
+
+    #[test]
+    fn a_rate_limited_api_key_is_tried_again_in_minutes_a_used_up_plan_in_hours() {
+        let limited = |text: &str| parse_line(&serde_json::json!({"type": "assistant", "is_api_error_message": true, "api_error_status": 429,
+            "error": "rate_limit", "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}}).to_string());
+        for (five_hour, text, wait) in [(None, "rate limit of 400,000 input tokens per minute", 5 * 60),
+            (Some(0.4), "rate limited", 5 * 3600), (None, "Claude usage limit reached", 5 * 3600)] {
+            let mut s = CredState { state: "available".into(), five_hour, ..Default::default() };
+            apply(&mut s, &limited(text), 1000);
+            assert_eq!((s.state.as_str(), s.until), ("exhausted", Some(1000 + wait)), "{text}");
+        }
     }
 
     #[test]

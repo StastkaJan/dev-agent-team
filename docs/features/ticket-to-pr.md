@@ -5,7 +5,7 @@
 ## What it does
 
 - Pull "my tickets" from the tracker (Jira, or a local tracker) with search and filters.
-- Start a run from the app (**Send to dev team**), `dat start`, or a trigger comment (`@claude`) on the ticket.
+- Start a run from the app (**Send to dev team**), `dat start`, or a trigger comment (`@dat`) on the ticket.
 - Triage: asks questions when acceptance criteria, IDs or testing URL are missing.
 - Planning: splits work into chunks; big tickets pause for your plan approval.
 - Tests-first chunk loop: test author, test reviewer, implementer, gates, chunk reviewer.

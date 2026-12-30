@@ -765,7 +765,7 @@ redaction or audit (`via: prefetch`). Refs: `prefetch` [mcp/mod.rs:767](../../cr
 | `review.auto` | false | Start every new review request automatically. |
 | `review.min_rounds` / `max_rounds` | 2 / 4 | Review rounds. |
 | `review.max_nits` | 2 | Nits kept in the draft review. |
-| `review.comment_prefix` | `"🤖 Claude: "` | Prefix of team-drafted comments. |
+| `review.comment_prefix` | `"🤖 dat: "` | Prefix of team-drafted comments. |
 | `review.self_review` | true | AI review of the team's own branch. |
 | `boxes.memory_budget` | half of RAM | Total box memory, e.g. `16g`. |
 | `boxes.max` | 2 | Max boxes at once (at least 1). |

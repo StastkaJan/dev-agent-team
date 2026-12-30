@@ -16,8 +16,8 @@ const idOf = (key: string) => key.slice(key.indexOf("_TOKEN_") + "_TOKEN_".lengt
 
 /// Per kind: name, .env prefix, token placeholder, how to get one.
 const KINDS = {
-  claude: { name: "Claude", prefix: "CLAUDE_TOKEN_", placeholder: "sk-ant-oat… or sk-ant-api…" },
-  codex: { name: "Codex", prefix: "CODEX_TOKEN_", placeholder: "codex-chatgpt:… or sk-…" },
+  claude: { name: "Claude", prefix: "CLAUDE_TOKEN_", placeholder: "sk-ant-api… or sk-ant-oat…" },
+  codex: { name: "Codex", prefix: "CODEX_TOKEN_", placeholder: "sk-… or codex-chatgpt:…" },
 } as const;
 type Kind = keyof typeof KINDS;
 
@@ -100,7 +100,7 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
           <tr><th>Credential</th><th>Kind</th><th>5-hour window</th><th>7-day window</th><th>Jobs</th><th>Status</th><th></th></tr>
         </thead>
         <tbody>
-          {ids.length === 0 && <tr><td colSpan={7} className="muted">No subscriptions yet. Add one below.</td></tr>}
+          {ids.length === 0 && <tr><td colSpan={7} className="muted">No model login yet. Add an API key or a subscription below.</td></tr>}
           {ids.map((id) => {
             const c = creds.find((x) => x.id === id);
             const hasToken = tokens.some((k) => idOf(k) === id);
@@ -111,7 +111,7 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
             return (
               <tr key={id}>
                 <td>{id}{l?.reserve_for_human && <div className="small muted">reserve_for_human</div>}</td>
-                <td><span className="nowrap">{kind.name} {l?.kind === "subscription" || !l ? "subscription" : l.kind}</span></td>
+                <td><span className="nowrap">{kind.name} {l?.kind === "api_key" ? "API key" : "subscription"}</span></td>
                 <td>{c ? <Window v={windowNow(c.five_hour, c.five_hour_reset)} reset={c.five_hour_reset} /> : <span className="muted">—</span>}</td>
                 <td>{c ? <Window v={windowNow(c.seven_day, c.seven_day_reset)} reset={c.seven_day_reset} /> : <span className="muted">—</span>}</td>
                 <td className="nowrap" title="Jobs at once (max_concurrent); jobs in use aren't recorded per credential">{l ? `max ${l.max_concurrent}` : <span className="muted">—</span>}</td>
@@ -138,13 +138,15 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
           <option value="codex">Codex (ChatGPT)</option>
         </select></label>
         <label>Name<input placeholder="e.g. work" value={newId} onChange={(e) => setNewId(e.target.value.toLowerCase())} /></label>
-        <SecretInput label="Token" value={newToken} onChange={setNewToken} placeholder={KINDS[newKind].placeholder} />
+        <SecretInput label="API key or token" value={newToken} onChange={setNewToken} placeholder={KINDS[newKind].placeholder} />
         <p className="muted small">
           {newKind === "claude"
-            ? <>Get a Claude subscription token with <code>claude setup-token</code> (or <code>scripts/credentials-add.sh {newId || "<name>"}</code>).
-              Anthropic API keys work too.</>
-            : <>Log a ChatGPT plan in with <code>scripts/credentials-add.sh --codex {newId || "<name>"}</code>: a login made just for the team,
-              not the one your own <code>codex</code> uses (each refreshes it and logs the other out). OpenAI API keys work too.</>} Tokens are saved in the app’s private .env file and are never shown again.
+            ? <>Paste an API key from platform.claude.com/settings/keys, and set a monthly spend limit there: dat has no cost limit yet.
+              To use your own Claude plan instead, paste the token from <code>claude setup-token</code> (or
+              run <code>scripts/credentials-add.sh {newId || "<name>"}</code>), if Anthropic’s terms allow your use.</>
+            : <>Paste an API key from platform.openai.com/api-keys, and set a budget there: dat has no cost limit yet. To use your own ChatGPT plan
+              instead, run <code>scripts/credentials-add.sh --codex {newId || "<name>"}</code>: a login made just for the team, not the one your
+              own <code>codex</code> uses (each refreshes it and logs the other out).</>} Tokens are saved in the app’s private .env file and are never shown again.
           {newId && !validId && <span className="error"> Use lowercase letters, digits and dashes.</span>}
           {ids.includes(newId) && <span className="error"> {newId} exists; use its Edit.</span>}
         </p>
@@ -152,7 +154,7 @@ export default function Credentials({ creds }: { creds: Cred[] }) {
         <div className="dialog-actions">
           <button onClick={close}>Cancel</button>
           <button className="primary" disabled={busy || !validId || !newToken || ids.includes(newId)}
-            onClick={() => save(newId, newToken, `Subscription ${newId} added.`, newKind)}>Add</button>
+            onClick={() => save(newId, newToken, `${newId} added.`, newKind)}>Add</button>
         </div>
       </Modal>}
       {dialog?.type === "token" && <Modal title={`Token for ${dialog.id}`} onClose={close}>

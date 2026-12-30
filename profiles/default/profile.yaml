@@ -4,7 +4,7 @@ tracker:
   base_url: https://example.atlassian.net
   jql: assignee = currentUser() AND status = "In Development"
   backlog_jql: assignee = currentUser() AND statusCategory != Done ORDER BY updated DESC
-  trigger_keyword: "@claude"
+  trigger_keyword: "@dat"
   comment_on_pr: true
 vcs_defaults:
   branch: "dat-{{issue_key}}"
@@ -23,4 +23,4 @@ review:
   min_rounds: 2
   max_rounds: 4
   max_nits: 2
-  comment_prefix: "🤖 Claude: "   # on team-drafted comments
+  comment_prefix: "🤖 dat: "   # on team-drafted comments

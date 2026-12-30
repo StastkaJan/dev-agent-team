@@ -1,6 +1,7 @@
 # Model subscriptions
 
-Decision: [ADR 0010](../adr/0010-model-subscriptions-per-member.md) (kept as on `main`).
+Decisions: [ADR 0010](../adr/0010-model-subscriptions-per-member.md) (per member, kept as on `main`),
+[ADR 0043](../adr/0043-api-key-is-the-default-model-access.md) (an API key is the default).
 Credential path into jobs: [ADR 0012](../adr/0012-accepted-risk-model-channel.md).
 
 ## Responsibility
@@ -11,9 +12,9 @@ store; state lives in `subscriptions` and `quota_samples` ([data-model.md](../da
 ## Credentials
 | Kind | Source | Notes |
 |---|---|---|
-| Claude subscription | `claude` CLI OAuth token | 5-hour and 7-day windows |
-| Codex subscription | `codex` CLI login | Codex models can't use MCP (as on `main`) |
-| API key | Anthropic API key | Optional; `reserve` by default (used only when no subscription is free) |
+| API key | Anthropic or OpenAI API key | The documented default. No windows; the spend limit is set at the provider |
+| Claude subscription | `claude` CLI OAuth token | The member's own plan. 5-hour and 7-day windows |
+| Codex subscription | `codex` CLI login | The member's own plan. Codex models can't use MCP (as on `main`) |
 
 Each credential has `max_concurrent` jobs and an optional `reserve_for_human` (then only one
 job at a time, so the member keeps headroom for their own use).
@@ -31,7 +32,7 @@ job at a time, so the member keeps headroom for their own use).
 | Signal | Effect |
 |---|---|
 | `rate_limit_event` | Store both window utilizations and reset times; `available`, `saturating` (any window ≥ 0.9) or `exhausted` until the reset |
-| Quota error without a prior `exhausted` | `exhausted` until now + 5 h |
+| Quota error without a prior `exhausted` | `exhausted` until now + 5 h; an API key's per-minute rate limit until now + 5 min |
 | Auth error | `invalid`; never comes back by itself; a new token clears it |
 
 A job that fails on quota or auth is not a failed attempt: its worktree resets to the checkpoint

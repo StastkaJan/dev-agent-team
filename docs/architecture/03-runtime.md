@@ -14,7 +14,7 @@ sequenceDiagram
   participant R as Runtime (job)
   participant M as Member
   participant V as VC host
-  O->>T: poll assigned / @claude tickets
+  O->>T: poll assigned / @dat tickets
   O->>O: DETECTED → TRIAGE
   O->>R: refiner job (ticket JSON)
   R-->>O: ready? missing info? route
