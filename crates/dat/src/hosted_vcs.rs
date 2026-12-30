@@ -60,7 +60,7 @@ impl Hosted {
         );
         let http = Client::builder()
             .user_agent("dev-agent-team")
-            .timeout(std::time::Duration::from_secs(45))
+            .timeout(crate::net::CALL_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
         Ok(Self {

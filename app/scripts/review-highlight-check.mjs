@@ -12,11 +12,15 @@ await build({
       path === "react" ? `export const useState = (v) => globalThis.hooks.state(v);
         export const useMemo = (fn, deps) => globalThis.hooks.memo(fn, deps);
         export const useEffect = (fn, deps) => globalThis.hooks.effect(fn, deps);
-        export const useRef = (current) => globalThis.hooks.memo(() => ({ current }), []);`
-        : path.includes("/core") ? `export const invoke = (...args) => { globalThis.lastRequest = args;
+        export const useLayoutEffect = useEffect;
+        export const useRef = (current) => globalThis.hooks.memo(() => ({ current }), []);
+        export const memo = (component) => component;
+        export const Fragment = "fragment";`
+        : path.includes("/core") ? `export const invoke = (...args) => { globalThis.lastRequest = JSON.parse(JSON.stringify(args)); // as Tauri sends it
           if (args[0] === "submit_pr_review") return globalThis.submitError ? Promise.reject(globalThis.submitError) : Promise.resolve(null);
-          return Promise.resolve(globalThis.review); };`
-        : 'export const Link = () => null, useNarrow = () => false;',
+          return Promise.resolve(globalThis.review); };
+        export class Channel {}`
+        : 'export const Link = () => null, LoginUrl = () => null, mcpLogin = () => {}, useNarrow = () => false;',
     }));
   } }],
 });

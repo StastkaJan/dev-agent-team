@@ -619,6 +619,24 @@ impl App {
         }
         ctx.answers.extend(d.answer);
         ctx.feedback.extend(d.feedback);
+        if state == Escalated { self.ask_again(key, ctx, d.next)?; }
         Ok(d.next)
+    }
+
+    /// A retry back into a state that waits for the member: the escalation closed its card, so
+    /// the same question is put again.
+    fn ask_again(&self, key: &str, ctx: &mut Ctx, state: IssueState) -> Result<()> {
+        let kind = match state {
+            IssueState::NeedsInfo => "needs_info",
+            IssueState::PlanReview => "plan_review",
+            IssueState::LocalReview => "local_review",
+            IssueState::MyReview => "pr_review",
+            _ => return Ok(()),
+        };
+        let (title, body): (String, String) = self.db(|c| Ok(c.query_row(
+            "SELECT title, body_json FROM inbox WHERE team_id=?1 AND kind=?2 ORDER BY created_at DESC, rowid DESC LIMIT 1",
+            params![key, kind], |r| Ok((r.get(0)?, r.get(1)?)))?)).with_context(|| format!("no earlier {kind} card to put again"))?;
+        ctx.inbox = Some(self.inbox_add(key, kind, &title, serde_json::from_str(&body)?)?);
+        Ok(())
     }
 }

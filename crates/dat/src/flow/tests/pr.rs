@@ -111,6 +111,38 @@ async fn ci_waits_for_the_peer_when_the_primary_has_no_mr() {
     assert_eq!(app.ci_wait("P-1", &mut ctx).await.unwrap(), IssueState::CiWait);
 }
 
+/// CI that never answers asks the member once, for one repo and for several.
+#[tokio::test]
+async fn ci_without_a_result_for_hours_asks_once() {
+    let cards = |app: &App| app.db(|c| Ok(c.prepare("SELECT title, state, json_extract(body_json, '$.reason'), json_extract(body_json, '$.url') FROM inbox WHERE kind='ci_failure'")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)).unwrap();
+    for peers in [true, false] {
+        let (tmp, app, _rec, mut ctx) = ci_app().await;
+        let primary = ctx.repo.clone().unwrap();
+        let slow = if peers { "pr" } else { primary.as_str() };
+        if !peers { ctx.peers.clear(); }
+        ci(tmp.path(), &ctx, slow, "pending");
+        let poll = async |ctx: &mut Ctx| { ctx.next_check = 0; app.ci_wait("P-1", ctx).await.unwrap() };
+        ctx.repo_state_mut(slow).unwrap().ci_since = db::now() - super::super::CI_SLOW_SECS + 60;
+        assert_eq!(poll(&mut ctx).await, IssueState::CiWait);
+        assert_eq!((cards(&app).len(), &ctx.note), (0, &None), "not yet");
+
+        ctx.repo_state_mut(slow).unwrap().ci_since = 1;
+        for _ in 0..3 { assert_eq!(poll(&mut ctx).await, IssueState::CiWait); }
+        let open = cards(&app);
+        assert_eq!(open.len(), 1, "{open:?}");
+        assert_eq!((open[0].0.as_str(), open[0].3.as_str()), ("P-1: CI has no result yet", format!("local://{slow}/pr/1").as_str()));
+        assert!(open[0].2.starts_with(&format!("No result from CI of {slow} for over 2 h")), "{}", open[0].2);
+
+        // `retry` waits again instead of asking at once.
+        app.db(|c| Ok(c.execute("UPDATE inbox SET state='answered', answer_json='retry' WHERE kind='ci_failure'", [])?)).unwrap();
+        assert_eq!(poll(&mut ctx).await, IssueState::CiWait);
+        assert_eq!((cards(&app).len(), &ctx.inbox), (1, &None));
+        ci(tmp.path(), &ctx, slow, "success");
+        assert_eq!(poll(&mut ctx).await, IssueState::Uat);
+    }
+}
+
 #[tokio::test]
 async fn ci_red_in_one_mr_replans_naming_it() {
     let (tmp, app, _rec, mut ctx) = ci_app().await;

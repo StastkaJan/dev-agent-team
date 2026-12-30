@@ -266,6 +266,34 @@ async fn past_the_retry_window_a_waiting_run_keeps_waiting_and_a_working_run_esc
     assert_eq!(app.load("OUT-2").unwrap().0, IssueState::Escalated);
 }
 
+/// `retry` on a run that escalated while it waited for the member brings its card back: without
+/// one it would wait with an empty inbox.
+#[tokio::test]
+async fn a_retry_back_into_a_check_asks_again() {
+    let (tmp, mut app, exec, _src) = root();
+    app.local = Some(exec);
+    let issue: Issue = serde_json::from_value(json!({"key": "CALC-1", "summary": "Add add(a, b)"})).unwrap();
+    start_run(tmp.path(), "t", &app.conn.lock().unwrap(), &HostChoice::Default,
+        |c| { enqueue_with_package(c, &issue, "manual", None, None, &HostChoice::Default, None)?; Ok("CALC-1".to_string()) }).unwrap();
+    run_until(&app, "CALC-1", IssueState::LocalReview, 60, |s| matches!(s, IssueState::PlanReview).then_some("approve")).await;
+    let open = |app: &App| app.db(|c| Ok(c.prepare("SELECT id, kind, title, body_json FROM inbox WHERE state='open'")?
+        .query_map([], |r| Ok((r.get::<_, String>(0)?, (r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?))))?
+        .collect::<rusqlite::Result<Vec<_>>>()?)).unwrap();
+    let answer = async |a: &str| {
+        let id = open(&app).remove(0).0;
+        app.db(|c| Ok(c.execute("UPDATE inbox SET state='answered', answer_json=?2 WHERE id=?1", params![id, a])?)).unwrap();
+        app.step("CALC-1").await.unwrap();
+        app.load("CALC-1").unwrap().0
+    };
+    let asked = open(&app);
+    assert_eq!(asked[0].1.0, "local_review");
+    assert_eq!(answer("route: fastest").await, IssueState::Escalated, "a typo");
+    assert_eq!(answer("retry").await, IssueState::LocalReview);
+    let again = open(&app);
+    assert_eq!(again.iter().map(|c| &c.1).collect::<Vec<_>>(), [&asked[0].1], "the same question, once");
+    assert_eq!(answer("approve").await, IssueState::PrDraft);
+}
+
 #[test]
 fn an_illegal_transition_in_a_release_run_escalates_with_a_card_and_retry_resumes_its_state() {
     let (_tmp, app, _exec, _src) = root();

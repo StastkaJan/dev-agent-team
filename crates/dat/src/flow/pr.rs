@@ -254,6 +254,8 @@ impl App {
                     ctx.peers.iter_mut().filter_map(|p| p.state.as_mut()).for_each(|s| s.ci_fix = None);
                     ctx.planning_rounds = 0;
                     ctx.next_check = 0;
+                    ctx.main.ci_since = db::now();
+                    ctx.peers.iter_mut().filter_map(|p| p.state.as_mut()).for_each(|s| s.ci_since = db::now());
                 }
                 a if !a.is_empty() => {
                     ctx.planning_rounds = 0;
@@ -291,6 +293,7 @@ impl App {
                 self.event(key, "ci", json!({"status": "none reported, continuing"}))?;
                 IssueState::Uat
             }
+            Ci::None | Ci::Pending if db::now() - ctx.main.ci_since > CI_SLOW_SECS => self.ci_slow(key, ctx, &[name])?,
             Ci::None | Ci::Pending => IssueState::CiWait,
             Ci::Failed { url } => {
                 let log = vcs.ci_log(&repo, &name, &url).await;
@@ -304,7 +307,7 @@ impl App {
     /// red one is handled in this step.
     async fn ci_wait_all(&self, key: &str, ctx: &mut Ctx) -> Result<IssueState> {
         let names: Vec<String> = ctx.active_repos().into_iter().filter(|(_, s)| s.pr.is_some()).map(|(n, _)| n.to_string()).collect();
-        let (mut pending, mut failed): (bool, Vec<CiRed>) = (false, vec![]);
+        let (mut pending, mut slow, mut failed): (bool, Vec<String>, Vec<CiRed>) = (false, vec![], vec![]);
         let exec = self.executor(ctx)?;
         for name in &names {
             let repo = self.profile.repos.get(name).with_context(|| format!("repo {name} not in profile"))?.clone();
@@ -327,7 +330,10 @@ impl App {
                     st.ci_waived = true;
                     self.event(key, "ci", json!({"repo": name, "status": "none reported, continuing"}))?;
                 }
-                Ci::None | Ci::Pending => pending = true,
+                Ci::None | Ci::Pending => {
+                    pending = true;
+                    if db::now() - st.ci_since > CI_SLOW_SECS { slow.push(name.clone()); }
+                }
                 Ci::Failed { url } => {
                     let log = vcs.ci_log(&repo, name, &url).await;
                     failed.push((name.clone(), head, url, log));
@@ -338,6 +344,9 @@ impl App {
         if !failed.is_empty() {
             return self.ci_failures(key, ctx, failed);
         }
+        if !slow.is_empty() {
+            return self.ci_slow(key, ctx, &slow);
+        }
         Ok(match pending {
             true => IssueState::CiWait,
             false => {
@@ -345,6 +354,30 @@ impl App {
                 IssueState::Uat
             }
         })
+    }
+
+    /// CI that never reports a result would hold the run forever: the member is asked, once.
+    fn ci_slow(&self, key: &str, ctx: &mut Ctx, repos: &[String]) -> Result<IssueState> {
+        let hours = CI_SLOW_SECS / 3600;
+        ctx.note = Some(format!("CI has had no result for over {hours} h: {}", repos.join(", ")));
+        if ctx.inbox.is_some() { return Ok(IssueState::CiWait); }
+        let url = repos.iter().find_map(|r| ctx.repo_state(r)?.pr.as_ref()).map(|p| p.url.clone());
+        self.ci_card(key, ctx, "CI has no result yet", json!({"url": url, "reason": format!(
+            "No result from CI of {} for over {hours} h after the push. DAT keeps checking and continues by itself when it passes. \
+            `retry` waits another {hours} h, `stop` ends the run and leaves the PR to you, and pasted CI output goes to the team.", repos.join(", "))}))
+    }
+
+    /// The run's one CI card: opened, or brought up to date while it waits for its answer.
+    fn ci_card(&self, key: &str, ctx: &mut Ctx, title: &str, body: Value) -> Result<IssueState> {
+        let title = format!("{key}: {title}");
+        match &ctx.inbox {
+            Some(id) => self.db(|c| {
+                c.execute("UPDATE inbox SET title=?2, body_json=?3 WHERE id=?1 AND state='open'", params![id, title, body.to_string()])?;
+                Ok(())
+            })?,
+            None => ctx.inbox = Some(self.inbox_add(key, "ci_failure", &title, body)?),
+        }
+        Ok(IssueState::CiWait)
     }
 
     /// `ci_failure` for several red MRs: every one with a fresh log goes to the manager in one
@@ -377,14 +410,7 @@ impl App {
         let body = json!({"url": waiting[0].1, "repos": waiting.iter().map(|(n, u, _)| json!({"repo": n, "url": u})).collect::<Vec<_>>(),
             "reason": format!("{}\nDAT keeps checking CI and continues automatically when it passes. \
             Paste the failed step's output to diagnose it, or retry after restoring log access.", lines.join("\n"))});
-        match &ctx.inbox {
-            Some(id) => self.db(|c| {
-                c.execute("UPDATE inbox SET body_json=?2 WHERE id=?1 AND state='open'", params![id, body.to_string()])?;
-                Ok(())
-            })?,
-            None => ctx.inbox = Some(self.inbox_add(key, "ci_failure", &format!("{key}: CI needs failure details"), body)?),
-        }
-        Ok(IssueState::CiWait)
+        self.ci_card(key, ctx, "CI needs failure details", body)
     }
 
     pub(super) fn ci_failure(&self, key: &str, ctx: &mut Ctx, head: &str, url: &str, log: Result<String>) -> Result<IssueState> {
@@ -406,14 +432,7 @@ impl App {
         ctx.note = Some(format!("Waiting for CI evidence: {reason}"));
         let body = json!({"url": url, "reason": format!("{reason}\nDAT keeps checking CI and continues automatically when it passes. \
             Paste the failed step's output to diagnose it, or retry after restoring log access.")});
-        match &ctx.inbox {
-            Some(id) => self.db(|c| {
-                c.execute("UPDATE inbox SET body_json=?2 WHERE id=?1 AND state='open'", params![id, body.to_string()])?;
-                Ok(())
-            })?,
-            None => ctx.inbox = Some(self.inbox_add(key, "ci_failure", &format!("{key}: CI needs failure details"), body)?),
-        }
-        Ok(IssueState::CiWait)
+        self.ci_card(key, ctx, "CI needs failure details", body)
     }
 
     /// `pr_ready` for a run with writable peers: every active MR leaves draft, one tracker

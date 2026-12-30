@@ -100,7 +100,7 @@ impl Tracker {
                     };
                     return Ok(Tracker::Acli { base, me });
                 };
-                let http = reqwest::Client::new();
+                let http = reqwest::Client::builder().timeout(crate::net::CALL_TIMEOUT).build()?;
                 let base = p.tracker.base_url.trim_end_matches('/').to_string();
                 let me: Value = http
                     .get(format!("{base}/rest/api/3/myself"))
@@ -239,7 +239,9 @@ impl Tracker {
 }
 
 async fn acli(args: &[&str]) -> Result<Value> {
-    let out = tokio::process::Command::new("acli").args(args).output().await
+    let call = tokio::process::Command::new("acli").args(args).kill_on_drop(true).output();
+    let out = tokio::time::timeout(crate::net::CALL_TIMEOUT, call).await
+        .map_err(|_| crate::net::Offline(format!("acli {} timed out", args[..3.min(args.len())].join(" "))))?
         .context("running acli (https://developer.atlassian.com/cloud/acli/)")?;
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).to_string() + &String::from_utf8_lossy(&out.stdout);
@@ -372,6 +374,19 @@ mod tests {
                 .map(|(by_me, b)| Comment { id: String::new(), by_me, body: b.into(), author: String::new(), created: String::new() })
                 .collect(),
         }
+    }
+
+    /// Virtual time: the wait takes no real time, and a call without a limit fails here.
+    #[tokio::test(start_paused = true)]
+    async fn a_jira_that_never_answers_is_a_lost_connection() {
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let tmp = tempfile::tempdir().unwrap();
+        profile::test_bundle(tmp.path(), &format!("tracker: {{kind: jira, base_url: 'http://{}', trigger_keyword: '@x'}}\n", silent.local_addr().unwrap()), "{}\n");
+        std::fs::write(tmp.path().join(".env"), "JIRA_EMAIL=e@example.com\nJIRA_TOKEN=t\n").unwrap();
+        let p = profile::load(tmp.path(), "t").unwrap();
+        let limit = crate::net::CALL_TIMEOUT * 2;
+        let Err(e) = tokio::time::timeout(limit, Tracker::connect(tmp.path(), &p)).await.expect("the call has a time limit") else { panic!("connected") };
+        assert!(crate::net::is_offline(&e), "{e:#}");
     }
 
     #[test]

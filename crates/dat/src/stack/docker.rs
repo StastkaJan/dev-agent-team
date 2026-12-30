@@ -1,6 +1,7 @@
 use super::*;
 
-pub(super) const EXEC_TIMEOUT: Duration = Duration::from_secs(3600);
+/// How long one check may run, in a box or in its own container.
+pub(crate) const EXEC_TIMEOUT: Duration = Duration::from_secs(3600);
 /// How long a box waits for capacity, and how often it looks again. Short in unit tests, so
 /// a box test never waits hours on someone else's box.
 pub(super) const WAIT_LIMIT: Duration = Duration::from_secs(if cfg!(test) { 60 } else { 2 * 3600 });
@@ -19,7 +20,7 @@ pub(super) async fn docker_async(args: &[String], timeout: Duration) -> Result<(
 }
 
 /// Output so far, then the timeout note on its own line.
-pub(super) fn with_timeout_note(text: &str, note: &str) -> String {
+pub(crate) fn with_timeout_note(text: &str, note: &str) -> String {
     if text.is_empty() || text.ends_with('\n') { format!("{text}{note}") } else { format!("{text}\n{note}") }
 }
 
@@ -27,6 +28,13 @@ pub(super) fn with_timeout_note(text: &str, note: &str) -> String {
 /// is then what the command printed so far. Only the `docker` client is killed on timeout;
 /// what it started keeps running.
 pub(super) async fn docker_timed(args: &[String], timeout: Duration) -> Result<(Option<bool>, String)> {
+    let mut docker = tokio::process::Command::new("docker");
+    docker.args(args);
+    run_timed(docker, timeout).await
+}
+
+/// `docker_timed` for a command already built.
+pub(crate) async fn run_timed(mut command: tokio::process::Command, timeout: Duration) -> Result<(Option<bool>, String)> {
     use std::sync::{Arc, Mutex};
     fn pump<R: tokio::io::AsyncRead + Unpin + Send + 'static>(r: Option<R>, buf: Arc<Mutex<Vec<u8>>>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
@@ -38,7 +46,7 @@ pub(super) async fn docker_timed(args: &[String], timeout: Duration) -> Result<(
             }
         })
     }
-    let mut child = tokio::process::Command::new("docker").args(args).kill_on_drop(true)
+    let mut child = command.kill_on_drop(true)
         .stdin(std::process::Stdio::null()).stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped()).spawn()?;
     let buf = Arc::new(Mutex::new(Vec::new()));
     let (mut out, mut err) = (pump(child.stdout.take(), buf.clone()), pump(child.stderr.take(), buf.clone()));

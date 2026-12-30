@@ -266,7 +266,7 @@ a local dependency overlay does not verify the packages CI installs from the loc
 
 - `REGISTRIES` (npm, yarn, packagist always allowed) [crates/dat/src/gates.rs:10](../../crates/dat/src/gates.rs#L10); `OUTPUT_TAIL = 6000` bytes [:11](../../crates/dat/src/gates.rs#L11), `tail` [:14](../../crates/dat/src/gates.rs#L14).
 - `GateResult { name, ok, output }` [:21](../../crates/dat/src/gates.rs#L21); `report` (for `dat stack gate`) [:29](../../crates/dat/src/gates.rs#L29).
-- `run_cmd`: `docker run --rm --init`, `--read-only`, tmpfs `/tmp` 2g, `--cap-drop ALL`, `no-new-privileges`, 4g memory, 2 CPUs, per-gate proxy key, worktree at `/work`, `CI=true` [:38](../../crates/dat/src/gates.rs#L38).
+- `run_cmd`: `docker run --rm --init`, `--read-only`, tmpfs `/tmp` 2g, `--cap-drop ALL`, `no-new-privileges`, 4g memory, 2 CPUs, per-gate proxy key, worktree at `/work`, `CI=true`; past 3600 s it fails and its container is removed, like a box gate [:38](../../crates/dat/src/gates.rs#L38).
 - `marker(wt)` = `<wt>.setup-done` [:112](../../crates/dat/src/gates.rs#L112); `deps_stamp` hashes setup commands plus manifests and lockfiles at top level and one dir down [:118](../../crates/dat/src/gates.rs#L118).
 - `run_host`: `sh -c` in the worktree, provider token as `GITHUB_TOKEN`/`GITLAB_TOKEN`, git hooks and fsmonitor off, 900 s timeout [:146](../../crates/dat/src/gates.rs#L146).
 - `setup` [:176](../../crates/dat/src/gates.rs#L176), `tests` [:199](../../crates/dat/src/gates.rs#L199), `green` (lint, typecheck, test, build; stop at first failure) [:210](../../crates/dat/src/gates.rs#L210).
@@ -373,7 +373,7 @@ flowchart TD
   I -- "yes, no active steps" --> A
   I -- "yes, steps active" --> W1["sleep 1 s"] --> I
   I -- no --> J{"now >= next_poll?"}
-  J -- yes --> K["poll and poll_reviews, next in 300 s"]
+  J -- yes --> K["spawn poll and poll_reviews (one pass at a time), next in 300 s"]
   J -- no --> L
   K --> L{"now >= next_reap?"}
   L -- yes --> M["spawn reap_boxes, every 60 s"]
@@ -669,7 +669,8 @@ sequenceDiagram
 An unreadable CI log retains its retrieval error in the `ci_failure` card instead of sending
 an agent to guess at source changes. DAT polls the published commit every 60 seconds and
 automatically continues, closing the card, when CI passes. Paste the failed step's output
-to start a repair, `retry` to fetch the status/log again, or `stop` to end the run.
+to start a repair, `retry` to fetch the status/log again, or `stop` to end the run. CI without a
+result for 2 hours after the push (`CI_SLOW_SECS`) opens the same card once; `retry` waits again.
 The last attempted commit/execution is persisted as `ctx.ci_fix`, so a restart does not
 repeat the same repair. A known failure is never treated as absent CI after the 30-minute grace period.
 
@@ -803,6 +804,9 @@ flowchart TD
 `select` [pool.rs:21](../../crates/dat/src/pool.rs#L21). Stream signals update state through `apply` ([pool.rs:82](../../crates/dat/src/pool.rs#L82)): a `rate_limit_event` stores both window utilizations and reset times and sets `available`, `saturating` (any window at or over 0.9) or `exhausted` with `until`; an API error classified `Auth` marks `invalid` (never comes back on its own); a `Quota` error without a prior `exhausted` sets `until = now + 5 h`. `WAITING_QUOTA` is re-checked on every tick with `quota_available` (a credential of the provider the waiting role uses now) and returns to `prev_state` ([flow/step.rs:286](../../crates/dat/src/flow/step.rs#L286), [flow/step.rs:289](../../crates/dat/src/flow/step.rs#L289)). Per-job quota estimates for the app come from `dat_core::quota::per_job`.
 
 ### Tracker polling
+
+Runs beside the loop (`poll_beside`), so a tracker or Git host that doesn't answer holds up no
+step. Each call to one is given up as a lost connection after 45 s (`net::CALL_TIMEOUT`).
 
 ```mermaid
 flowchart TD

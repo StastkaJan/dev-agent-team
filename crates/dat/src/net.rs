@@ -20,6 +20,9 @@ impl std::fmt::Display for LoggedOut {
 }
 impl std::error::Error for LoggedOut {}
 
+/// One call to a tracker or Git host: past this it is a lost connection, not a hang.
+pub const CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
+
 /// CLI stderr (bkt, acli, docker) that means the network is down, lowercase.
 pub const NETWORK_PATTERNS: &[&str] = &[
     "dial tcp", "no such host", "lookup ", "connection refused", "connection reset", "i/o timeout",

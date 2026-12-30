@@ -17,3 +17,17 @@ jobs:
         env:
           # ADR 0041: the line-budget baseline is compared with the PR base or the previous push
           FILE_LINES_BASE: ${{ github.event_name == 'pull_request' && format('origin/{0}', github.base_ref) || github.event.before }}
+  app:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v6
+        with:
+          package_json_file: app/package.json
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 24
+      - run: cd app && pnpm install --frozen-lockfile && pnpm exec tsc && pnpm check
