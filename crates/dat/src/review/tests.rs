@@ -8,9 +8,15 @@ fn review_checks_run_only_where_they_can() {
     assert_eq!(review_checks_skip(&repo("commands: {test: t}"), false), None);
     assert_eq!(review_checks_skip(&repo("commands: {test: t}"), true), None, "a worker runs plain checks");
     let host = repo("commands: {test: t, setup_host: npm ci}");
-    assert_eq!(review_checks_skip(&host, false), None);
-    let skipped = review_checks_skip(&host, true).unwrap();
-    assert!(skipped[0]["ok"].is_null() && skipped[0]["tail"].as_str().unwrap().contains("setup_host"), "{skipped:?}");
+    let allowed = repo("commands: {test: t, setup_host: npm ci, setup_host_in_reviews: true}");
+    let refused = repo("commands: {test: t, setup_host: npm ci, setup_host_in_reviews: false}");
+    assert_eq!(review_checks_skip(&allowed, false), None);
+    for (repo, worker, why) in [(&host, false, "setup_host_in_reviews: true"), (&refused, false, "setup_host_in_reviews: true"),
+        (&host, true, "on a worker"), (&allowed, true, "on a worker")] {
+        let skipped = review_checks_skip(repo, worker).unwrap();
+        assert!(skipped[0]["ok"].is_null() && skipped[0]["tail"].as_str().unwrap().contains(why), "{skipped:?}");
+    }
+    assert_eq!(review_checks_skip(&repo("commands: {setup_host: npm ci}"), false), Some(vec![]), "no checks: nothing shown");
 }
 
 #[test]

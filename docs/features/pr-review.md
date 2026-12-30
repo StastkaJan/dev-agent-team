@@ -8,7 +8,7 @@
 - Multi-lens independent reviewers, verifier per finding, gap hunter for missed files, bounded rounds.
 - Drafted inline comments you edit, then Approve / Request changes / Comment only / Skip.
 - Nothing is posted until you submit. Posting is recorded per comment (no double posts).
-- Runs the repo's checks once per pass, in containers. A repo with `setup_host` runs that command on your machine, on the PR's code: only for repos where you trust everyone who can open a PR.
+- Runs the repo's checks once per pass, in containers. For a repo with `setup_host`, which would run the PR's install scripts on your machine, the checks run only after you allow it with `commands.setup_host_in_reviews: true`.
 - Incremental pass on new commits; optional auto-start (`review.auto`).
 
 ## Flow charts

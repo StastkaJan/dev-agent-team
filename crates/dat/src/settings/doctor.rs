@@ -1,5 +1,14 @@
 use super::*;
 
+/// A repo whose reviews skip its checks until someone decides about `setup_host` (ADR 0042).
+pub(super) fn review_checks_row(name: &str, repo: &profile::Repo) -> Option<Value> {
+    let c = &repo.commands;
+    (c.setup_host.is_some() && c.setup_host_in_reviews.is_none() && crate::gates::check_commands(repo).next().is_some())
+        .then(|| json!({"name": format!("Review checks ({name})"), "ok": true, "warn": true, "detail":
+            "PR reviews don't run this repository's checks: its setup_host would run the PR's install scripts on this machine. \
+                Set `commands.setup_host_in_reviews` to true to allow that, or to false to keep it off"}))
+}
+
 /// The `agent_shell` rows of `dat doctor` for one repo: a warning listing what agents can read
 /// and a failure per `from` file that is missing or open to others.
 pub(super) fn agent_shell_rows(name: &str, stack: &profile::Stack) -> Vec<Value> {
@@ -185,8 +194,9 @@ pub fn doctor(root: &Path) -> Result<Vec<Value>> {
     for (name, _) in p.repos.iter().filter(|(_, r)| r.stack.is_none() && r.commands.setup_host.is_some()
         && r.commands.setup_host_why.as_deref().is_none_or(|w| w.trim().is_empty())) {
         out.push(warn(&format!("setup_host ({name})"),
-            "setup_host runs on the host with your Git token, in the agent-edited worktree and in the checkout of a PR you review (its install scripts included); prefer setup (runs in a container)".into()));
+            "setup_host runs on the host with your Git token, in the agent-edited worktree; prefer setup (runs in a container)".into()));
     }
+    out.extend(p.repos.iter().filter_map(|(name, r)| review_checks_row(name, r)));
     match mcp {
         None => {}
         Some(Err(e)) => out.push(fail("MCP config", e)),

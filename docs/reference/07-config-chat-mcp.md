@@ -784,7 +784,8 @@ redaction or audit (`via: prefetch`). Refs: `prefetch` [mcp/mod.rs:767](../../cr
 | `base` | `master` | Base branch; empty means the checkout's default branch. |
 | `layout.src` / `layout.tests` | `src` / `tests` | Substituted for `{src}`, `{tests}` in agent workspace paths. |
 | `image` | `dat/agent-base` | Toolchain image for gates. |
-| `commands.setup_host`, `setup`, `test`, `lint`, `typecheck`, `build` | none | Gate commands; `setup_host` runs on the host with the Git token, also in the checkout of a PR you review. |
+| `commands.setup_host`, `setup`, `test`, `lint`, `typecheck`, `build` | none | Gate commands; `setup_host` runs on the host with the Git token. |
+| `commands.setup_host_in_reviews` | unset | `true`: a PR review runs `setup_host` too, in the PR's checkout. Otherwise it stores "checks not run"; `false` also silences the doctor row (ADR 0042). |
 | `pr` | empty | Per-repo `PrRules`. |
 | `uat` | null | `none` or a map (deploy, testing_url, ...). |
 | `egress` | `[]` | Extra allowlisted hosts for agents and gates. |

@@ -117,7 +117,8 @@ impl App {
 
 /// What `ReviewContext` stores instead of running the repo's checks (ADR 0037 decision 4), or
 /// `None` when they run: no checks → nothing; `stack:` → not run (a review is no box state);
-/// a worker with `setup_host` → not run (workers refuse it).
+/// `setup_host` → not run on a worker (workers refuse it), and here only where the repo allows it,
+/// because it would run the PR's install scripts on the member's machine (ADR 0042).
 pub(super) fn review_checks_skip(repo: &crate::profile::Repo, worker: bool) -> Option<Vec<Value>> {
     let not_run = |why: &str| Some(vec![json!({"name": "checks", "ok": null, "tail": why})]);
     if crate::gates::check_commands(repo).next().is_none() {
@@ -126,6 +127,9 @@ pub(super) fn review_checks_skip(repo: &crate::profile::Repo, worker: bool) -> O
         not_run("the repository has a stack box, and reviews don't start one yet")
     } else if worker && repo.commands.setup_host.is_some() {
         not_run("the review runs on a worker, and this repository's setup_host runs only on the local host")
+    } else if repo.commands.setup_host.is_some() && repo.commands.setup_host_in_reviews != Some(true) {
+        not_run("this repository's setup_host would run the PR's install scripts on your machine; \
+            to allow that, set `commands.setup_host_in_reviews: true` in repos.yaml")
     } else {
         None
     }

@@ -55,10 +55,13 @@ async fn scripted_review_run_reaches_review_watch() {
     assert!(!exec.roles.lock().unwrap().is_empty(), "no reviewer ran");
 }
 
-/// ADR 0037: a repo with checks runs them once in `ReviewContext`; every reviewer reads them.
+/// ADR 0037: a repo with checks runs them once in `ReviewContext`; every reviewer reads them. With
+/// `setup_host` they run only where the repo allows it, and the reason is read instead (ADR 0042).
 #[tokio::test]
 async fn a_review_runs_the_repos_checks_once_and_reviewers_read_them() {
-    for (extra, want) in [("  commands: {test: 'npm test'}\n", true), ("", false)] {
+    for (extra, want) in [("  commands: {test: 'npm test'}\n", "ran"), ("", "none"),
+        ("  commands: {test: 'npm test', setup_host: 'npm ci'}\n", "not run"),
+        ("  commands: {test: 'npm test', setup_host: 'npm ci', setup_host_in_reviews: true}\n", "ran")] {
         let (tmp, mut app, _, src) = root_with(extra);
         let exec = Scripted::new("review", Some(Arc::new(LocalExecutor::new(tmp.path(), app.profile.boxes.clone()))));
         app.local = Some(exec.clone());
@@ -81,13 +84,14 @@ async fn a_review_runs_the_repos_checks_once_and_reviewers_read_them() {
         assert!(!reviewers.is_empty(), "no reviewer ran");
         for (role, input) in reviewers {
             let checks = input["checks"].as_array().cloned().unwrap_or_default();
-            if want {
-                assert_eq!(checks, [json!({"name": "green", "ok": true, "tail": src.display().to_string()})], "{role}");
-            } else {
-                assert!(checks.is_empty(), "{role}: {checks:?}");
+            match want {
+                "ran" => assert_eq!(checks, [json!({"name": "green", "ok": true, "tail": src.display().to_string()})], "{role}"),
+                "none" => assert!(checks.is_empty(), "{role}: {checks:?}"),
+                _ => assert!(checks.len() == 1 && checks[0]["ok"].is_null()
+                    && checks[0]["tail"].as_str().unwrap().contains("setup_host_in_reviews"), "{role}: {checks:?}"),
             }
         }
-        assert_eq!(app.load(&key).unwrap().2.review.unwrap().checks.is_empty(), !want);
+        assert_eq!(app.load(&key).unwrap().2.review.unwrap().checks.is_empty(), want == "none");
     }
 }
 

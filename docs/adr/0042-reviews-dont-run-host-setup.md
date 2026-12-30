@@ -1,9 +1,9 @@
 # 0042. A PR review doesn't run `setup_host` unless the repo allows it
 
-- Status: proposed
+- Status: accepted (2026-12-30, Jan Šťástka in chat)
 - Date: 2026-12-30
 - Deciders: Jan Šťástka (agent-drafted)
-- Would supersede, once accepted: in [0037](0037-review-runs-the-repo.md), the `setup_host` sentence
+- Supersedes: in [0037](0037-review-runs-the-repo.md), the `setup_host` sentence
   of decision 1, the reasons listed in decision 4, and the `setup_host` half of the threat row.
   The rest of 0037 stays.
 
@@ -35,7 +35,7 @@ repository anyone can open a PR.
 4. Keep today's behaviour and only warn.
 
 ## Decision
-Option 1, proposed.
+Option 1.
 - `review_checks_skip` returns "not run" for a repo with `setup_host` and without the setting, on this
   machine as it already does on a worker. The reason names the setting.
 - Checks aren't run without the host setup: with dependencies missing they would be red for a
@@ -45,7 +45,8 @@ Option 1, proposed.
 ## Consequences
 - Good: reviewing a stranger's PR runs none of its code outside a container.
 - Bad: a team that sets `setup_host` loses the review's checks after updating, until it adds the line.
-  `dat doctor` names those repos, and the release notes say it.
+  `dat doctor` names those repos until the setting is there; `false` keeps the checks off and
+  silences the row.
 - With the setting on, the risk of 0037's threat row is accepted for that repo, by name.
 
 ## Exit check

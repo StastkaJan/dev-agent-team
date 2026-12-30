@@ -72,3 +72,15 @@ fn doctor_mcp_rows_follow_the_profile_mcp_yaml() {
     std::fs::write(root.join("profiles/p/mcp.yaml"), "servers:\n  loki: {url: http://x, tools: {q: {}}}\n").unwrap();
     assert!(matches!(mcp_doctor_scope(crate::mcp::load(root, "p")), Some(Ok(c)) if c.servers.contains_key("loki")));
 }
+
+#[test]
+fn a_repo_whose_reviews_skip_its_checks_is_listed_until_decided() {
+    let row = |commands: &str| review_checks_row("web", &serde_yaml::from_str(&format!("vcs: local\ncommands: {{{commands}}}")).unwrap());
+    let r = row("test: t, setup_host: npm ci").expect("undecided");
+    assert_eq!((r["name"].as_str(), r["warn"].as_bool()), (Some("Review checks (web)"), Some(true)));
+    assert!(r["detail"].as_str().unwrap().contains("commands.setup_host_in_reviews"));
+    for decided in ["test: t, setup_host: npm ci, setup_host_in_reviews: true", "test: t, setup_host: npm ci, setup_host_in_reviews: false",
+        "test: t", "setup_host: npm ci"] {
+        assert!(row(decided).is_none(), "{decided}");
+    }
+}

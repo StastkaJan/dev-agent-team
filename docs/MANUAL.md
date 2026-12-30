@@ -871,10 +871,17 @@ A repository with `setup_host` runs on the laptop only, because `setup_host` use
 git and npm credentials.
 
 **Careful with `setup_host` when other people open PRs.** It runs on your machine, outside any
-container, with your Git token. A PR review runs it too, in the PR's checkout, so an `npm ci` there
-also runs the install scripts the PR brings. Set it only for repositories where you trust everyone
-who can open a PR; otherwise use `setup`, which runs in a container
-([ADR 0042](adr/0042-reviews-dont-run-host-setup.md) proposes to switch it off in reviews).
+container, with your Git token. In the checkout of a PR, an `npm ci` would also run the install
+scripts the PR brings. So a PR review doesn't run it, and says "checks not run" instead
+([ADR 0042](adr/0042-reviews-dont-run-host-setup.md)). Two ways to get the checks back: move the
+command to `setup`, which runs in a container, or, where you trust everyone who can open a PR,
+allow it for that repository in `repos.yaml`:
+
+```yaml
+commands:
+  setup_host: npm ci --ignore-scripts
+  setup_host_in_reviews: true   # false keeps it off and silences the `dat doctor` row
+```
 
 A worker with a `command:` instead of `ssh:` works too: setup runs its shell commands
 through the part of `command:` before `dat … worker rpc`. That command must never prompt on
