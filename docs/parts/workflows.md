@@ -222,7 +222,7 @@ Each outbound step is an effect with an idempotency key ([ADR 0013](../adr/0013-
 | `CiWait` | Poll CI of the pushed commit every 60 s. Failure with a new, readable log → fix round (Chunks / Planning) with the log; unreadable log or a failure already attempted → `ci_failure` interruption (paste output · `retry` · `stop`) while polling continues; CI green closes it | Last attempted commit + execution stored, so a restart doesn't repeat a fix |
 | `Uat` (only when the repo has `uat.testing_url`) | Resolve the testing URL (from the CI bot's PR comment or a command; unresolvable → `needs_info`); optional `ready_check` probe; [browser check](#browser-check) in `web-crawl`; findings verified like review findings | URL + head SHA |
 | leaving `CiWait`/`Uat` | Mark the PR ready (PRs stay draft until UAT when `draft_until_uat`); tracker comment from the profile template once if `comment_on_pr` (not for chat runs); open the `remote_review` check | `pr.commented`; comment marker |
-| `RemoteReview` | Poll PR state and comments every 10 min; new non-empty comments → Planning with them; merged → Done; closed → Done | Seen comment ids |
+| `RemoteReview` | Poll PR state and comments every 10 min (on GitHub also people's inline comments and review texts, not a review bot's: it answers every push); new non-empty comments → Planning with them; merged → Done; closed → Done | Seen comment ids |
 
 **Push lease** (from `main`, 2026-11-11): the lease is what the run knows the remote branch
 holds: a continued PR's tip it built on or rebased onto, then its own last push; `None` for a new

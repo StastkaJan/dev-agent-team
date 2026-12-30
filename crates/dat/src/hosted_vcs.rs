@@ -305,13 +305,18 @@ impl Hosted {
             .collect())
     }
 
+    /// Everything people wrote on the PR, oldest first.
     pub async fn pr_comments(&self, repo: &Repo, name: &str, id: u64) -> Result<Vec<Comment>> {
         let path = match self.provider {
             Provider::Github => format!("{}/issues/{id}/comments", self.repo_path(repo, name)),
             Provider::Gitlab => format!("{}/{id}/notes", self.prs(repo, name)),
         };
+        let mut comments = match self.provider {
+            Provider::Github => self.github_review_comments(repo, name, id).await?,
+            Provider::Gitlab => vec![],
+        };
         let rows = self.pages(&path, None).await?;
-        Ok(rows
+        comments.extend(rows
             .iter()
             .map(|v| Comment {
                 id: v["id"].to_string(),
@@ -326,8 +331,43 @@ impl Hosted {
                 .unwrap_or_default()
                 .into(),
                 created: v["created_at"].as_str().unwrap_or_default().into(),
+            }));
+        comments.sort_by(|a, b| a.created.cmp(&b.created));
+        Ok(comments)
+    }
+
+    /// GitHub's other two comment lists: inline comments and the texts of submitted reviews.
+    /// Their ids overlap with the conversation's, so they get a prefix. People's only: a review
+    /// bot answers every push, which would send the run round until its planning limit.
+    async fn github_review_comments(&self, repo: &Repo, name: &str, id: u64) -> Result<Vec<Comment>> {
+        let base = format!("{}/{id}", self.prs(repo, name));
+        let reviews = self.pages(&format!("{base}/reviews"), None).await?;
+        let comment = |v: &Value, kind: &str, created: &str, body: String| Comment {
+            id: format!("{kind}-{}", v["id"]),
+            by_me: false,
+            body,
+            author: v["user"]["login"].as_str().unwrap_or_default().into(),
+            created: v[created].as_str().unwrap_or_default().into(),
+        };
+        let person = |v: &&Value| v["user"]["type"] != "Bot";
+        // The member's own unsent review is visible to their token; a dismissed one no longer counts.
+        let skipped: Vec<&Value> = reviews.iter().filter(|r| r["state"] == "PENDING" || r["state"] == "DISMISSED").map(|r| &r["id"]).collect();
+        let mut out: Vec<Comment> = self.pages(&format!("{base}/comments"), None).await?.iter()
+            .filter(person)
+            .filter(|v| !skipped.contains(&&v["pull_request_review_id"]))
+            .map(|v| {
+                let line = v["line"].as_u64().or(v["original_line"].as_u64()).map(|l| format!(":{l}")).unwrap_or_default();
+                let body = format!("`{}{line}` {}", v["path"].as_str().unwrap_or_default(), v["body"].as_str().unwrap_or_default());
+                comment(v, "inline", "created_at", body)
             })
-            .collect())
+            .collect();
+        // An approval's text ("LGTM") asks for nothing.
+        out.extend(reviews.iter()
+            .filter(person)
+            .filter(|v| matches!(v["state"].as_str(), Some("CHANGES_REQUESTED" | "COMMENTED")))
+            .map(|v| comment(v, "review", "submitted_at", v["body"].as_str().unwrap_or_default().into()))
+            .filter(|c| !c.body.is_empty()));
+        Ok(out)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -836,6 +876,43 @@ mod tests {
         assert_eq!((pr.id, pr.url.as_str()), (4, "https://gitlab.com/group/calc/-/merge_requests/4"));
         let requests = server.await.unwrap();
         assert!(requests[0].starts_with("GET /projects/group%2Fcalc/merge_requests?state=opened&source_branch=feat%2FP-1 "), "{}", requests[0]);
+    }
+
+    /// GitHub keeps a PR's feedback in three lists: the conversation, inline comments, reviews.
+    #[tokio::test]
+    async fn github_pr_comments_include_inline_comments_and_review_texts() {
+        let by = |login: &str| json!({"login": login, "type": "User"});
+        let bot = json!({"login": "reviewer[bot]", "type": "Bot"});
+        let (vcs, server) = routed(Provider::Github, 3, vec![
+            ("/issues/4/comments", json!([{"id": 1, "body": "please add a test", "user": by("ann"), "created_at": "t3"}])),
+            ("/pulls/4/comments", json!([
+                {"id": 1, "body": "off by one", "path": "src/a.rs", "line": 7, "user": by("bob"), "created_at": "t1", "pull_request_review_id": 10},
+                {"id": 2, "body": "moved since", "path": "src/a.rs", "line": null, "original_line": 3, "user": by("bob"), "created_at": "t2", "pull_request_review_id": 10},
+                {"id": 3, "body": "whole file", "path": "src/b.rs", "line": null, "user": by("bob"), "created_at": "t2", "pull_request_review_id": 10},
+                {"id": 4, "body": "my unsent draft", "path": "src/a.rs", "line": 9, "user": by("me"), "created_at": "t2", "pull_request_review_id": 11},
+                {"id": 5, "body": "withdrawn", "path": "src/a.rs", "line": 9, "user": by("bob"), "created_at": "t2", "pull_request_review_id": 14},
+                {"id": 6, "body": "nit", "path": "src/a.rs", "line": 9, "user": bot, "created_at": "t2", "pull_request_review_id": 15}])),
+            ("/pulls/4/reviews", json!([
+                {"id": 10, "body": "split this function", "state": "CHANGES_REQUESTED", "user": by("bob"), "submitted_at": "t2"},
+                {"id": 11, "body": "unsent", "state": "PENDING", "user": by("me")},
+                {"id": 12, "body": "LGTM", "state": "APPROVED", "user": by("ann"), "submitted_at": "t4"},
+                {"id": 13, "body": "", "state": "COMMENTED", "user": by("ann"), "submitted_at": "t4"},
+                {"id": 14, "body": "withdrawn too", "state": "DISMISSED", "user": by("bob"), "submitted_at": "t4"},
+                {"id": 15, "body": "summary", "state": "COMMENTED", "user": bot, "submitted_at": "t4"}])),
+        ]).await;
+        let repo: Repo = serde_yaml::from_str("vcs: github\nworkspace: org\nbase: main").unwrap();
+        let got: Vec<(String, String, String)> = vcs.pr_comments(&repo, "calc", 4).await.unwrap()
+            .into_iter().map(|c| (c.id, c.author, c.body)).collect();
+        let want = [
+            // Ids of the three lists overlap; a conversation comment keeps the id runs have already stored as seen.
+            ("inline-1", "bob", "`src/a.rs:7` off by one"),
+            ("inline-2", "bob", "`src/a.rs:3` moved since"),
+            ("inline-3", "bob", "`src/b.rs` whole file"),
+            ("review-10", "bob", "split this function"),
+            ("1", "ann", "please add a test"),
+        ].map(|(a, b, c)| (a.to_string(), b.to_string(), c.to_string()));
+        assert_eq!(got, want);
+        assert!(server.await.unwrap().iter().all(|r| r.starts_with("GET /repos/org/calc/")));
     }
 
     #[tokio::test]
