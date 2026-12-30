@@ -43,8 +43,7 @@ impl Vcs {
                     Auth::Secret { user, token, .. } => Some((user, token)),
                     Auth::CliToken { .. } | Auth::Cli { .. } => None,
                 };
-                // The same timeout as hosted_vcs.rs: a stalled request is a lost connection, not a hang.
-                let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(45)).build()?;
+                let http = reqwest::Client::builder().timeout(crate::net::CALL_TIMEOUT).build()?;
                 Ok(Vcs::Bitbucket { http, auth })
             }
             other => bail!("unknown vcs {other}"),

@@ -400,6 +400,66 @@ fn recover_removes_only_this_roots_jobs() {
     assert_eq!(super::jobs_to_recover(root, &ps), ["a", "b", "c"]);
 }
 
+/// One run's damaged checkout is that run's problem: the others are still put back and dat starts.
+#[test]
+fn a_damaged_checkout_escalates_only_its_run() {
+    let tmp = tempfile::tempdir().unwrap();
+    super::profile::test_bundle(tmp.path(), "{}\n", "calc: {vcs: local}\n");
+    let app = super::test_app(tmp.path(), super::profile::load(tmp.path(), "t").unwrap(), super::db::open(&tmp.path().join("data/state.db")).unwrap());
+    let wt = |key: &str| tmp.path().join("data/worktrees").join(key);
+    let src = tmp.path().join("src");
+    std::fs::create_dir(&src).unwrap();
+    super::sh_git(&src, &["init", "-q", "-b", "main"]);
+    std::fs::write(src.join("a"), "committed").unwrap();
+    super::sh_git(&src, &["add", "."]);
+    super::sh_git(&src, &["commit", "-qm", "init"]);
+    for key in ["BAD-1", "BAD-2", "OK-1", "ROW-1"] {
+        let issue: super::Issue = serde_json::from_value(serde_json::json!({"key": key, "summary": "s"})).unwrap();
+        app.db(|c| super::enqueue(c, &issue, "test")).unwrap();
+        crate::git::prepare(&src, &wt(key), &format!("w-{key}"), "main").unwrap();
+        std::fs::write(wt(key).join("a"), "half-written").unwrap();
+        let mut ctx = super::Ctx { repo: Some("calc".into()), ..Default::default() };
+        ctx.main.worktree = Some(wt(key));
+        let state = if key == "BAD-2" { IssueState::LocalReview } else { IssueState::Planning };
+        app.save_unchecked(key, IssueState::Detected, state, None, &ctx).unwrap();
+        if key.starts_with("BAD") { std::fs::write(src.join(".git/worktrees").join(key).join("HEAD"), "garbage").unwrap(); }
+    }
+    app.db(|c| Ok(c.execute("UPDATE issues SET ctx='not json' WHERE key='ROW-1'", [])?)).unwrap();
+
+    for _ in 0..2 { app.reset_checkouts().unwrap(); } // dat restarted twice
+    let (state, prev, ctx) = app.load("BAD-1").unwrap();
+    assert_eq!((state, prev), (IssueState::Escalated, Some(IssueState::Planning)));
+    assert!(ctx.suspension.unwrap().reason.contains("is damaged"));
+    let cards: i64 = app.db(|c| Ok(c.query_row("SELECT COUNT(*) FROM inbox WHERE state='open'", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(cards, 1, "one card, however often dat restarts");
+    assert_eq!(app.load("BAD-2").unwrap().0, IssueState::LocalReview, "still waits for its answer");
+    assert_eq!(app.load("OK-1").unwrap().0, IssueState::Planning);
+    assert_eq!(std::fs::read_to_string(wt("OK-1").join("a")).unwrap(), "committed");
+}
+
+/// Asking a tracker that never answers happens beside the loop, one pass at a time.
+#[tokio::test]
+async fn polls_run_beside_the_loop_one_at_a_time() {
+    let tmp = tempfile::tempdir().unwrap();
+    super::profile::test_bundle(tmp.path(), "{}\n", "calc: {vcs: local}\n");
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let jira = |base: String| super::Tracker::Jira { http: reqwest::Client::new(), base, email: "e".into(), token: "t".into(), me: "m".into() };
+    let mut app = super::test_app(tmp.path(), super::profile::load(tmp.path(), "t").unwrap(), super::db::open(&tmp.path().join("data/state.db")).unwrap());
+    app.tracker = jira(format!("http://{}", silent.local_addr().unwrap()));
+    let app = std::sync::Arc::new(app);
+    let mut polling = None;
+    app.poll_beside(&mut polling);
+    let first = polling.as_ref().unwrap().id();
+    let (_held, _) = silent.accept().await.unwrap(); // it asked, and waits
+    app.poll_beside(&mut polling);
+    assert_eq!(polling.as_ref().unwrap().id(), first, "the pass that waits is the only one");
+    polling.as_ref().unwrap().abort();
+    let _ = polling.as_mut().unwrap().await;
+    app.poll_beside(&mut polling);
+    assert_ne!(polling.as_ref().unwrap().id(), first, "the next one runs once it ended");
+    polling.unwrap().abort();
+}
+
 #[test]
 fn boxes_only_live_in_gate_states() {
     use IssueState::*;

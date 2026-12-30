@@ -381,7 +381,7 @@ flowchart TD
   I -- "yes, no active steps" --> A
   I -- "yes, steps active" --> W1["sleep 1 s"] --> I
   I -- no --> J{"now >= next_poll?"}
-  J -- yes --> K["poll and poll_reviews, next in 300 s"]
+  J -- yes --> K["spawn poll and poll_reviews (one pass at a time), next in 300 s"]
   J -- no --> L
   K --> L{"now >= next_reap?"}
   L -- yes --> M["spawn reap_boxes, every 60 s"]
@@ -811,6 +811,9 @@ flowchart TD
 `select` [pool.rs:21](../../crates/dat/src/pool.rs#L21). Stream signals update state through `apply` ([pool.rs:66](../../crates/dat/src/pool.rs#L66)): a `rate_limit_event` stores both window utilizations and reset times and sets `available`, `saturating` (any window at or over 0.9) or `exhausted` with `until`; an API error classified `Auth` marks `invalid` (never comes back on its own); a `Quota` error without a prior `exhausted` sets `until = now + 5 h`. `WAITING_QUOTA` is re-checked on every tick with `quota_available` (any credential, either kind) and returns to `prev_state` ([flow/step.rs:283](../../crates/dat/src/flow/step.rs#L283), [flow/step.rs:286](../../crates/dat/src/flow/step.rs#L286)). Per-job quota estimates for the app come from `dat_core::quota::per_job`.
 
 ### Tracker polling
+
+Runs beside the loop (`poll_beside`), so a tracker or Git host that doesn't answer holds up no
+step. Each call to one is given up as a lost connection after 45 s (`net::CALL_TIMEOUT`).
 
 ```mermaid
 flowchart TD

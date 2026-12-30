@@ -74,22 +74,45 @@ impl App {
                     })?;
                 }
                 Some(h) if h != hash => {
-                    if self.active.lock().unwrap().contains(&issue.key) {
+                    // Claimed like a step, so none starts from the old text meanwhile.
+                    if !self.active.lock().unwrap().insert(issue.key.clone()) {
                         continue; // picked up next poll, after the running step saved
                     }
-                    let (state, prev, mut ctx) = self.load(&issue.key)?;
-                    ctx.issue = Some(issue.clone());
-                    let next = if state == IssueState::NeedsInfo { IssueState::Triage } else { state };
-                    self.save(&issue.key, state, next, prev, &ctx)?;
-                    self.db(|c| {
-                        c.execute("UPDATE issues SET content_hash=?2 WHERE key=?1", params![issue.key, hash])?;
-                        db::event(c, Some(&issue.key), None, "issue_updated", &json!({}))
-                    })?;
+                    let updated = self.update_issue(&issue, &hash);
+                    self.active.lock().unwrap().remove(&issue.key);
+                    updated?;
                 }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// The ticket's new text, for a run no step is working on.
+    fn update_issue(&self, issue: &Issue, hash: &str) -> Result<()> {
+        let (state, prev, mut ctx) = self.load(&issue.key)?;
+        ctx.issue = Some(issue.clone());
+        let next = if state == IssueState::NeedsInfo { IssueState::Triage } else { state };
+        self.save(&issue.key, state, next, prev, &ctx)?;
+        self.db(|c| {
+            c.execute("UPDATE issues SET content_hash=?2 WHERE key=?1", params![issue.key, hash])?;
+            db::event(c, Some(&issue.key), None, "issue_updated", &json!({}))
+        })
+    }
+
+    /// Asks the tracker and the Git hosts for new work beside the main loop, one pass at a time:
+    /// one that waits out a hung service doesn't hold up steps.
+    pub(super) fn poll_beside(self: &Arc<Self>, polling: &mut Option<tokio::task::JoinHandle<()>>) {
+        if polling.as_ref().is_some_and(|p| !p.is_finished()) { return; }
+        let app = self.clone();
+        *polling = Some(tokio::spawn(async move {
+            if let Err(e) = if app.profile.features().coding { app.poll().await } else { Ok(()) } {
+                eprintln!("poll failed: {e:#}");
+            }
+            if let Err(e) = if app.profile.features().reviews { app.poll_reviews().await } else { Ok(()) } {
+                eprintln!("review poll failed: {e:#}");
+            }
+        }));
     }
 
     /// Boxes that outlived a serve restart may have left root-owned files that would make
@@ -177,13 +200,23 @@ impl App {
             let _ = std::process::Command::new("docker").args(["rm", "-f", &id]).output();
         }
         crate::mcp::sweep_expired_grants(&self.root, db::now() as u64)?;
-        let ctxs: Vec<String> = self.db(|c| {
-            let mut s = c.prepare("SELECT ctx FROM issues WHERE state != 'DONE'")?;
+        self.reset_checkouts()
+    }
+
+    /// Every run's own checkouts back to their last commit. One that can't be is its run's
+    /// problem: that run escalates and the others go on. A waiting run had no work cut off: it
+    /// keeps its card, and escalates when its next step needs the checkout.
+    pub(super) fn reset_checkouts(&self) -> Result<()> {
+        let keys: Vec<String> = self.db(|c| {
+            let mut s = c.prepare("SELECT key FROM issues WHERE state != 'DONE'")?;
             let rows = s.query_map([], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
             Ok(rows)
         })?;
-        for ctx in ctxs {
-            let ctx: Ctx = serde_json::from_str(&ctx)?;
+        for key in keys {
+            let (state, prev, mut ctx) = match self.load(&key) {
+                Ok(run) => run,
+                Err(e) => { eprintln!("{key}: {e:#}"); continue }
+            };
             let features = self.profile.features();
             if (ctx.review.is_some() && !features.reviews) || (ctx.review.is_none() && !features.coding) {
                 continue;
@@ -192,7 +225,14 @@ impl App {
                 continue; // the worker's worktree: settled on the run's first step (`settle_remote`)
             }
             for wt in writable_worktrees(&ctx).into_iter().filter(|w| w.exists()) {
-                git::reset_to(&wt, &git::head(&wt)?)?;
+                let Err(e) = git::head(&wt).and_then(|head| git::reset_to(&wt, &head)) else { continue };
+                let reason = format!("the checkout {} is damaged: {e:#}. Repair it and answer `retry`, or `stop` the run", wt.display());
+                eprintln!("{key}: {reason}");
+                if state.suspension_kind().is_none() {
+                    let resume = crate::workflow::resume_state(state, prev, ctx.track());
+                    self.save_escalation(&key, state, Some(resume), &mut ctx, &reason)?;
+                }
+                break;
             }
         }
         Ok(())
@@ -264,10 +304,16 @@ impl App {
         let mut next_mcp_check = 0;
         // One effect pass at a time; a pass that waits out a hung tracker doesn't hold up steps.
         let mut effects: Option<tokio::task::JoinHandle<()>> = None;
+        let mut polling: Option<tokio::task::JoinHandle<()>> = None;
         loop {
             if crate::settings::revision(&self.root)? != revision {
                 if self.active.lock().unwrap().is_empty() {
                     eprintln!("settings changed; reloading profile and credentials");
+                    // A poll under the old settings starts nothing once the new ones run.
+                    if let Some(p) = polling {
+                        p.abort();
+                        let _ = p.await;
+                    }
                     return Ok(());
                 }
                 // Stop scheduling; let current steps persist their results first.
@@ -275,12 +321,7 @@ impl App {
                 continue;
             }
             if db::now() >= next_poll {
-                if let Err(e) = if self.profile.features().coding { self.poll().await } else { Ok(()) } {
-                    eprintln!("poll failed: {e:#}");
-                }
-                if let Err(e) = if self.profile.features().reviews { self.poll_reviews().await } else { Ok(()) } {
-                    eprintln!("review poll failed: {e:#}");
-                }
+                self.poll_beside(&mut polling);
                 if let Err(e) = self.guardrail_answers() {
                     eprintln!("guardrail proposals: {e:#}");
                 }
