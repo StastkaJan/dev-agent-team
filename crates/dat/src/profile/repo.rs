@@ -54,6 +54,10 @@ pub struct Commands {
     /// login can fetch). Recorded once, it stops the setup check's warning for this repo.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup_host_why: Option<String>,
+    /// Whether a PR review may run `setup_host` too, on the host, with the PR's own install scripts
+    /// (ADR 0042). Unset or false: such a review reports its checks as not run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_host_in_reviews: Option<bool>,
     pub setup: Option<String>,
     pub test: Option<String>,
     pub lint: Option<String>,
