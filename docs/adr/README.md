@@ -50,3 +50,4 @@ say who accepted them. On 2026-12-05 Jan Šťástka accepted every ADR still pro
 | [0041](0041-file-size-budget.md) | Source files have a line budget, held by a ratchet | accepted |
 | [0042](0042-reviews-dont-run-host-setup.md) | A PR review doesn't run `setup_host` unless the repo allows it (amends 0037) | accepted |
 | [0043](0043-api-key-is-the-default-model-access.md) | An API key is the default model access; plan logins stay possible (amends 0010) | accepted |
+| [0044](0044-mit-license.md) | dat is licensed under MIT | proposed |

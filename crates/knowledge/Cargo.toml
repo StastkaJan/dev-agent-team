@@ -2,6 +2,7 @@
 name = "dat-knowledge"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [dependencies]
 dat-core = { path = "../core" }
