@@ -35,7 +35,8 @@ pub fn report(results: &[GateResult], out: &mut impl std::io::Write) -> std::io:
     Ok(code)
 }
 
-async fn run_cmd(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
+/// Runs `cmd` in its own container of the repo's image; past `limit` it fails and the container goes.
+async fn run_cmd(t: &Target, name: &str, cmd: &str, limit: std::time::Duration) -> Result<GateResult> {
     let (root, repo, wt) = (&t.root, t.target_repo()?, t.job_wt()?);
     let key = random_key()?;
     let allow = root.join("data/proxy/allow").join(&key);
@@ -47,8 +48,8 @@ async fn run_cmd(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
     let proxy = format!("http://{key}:x@dat-proxy:3128");
     let uid = String::from_utf8(std::process::Command::new("id").arg("-u").output()?.stdout)?;
     let gid = String::from_utf8(std::process::Command::new("id").arg("-g").output()?.stdout)?;
-    let out = tokio::process::Command::new("docker")
-        .args(["run", "--rm", "--init", "--name", &container, "--label", "dat.job"])
+    let mut docker = tokio::process::Command::new("docker");
+    docker.args(["run", "--rm", "--init", "--name", &container, "--label", "dat.job"])
         .args(crate::runner::root_labels(root))
         .args(["--label", &format!("dat.check={}", t.key)])
         .args(["--network", NETWORK, "--user"])
@@ -60,14 +61,13 @@ async fn run_cmd(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
         .args(["-e", &format!("https_proxy={proxy}"), "-e", &format!("http_proxy={proxy}")])
         .args(registry_env(repo, &key).into_iter().flat_map(|e| ["-e".to_string(), e]))
         .args(["-e", "CI=true", "-v", &format!("{}:/work:rw", wt.display()), "-w", "/work"])
-        .args(["--entrypoint", "sh", &repo.image, "-c", cmd])
-        .kill_on_drop(true)
-        .output()
-        .await;
-    let out = out?;
-    let mut text = String::from_utf8_lossy(&out.stdout).into_owned();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    Ok(GateResult { name: name.into(), ok: out.status.success(), output: text })
+        .args(["--entrypoint", "sh", &repo.image, "-c", cmd]);
+    let (ok, text) = match crate::stack::run_timed(docker, limit).await? {
+        (Some(ok), text) => (ok, text),
+        (None, text) => (false, crate::stack::with_timeout_note(&text,
+            &format!("timed out after {} s: a check has to end by itself (no watch mode, no server left running)", limit.as_secs()))),
+    };
+    Ok(GateResult { name: name.into(), ok, output: text })
 }
 
 /// The mirror URL of `repo`'s registry `name` for the job with proxy key `key` (ADR 0023).
@@ -139,7 +139,7 @@ pub async fn check(t: &Target, name: &str, timeout: std::time::Duration, on_out:
         .with_context(|| format!("unknown or unconfigured check {name:?}; use lint, typecheck, test, or build"))?;
     let started = std::time::Instant::now();
     (t.sink)("gate_started", serde_json::json!({"name": name}));
-    let (exit, timed_out) = match tokio::time::timeout(timeout, run_cmd(t, name, cmd)).await {
+    let (exit, timed_out) = match tokio::time::timeout(timeout, run_cmd(t, name, cmd, crate::stack::EXEC_TIMEOUT)).await {
         Ok(result) => {
             let result = result?;
             on_out(result.output.as_bytes());
@@ -225,7 +225,7 @@ async fn run(t: &Target, name: &str, cmd: &str) -> Result<GateResult> {
     if t.target_repo()?.stack.is_some() {
         crate::stack::exec(t, name, cmd).await
     } else {
-        let mut r = run_cmd(t, name, cmd).await?;
+        let mut r = run_cmd(t, name, cmd, crate::stack::EXEC_TIMEOUT).await?;
         r.output = tail(&r.output);
         Ok(r)
     }
@@ -329,6 +329,27 @@ mod tests {
         std::fs::write(tmp.path().join(".env"), "").unwrap();
         let err = write_registry_file(tmp.path(), &repo, "k3").unwrap_err().to_string();
         assert!(err.contains("NPM_GH is not set"), "{err}");
+    }
+
+    /// In a real container (`DAT_BOX_TESTS=1`, dat's network and proxy up, `dat/egress` as the image).
+    #[tokio::test]
+    async fn a_check_that_never_ends_fails_and_says_why() {
+        if std::env::var("DAT_BOX_TESTS").as_deref() != Ok("1") { eprintln!("skipped: set DAT_BOX_TESTS=1"); return; }
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("data/proxy/allow")).unwrap();
+        let wt = tmp.path().join("wt");
+        std::fs::create_dir(&wt).unwrap();
+        let t = Target { target: None, root: tmp.path().into(), key: "GATE-1".into(), repo_name: "r".into(),
+            repo: serde_yaml::from_str("{vcs: local, image: dat/egress}").unwrap(), wt, base_sha: None, boxes: Default::default(), managed: false,
+            sink: std::sync::Arc::new(|_, _| {}), shipped: None, peers: vec![] };
+        let started = std::time::Instant::now();
+        let r = run_cmd(&t, "test", "echo watching; sleep 60", std::time::Duration::from_secs(12)).await.unwrap();
+        assert!(!r.ok && r.output.starts_with("watching\ntimed out after 12 s"), "{}", r.output);
+        assert!(started.elapsed().as_secs() < 50);
+        let left = std::process::Command::new("docker").args(["ps", "-aq", "--filter", "label=dat.check=GATE-1"]).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&left.stdout), "", "its container is gone");
+        let r = run_cmd(&t, "test", "echo fine", std::time::Duration::from_secs(60)).await.unwrap();
+        assert!(r.ok && r.output == "fine\n", "{}", r.output);
     }
 
     #[tokio::test]
