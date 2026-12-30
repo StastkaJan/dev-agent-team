@@ -1,4 +1,4 @@
-//! dat-mcp: host-side MCP gateway (spec docs/superpowers/specs/2026-10-26-mcp-gateway-design.md).
+//! dat-mcp: host-side MCP gateway (spec docs/specs/2026-10-26-mcp-gateway-design.md).
 
 pub mod agent_api;
 pub mod audit;

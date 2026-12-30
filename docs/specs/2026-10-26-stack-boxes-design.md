@@ -24,7 +24,7 @@ could leave tampered layers or images behind (accepted residual risk, see §6).
 | Topic | Decision |
 |---|---|
 | Who runs checks | dat's gate code. Agent containers never join the stack network. |
-| Runtime | Sysbox (`--runtime=sysbox-runc`). A comparison with VMs is in [stack-isolation-research.md](../../stack-isolation-research.md). |
+| Runtime | Sysbox (`--runtime=sysbox-runc`). It isolates less than a VM, but starts in about a second and runs Docker unchanged. |
 | Which repos use a box | `dockerfile:` and `compose:` repos. `image:` repos keep today's hardened `docker run`. |
 | `setup_host` | Deprecated: it runs on the host in the agent-edited worktree. `dat doctor` warns, and repos with a box reject it. |
 | Worker requirements | Linux, Docker, Sysbox, and the worktrees directory on a `nosuid,nodev` mount (§6). |
@@ -40,23 +40,21 @@ atlas:
   stack:
     compose: docker-compose.yml        # path in the worktree; or `dockerfile: path/Dockerfile`
     service: app                       # compose: where gate commands run (`compose exec`)
-    workdir: /var/docker/backend       # optional, working dir for commands in that service
+    workdir: /srv/app                  # optional, working dir for commands in that service
     user: "1000"                       # optional, uid[:gid] for commands
-    preload_images: [atlas-app, atlas-assets, atlas-rabbit]  # copied from the worker's own image store
+    preload_images: [atlas-app, atlas-assets, atlas-queue]  # copied from the worker's own image store
     files:                             # mounted read-only from the trusted source checkout,
       - .env.local                     # into the box only; never in the worktree that agents see
-                                       # (atlas's .env is tracked, so every worktree already has it)
-      - "backend/src/*/config/config.local.neon"
+      - "backend/src/*/config/config.local.yaml"
     prepare: |                         # shell, runs inside the box as box root, before `compose up`
-      mkdir -p .worktrees.d && chown 1000:1000 .worktrees.d
-      docker network inspect intranet >/dev/null 2>&1 || docker network create --subnet 172.21.0.0/16 intranet
+      docker network inspect shared >/dev/null 2>&1 || docker network create shared
     memory: 10g                        # box limits; defaults 8g / 4 CPUs
     cpus: 8
     network: proxy                     # default; `open` for the public internet (§6.6)
-  egress: [repo.packagist.org, "*.github.com"]   # agent containers, and boxes in `proxy` mode (§6.6)
+  egress: ["*.github.com"]   # agent containers, and boxes in `proxy` mode (§6.6)
   commands:
-    setup: composer install --no-interaction
-    test: php -d xdebug.mode=off vendor/bin/codecept run
+    setup: npm ci
+    test: npm test
 ```
 
 - `dockerfile:` repos: the box runs `docker build -f <path> .` (layer cache in the box's
@@ -179,9 +177,9 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
 
   ```yaml
   preload_images:
-    - atlas-rabbit                          # plain: always the host's image as it is
+    - atlas-queue                          # plain: always the host's image as it is
     - image: atlas-app
-      context: _docker/app                # build folder in the repo
+      context: docker/app                # build folder in the repo
       build_args: { DOCKER_UID: "1000" }
   ```
 
@@ -199,14 +197,14 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
 
   Only branches that change a Dockerfile pay the extra space and build time. The worker
   owner can give a rebuilt host image the label (`docker build --label
-  dat.context=$(git rev-parse HEAD:_docker/app) …`) to turn case 2 into the exact match of
+  dat.context=$(git rev-parse HEAD:docker/app) …`) to turn case 2 into the exact match of
   case 1. The `dat stack images <repo>` command prints the right build commands.
 - **Cache volume hygiene:** when a box takes a lease, it first resets the inner daemon:
   every container is removed and every volume and network pruned, so no DB data or
   `restart: unless-stopped` containers carry over from the previous run. Then, for each
   `preload_images` repository, it removes versions other than the one just resolved, and
   runs `docker image prune` and `docker builder prune --keep-storage 10GB`. Pulled images
-  (mariadb, clickhouse, …) stay cached. Disk stays bounded when branches alternate on one
+  (databases, queues, …) stay cached. Disk stays bounded when branches alternate on one
   volume.
 - Disk cost per repository: the host images plus `stack.max_boxes` copies, one per cache
   volume. For atlas that's about 7 GB each. A pull-through registry can remove the copies
@@ -286,13 +284,12 @@ So:
      IP traffic has no route. This stops agent-written gate commands from sending
      `files:` secrets, environment or source to arbitrary hosts; they can still reach
      the allowlisted ones (a `github.com` entry is an exfiltration path). Tools that
-     ignore proxy variables (`pecl`, ssh git) fail.
+     ignore proxy variables (ssh git, some installers) fail.
    - **`open`:** the uplink is the box's egress container, which forwards IPv4 only to
      public addresses, so boxes can't reach each other, agent containers, the LAN,
      private/CGNAT VPN ranges or the host, but any public host is reachable on any port.
      Anything in the box (code, `files:`) can be sent anywhere public, from the user's
-     own public IP. For projects whose tools fight proxies (atlas: pecl, composer's git
-     fallback, its GitLab npm registry). Limits of the block list:
+     own public IP. For projects whose tools fight proxies. Limits of the block list:
      - **IPv6:** the egress runs with `net.ipv6.conf.all.disable_ipv6=1` and
        `forwarding=0`, and its script first sets ip6tables INPUT/FORWARD/OUTPUT to DROP
        (`set -e`: no ip6tables, no egress), so no IPv6 leaves, whatever Docker's and the
@@ -354,14 +351,14 @@ gateways are needed for agent jobs too). It warns, without failing, when:
   - teardown removes the box and releases its lease.
 - **Unit for image resolution:** a context hash match, unchanged versus base, and a changed
   context each pick the expected source (host label, host latest, in-box build).
-- **atlas acceptance test (manual, scripted in `scripts/box-acceptance.sh`, run before
-  merging).** It needs a worker with Sysbox and atlas's images built on the host. Box memory is
-  `6g`, so two boxes fit in the 50% budget of a 27 GB machine.
+- **Acceptance test on a real multi-service project (manual, run before merging).** It needs a
+  worker with Sysbox and the project's images built on the host. Box memory is set so that two
+  boxes fit in the budget.
   1. **Two boxes at once.** Run A uses `master`. Run B uses a branch that changes
-     `_docker/app/Dockerfile` (for example an added `LABEL` or a small package). Both run
-     `codecept run unit` and one functional test at the same time. They must pass with no
-     interference: separate DBs, KeyDB, Rabbit and ClickHouse, the same fixed IPs inside
-     each box, and port 80 in both.
+     `docker/app/Dockerfile` (for example an added `LABEL` or a small package). Both run
+     the unit tests and one functional test at the same time. They must pass with no
+     interference: separate databases and queues, the same fixed IPs inside each box, and
+     port 80 in both.
   2. **Image resolution.** A preloads the host's `atlas-app` (case 1 or 2), and its in-box
      image ID equals the host's. B builds `atlas-app` inside the box (case 3), and the host's
      image store is unchanged afterwards (same image IDs, no new tags).
@@ -370,7 +367,7 @@ gateways are needed for agent jobs too). It warns, without failing, when:
      - B's build is a cache hit (layers reused, build in seconds);
      - both pass again;
      - `box_up` events record the per-phase times for cold and warm starts.
-  4. **A third run waits.** Starting a third atlas run while A and B are up waits on the
+  4. **A third run waits.** Starting a third run while A and B are up waits on the
      budget or the repo's `max_boxes`, logs `box_waiting`, and starts when one box goes
      down.
   5. **Hygiene.** B's volume is next leased by a `master` run, which removes B's built
@@ -399,7 +396,6 @@ gateways are needed for agent jobs too). It warns, without failing, when:
   - missing local config files become an inbox item naming the per-worker
     `stack-files/<repo>/` folder to put them in.
 
-  It needs v1 working with hand-written recipes first; atlas's recipe from the spike is its
-  reference target.
+  It needs v1 working with hand-written recipes first.
 - **Focused gates and better failure output** (from the agents-versus-gates discussion in #6).
 - **Remote workers** (#6), which reuse the box unchanged on LAN machines.

@@ -2,7 +2,7 @@
 
 Status: draft for review, 2026-11-02. Builds on LAN workers
 (`2026-10-27-lan-workers-design.md`, "the workers spec" below) and the MCP gateway.
-Reviewed against `origin/main` e5bff2a, with a second opinion from Codex (gpt-6.1-sol).
+Reviewed against `origin/main` e5bff2a.
 
 ## 1. Goal
 

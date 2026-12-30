@@ -177,7 +177,7 @@ laptop's `--max-jobs` now limits laptop-local jobs only.
   into its own box, read-only.
 - **Modes.** The directory is 0700, so other users on the worker host can't reach the files.
   Each file keeps its source mode masked to 0755, as a local run would: in-box services
-  running as another uid (atlas's `www-data`) must read them, and build-context scripts keep
+  running as another uid (the app container's own user) must read them, and build-context scripts keep
   their exec bit. Setuid, setgid, sticky and group/other write are never shipped.
 
 ### 6.2 Host images
@@ -186,7 +186,7 @@ laptop's `--max-jobs` now limits laptop-local jobs only.
      base commit>`. If there is one, it's used.
   2. Otherwise the worker builds one from its bare repo, outside any box:
      `git archive <base> <context>` plus the shipped `files:` that live under the context
-     (e.g. atlas's `_docker/app/injector.sh`), piped to
+     (e.g. `docker/app/entrypoint.sh`), piped to
      `docker build --label dat.context=<tree> --build-arg … -t <image> -`.
 - **Never from the branch.** Builds always use the **base** commit, never the agent's branch.
   A branch-changed context still builds inside the box, exactly as today, so agent-written
