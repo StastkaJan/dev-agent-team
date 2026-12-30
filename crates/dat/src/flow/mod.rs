@@ -79,6 +79,8 @@ pub const CHAT_PREFIX: &str = "CHAT-";
 pub(crate) const PR_CHECK_SECS: i64 = 600;
 /// No CI status at all after this long → repo has no CI for the branch.
 const NO_CI_AFTER_SECS: i64 = 1800;
+/// CI still without a result this long after the push asks the member.
+const CI_SLOW_SECS: i64 = 2 * 3600;
 /// A waiting run's reachability probe: one handshake within this, at most once a minute (spec §3.5).
 const PROBE_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 const PROBE_EVERY: i64 = 60;

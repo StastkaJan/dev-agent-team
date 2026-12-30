@@ -677,7 +677,8 @@ sequenceDiagram
 An unreadable CI log retains its retrieval error in the `ci_failure` card instead of sending
 an agent to guess at source changes. DAT polls the published commit every 60 seconds and
 automatically continues, closing the card, when CI passes. Paste the failed step's output
-to start a repair, `retry` to fetch the status/log again, or `stop` to end the run.
+to start a repair, `retry` to fetch the status/log again, or `stop` to end the run. CI without a
+result for 2 hours after the push (`CI_SLOW_SECS`) opens the same card once; `retry` waits again.
 The last attempted commit/execution is persisted as `ctx.ci_fix`, so a restart does not
 repeat the same repair. A known failure is never treated as absent CI after the 30-minute grace period.
 
