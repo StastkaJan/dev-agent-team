@@ -30,7 +30,7 @@ flowchart LR
 
 - **Role** — a named agent kind (`implementer`, `code_reviewer`, `lead`, ...). Maps to one `Agent` value: image, model, prompt file, tools, workspace mode, egress, timeout, max turns, schema, MCP tools.
 - **Agent** (`config::Agent`) — the resolved role config handed to the runner. [`config.rs:151`](../../crates/dat/src/config.rs#L151).
-- **Job** — one container run for one role call. Id `<issue key>-<role>-<8 hex>` ([`flow/job.rs:229`](../../crates/dat/src/flow/job.rs#L229)), container name `dat-<job id>`, directory `data/jobs/<job id>/`.
+- **Job** — one container run for one role call. Id `<issue key>-<role>-<8 hex>` ([`flow/job.rs:239`](../../crates/dat/src/flow/job.rs#L239)), container name `dat-<job id>`, directory `data/jobs/<job id>/`.
 - **Engine** — `team` (multi-role workflow with `config/agents.yaml`) or `single_agent` (one lead per stage, prompts from a package).
 - **Package** — a directory `packages/<id>/` with `package.json` and, for `single_agent`, `triage.md`, `work.md`, `review.md`, `_common.md`.
 - **Selection** — the package id + version + reviewer flags pinned into a run's context; a version change blocks resume.
@@ -254,7 +254,7 @@ sequenceDiagram
   F->>F: events, quota state, retry or finalize or return output
 ```
 
-Orchestrator side: [`flow/job.rs:121`](../../crates/dat/src/flow/job.rs#L121); executor: [`executor/local.rs:113`](../../crates/dat/src/executor/local.rs#L113); runner: [`runner/launch.rs:69`](../../crates/dat/src/runner/launch.rs#L69). `requester_instructions` from the run context are injected into the input [`flow/job.rs:123`](../../crates/dat/src/flow/job.rs#L123). Box shell raises `timeout_secs` to at least 2700 [`flow/gates.rs:31`](../../crates/dat/src/flow/gates.rs#L31). On success the output gets `_job` (the job id) so callers can find the transcript [`flow/job.rs:447`](../../crates/dat/src/flow/job.rs#L447).
+Orchestrator side: [`flow/job.rs:136`](../../crates/dat/src/flow/job.rs#L136); executor: [`executor/local.rs:113`](../../crates/dat/src/executor/local.rs#L113); runner: [`runner/launch.rs:69`](../../crates/dat/src/runner/launch.rs#L69). `requester_instructions` from the run context are injected into the input [`flow/job.rs:138`](../../crates/dat/src/flow/job.rs#L138). Box shell raises `timeout_secs` to at least 2700 [`flow/gates.rs:31`](../../crates/dat/src/flow/gates.rs#L31). On success the output gets `_job` (the job id) so callers can find the transcript [`flow/job.rs:457`](../../crates/dat/src/flow/job.rs#L457).
 
 ### docker args and mounts per role
 
@@ -397,7 +397,7 @@ flowchart TD
   AE --> OUT
 ```
 
-[`runner/stream.rs:80`](../../crates/dat/src/runner/stream.rs#L80), [`stream.rs:122`](../../crates/core/src/stream.rs#L122), [`pool.rs:66`](../../crates/dat/src/pool.rs#L66). Claude's `Result` overrides a preceding `ApiError`; Codex ends on `turn.failed`. `subtype == "error_max_turns"` sets `max_turns`. For Codex the runner converts the output with `from_strict`, sets `models = {model: tokens + cost_usd 0}` [`runner/launch.rs:140`](../../crates/dat/src/runner/launch.rs#L140). `is_error` without a kind becomes `ErrorKind::Other`. `classify` order: CLI kind `rate_limit`/`authentication_failed`, then 429/"usage limit", 401/"not logged in", server error kinds, 5xx and network strings.
+[`runner/stream.rs:80`](../../crates/dat/src/runner/stream.rs#L80), [`stream.rs:122`](../../crates/core/src/stream.rs#L122), [`pool.rs:82`](../../crates/dat/src/pool.rs#L82). Claude's `Result` overrides a preceding `ApiError`; Codex ends on `turn.failed`. `subtype == "error_max_turns"` sets `max_turns`. For Codex the runner converts the output with `from_strict`, sets `models = {model: tokens + cost_usd 0}` [`runner/launch.rs:140`](../../crates/dat/src/runner/launch.rs#L140). `is_error` without a kind becomes `ErrorKind::Other`. `classify` order: CLI kind `rate_limit`/`authentication_failed`, then 429/"usage limit", 401/"not logged in", server error kinds, 5xx and network strings.
 
 ### Output check, retry and repair
 
@@ -418,7 +418,7 @@ flowchart TD
   MT -->|"no"| FL["bail: role failed"]
 ```
 
-[`flow/job.rs:424`](../../crates/dat/src/flow/job.rs#L424) onward; finalize setup [`flow/job.rs:144`](../../crates/dat/src/flow/job.rs#L144). There is no host-side schema validation: the CLI enforces `--json-schema` and returns `structured_output`; a run that ends in prose is repaired by the finalize call. The attempt loop runs at most `creds + 3` times, then `NoQuota`. Details of checkpoints and read-only path restore are in [01-orchestrator.md](01-orchestrator.md).
+[`flow/job.rs:434`](../../crates/dat/src/flow/job.rs#L434) onward; finalize setup [`flow/job.rs:154`](../../crates/dat/src/flow/job.rs#L154). There is no host-side schema validation: the CLI enforces `--json-schema` and returns `structured_output`; a run that ends in prose is repaired by the finalize call. The attempt loop runs at most `creds + 3` times, then `NoQuota`. Details of checkpoints and read-only path restore are in [01-orchestrator.md](01-orchestrator.md).
 
 ### Package resolution: which prompt, schema and model a role gets
 
@@ -437,7 +437,7 @@ flowchart TD
   LP --> SN["append box stack note"]
 ```
 
-[`flow/job.rs:121`](../../crates/dat/src/flow/job.rs#L121), [`packages.rs:150`](../../crates/dat/src/packages.rs#L150), [`config.rs:193`](../../crates/dat/src/config.rs#L193), [`profile/repo.rs:304`](../../crates/dat/src/profile/repo.rs#L304), [`runner/mod.rs:145`](../../crates/dat/src/runner/mod.rs#L145). `_common.md` is taken from the prompt's directory, so team roles get `prompts/_common.md` and package stages get `packages/<id>/_common.md`. The schema is always from `schemas/`.
+[`flow/job.rs:136`](../../crates/dat/src/flow/job.rs#L136), [`packages.rs:150`](../../crates/dat/src/packages.rs#L150), [`config.rs:193`](../../crates/dat/src/config.rs#L193), [`profile/repo.rs:304`](../../crates/dat/src/profile/repo.rs#L304), [`runner/mod.rs:145`](../../crates/dat/src/runner/mod.rs#L145). `_common.md` is taken from the prompt's directory, so team roles get `prompts/_common.md` and package stages get `packages/<id>/_common.md`. The schema is always from `schemas/`.
 
 ### Image build and install
 
@@ -480,7 +480,7 @@ Single-agent engine roles (`packages/<id>`):
 | role | prompt | schema | called from |
 |---|---|---|---|
 | refiner | `triage.md` | `refiner.json` | `triage` [`flow/triage.rs:23`](../../crates/dat/src/flow/triage.rs#L23) (same call, package wins) |
-| lead | `work.md` | `pr_writer.json` | `light_work` [`flow/step.rs:303`](../../crates/dat/src/flow/step.rs#L303) |
+| lead | `work.md` | `pr_writer.json` | `light_work` [`flow/step.rs:306`](../../crates/dat/src/flow/step.rs#L306) |
 | code_reviewer | `review.md` | `code_reviewer.json` | `light_review` [`review/rounds.rs:143`](../../crates/dat/src/review/rounds.rs#L143) |
 | codex_reviewer | `review.md` (package `codex_model`) | `code_reviewer.json` | `light_review` [`review/rounds.rs:143`](../../crates/dat/src/review/rounds.rs#L143), skipped without a Codex credential |
 
@@ -525,7 +525,7 @@ DB: the runner writes nothing. `flow/` writes `events` rows `job_started` (`role
 - [`packages.rs:175`](../../crates/dat/src/packages.rs#L175) — scaffold, selection validation, version pinning, run contexts keep their package.
 - [`main.rs:187`](../../crates/proxy/src/main.rs#L187) — parsing, plain HTTP rewrite, ports, allowlist matching, idle drop, 407 retry on one socket, key path tricks.
 - [`install.rs:50`](../../crates/core/src/install.rs#L50) — bundle sync keeps user files.
-- [`pool.rs:166`](../../crates/dat/src/pool.rs#L166) — signal application to credential state.
+- [`pool.rs:195`](../../crates/dat/src/pool.rs#L195) — signal application to credential state.
 - `crates/dat/src/flow/tests/` around `app.agent("W-1", ...)` — retry, finalize, resume with scripted agents.
 
 Run:

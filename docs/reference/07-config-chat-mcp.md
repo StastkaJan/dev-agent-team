@@ -557,7 +557,7 @@ sequenceDiagram
 The model sees `/config/profiles` and `/config/local` read-only; `.env` is never mounted
 or writable through this action. Refs: `CONFIG_NOTE` [chat.rs:334](../../crates/dat/src/chat.rs#L334), overlay action [settings/apply.rs:254](../../crates/dat/src/settings/apply.rs#L254).
 
-A `dat-skill:<name>` block works the same way with action `skill` ([settings/apply.rs:374](../../crates/dat/src/settings/apply.rs#L374)): name must be letters, digits, `-`, `_`; content needs frontmatter with `description:` and at most 64 KiB; a symlinked `skills/<name>` is refused. It writes `skills/<name>/SKILL.md` (tracked, shared once committed) with no rollback, and Claude chats mount it from the next message.
+A `dat-skill:<name>` block works the same way with action `skill` ([settings/apply.rs:378](../../crates/dat/src/settings/apply.rs#L378)): name must be letters, digits, `-`, `_`; content needs frontmatter with `description:` and at most 64 KiB; a symlinked `skills/<name>` is refused. It writes `skills/<name>/SKILL.md` (tracked, shared once committed) with no rollback, and Claude chats mount it from the next message.
 
 ### MCP server add and OAuth login
 
@@ -653,9 +653,9 @@ flowchart TD
 
 Codex models cannot use MCP ([`runner/launch.rs:88`](../../crates/dat/src/runner/launch.rs#L88)). The finalize step clears MCP. The serve
 loop sweeps expired grants and closes inbox items once health is ok again
-([`flow/job.rs:492`](../../crates/dat/src/flow/job.rs#L492), `mcp_recheck`). A worker job's grant file
+([`flow/job.rs:534`](../../crates/dat/src/flow/job.rs#L534), `mcp_recheck`). A worker job's grant file
 is written when the worker reports the job started (`{"mcp": "started"}`), so its expiry runs from
-the start, not the queueing. Refs: `mcp_prepare` in [`flow/job.rs:478`](../../crates/dat/src/flow/job.rs#L478), the grant choice [`flow/job.rs:322`](../../crates/dat/src/flow/job.rs#L322), `prepare` [mcp/mod.rs:41](../../crates/dat/src/mcp/mod.rs#L41), `grant_for` [mcp/mod.rs:289](../../crates/dat/src/mcp/mod.rs#L289), `worker_grant` [mcp/mod.rs:355](../../crates/dat/src/mcp/mod.rs#L355), runner args in [02-agent-runtime.md](02-agent-runtime.md).
+the start, not the queueing. Refs: `mcp_prepare` in [`flow/job.rs:520`](../../crates/dat/src/flow/job.rs#L520), the grant choice [`flow/job.rs:332`](../../crates/dat/src/flow/job.rs#L332), `prepare` [mcp/mod.rs:41](../../crates/dat/src/mcp/mod.rs#L41), `grant_for` [mcp/mod.rs:289](../../crates/dat/src/mcp/mod.rs#L289), `worker_grant` [mcp/mod.rs:355](../../crates/dat/src/mcp/mod.rs#L355), runner args in [02-agent-runtime.md](02-agent-runtime.md).
 
 ### MCP gateway request path
 
