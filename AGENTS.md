@@ -63,7 +63,7 @@ When a human or reviewer corrects an agent here, fix it in this order and stop a
   (enforced: `scripts/check` fails on `hack|workaround|for now|XXX` in comments outside tests)
 
 ## Code conventions
-Detail and reasons: the `code-design` skill. These are the rules agents break most often.
+These are the rules agents break most often.
 - Reuse before writing: find the existing helper, type or pattern and follow it; never add a second one.
 - DRY means one place per piece of *knowledge* (a rule, a format, a state table), not per similar-looking
   text. Merge duplicates on the third copy; until then a wrong abstraction costs more than a copy.
@@ -105,7 +105,6 @@ Detail and reasons: the `code-design` skill. These are the rules agents break mo
 - Never open a member's real `data/state.db` from tests or tools; use a temp DB.
 
 ## App UI (`app/`)
-Detail: the `ui-design`, `ux-design` and `web-accessibility` skills.
 - Native elements first (`<button>`, `<a href>`, `<dialog>`); every control has an accessible name;
   focus visible and managed on dialogs and route changes; contrast 4.5:1 in both themes; honour
   `prefers-reduced-motion`.
@@ -116,10 +115,8 @@ Detail: the `ui-design`, `ux-design` and `web-accessibility` skills.
   `main`'s app, an error once `app/src/lib/` has the replacement hooks)
 
 ## Skills in this repo
-`.claude/skills/` holds copies of the maintainer's global skills that fit this codebase: `code-design`,
-`software-architecture`, `databases`, `agentic-engineering`, `agent-trust-harness`, `ui-design`, `ux-design`,
-`web-accessibility`. Paths inside them to `*-kb` folders exist only on the maintainer's machine; the skills work
-without them. Later they may move to the knowledge server as the first catalogue assets.
+`.claude/skills/` holds only skills about this codebase (`dat-*`). General skills (code design, databases,
+accessibility) stay in your own `~/.claude/skills`. Don't add copies here: they go stale.
 Where a skill says `CLAUDE.md`, it means this file. Never add a `CLAUDE.md`: Claude Code reads
 `AGENTS.md` only when no `CLAUDE.md` exists. Area rules go in `.claude/rules/` (loaded alongside).
 
