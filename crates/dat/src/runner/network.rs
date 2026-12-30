@@ -39,15 +39,24 @@ pub fn docker_supported(version: &str) -> bool {
     docker_major(version).is_some_and(|m| m >= MIN_DOCKER)
 }
 
-/// Fails with a clear message on a Docker too old for isolated gateways.
+/// Fails with a clear message when Docker is missing, doesn't answer or is too old for isolated gateways.
 pub(crate) fn require_isolated_gateways() -> Result<()> {
-    let out = std::process::Command::new("docker").args(["version", "-f", "{{.Server.Version}}"]).output()?;
+    check_docker_version(std::process::Command::new("docker").args(["version", "-f", "{{.Server.Version}}"]).output())
+}
+
+/// The result of `docker version -f '{{.Server.Version}}'`, checked.
+pub(super) fn check_docker_version(out: std::io::Result<std::process::Output>) -> Result<()> {
+    let out = match out {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound =>
+            anyhow::bail!("Docker is not installed (no `docker` command found): install Docker {MIN_DOCKER} or newer"),
+        out => out.context("running `docker version`")?,
+    };
+    anyhow::ensure!(out.status.success(), "Docker doesn't answer: start it and make sure your user can run \
+        `docker info` ({})", String::from_utf8_lossy(&out.stderr).trim());
     let v = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    match docker_supported(&v) {
-        true => Ok(()),
-        false => anyhow::bail!("Docker {MIN_DOCKER} or newer is needed (this daemon reports {v:?}): dat's internal \
-            networks use gateway_mode_ipv4=isolated so containers can't reach services on the host"),
-    }
+    anyhow::ensure!(docker_supported(&v), "Docker {MIN_DOCKER} or newer is needed (this daemon reports {v:?}): dat's \
+        internal networks use gateway_mode_ipv4=isolated so containers can't reach services on the host");
+    Ok(())
 }
 
 /// The allowlist dir dat-proxy mounts, by its real path: a root whose `data/proxy` links to the
