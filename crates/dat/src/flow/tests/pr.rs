@@ -118,7 +118,8 @@ async fn ci_without_a_result_for_hours_asks_once() {
         .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?, r.get::<_, String>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?)).unwrap();
     for peers in [true, false] {
         let (tmp, app, _rec, mut ctx) = ci_app().await;
-        let slow = if peers { "pr" } else { "aym" };
+        let primary = ctx.repo.clone().unwrap();
+        let slow = if peers { "pr" } else { primary.as_str() };
         if !peers { ctx.peers.clear(); }
         ci(tmp.path(), &ctx, slow, "pending");
         let poll = async |ctx: &mut Ctx| { ctx.next_check = 0; app.ci_wait("P-1", ctx).await.unwrap() };
