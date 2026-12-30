@@ -126,5 +126,5 @@ toward it in steps with pass/fail exit checks ([roadmap](docs/roadmap.md),
 
 ## License
 
-[Apache License 2.0](LICENSE): free to use, also at work, to change and to share.
+[MIT](LICENSE): free to use, also at work, to change and to share.
 Contributions are accepted under the same license.

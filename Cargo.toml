@@ -5,7 +5,7 @@ members = ["crates/api", "crates/core", "crates/dat", "crates/proxy", "crates/mc
 default-members = ["crates/api", "crates/core", "crates/dat", "crates/proxy", "crates/mcp-gateway", "crates/remote", "crates/relay", "crates/org", "crates/knowledge"]
 
 [workspace.package]
-license = "Apache-2.0"
+license = "MIT"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
