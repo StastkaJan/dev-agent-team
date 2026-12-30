@@ -4,3 +4,9 @@ secrets/
 .git/
 app/
 !app/src-tauri/
+# Logins and local settings never go into an image's build layers.
+.env*
+.setup-token.*
+.codex-login.*
+config/local*
+config/credentials.yaml
