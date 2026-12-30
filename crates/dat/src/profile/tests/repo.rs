@@ -106,7 +106,7 @@ commands: {test: "npm test"}
 stack:
   compose: docker-compose.yml
   service: app
-  preload_images: [atlas-rabbit, {image: atlas-app, context: _docker/app, build_args: {UID: "1000"}}]
+  preload_images: [atlas-queue, {image: atlas-app, context: docker/app, build_args: {UID: "1000"}}]
   network: open
   history_depth: 50
 "#).unwrap();

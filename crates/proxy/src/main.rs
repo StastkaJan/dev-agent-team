@@ -332,8 +332,8 @@ mod tests {
     #[test]
     fn a_star_entry_allows_any_host() {
         assert!(allowed("*\n", "myaccount.blob.core.windows.net"));
-        assert!(!allowed("ads.example.com\n", "myaccount.blob.core.windows.net"));
-        assert!(allowed("*.example.com\n", "ads.example.com"));
+        assert!(!allowed("cdn.example.com\n", "myaccount.blob.core.windows.net"));
+        assert!(allowed("*.example.com\n", "cdn.example.com"));
     }
 
     #[test]

@@ -106,7 +106,7 @@ async fn shutdown_stops_the_box_then_restores() {
     assert_eq!(closed, [json!({"job_id": "job-1", "reverted": ["tests/a.php"], "stopped": true})]);
 }
 
-/// APP-102: the close counts every path put back during the job, each call's and its own,
+/// The close counts every path put back during the job, each call's and its own,
 /// once, so the role's next job is told (glob layouts spec §5.2).
 #[tokio::test]
 async fn the_close_counts_what_every_call_put_back() {
@@ -429,7 +429,7 @@ async fn grill_a_secret_file_name_is_redacted_in_reverted() {
     assert_eq!(lines.last().unwrap()["reverted"], json!(["tests/[redacted]"]));
     std::fs::write(wt.path().join(format!("tests/{tok}")), "x").unwrap();
     let closed = gw.shutdown().await.unwrap();
-    assert_eq!((closed.put_back, closed.put_back_names), (1, vec!["tests/[redacted]".to_string()]), "APP-102: the note's names are redacted too");
+    assert_eq!((closed.put_back, closed.put_back_names), (1, vec!["tests/[redacted]".to_string()]), "the note's names are redacted too");
     let all = serde_json::to_string(&events.lock().unwrap().iter().map(|(_, v)| v.clone()).collect::<Vec<_>>()).unwrap();
     assert!(!all.contains(tok), "{all}");
 }

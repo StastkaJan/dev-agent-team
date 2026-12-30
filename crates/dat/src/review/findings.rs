@@ -2,7 +2,7 @@ use super::*;
 
 // ---------- pure helpers ----------
 
-/// First Jira-style key (APP-6481) in a branch name or title.
+/// First Jira-style key (APP-123) in a branch name or title.
 pub fn ticket_key(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let alnum = |i: usize| b.get(i).is_some_and(|c| c.is_ascii_alphanumeric());

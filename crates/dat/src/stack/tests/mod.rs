@@ -12,7 +12,7 @@ mod teardown;
 use std::path::PathBuf;
 
 fn compose_repo() -> Repo {
-    serde_yaml::from_str("vcs: local\negress: [repo.packagist.org]\nstack: {compose: docker-compose.yml, service: app, user: '1000', workdir: /var/docker/backend, cpus: 8}").unwrap()
+    serde_yaml::from_str("vcs: local\negress: [repo.packagist.org]\nstack: {compose: docker-compose.yml, service: app, user: '1000', workdir: /srv/app, cpus: 8}").unwrap()
 }
 
 #[test]

@@ -172,7 +172,7 @@ pub fn marker(wt: &Path) -> PathBuf {
     wt.with_extension("setup-done")
 }
 
-/// Manifests and lockfiles at the top or one level down (e.g. `frontend_v2/`): setup reruns
+/// Manifests and lockfiles at the top or one level down (e.g. `frontend/`): setup reruns
 /// when they or the configured setup commands change.
 fn deps_stamp(wt: &Path, commands: &crate::profile::Commands) -> String {
     use std::hash::{Hash, Hasher};

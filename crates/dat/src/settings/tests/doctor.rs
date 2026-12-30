@@ -42,14 +42,14 @@ fn agent_shell_warns_what_agents_can_read_and_checks_from_files() {
     let from = d.path().join("box.env.local");
     std::fs::write(&from, "X=1\n").unwrap();
     let stack = |yaml: &str| serde_yaml::from_str::<profile::Repo>(yaml).unwrap().stack.unwrap();
-    let yaml = format!("vcs: local\nstack: {{compose: c.yml, service: app, agent_shell: true, files: [{{path: .env.local, from: {}}}, \"a/*.neon\"]}}", from.display());
+    let yaml = format!("vcs: local\nstack: {{compose: c.yml, service: app, agent_shell: true, files: [{{path: .env.local, from: {}}}, \"a/*.yaml\"]}}", from.display());
     let s = stack(&yaml);
     std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o644)).unwrap();
     let rows = agent_shell_rows("atlas", &s);
     let w = rows.iter().find(|r| r["warn"] == true).expect("warn row");
     assert_eq!(w["name"], "Agent shell (atlas)");
     let detail = w["detail"].as_str().unwrap();
-    assert!(detail.contains("agents can read") && detail.contains(".env.local") && detail.contains("a/*.neon"), "{detail}");
+    assert!(detail.contains("agents can read") && detail.contains(".env.local") && detail.contains("a/*.yaml"), "{detail}");
     let f = rows.iter().find(|r| r["ok"] == false).expect("FIX row");
     assert!(f["detail"].as_str().unwrap().contains("mode 0600 or 0400"), "{f}");
     std::fs::set_permissions(&from, std::fs::Permissions::from_mode(0o600)).unwrap();

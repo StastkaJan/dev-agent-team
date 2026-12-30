@@ -26,7 +26,7 @@ MCP gateway.
 | `workflow` | Package (see [workflows.md](workflows.md)) | semver | Defines what runs → approval needed |
 | `hook` | Agent CLI hooks | semver, signed | **Yes** |
 | `mcp` | MCP server config | semver, signed | **Yes** |
-| `fact` | "api-data tests need `npm run pacing-test`" | append + confirmations | No |
+| `fact` | "orders-api tests need `npm run test:db`" | append + confirmations | No |
 | `feature_map` | User-visible features of a repo's app: name, route/where, how to reach it | semver | No |
 | `tool_stats` | MCP tools used per role and repo, from job records | per day | No |
 | code index | Chunks/symbols/embeddings per repo revision | per repo SHA | No |

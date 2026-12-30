@@ -109,9 +109,9 @@ fn box_run_args_for_one_checkout_are_todays() {
 #[test]
 fn exec_args_for_compose_and_dockerfile() {
     let repo = compose_repo();
-    assert_eq!(exec_args("ATLAS-1", &primary(&repo), "vendor/bin/codecept run", "g1", None, None),
+    assert_eq!(exec_args("ATLAS-1", &primary(&repo), "npm test", "g1", None, None),
         ["exec", "-w", "/work", "dat-box-ATLAS-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
-         "exec", "-T", "-e", "DAT_GATE=g1", "-u", "1000", "-w", "/var/docker/backend", "app", "sh", "-c", "vendor/bin/codecept run"]);
+         "exec", "-T", "-e", "DAT_GATE=g1", "-u", "1000", "-w", "/srv/app", "app", "sh", "-c", "npm test"]);
     let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
     assert_eq!(exec_args("K", &Checkout::primary("k", Path::new("/wt/K"), df.stack.as_ref().unwrap()), "make test", "g2", None, None),
         ["exec", "-w", "/work", "dat-box-K", "docker", "run", "--rm", "--name", "dat-gate-g2", "--network", "host", "-v", "/work:/work",
@@ -168,11 +168,11 @@ fn compose_warnings_before_the_json_are_skipped() {
 fn override_masks_sysfs_for_every_service() {
     use NetworkMode::*;
     let none = BTreeMap::new();
-    assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Open, &none, CACHE_DIR, &["app".into(), "ch-1".into()], None),
-        "services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n");
-    let env = "    environment: {NO_PROXY: \"localhost,127.0.0.1,app,ch-1\", no_proxy: \"localhost,127.0.0.1,app,ch-1\"}\n";
-    assert_eq!(override_yaml(&["app".into(), "ch-1".into()], &[], Proxy, &none, CACHE_DIR, &["app".into(), "ch-1".into()], None),
-        format!("services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}  ch-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}"));
+    assert_eq!(override_yaml(&["app".into(), "db-1".into()], &[], Open, &none, CACHE_DIR, &["app".into(), "db-1".into()], None),
+        "services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n  db-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n");
+    let env = "    environment: {NO_PROXY: \"localhost,127.0.0.1,app,db-1\", no_proxy: \"localhost,127.0.0.1,app,db-1\"}\n";
+    assert_eq!(override_yaml(&["app".into(), "db-1".into()], &[], Proxy, &none, CACHE_DIR, &["app".into(), "db-1".into()], None),
+        format!("services:\n  app:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}  db-1:\n    tmpfs: [/sys/class/thermal, /sys/class/hwmon]\n{env}"));
     for mode in [Proxy, Open] {
         assert_eq!(override_yaml(&[], &[], mode, &none, CACHE_DIR, &[], None), "services: {}\n");
         let parsed: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["app".into(), "db".into()], &["app".into()], mode, &none, CACHE_DIR,

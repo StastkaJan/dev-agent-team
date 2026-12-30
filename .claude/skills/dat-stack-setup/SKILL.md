@@ -41,7 +41,7 @@ those steps don't catch.
 ## Peer repos
 A ticket can run another repo's stack next to the primary's in the same box (chosen by the refiner, `dat start --peer <repo>` / `--no-peers`, a `peers:` answer, or the app start dialog). A plan chunk may also name a peer `repo`: approving the plan makes that peer writable (own run branch, MR, state), see below. Peers, read-only and writable, run on workers too (wire protocol 6; a worker on protocol 4 shows as incompatible until `dat worker setup` updates it). To serve as a peer, a repo needs nothing beyond a working `stack:` block with `compose`:
 - Peer worktrees live under `data/worktrees/peers/<repo>/<key>`, inside the existing `data/worktrees` mount: no second mount, nothing to set up.
-- `prepare` must write cache dirs under `$DAT_CACHE` (`"${DAT_CACHE:-/var/lib/docker/dat-cache}/<svc>/$i"`), not a hard-coded path: a peer's cache root is `dat-cache/<repo>`. See `docs/stacks/bid-server.yaml`.
+- `prepare` must write cache dirs under `$DAT_CACHE` (`"${DAT_CACHE:-/var/lib/docker/dat-cache}/<svc>/$i"`), not a hard-coded path: a peer's cache root is `dat-cache/<repo>`. See `docs/stacks/example.yaml`.
 - The repo name must be a valid compose project name (lowercase letters, digits, `-`, `_`): it becomes `docker compose -p <repo>`.
 - A peer's `memory` and `cpus` add to the box, so check `boxes.memory_budget` can hold the sum.
 - After changing `images/agent-base`, rebuild it: agents reach a peer with `dat-box --repo <peer>`, and `dat-box` sends its cwd so a command runs in the right checkout (`/work`, `/peers/<repo>`). An old serve ignores `--repo` and runs in the primary.

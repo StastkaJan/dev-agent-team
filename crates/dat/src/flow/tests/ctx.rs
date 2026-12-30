@@ -371,7 +371,7 @@ fn a_put_back_is_noted_for_the_roles_next_job() {
     assert_eq!(saved.put_back.get("implementer"), Some(&2), "it is saved with the run");
     assert!(super::put_back_note(2, &[]).starts_with("2 file(s) outside your own"));
     assert!(super::put_back_note(2, &[]).contains("or a stack service's"), "neutral: a service may have made them (Grill round 1, I)");
-    // APP-102: the guard's (redacted) names go with the count, and the note says dat's guard
+    // The guard's (redacted) names go with the count, and the note says dat's guard
     // put them back and that dat, not the role, stages and commits.
     assert!(super::note_put_back(&mut ctx, "implementer", 2, &names(&[".gitignore"])), "names changed");
     let saved: Ctx = serde_json::from_value(serde_json::to_value(&ctx).unwrap()).unwrap();

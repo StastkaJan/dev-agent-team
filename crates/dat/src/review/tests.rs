@@ -149,9 +149,9 @@ async fn manual_review_posts_once_and_rejects_invalid_or_stale_comments() {
 
 #[test]
 fn ticket_keys() {
-    assert_eq!(ticket_key("feature-APP-6481").as_deref(), Some("APP-6481"));
-    assert_eq!(ticket_key("feature/WEB-1814-gateway").as_deref(), Some("WEB-1814"));
-    assert_eq!(ticket_key("WEB-1814: port gateway").as_deref(), Some("WEB-1814"));
+    assert_eq!(ticket_key("feature-APP-123").as_deref(), Some("APP-123"));
+    assert_eq!(ticket_key("feature/WEB-42-gateway").as_deref(), Some("WEB-42"));
+    assert_eq!(ticket_key("WEB-42: port gateway").as_deref(), Some("WEB-42"));
     assert_eq!(ticket_key("no key here, PL-x"), None);
     // ponytail: key-shaped words match too; the tracker lookup just fails and is ignored.
     assert_eq!(ticket_key("fix UTF-8 bug").as_deref(), Some("UTF-8"));
@@ -185,7 +185,7 @@ fn stop_rule() {
 
 #[test]
 fn lockfiles_and_security_hints() {
-    assert!(ignored("app/package-lock.json") && ignored("dist/player.min.js") && !ignored("src/dist.ts"));
+    assert!(ignored("app/package-lock.json") && ignored("dist/app.min.js") && !ignored("src/dist.ts"));
     assert!(security_relevant("+++ b/x\n+window.addEventListener('message', e => el.innerHTML = e.data)"));
     assert!(!security_relevant("-el.innerHTML = x\n+const y = 1"));
 }
