@@ -96,6 +96,7 @@ enum Reason { Quota, Host { machine: String, next_probe: i64 }, Escalation { kin
 - `quota`: resumes when a subscription is available.
 - `host`: resumes when the machine answers; the member may move the run.
 - `escalation`: resumes on `retry`, or on direction (text added to feedback, resumes `Planning`).
+  A `retry` back into a check puts that check's card again.
 - `stop` from any state → `Done` with the reason; cancels live jobs.
 
 ## Routes
