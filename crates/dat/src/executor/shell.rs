@@ -54,7 +54,7 @@ impl Drop for BoxShell {
 /// not be put back. Then none of the job's work may stay: the close reset the worktree to HEAD
 /// (`boxshell::discard_work`, or left it marked for the next use to retry) and the job fails.
 /// For a `glob` role, what the shell put back during the job (each call's restore and the
-/// close's) is counted in `out` (S2S-102), so its next job is told (glob layouts spec §5.2).
+/// close's) is counted in `out` (APP-102), so its next job is told (glob layouts spec §5.2).
 pub(super) async fn close_shell(shell: BoxShell, out: Result<Outcome>, glob: bool) -> Result<Outcome> {
     let e = match shell.close().await {
         Ok(c) if glob => return out.map(|mut o| { o.restored += c.put_back; o.restored_paths.extend(c.put_back_names); o }),

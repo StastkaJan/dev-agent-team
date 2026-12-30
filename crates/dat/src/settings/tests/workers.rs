@@ -19,10 +19,10 @@ fn a_worker_a_run_on_default_names_stays() {
     let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": []})).unwrap_err().to_string();
     assert!(e.contains("worker desk is the run_on default in config/local/t/profile.yaml"), "{e}");
     std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n").unwrap();
-    std::fs::write(tmp.path().join("profiles/t/repos.yaml"), "aym: {vcs: local}\n").unwrap();
-    std::fs::write(tmp.path().join("config/local/t/repos.yaml"), "aym: {run_on: desk}\n").unwrap();
+    std::fs::write(tmp.path().join("profiles/t/repos.yaml"), "atlas: {vcs: local}\n").unwrap();
+    std::fs::write(tmp.path().join("config/local/t/repos.yaml"), "atlas: {run_on: desk}\n").unwrap();
     let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": []})).unwrap_err().to_string();
-    assert!(e.contains("config/local/t/repos.yaml: aym"), "{e}");
+    assert!(e.contains("config/local/t/repos.yaml: atlas"), "{e}");
     // A new address is fine: only removal is refused.
     workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [worker_row("desk", "mrc@10.0.0.9", "~/w")]})).unwrap();
 }

@@ -171,8 +171,8 @@ fn worker_boxes_mount_copies_of_the_shipped_files() {
     crate::worker::files::stage(root, "K-1", &files, b"A=1\nB=").unwrap();
     let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
     let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files: files.clone(),
-        bare: root.join("data/repos/remote/aym.git"), peer_bares: Default::default() };
-    let t = Target { target: None, root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: None,
+        bare: root.join("data/repos/remote/atlas.git"), peer_bares: Default::default() };
+    let t = Target { target: None, root: root.into(), key: "K-1".into(), repo_name: "atlas".into(), repo, wt: wt.clone(), base_sha: None,
         boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped), peers: vec![] };
     let found = box_files(&t, &checkouts(&t).unwrap()).unwrap().remove(0);
     assert_eq!(found, [(root.join("data/worker/files/K-1/0"), ".env.local".to_string())]);
@@ -211,8 +211,8 @@ fn redaction_covers_what_a_reused_box_mounted() {
     crate::worker::files::stage(root, "K-1", &files, b"TOKEN=old-secret-123456").unwrap();
     let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
     let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files,
-        bare: root.join("data/repos/remote/aym.git"), peer_bares: Default::default() };
-    let t = Target { target: None, root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: None,
+        bare: root.join("data/repos/remote/atlas.git"), peer_bares: Default::default() };
+    let t = Target { target: None, root: root.into(), key: "K-1".into(), repo_name: "atlas".into(), repo, wt, base_sha: None,
         boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped.clone()), peers: vec![] };
     let dir = box_dir(root, "K-1");
     std::fs::create_dir_all(&dir).unwrap();

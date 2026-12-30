@@ -3,20 +3,20 @@
 Date: 2026-10-26. Scope: research only, nothing installed. Sysbox is being spiked separately and is used here only as the baseline.
 
 > **Correction from the Sysbox spike (#7):** the "sizing reality check" below reads the
-> `deploy.resources.limits` values as usage. The whole aym stack measured **3.2 GiB** in one
+> `deploy.resources.limits` values as usage. The whole atlas stack measured **3.2 GiB** in one
 > box while running a functional suite. Outcome: Sysbox was chosen; see
 > [the stack boxes spec](superpowers/specs/2026-10-26-stack-boxes-design.md).
 
 ## 0. What the requirements imply
 
-- **"Run the worktree's own compose file unmodified"** means each run needs its **own private Docker Engine**. The compose file in the aym example has a fixed `name:`, fixed `container_name`s, a fixed subnet (172.21.7.x), host port 80 and a `~/.ssh` bind mount. All of these collide or leak if you use a shared daemon. With a private daemon inside a VM or system container, each one becomes harmless:
+- **"Run the worktree's own compose file unmodified"** means each run needs its **own private Docker Engine**. The compose file in the atlas example has a fixed `name:`, fixed `container_name`s, a fixed subnet (172.21.7.x), host port 80 and a `~/.ssh` bind mount. All of these collide or leak if you use a shared daemon. With a private daemon inside a VM or system container, each one becomes harmless:
   - `~/.ssh` resolves to the sandbox's own empty home directory.
   - Port 80 is the sandbox's port 80.
   - The 172.21.7.0/24 subnet exists only inside the sandbox.
 - So the real choice is **where the private dockerd lives**: system container (Sysbox, Incus container), user-space kernel (gVisor), or a VM (Firecracker, Cloud Hypervisor, QEMU, Kata, Incus VM, Lima, Docker Sandboxes).
 - **Threat model.** The code is agent-written, it runs on someone's desktop, and it has root inside the sandbox, because compose needs dockerd. Only a guest-kernel boundary (VM) or gVisor keeps a kernel CVE from turning into a host compromise. Sysbox and rootless Docker share the host kernel and rely on user namespaces, which expose more kernel attack surface ([Ken Muse](https://www.kenmuse.com/blog/rootless-docker-and-its-hidden-security-trade-offs/), e.g. CVE-2024-1086, a netfilter flaw).
 - **Egress.** A VM has exactly one NIC (tap). Host-side nftables can drop everything from that tap except `proxy_ip:3128`. This holds no matter what the agent does inside the VM: iptables, new docker networks, edits to the compose file. That is the same model as dat's `--internal` network today, just enforced one layer lower. Inner dockerd gets `HTTP(S)_PROXY` in its daemon config so it can pull images. Containers get it through `~/.docker/config.json` `proxies`, which compose honours without editing the compose file.
-- **Sizing reality check.** aym asks for 3 × 8 GB of ClickHouse plus about 10 other services. The dev PC here has 27 GB RAM and 16 cores. Even one full aym stack will not fit next to a desktop session. Whatever runtime you pick needs hard memory caps, and you probably need a "gate profile" (fewer or smaller ClickHouse nodes) through an override file. Agent edits stay unmodified; dat adds `-f gate.override.yml`. *This is a product decision, not a runtime one.*
+- **Sizing reality check.** atlas asks for 3 × 8 GB of ClickHouse plus about 10 other services. The dev PC here has 27 GB RAM and 16 cores. Even one full atlas stack will not fit next to a desktop session. Whatever runtime you pick needs hard memory caps, and you probably need a "gate profile" (fewer or smaller ClickHouse nodes) through an override file. Agent edits stay unmodified; dat adds `-f gate.override.yml`. *This is a product decision, not a runtime one.*
 
 ## 1. Comparison
 
@@ -43,8 +43,8 @@ There is no maintained "compose → single VM image" tool. The closest are Incus
 
 ## 2. Image caching (applies to any VM option)
 
-1. **Pull-through mirror on the host**, reachable only via the proxy network: zot or `registry:2` in proxy mode. The inner dockerd uses `registry-mirrors` for Docker Hub. For other registries, the containerd image store (Docker 29 default) supports a per-registry `hosts.toml` mirror. This covers the pulled images in aym.
-2. **Locally built images** (ssp-app etc.): push BuildKit cache to the same host registry (`--cache-to type=registry`). That needs a compose `build.cache_from`, so it is not an unmodified compose file. Alternatively, `buildx bake` with `--set *.cache-from=...` lets dat inject cache without editing the file. Unverified for compose `--build`; needs a test.
+1. **Pull-through mirror on the host**, reachable only via the proxy network: zot or `registry:2` in proxy mode. The inner dockerd uses `registry-mirrors` for Docker Hub. For other registries, the containerd image store (Docker 29 default) supports a per-registry `hosts.toml` mirror. This covers the pulled images in atlas.
+2. **Locally built images** (atlas-app etc.): push BuildKit cache to the same host registry (`--cache-to type=registry`). That needs a compose `build.cache_from`, so it is not an unmodified compose file. Alternatively, `buildx bake` with `--set *.cache-from=...` lets dat inject cache without editing the file. Unverified for compose `--build`; needs a test.
 3. **Golden warm VM + CoW clone per run**: the biggest win. Run `compose pull && compose build` once per base commit, snapshot, then clone per run (qcow2 overlay, ZFS/LVM thin clone, or Incus `copy`). The inner dockerd starts with all layers present, and rebuilds only touch changed layers. Invalidate on base-image/Dockerfile hash.
 4. Avoid sharing `/var/lib/docker` live between VMs over virtio-fs. overlay2 on virtiofs breaks, which is the Kata docs issue, and it would break isolation between runs. A read-only share of a registry or OCI layout is fine.
 

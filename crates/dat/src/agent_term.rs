@@ -483,11 +483,11 @@ mod tests {
         let t = tempfile::tempdir().unwrap();
         let home = std::fs::canonicalize(t.path()).unwrap().join("home");
         let root = home.join("dat");
-        for d in ["data/worktrees/ABC-1/.git", "data/worktrees/ABC-1/src", "data/worktrees/chat/aym/.git", "data/worktrees/chat/.git",
-            "data/repos/gitlab/r2b2/aym.git", "data/worktrees/junk"] {
+        for d in ["data/worktrees/ABC-1/.git", "data/worktrees/ABC-1/src", "data/worktrees/chat/atlas/.git", "data/worktrees/chat/.git",
+            "data/repos/gitlab/acme/atlas.git", "data/worktrees/junk"] {
             std::fs::create_dir_all(root.join(d)).unwrap();
         }
-        for d in ["p/aym/src", "p/aym-other", ".ssh", ".config/x", ".local/share/x", ".cargo", ".android", "xdg/x", "secrets"] {
+        for d in ["p/atlas/src", "p/atlas-other", ".ssh", ".config/x", ".local/share/x", ".cargo", ".android", "xdg/x", "secrets"] {
             std::fs::create_dir_all(home.join(d)).unwrap();
         }
         Layout { _t: t, home, root }
@@ -505,13 +505,13 @@ mod tests {
     #[test]
     fn a_granted_folder_and_its_subfolders_open_but_not_its_namesakes() {
         let l = layout();
-        let aym = check(&l, "p/aym", &["p/aym"]).unwrap();
-        assert_eq!(aym, Workdir { mount: Mount::Grant(l.home.join("p/aym")), rel: PathBuf::new() });
-        let src = check(&l, "p/aym/src/../src", &["p/aym"]).unwrap();
-        assert_eq!(src, Workdir { mount: Mount::Grant(l.home.join("p/aym")), rel: "src".into() });
+        let atlas = check(&l, "p/atlas", &["p/atlas"]).unwrap();
+        assert_eq!(atlas, Workdir { mount: Mount::Grant(l.home.join("p/atlas")), rel: PathBuf::new() });
+        let src = check(&l, "p/atlas/src/../src", &["p/atlas"]).unwrap();
+        assert_eq!(src, Workdir { mount: Mount::Grant(l.home.join("p/atlas")), rel: "src".into() });
         // A prefix of the name is not the folder.
-        assert!(err(&l, "p/aym-other", &["p/aym"]).ends_with("is not enabled for agent terminals: grant it"));
-        assert!(err(&l, "p/aym", &[]).contains("not enabled"));
+        assert!(err(&l, "p/atlas-other", &["p/atlas"]).ends_with("is not enabled for agent terminals: grant it"));
+        assert!(err(&l, "p/atlas", &[]).contains("not enabled"));
     }
 
     #[test]
@@ -519,12 +519,12 @@ mod tests {
         let l = layout();
         let abc = l.root.join("data/worktrees/ABC-1");
         assert_eq!(check(&l, "dat/data/worktrees/ABC-1", &[]).unwrap(), Workdir { mount: Mount::DatWorktree(abc), rel: PathBuf::new() });
-        let chat = check(&l, "dat/data/worktrees/chat/aym", &[]).unwrap();
-        assert_eq!(chat.mount, Mount::DatWorktree(l.root.join("data/worktrees/chat/aym")));
+        let chat = check(&l, "dat/data/worktrees/chat/atlas", &[]).unwrap();
+        assert_eq!(chat.mount, Mount::DatWorktree(l.root.join("data/worktrees/chat/atlas")));
         // The collections hold every job's files and the pins host git trusts; dat's clones and
         // a folder without a .git aren't worktrees. A grant changes none of that.
-        for cwd in ["dat/data/worktrees", "dat/data/worktrees/chat", "dat/data/worktrees/junk", "dat/data/repos/gitlab/r2b2/aym.git", "dat/data"] {
-            assert!(err(&l, cwd, &["dat/data", "dat/data/repos/gitlab/r2b2/aym.git"]).contains("inside dat's own folder"), "{cwd}");
+        for cwd in ["dat/data/worktrees", "dat/data/worktrees/chat", "dat/data/worktrees/junk", "dat/data/repos/gitlab/acme/atlas.git", "dat/data"] {
+            assert!(err(&l, cwd, &["dat/data", "dat/data/repos/gitlab/acme/atlas.git"]).contains("inside dat's own folder"), "{cwd}");
         }
     }
 
@@ -549,7 +549,7 @@ mod tests {
             std::fs::create_dir_all(l.root.join(format!("data/worktrees/peers/{repo}/{key}/.git"))).unwrap();
         }
         let c = crate::db::open(&l.root.join("data/state.db")).unwrap();
-        let ctx = |writable: bool| serde_json::json!({"repo": "aym", "peers": [
+        let ctx = |writable: bool| serde_json::json!({"repo": "atlas", "peers": [
             {"repo": "pr", "ref": "master", "state": if writable { serde_json::json!({"branch": "feat/x"}) } else { serde_json::Value::Null }},
             {"repo": "ro", "ref": "master"}]}).to_string();
         c.execute("INSERT INTO issues (key, state, created_at, updated_at, ctx) VALUES ('ABC-1', 'CHUNKS', 0, 0, ?1), ('ABC-2', 'CHUNKS', 0, 0, ?2)",
@@ -566,13 +566,13 @@ mod tests {
     fn the_git_dir_is_mounted_for_a_dat_worktree_never_for_a_grant() {
         let l = layout();
         let pin = |dir: &Path, to: &str| std::fs::write(crate::git::pin_path(dir), to).unwrap();
-        pin(&l.root.join("data/worktrees/ABC-1"), "/src/aym/.git/worktrees/ABC-1");
+        pin(&l.root.join("data/worktrees/ABC-1"), "/src/atlas/.git/worktrees/ABC-1");
         for cwd in ["dat/data/worktrees/ABC-1", "dat/data/worktrees/ABC-1/src"] {
-            assert_eq!(git_dir(&check(&l, cwd, &[]).unwrap().mount), Some(PathBuf::from("/src/aym/.git")), "{cwd}");
+            assert_eq!(git_dir(&check(&l, cwd, &[]).unwrap().mount), Some(PathBuf::from("/src/atlas/.git")), "{cwd}");
         }
         // Planted beside a grant by an agent that could write its parent.
-        pin(&l.home.join("p/aym"), "/etc/x/worktrees/aym");
-        assert_eq!(git_dir(&check(&l, "p/aym/src", &["p/aym"]).unwrap().mount), None);
+        pin(&l.home.join("p/atlas"), "/etc/x/worktrees/atlas");
+        assert_eq!(git_dir(&check(&l, "p/atlas/src", &["p/atlas"]).unwrap().mount), None);
     }
 
     #[test]
@@ -583,11 +583,11 @@ mod tests {
         let src = check(&l, "dat/data/worktrees/ABC-1/src", &[]).unwrap();
         assert_eq!(src, Workdir { mount: Mount::DatWorktree(l.root.join("data/worktrees/ABC-1")), rel: "src".into() });
         // Nested grants: the outermost, whose parent no agent can write.
-        let src = check(&l, "p/aym/src", &["p/aym/src", "p/aym", "p/aym-other"]).unwrap();
-        assert_eq!(src, Workdir { mount: Mount::Grant(l.home.join("p/aym")), rel: "src".into() });
+        let src = check(&l, "p/atlas/src", &["p/atlas/src", "p/atlas", "p/atlas-other"]).unwrap();
+        assert_eq!(src, Workdir { mount: Mount::Grant(l.home.join("p/atlas")), rel: "src".into() });
         // Granted through a symlink: the real folder is bound.
-        std::os::unix::fs::symlink(l.home.join("p/aym"), l.home.join("aym-link")).unwrap();
-        assert_eq!(check(&l, "p/aym/src", &["aym-link"]).unwrap().mount, Mount::Grant(l.home.join("p/aym")));
+        std::os::unix::fs::symlink(l.home.join("p/atlas"), l.home.join("atlas-link")).unwrap();
+        assert_eq!(check(&l, "p/atlas/src", &["atlas-link"]).unwrap().mount, Mount::Grant(l.home.join("p/atlas")));
         // A grant that holds a credential folder (~/.ssh moved in, symlinked back) is bound whole,
         // so it grants nothing; an inner one still does.
         std::fs::create_dir_all(l.home.join("p/keys/ssh")).unwrap();
@@ -601,34 +601,34 @@ mod tests {
     #[test]
     fn a_grant_inside_another_is_ignored_so_an_agent_cant_point_it_elsewhere() {
         let l = layout();
-        // An agent in p/aym replaced p/aym/sub with a symlink to a folder nobody granted.
+        // An agent in p/atlas replaced p/atlas/sub with a symlink to a folder nobody granted.
         std::fs::create_dir(l.home.join("victim")).unwrap();
-        std::os::unix::fs::symlink(l.home.join("victim"), l.home.join("p/aym/sub")).unwrap();
+        std::os::unix::fs::symlink(l.home.join("victim"), l.home.join("p/atlas/sub")).unwrap();
         // Granted on its own, it is the person's choice.
-        assert_eq!(check(&l, "p/aym/sub", &["p/aym/sub"]).unwrap().mount, Mount::Grant(l.home.join("victim")));
+        assert_eq!(check(&l, "p/atlas/sub", &["p/atlas/sub"]).unwrap().mount, Mount::Grant(l.home.join("victim")));
         // Ignored, and the refusal says why and what to grant instead.
-        let e = err(&l, "p/aym/sub", &["p/aym", "p/aym/sub"]);
+        let e = err(&l, "p/atlas/sub", &["p/atlas", "p/atlas/sub"]);
         let want = format!("remove it and grant {} by its own path", l.home.join("victim").display());
         assert!(e.contains("which is ignored: it is inside the grant") && e.contains(&want), "{e}");
-        // Also granted directly: still ignored while the spelling inside p/aym is listed.
-        assert!(err(&l, "victim", &["p/aym", "p/aym/sub", "victim"]).contains("is ignored"));
-        assert_eq!(check(&l, "victim", &["p/aym", "victim"]).unwrap().mount, Mount::Grant(l.home.join("victim")));
+        // Also granted directly: still ignored while the spelling inside p/atlas is listed.
+        assert!(err(&l, "victim", &["p/atlas", "p/atlas/sub", "victim"]).contains("is ignored"));
+        assert_eq!(check(&l, "victim", &["p/atlas", "victim"]).unwrap().mount, Mount::Grant(l.home.join("victim")));
         // Two spellings of one folder, through a symlink outside any grant: both open it.
-        std::os::unix::fs::symlink(l.home.join("p/aym-other"), l.home.join("other-link")).unwrap();
-        for grants in [["p/aym-other", "other-link"], ["other-link", "p/aym-other"]] {
-            assert_eq!(check(&l, "other-link", &grants).unwrap().mount, Mount::Grant(l.home.join("p/aym-other")), "{grants:?}");
+        std::os::unix::fs::symlink(l.home.join("p/atlas-other"), l.home.join("other-link")).unwrap();
+        for grants in [["p/atlas-other", "other-link"], ["other-link", "p/atlas-other"]] {
+            assert_eq!(check(&l, "other-link", &grants).unwrap().mount, Mount::Grant(l.home.join("p/atlas-other")), "{grants:?}");
         }
     }
 
     #[test]
     fn an_entry_with_dot_dot_is_skipped_and_the_folder_still_opens_in_either_order() {
         let l = layout();
-        for yaml in ["agent_terminal_dirs: [~/p/aym/src/.., ~/p/aym]", "agent_terminal_dirs: [~/p/aym, ~/p/aym/src/..]"] {
+        for yaml in ["agent_terminal_dirs: [~/p/atlas/src/.., ~/p/atlas]", "agent_terminal_dirs: [~/p/atlas, ~/p/atlas/src/..]"] {
             let r: crate::profile::Remote = serde_yaml::from_str(yaml).unwrap();
             let (dirs, bad) = r.agent_dirs(Some(&l.home));
             assert_eq!((dirs.len(), bad.len()), (1, 1), "{yaml}");
-            let wd = check_cwd(&l.home.join("p/aym/src"), &l.root, &[l.home.clone()], &[], &dirs, "").unwrap();
-            assert_eq!(wd.mount, Mount::Grant(l.home.join("p/aym")), "{yaml}");
+            let wd = check_cwd(&l.home.join("p/atlas/src"), &l.root, &[l.home.clone()], &[], &dirs, "").unwrap();
+            assert_eq!(wd.mount, Mount::Grant(l.home.join("p/atlas")), "{yaml}");
         }
     }
 
@@ -668,9 +668,9 @@ mod tests {
     #[test]
     fn a_grant_that_does_not_exist_is_named_in_the_refusal() {
         let l = layout();
-        // A typo: the person thinks p/aym granted.
-        let e = err(&l, "p/aym", &["p/aymm"]);
-        assert!(e.contains(&format!("(granted by {}, which does not exist): grant it", l.home.join("p/aymm").display())), "{e}");
+        // A typo: the person thinks p/atlas granted.
+        let e = err(&l, "p/atlas", &["p/atlasm"]);
+        assert!(e.contains(&format!("(granted by {}, which does not exist): grant it", l.home.join("p/atlasm").display())), "{e}");
     }
 
     #[test]
@@ -701,7 +701,7 @@ mod tests {
         let e = check_cwd(&l.home.join("p/agent"), &l.root, &[l.home.clone()], &env, &[l.home.join("p")], "").unwrap_err();
         assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");
         // A grant holding it grants nothing.
-        let e = check_cwd(&l.home.join("p/aym"), &l.root, &[l.home.clone()], &env, &[l.home.join("p")], "").unwrap_err();
+        let e = check_cwd(&l.home.join("p/atlas"), &l.root, &[l.home.clone()], &env, &[l.home.join("p")], "").unwrap_err();
         assert!(format!("{e:#}").contains("too broad"), "{e:#}");
         assert!(env_protected(Some(OsStr::new("rel")), Some(OsStr::new("/sock"))).is_empty());
         // /tmp holds the X socket (a root and home outside it, unlike the layout's or a checkout's
@@ -747,7 +747,7 @@ mod tests {
         for cwd in ["dat/data/worktrees/ABC-1", "dat/data/worktrees/ABC-1/src"] {
             assert!(err(&l, cwd, &[]).contains("which has credentials"), "{cwd}");
         }
-        assert!(check(&l, "dat/data/worktrees/chat/aym", &[]).is_ok());
+        assert!(check(&l, "dat/data/worktrees/chat/atlas", &[]).is_ok());
     }
 
     #[test]
@@ -767,7 +767,7 @@ mod tests {
         let outer = std::fs::canonicalize(t.path()).unwrap();
         let (home, disk) = (outer.join("home"), outer.join("disk/data"));
         let root = home.join("dat");
-        for d in ["worktrees/ABC-1/.git", "worktrees/ABC-1/src", "repos/gitlab/aym.git"] {
+        for d in ["worktrees/ABC-1/.git", "worktrees/ABC-1/src", "repos/gitlab/atlas.git"] {
             std::fs::create_dir_all(disk.join(d)).unwrap();
         }
         std::fs::create_dir_all(&root).unwrap();
@@ -776,7 +776,7 @@ mod tests {
         let src = check(&disk.join("worktrees/ABC-1/src"), &[]).unwrap();
         assert_eq!(src, Workdir { mount: Mount::DatWorktree(disk.join("worktrees/ABC-1")), rel: "src".into() });
         // The collections and dat's clones stay closed; a grant there grants nothing.
-        for cwd in ["worktrees", "repos/gitlab/aym.git"] {
+        for cwd in ["worktrees", "repos/gitlab/atlas.git"] {
             let e = check(&disk.join(cwd), &[disk.join(cwd)]).unwrap_err();
             assert!(format!("{e:#}").contains("inside dat's own folder"), "{cwd}: {e:#}");
         }
@@ -787,8 +787,8 @@ mod tests {
     #[test]
     fn without_a_home_folder_only_dat_worktrees_open() {
         let l = layout();
-        let grants = [l.home.join("p/aym"), l.home.join("secrets")];
-        for cwd in ["p/aym", ".ssh", "secrets"] {
+        let grants = [l.home.join("p/atlas"), l.home.join("secrets")];
+        for cwd in ["p/atlas", ".ssh", "secrets"] {
             let e = check_cwd(&l.home.join(cwd), &l.root, &[], &[], &grants, "").unwrap_err();
             assert!(format!("{e:#}").contains("home folder is unknown"), "{cwd}: {e:#}");
         }
@@ -799,7 +799,7 @@ mod tests {
     fn with_home_and_the_passwd_home_apart_both_are_protected() {
         let l = layout();
         // HOME=/tmp/x-like: the real home (the layout's) comes from passwd.
-        let other = l.home.join("p/aym-other");
+        let other = l.home.join("p/atlas-other");
         let both = [other.clone(), l.home.clone()];
         let e = check_cwd(&l.home.join(".ssh"), &l.root, &both, &[], &[l.home.join(".ssh")], "").unwrap_err();
         assert!(format!("{e:#}").contains("which has credentials"), "{e:#}");

@@ -173,7 +173,7 @@ impl LocalExecutor {
             Some(g) => match (sweep_then_restore(self.sweep_box(&spec, sweep_sink, "putting the read-only files back").await, g.restore().await), out) {
                 (Ok(names), out) => out.map(|mut o| {
                     o.restored += names.len();
-                    // Named as a box shell's are: redacted, or not at all (S2S-102).
+                    // Named as a box shell's are: redacted, or not at all (APP-102).
                     o.restored_paths.extend(stack::scrub_names(&self.root, &key_of(&spec), &names).unwrap_or_default());
                     o
                 }),

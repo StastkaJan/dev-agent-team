@@ -111,7 +111,7 @@ struct Ctx {
     secrets: Mutex<Vec<String>>,
     /// A request got through: something may have run in the box (the close stops it).
     called: std::sync::atomic::AtomicBool,
-    /// Every path a restore put back in this job, as it is: the close counts them (S2S-102).
+    /// Every path a restore put back in this job, as it is: the close counts them (APP-102).
     put_back: Mutex<std::collections::BTreeSet<String>>,
     /// Every call's secrets: the close redacts the job's names with these too (Round 6, M1).
     call_secrets: Mutex<std::collections::BTreeSet<String>>,

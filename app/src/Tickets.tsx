@@ -47,7 +47,7 @@ const emptyLast = (a: string, b: string, desc: boolean) =>
 
 /// The team is working on it right now (finished runs don't count).
 const isActive = (t: Ticket) => !!t.team_state && t.team_state !== "DONE";
-/// Natural order for keys: PL-99 before PL-100.
+/// Natural order for keys: APP-99 before APP-100.
 const keyCmp = (a: string, b: string) =>
   project(a).localeCompare(project(b)) || (+a.split("-")[1] || 0) - (+b.split("-")[1] || 0);
 

@@ -147,8 +147,8 @@ fn worktree_commit_and_reset() {
     git(&src, &["commit", "-qm", "init"]).unwrap();
 
     let wt = tmp.path().join("wt/PL-1");
-    prepare(&src, &wt, "shelly-PL-1", "master").unwrap();
-    prepare(&src, &wt, "shelly-PL-1", "master").unwrap(); // idempotent
+    prepare(&src, &wt, "feature-PL-1", "master").unwrap();
+    prepare(&src, &wt, "feature-PL-1", "master").unwrap(); // idempotent
     let base = head(&wt).unwrap();
     assert_eq!(commit_all(&wt, "nothing").unwrap(), None);
 

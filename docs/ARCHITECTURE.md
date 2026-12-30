@@ -356,7 +356,7 @@ Input (written to `/job/input.json`, referenced from the prompt):
 
 ```json
 {
-  "job_id": "…", "issue": "PL-123", "role": "implementer",
+  "job_id": "…", "issue": "APP-123", "role": "implementer",
   "task": { "chunk": 2, "spec": "…", "acceptance": ["…"] },
   "context": { "brief": "…", "plan": "…", "prior_rounds": [] },
   "constraints": { "max_rounds_left": 1 }
@@ -582,7 +582,7 @@ bundle by copying a folder and editing YAML/Markdown. No code changes.
 ```
 profiles/
   default/                    generic, shipped
-  r2b2/                       mine
+  acme/                       your team's
     profile.yaml
     templates/
       pr_body.md              placeholders: {{jira_url}}, {{summary}}, {{testing_url}}, …
@@ -616,7 +616,7 @@ tracker:
   trigger_keyword: "@claude"
   comment_on_pr: true
 vcs_defaults:
-  branch: "shelly-{{issue_key}}"
+  branch: "feature-{{issue_key}}"
   one_pr_per_repo: true
   draft_until_uat: true
 pr:
@@ -679,7 +679,7 @@ dev-agent-team/
   docker-compose.yml        orchestrator, proxy
   images/                   agent-base, agent-playwright, pentest-sandbox
   config/                   agents.yaml, credentials.yaml (gitignored), active_profile
-  profiles/                 default/, r2b2/ (§10)
+  profiles/                 default/, acme/ (§10)
   prompts/                  one .md per role (generic)
   schemas/                  JSON schema per role output
   Cargo.toml                workspace

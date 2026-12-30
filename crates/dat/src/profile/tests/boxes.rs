@@ -68,8 +68,8 @@ stack:
   workdir: /var/docker/backend
   user: "1000"
   preload_images:
-    - ssp-rabbit
-    - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
+    - atlas-rabbit
+    - {image: atlas-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
   files: [.env, "backend/src/*/config/config.local.neon"]
   prepare: mkdir -p .worktrees.d
   memory: 10g
@@ -78,8 +78,8 @@ stack:
     repo.check_stack().unwrap();
     let s = repo.stack.as_ref().unwrap();
     assert_eq!(s.max_boxes, 2);
-    assert_eq!(s.preload_images[0], PreloadImage::Plain("ssp-rabbit".into()));
-    assert_eq!(s.preload_images[1].image(), "ssp-app");
+    assert_eq!(s.preload_images[0], PreloadImage::Plain("atlas-rabbit".into()));
+    assert_eq!(s.preload_images[1].image(), "atlas-app");
     assert_eq!(parse_bytes(&s.memory).unwrap(), 10 << 30);
     assert_eq!(s.network, NetworkMode::Proxy, "proxy is the default");
 

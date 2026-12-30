@@ -11,7 +11,7 @@
 
 **Tech Stack:** Rust 2021 (crate `dat`, binary only), tokio, serde/serde_json/serde_yaml, clap; Node for `images/agent-base/dat-box`; React/TS for the app's start dialog.
 
-**Spec:** `docs/superpowers/specs/2026-11-11-peer-repos-design.md` (source of truth). This plan covers piece 2 only. Out of scope: piece 1 (puppeteer-runner `stack:` config), piece 3 (writable peers, peer gates/MRs), peers on workers (§11), shared services (§12), the post-`up` hook (adtrack).
+**Spec:** `docs/superpowers/specs/2026-11-11-peer-repos-design.md` (source of truth). This plan covers piece 2 only. Out of scope: piece 1 (browser-runner `stack:` config), piece 3 (writable peers, peer gates/MRs), peers on workers (§11), shared services (§12), the post-`up` hook (adtrack).
 
 | Spec section | Task |
 |---|---|
@@ -27,7 +27,7 @@
 | §9 MR and tracker | 11 |
 | §7 `dat-box --repo` | 12 |
 | §4 app start dialog | 13 |
-| §6.3 prebid `prepare` + docs | 14 |
+| §6.3 bid-server `prepare` + docs | 14 |
 | §10 E2E | 15 |
 
 ## Decisions not in the spec (or where the spec and the code disagree)
@@ -45,7 +45,7 @@
 | D9 | Refiner-chosen peers are filtered, not fatal: entries that fail validation are dropped with a `peers_dropped {repo, why}` event. User-given peers (`--peer`, answers) that fail validation at triage stop the run in NEEDS_INFO with the reason. A run explicitly placed on a worker (`--on <w>`) whose refiner picks peers goes to NEEDS_INFO: "peers run only on this machine; answer `peers: none` to run on <w> without them, or restart with `--on local`". | Spec only covers `--peer` + `--on`; the refiner can also pick peers. |
 | D10 | `prepare` gets `DAT_CACHE` for the primary too (`/var/lib/docker/dat-cache`). This adds one env var on the single-repo path; it is pinned by a test. | Spec §6.3 "prepare gets DAT_CACHE"; a prepare that uses it must work as primary and as peer. |
 | D11 | NO_PROXY now also lists network aliases and `container_name`s on the single-repo path. | Spec §6.4: one NO_PROXY from every project's names. |
-| D12 | The prebid-server `prepare` lives in `config/local/default/repos.yaml:78`, which is gitignored: Task 14 edits it locally and does not commit it. | Spec §6.3 "updated in the same change". |
+| D12 | The bid-server `prepare` lives in `config/local/default/repos.yaml:78`, which is gitignored: Task 14 edits it locally and does not commit it. | Spec §6.3 "updated in the same change". |
 | D13 | `dat-box --repo` changes `images/agent-base/dat-box`, so `dat/agent-base` must be rebuilt (`scripts/` or `dat doctor`'s fix) and workers see a new image context (`update/compat.rs`). | Spec §7. |
 | D14 | Flow tests need a fake local executor: `App` gets `local: Option<Arc<dyn Executor>>` ("tests swap in a fake; `None` = `LocalExecutor`"), used by `App::executor` and the cleanup path for `Host::Local`. | Peer flow logic can't run real boxes in unit tests. |
 | D15 | Peer `files:` resolve from the peer's own `source` exactly like the primary's (`resolve_files`); a managed bare clone supports only `{path, from}` entries, as today for the primary. | Same rules, no new path. |
@@ -111,7 +111,7 @@ Add to the `tests` module of `stack.rs` (keep `compose_repo()` as is):
 
 ```rust
     fn primary(repo: &Repo) -> Checkout {
-        Checkout::primary("aym", Path::new("/wt/AYM-1"), repo.stack.as_ref().unwrap())
+        Checkout::primary("atlas", Path::new("/wt/ATLAS-1"), repo.stack.as_ref().unwrap())
     }
 
     #[test]
@@ -144,16 +144,16 @@ Add to the `tests` module of `stack.rs` (keep `compose_repo()` as is):
         let repo = compose_repo();
         let cs = [primary(&repo)];
         let files = vec![vec![(PathBuf::from("/src/.env"), ".env".to_string())]];
-        let spec = BoxSpec { key: "AYM-1", repo_name: "aym", stack: repo.stack.as_ref().unwrap(), memory: 10 << 30,
-            checkouts: &cs, volume: "dat-boxcache-aym-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/AYM-1"),
+        let spec = BoxSpec { key: "ATLAS-1", repo_name: "atlas", stack: repo.stack.as_ref().unwrap(), memory: 10 << 30,
+            checkouts: &cs, volume: "dat-boxcache-atlas-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/ATLAS-1"),
             files: &files, managed: true, storage_driver: Some("overlay2") };
-        let mut want: Vec<String> = ["run", "-d", "--name", "dat-box-AYM-1", "--runtime=sysbox-runc", "--network", "dat-box-AYM-1",
-            "--label", "dat.box=AYM-1", "--label", "dat.repo=aym", "--label", "dat.memory=10737418240",
-            "--label", "dat.boxcache=dat-boxcache-aym-0", "--label", "dat.managed=true",
+        let mut want: Vec<String> = ["run", "-d", "--name", "dat-box-ATLAS-1", "--runtime=sysbox-runc", "--network", "dat-box-ATLAS-1",
+            "--label", "dat.box=ATLAS-1", "--label", "dat.repo=atlas", "--label", "dat.memory=10737418240",
+            "--label", "dat.boxcache=dat-boxcache-atlas-0", "--label", "dat.managed=true",
             "--memory", "10737418240", "--cpus", "8", "--pids-limit", "8192"].map(String::from).to_vec();
         want.extend(crate::runner::root_labels(Path::new("/root")));
-        want.extend(["-v", "/wt/AYM-1:/work", "-v", "dat-boxcache-aym-0:/var/lib/docker", "-v", "/src/.env:/work/.env:ro",
-            "-v", "/root/data/boxes/AYM-1:/dat:ro", "--entrypoint", "dockerd", "dat/box", "--host=unix:///var/run/docker.sock",
+        want.extend(["-v", "/wt/ATLAS-1:/work", "-v", "dat-boxcache-atlas-0:/var/lib/docker", "-v", "/src/.env:/work/.env:ro",
+            "-v", "/root/data/boxes/ATLAS-1:/dat:ro", "--entrypoint", "dockerd", "dat/box", "--host=unix:///var/run/docker.sock",
             "--storage-driver=overlay2"].map(String::from));
         assert_eq!(box_run_args(&spec), want);
     }
@@ -226,12 +226,12 @@ In `stack.rs` tests:
     #[test]
     fn a_single_repo_target_has_one_checkout_at_work() {
         let tmp = tempfile::tempdir().unwrap();
-        let t = Target { root: tmp.path().into(), key: "K-1".into(), repo_name: "aym".into(), repo: compose_repo(),
+        let t = Target { root: tmp.path().into(), key: "K-1".into(), repo_name: "atlas".into(), repo: compose_repo(),
             wt: PathBuf::from("/wt/K-1"), base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None };
         let cs = checkouts(&t).unwrap();
         assert_eq!(cs.len(), 1);
         assert_eq!((cs[0].repo.as_str(), cs[0].wt.as_path(), cs[0].mount.as_str(), cs[0].project.as_deref()),
-            ("aym", Path::new("/wt/K-1"), "/work", None));
+            ("atlas", Path::new("/wt/K-1"), "/work", None));
         assert_eq!(sweep_roots(tmp.path(), "K-1"), ["/work"]);
         assert_eq!(box_files(&t, &cs).unwrap(), vec![Vec::<(PathBuf, String)>::new()]);
     }
@@ -292,7 +292,7 @@ Spec §4, §8 (health rule), §9 (rendering). Pure functions only.
   pub fn shas(peers: &[Peer]) -> BTreeMap<String, String>;                   // only peers with a sha
   pub fn moved_note(peers: &[Peer], green: &BTreeMap<String, String>) -> Option<String>;
   pub fn tested_with(peers: &[Peer], green: &BTreeMap<String, String>) -> String; // "" when no peers
-  pub fn describe(peers: &[Peer]) -> String;                                 // "aym @ master, pr @ default branch"
+  pub fn describe(peers: &[Peer]) -> String;                                 // "atlas @ master, pr @ default branch"
   pub fn down_service(ps: &str) -> anyhow::Result<Option<String>>;           // compose ps -a --format json
   pub fn short(sha: &str) -> &str;                                           // first 12 chars
   ```
@@ -315,7 +315,7 @@ Spec §4, §8 (health rule), §9 (rendering). Pure functions only.
     fn profile() -> crate::profile::Profile {
         let tmp = tempfile::tempdir().unwrap();
         crate::profile::test_bundle(tmp.path(), "{}\n",
-            "aym: {vcs: local, stack: {compose: docker-compose.yml, service: app}}\n\
+            "atlas: {vcs: local, stack: {compose: docker-compose.yml, service: app}}\n\
              pr: {vcs: local, stack: {compose: c.yml, service: app}}\n\
              df: {vcs: local, stack: {dockerfile: Dockerfile}}\n\
              plain: {vcs: local}\n\
@@ -330,8 +330,8 @@ Spec §4, §8 (health rule), §9 (rendering). Pure functions only.
         for bad in ["", "@x", "pr@", "pr@-x", "pr@a b"] { assert!(parse_arg(bad).is_err(), "{bad:?}"); }
         assert!(parse_answer("approve").is_none());
         assert_eq!(parse_answer("peers: none").unwrap().unwrap(), vec![]);
-        assert_eq!(parse_answer("Peers:  pr@x , aym ").unwrap().unwrap(),
-            vec![PeerArg { repo: "pr".into(), r#ref: Some("x".into()) }, PeerArg { repo: "aym".into(), r#ref: None }]);
+        assert_eq!(parse_answer("Peers:  pr@x , atlas ").unwrap().unwrap(),
+            vec![PeerArg { repo: "pr".into(), r#ref: Some("x".into()) }, PeerArg { repo: "atlas".into(), r#ref: None }]);
         assert!(parse_answer("peers: pr@").unwrap().is_err());
     }
 
@@ -339,21 +339,21 @@ Spec §4, §8 (health rule), §9 (rendering). Pure functions only.
     fn validation_names_what_is_wrong() {
         let p = profile();
         let a = |s: &str| parse_arg(s).unwrap();
-        assert!(validate(&p, "aym", &[a("pr")]).is_ok());
+        assert!(validate(&p, "atlas", &[a("pr")]).is_ok());
         assert!(validate(&p, "df", &[]).is_ok(), "no peers: nothing to check");
         for (primary, args, want) in [
-            ("aym", vec![a("nope")], "nope is not a configured repository"),
-            ("aym", vec![a("plain")], "plain has no compose `stack:`"),
-            ("aym", vec![a("df")], "df has no compose `stack:`"),
-            ("aym", vec![a("aym")], "aym is the run's own repository"),
-            ("aym", vec![a("pr"), a("pr@x")], "pr is listed twice"),
+            ("atlas", vec![a("nope")], "nope is not a configured repository"),
+            ("atlas", vec![a("plain")], "plain has no compose `stack:`"),
+            ("atlas", vec![a("df")], "df has no compose `stack:`"),
+            ("atlas", vec![a("atlas")], "atlas is the run's own repository"),
+            ("atlas", vec![a("pr"), a("pr@x")], "pr is listed twice"),
             ("df", vec![a("pr")], "df has no compose `stack:`, so it can't share networks with peers"),
-            ("aym", vec![a("Bad_Name")], "Bad_Name: peer names must be compose project names"),
+            ("atlas", vec![a("Bad_Name")], "Bad_Name: peer names must be compose project names"),
         ] {
             let e = validate(&p, primary, &args).unwrap_err().to_string();
             assert!(e.contains(want), "{e}");
         }
-        assert_eq!(candidates(&p), ["Bad_Name", "aym", "pr"]);
+        assert_eq!(candidates(&p), ["Bad_Name", "atlas", "pr"]);
     }
 
     #[test]
@@ -366,8 +366,8 @@ Spec §4, §8 (health rule), §9 (rendering). Pure functions only.
         assert_eq!(tested_with(&peers, &green), "### Tested with\n\n- pr @ master (aaaaaaaaaaaa)\n");
         assert_eq!(tested_with(&peers, &BTreeMap::new()), "### Tested with\n\n- pr @ master (bbbbbbbbbbbb)\n", "no green gate: current sha");
         assert_eq!(tested_with(&[], &green), "");
-        assert_eq!(describe(&[Peer { repo: "aym".into(), ..Default::default() }]), "aym @ default branch");
-        let old: crate::flow::Ctx = serde_json::from_str(r#"{"repo":"aym"}"#).unwrap();
+        assert_eq!(describe(&[Peer { repo: "atlas".into(), ..Default::default() }]), "atlas @ default branch");
+        let old: crate::flow::Ctx = serde_json::from_str(r#"{"repo":"atlas"}"#).unwrap();
         assert!(old.peers.is_empty() && !old.peers_fixed && old.peers_green.is_empty(), "old records load as single-repo");
         let raw = serde_json::to_string(&crate::flow::Ctx::default()).unwrap();
         assert!(!raw.contains("peers"), "single-repo records don't change: {raw}");
@@ -431,9 +431,9 @@ Spec §6.1 (peer mounts/`files:`/`check_branch_ignores`), §6.3 (order, per-chec
 ```rust
     fn peered_target(root: &Path) -> Target {
         let peer: Repo = serde_yaml::from_str("vcs: local\negress: [registry.npmjs.org]\nstack: {compose: dc.yml, service: worker, memory: 2g, cpus: 2, cache: {worker: [/root/.npm]}, prepare: 'mkdir -p \"$DAT_CACHE/x\"'}").unwrap();
-        Target { root: root.into(), key: "AYM-1".into(), repo_name: "aym".into(), repo: compose_repo(), wt: PathBuf::from("/wt/AYM-1"),
+        Target { root: root.into(), key: "ATLAS-1".into(), repo_name: "atlas".into(), repo: compose_repo(), wt: PathBuf::from("/wt/ATLAS-1"),
             base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None,
-            peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: PathBuf::from("/r/data/worktrees/peers/pr/AYM-1") }] }
+            peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: PathBuf::from("/r/data/worktrees/peers/pr/ATLAS-1") }] }
     }
 
     #[test]
@@ -446,13 +446,13 @@ Spec §6.1 (peer mounts/`files:`/`check_branch_ignores`), §6.3 (order, per-chec
             ("/peers/pr", Some("pr"), "/dat/override-pr.yml", "/var/lib/docker/dat-cache/pr"));
         assert_eq!(compose_sh(p, "dc.yml", "--progress plain", true, "build"),
             "docker compose -p 'pr' --progress plain -f 'dc.yml' -f /dat/override-pr.yml build");
-        assert_eq!(exec_args("AYM-1", p, "ls", "g", None)[..12],
-            ["exec", "-w", "/peers/pr", "dat-box-AYM-1", "docker", "compose", "-p", "pr", "-f", "dc.yml", "-f", "/dat/override-pr.yml"]);
-        assert_eq!(restart_args("AYM-1", p).unwrap().last().unwrap(), "worker");
+        assert_eq!(exec_args("ATLAS-1", p, "ls", "g", None)[..12],
+            ["exec", "-w", "/peers/pr", "dat-box-ATLAS-1", "docker", "compose", "-p", "pr", "-f", "dc.yml", "-f", "/dat/override-pr.yml"]);
+        assert_eq!(restart_args("ATLAS-1", p).unwrap().last().unwrap(), "worker");
         let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["worker".into()], &[], NetworkMode::Open, &p.stack.cache, &p.cache_root())).unwrap();
         assert_eq!(y["services"]["worker"]["volumes"][0], "/var/lib/docker/dat-cache/pr/worker/0:/root/.npm");
-        assert_eq!(in_box_args("AYM-1", "/peers/pr", &[("DAT_CACHE".into(), p.cache_root())], "true"),
-            ["exec", "-e", "DAT_CACHE=/var/lib/docker/dat-cache/pr", "-w", "/peers/pr", "dat-box-AYM-1", "sh", "-c", "true"]);
+        assert_eq!(in_box_args("ATLAS-1", "/peers/pr", &[("DAT_CACHE".into(), p.cache_root())], "true"),
+            ["exec", "-e", "DAT_CACHE=/var/lib/docker/dat-cache/pr", "-w", "/peers/pr", "dat-box-ATLAS-1", "sh", "-c", "true"]);
         assert_eq!(sweep_script(1, 2, &["/work", "/peers/pr"]),
             "find /work /peers/pr -xdev ! -user 1 -exec chown -h 1:2 {} + ; find /work /peers/pr -xdev -perm /6000 -exec chmod u-s,g-s {} + ; true");
     }
@@ -463,12 +463,12 @@ Spec §6.1 (peer mounts/`files:`/`check_branch_ignores`), §6.3 (order, per-chec
         let t = peered_target(tmp.path());
         let cs = checkouts(&t).unwrap();
         let files = vec![vec![(PathBuf::from("/src/.env"), ".env".to_string())], vec![(PathBuf::from("/psrc/.env"), ".env".to_string())]];
-        let spec = BoxSpec { key: "AYM-1", repo_name: "aym", stack: t.repo.stack.as_ref().unwrap(), memory: 1 << 30, checkouts: &cs,
-            volume: "dat-boxcache-aym-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/AYM-1"), files: &files, managed: true, storage_driver: None };
+        let spec = BoxSpec { key: "ATLAS-1", repo_name: "atlas", stack: t.repo.stack.as_ref().unwrap(), memory: 1 << 30, checkouts: &cs,
+            volume: "dat-boxcache-atlas-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/ATLAS-1"), files: &files, managed: true, storage_driver: None };
         let a = box_run_args(&spec).join(" ");
         let at = |s: &str| a.find(s).unwrap_or_else(|| panic!("missing {s:?} in {a}"));
-        assert!(at("-v /wt/AYM-1:/work ") < at("-v dat-boxcache-aym-0:/var/lib/docker ") && at("-v /src/.env:/work/.env:ro") < at("-v /r/data/worktrees/peers/pr/AYM-1:/peers/pr ")
-            && at("-v /r/data/worktrees/peers/pr/AYM-1:/peers/pr ") < at("-v /psrc/.env:/peers/pr/.env:ro") && at("-v /psrc/.env:/peers/pr/.env:ro") < at("-v /root/data/boxes/AYM-1:/dat:ro"), "{a}");
+        assert!(at("-v /wt/ATLAS-1:/work ") < at("-v dat-boxcache-atlas-0:/var/lib/docker ") && at("-v /src/.env:/work/.env:ro") < at("-v /r/data/worktrees/peers/pr/ATLAS-1:/peers/pr ")
+            && at("-v /r/data/worktrees/peers/pr/ATLAS-1:/peers/pr ") < at("-v /psrc/.env:/peers/pr/.env:ro") && at("-v /psrc/.env:/peers/pr/.env:ro") < at("-v /root/data/boxes/ATLAS-1:/dat:ro"), "{a}");
     }
 
     #[test]
@@ -477,7 +477,7 @@ Spec §6.1 (peer mounts/`files:`/`check_branch_ignores`), §6.3 (order, per-chec
         let e = peer_setup_err(&c, Step::ComposeUp.fail(anyhow::anyhow!("compose up failed:\nport is already allocated")));
         let SetupErr::Infra(e) = e else { panic!("a peer's failure escalates, never reaches the implementer") };
         assert_eq!(format!("{e:#}"), "peer pr: compose up failed:\nport is already allocated");
-        let primary = Checkout::primary("aym", Path::new("/w"), compose_repo().stack.as_ref().unwrap());
+        let primary = Checkout::primary("atlas", Path::new("/w"), compose_repo().stack.as_ref().unwrap());
         assert!(matches!(peer_setup_err(&primary, Step::ComposeUp.fail(anyhow::anyhow!("x"))), SetupErr::Gate(_)), "the primary's stays branch-caused");
     }
 ```
@@ -549,14 +549,14 @@ Spec §6.2, §6.4, §6.6.
 
     #[test]
     fn no_proxy_lists_services_aliases_and_container_names_of_every_project() {
-        let json = r#"{"services":{"rabbit":{"container_name":"aym-rabbit","networks":{"intranet":{"aliases":["mq"]},"default":null}},"app":{"build":{}}}}"#;
+        let json = r#"{"services":{"rabbit":{"container_name":"atlas-rabbit","networks":{"intranet":{"aliases":["mq"]},"default":null}},"app":{"build":{}}}}"#;
         let i = compose_services(json).unwrap();
         assert_eq!(i.services, ["app", "rabbit"]);
         assert_eq!(i.built, ["app"]);
-        assert_eq!(i.names, ["app", "rabbit", "aym-rabbit", "mq"]);
-        let names = vec!["app".to_string(), "rabbit".into(), "aym-rabbit".into(), "worker".into()];
+        assert_eq!(i.names, ["app", "rabbit", "atlas-rabbit", "mq"]);
+        let names = vec!["app".to_string(), "rabbit".into(), "atlas-rabbit".into(), "worker".into()];
         let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["worker".into()], &[], NetworkMode::Proxy, &BTreeMap::new(), CACHE_DIR, &names)).unwrap();
-        assert_eq!(y["services"]["worker"]["environment"]["NO_PROXY"], "localhost,127.0.0.1,app,rabbit,aym-rabbit,worker");
+        assert_eq!(y["services"]["worker"]["environment"]["NO_PROXY"], "localhost,127.0.0.1,app,rabbit,atlas-rabbit,worker");
         let a = allowlist(&[&compose_repo(), &peered_target(Path::new("/r")).peers[0].repo]);
         assert!(a.iter().any(|h| h == "repo.packagist.org") && a.iter().any(|h| h == "registry.npmjs.org"));
         assert_eq!(a.iter().filter(|h| *h == "registry-1.docker.io").count(), 1, "deduped: {a:?}");
@@ -647,10 +647,10 @@ Spec §6.1 (worktree location), §6.5 (the in-box half of a refresh), §8 (healt
     #[test]
     fn stale_peer_worktrees_are_the_ones_no_longer_wanted() {
         let tmp = tempfile::tempdir().unwrap();
-        for (repo, key) in [("pr", "K-1"), ("aym", "K-1"), ("pr", "K-2")] {
+        for (repo, key) in [("pr", "K-1"), ("atlas", "K-1"), ("pr", "K-2")] {
             std::fs::create_dir_all(worktree(tmp.path(), repo, key)).unwrap();
         }
-        assert_eq!(stale_worktrees(tmp.path(), "K-1", &["pr".into()]), vec![worktree(tmp.path(), "aym", "K-1")]);
+        assert_eq!(stale_worktrees(tmp.path(), "K-1", &["pr".into()]), vec![worktree(tmp.path(), "atlas", "K-1")]);
         assert!(stale_worktrees(tmp.path(), "K-9", &[]).is_empty());
     }
 ```
@@ -735,9 +735,9 @@ Spec §4 (start options), §5 (host).
     #[test]
     fn start_takes_peers_or_no_peers() {
         use clap::Parser;
-        let cli = Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr", "--peer", "aym@feat/x"]).unwrap();
+        let cli = Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr", "--peer", "atlas@feat/x"]).unwrap();
         let Cmd::Start { peer, no_peers, .. } = cli.cmd else { panic!() };
-        assert_eq!((peer, no_peers), (vec!["pr".to_string(), "aym@feat/x".into()], false));
+        assert_eq!((peer, no_peers), (vec!["pr".to_string(), "atlas@feat/x".into()], false));
         assert!(Cli::try_parse_from(["dat", "start", "T-1", "--peer", "pr", "--no-peers"]).is_err());
     }
 ```
@@ -773,11 +773,11 @@ Spec §4 (start options), §5 (host).
     fn a_peered_run_whose_default_is_a_worker_stays_here() {
         let tmp = tempfile::tempdir().unwrap();
         profile::test_bundle(tmp.path(), "run_on: desk\nworkers:\n  desk: {root: /unused, command: ['true']}\n",
-            "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+            "atlas: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         app.db(|c| { c.execute("INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at) VALUES ('P-2','PLANNING','h','{}',0,0)", [])?; Ok(()) }).unwrap();
-        let mut ctx = Ctx { repo: Some("aym".into()), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], ..Default::default() };
+        let mut ctx = Ctx { repo: Some("atlas".into()), peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], ..Default::default() };
         app.resolve_host("P-2", &mut ctx).unwrap();
         assert_eq!(ctx.host, Some(Host::Local));
         let reason: String = app.db(|c| Ok(c.query_row("SELECT json_extract(json,'$.reason') FROM events WHERE kind='placed'", [], |r| r.get(0))?)).unwrap();
@@ -826,19 +826,19 @@ Spec §4 (choosing peers, validation at triage, big ticket). Decisions D1, D8, D
     fn the_refiners_pick_is_filtered_and_a_fixed_set_wins() {
         use crate::host::{Host, HostChoice};
         let p = profile();
-        let pick = serde_json::json!([{"repo": "pr", "ref": "feat/x"}, {"repo": "plain"}, {"repo": "aym"}]);
-        let c = from_refiner(&p, "aym", &pick, &[], false, &HostChoice::Default);
+        let pick = serde_json::json!([{"repo": "pr", "ref": "feat/x"}, {"repo": "plain"}, {"repo": "atlas"}]);
+        let c = from_refiner(&p, "atlas", &pick, &[], false, &HostChoice::Default);
         assert_eq!(c.peers, vec![Peer { repo: "pr".into(), r#ref: "feat/x".into(), sha: None }]);
-        assert_eq!(c.dropped.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["plain", "aym"]);
+        assert_eq!(c.dropped.iter().map(|(r, _)| r.as_str()).collect::<Vec<_>>(), ["plain", "atlas"]);
         assert!(c.question.is_none());
         let fixed = vec![Peer { repo: "pr".into(), ..Default::default() }];
-        assert_eq!(from_refiner(&p, "aym", &pick, &fixed, true, &HostChoice::Default).peers, fixed, "a fixed set ignores the refiner");
+        assert_eq!(from_refiner(&p, "atlas", &pick, &fixed, true, &HostChoice::Default).peers, fixed, "a fixed set ignores the refiner");
         let bad = vec![Peer { repo: "plain".into(), ..Default::default() }];
-        let q = from_refiner(&p, "aym", &serde_json::json!([]), &bad, true, &HostChoice::Default).question.unwrap();
+        let q = from_refiner(&p, "atlas", &serde_json::json!([]), &bad, true, &HostChoice::Default).question.unwrap();
         assert!(q.contains("plain has no compose `stack:`") && q.contains("peers:"), "{q}");
-        let q = from_refiner(&p, "aym", &pick, &[], false, &HostChoice::Explicit(Host::Worker("desk".into()))).question.unwrap();
+        let q = from_refiner(&p, "atlas", &pick, &[], false, &HostChoice::Explicit(Host::Worker("desk".into()))).question.unwrap();
         assert!(q.contains("peers run only on this machine") && q.contains("peers: none") && q.contains("--on local"), "{q}");
-        assert!(from_refiner(&p, "aym", &serde_json::Value::Null, &[], false, &HostChoice::Default).peers.is_empty());
+        assert!(from_refiner(&p, "atlas", &serde_json::Value::Null, &[], false, &HostChoice::Default).peers.is_empty());
     }
 ```
 
@@ -848,14 +848,14 @@ Spec §4 (choosing peers, validation at triage, big ticket). Decisions D1, D8, D
     async fn a_peers_answer_at_plan_review_replans_with_the_new_peers() {
         let tmp = tempfile::tempdir().unwrap();
         profile::test_bundle(tmp.path(), "{}\n",
-            "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+            "atlas: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let mut app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         let rec = Arc::new(Recording(Mutex::new(vec![])));
         app.local = Some(rec.clone());
         let card = app.inbox_add("P-3", "plan_review", "plan", json!({})).unwrap();
         app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='peers: none' WHERE id=?1", [&card])?; Ok(()) }).unwrap();
-        let mut ctx = Ctx { repo: Some("aym".into()), worktree: Some(tmp.path().join("wt")), baseline_ok: Some(true), inbox: Some(card),
+        let mut ctx = Ctx { repo: Some("atlas".into()), worktree: Some(tmp.path().join("wt")), baseline_ok: Some(true), inbox: Some(card),
             host: Some(Host::Local), peers: vec![crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), sha: Some("a".repeat(40)) }],
             ..Default::default() };
         let next = app.waiting_for_me("P-3", IssueState::PlanReview, &mut ctx).await.unwrap();
@@ -865,10 +865,10 @@ Spec §4 (choosing peers, validation at triage, big ticket). Decisions D1, D8, D
         assert!(rec.0.lock().unwrap().iter().any(|c| c == "teardown P-3"), "the old box (with the old peers) goes");
 
         let card = app.inbox_add("P-3", "plan_review", "plan", json!({})).unwrap();
-        app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='peers: aym' WHERE id=?1", [&card])?; Ok(()) }).unwrap();
+        app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='peers: atlas' WHERE id=?1", [&card])?; Ok(()) }).unwrap();
         ctx.inbox = Some(card);
         let e = app.waiting_for_me("P-3", IssueState::PlanReview, &mut ctx).await.unwrap_err().to_string();
-        assert!(e.contains("aym is the run's own repository"), "{e}");
+        assert!(e.contains("atlas is the run's own repository"), "{e}");
     }
 ```
 
@@ -910,16 +910,16 @@ Spec §6.1 (worktree), §6.5 (refresh points and rules). Decisions D2, D6, D14.
 - [ ] **Step 1: Write failing tests** (`flow.rs` tests; real git repos via `crate::worker::testing::repo_with_commits`, the `Recording` executor as `app.local`)
 
 ```rust
-    /// A root with primary `aym` and peer `pr` (both local VCS with commits and compose stacks);
+    /// A root with primary `atlas` and peer `pr` (both local VCS with commits and compose stacks);
     /// this machine's executor is the recording fake.
     fn peered_app() -> (tempfile::TempDir, App, PathBuf, Arc<Recording>) {
         let tmp = tempfile::tempdir().unwrap();
-        let (aym, pr) = (tmp.path().join("aym"), tmp.path().join("pr"));
-        crate::worker::testing::repo_with_commits(&aym, 2);
+        let (atlas, pr) = (tmp.path().join("atlas"), tmp.path().join("pr"));
+        crate::worker::testing::repo_with_commits(&atlas, 2);
         crate::worker::testing::repo_with_commits(&pr, 2);
         profile::test_bundle(tmp.path(), "{}\n", &format!(
-            "aym: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n\
-             pr: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n", aym.display(), pr.display()));
+            "atlas: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n\
+             pr: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n", atlas.display(), pr.display()));
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let mut app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
         let rec = Arc::new(Recording(Mutex::new(vec![])));
@@ -927,9 +927,9 @@ Spec §6.1 (worktree), §6.5 (refresh points and rules). Decisions D2, D6, D14.
         (tmp, app, pr, rec)
     }
 
-    /// A ctx of an `aym` run with `pr` as its (not yet checked out) peer.
+    /// A ctx of an `atlas` run with `pr` as its (not yet checked out) peer.
     fn peered_ctx(root: &Path) -> Ctx {
-        Ctx { repo: Some("aym".into()), worktree: Some(root.join("wt")), host: Some(Host::Local),
+        Ctx { repo: Some("atlas".into()), worktree: Some(root.join("wt")), host: Some(Host::Local),
             peers: vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }], ..Default::default() }
     }
 
@@ -1150,7 +1150,7 @@ test('--repo needs a name', async () => {
         let t = peered_target(tmp.path());
         assert_eq!(shell_checkout(&t, None).unwrap().mount, "/work");
         assert_eq!(shell_checkout(&t, Some("pr")).unwrap().mount, "/peers/pr");
-        assert_eq!(shell_checkout(&t, Some("aym")).unwrap().mount, "/work", "the primary by name");
+        assert_eq!(shell_checkout(&t, Some("atlas")).unwrap().mount, "/work", "the primary by name");
         let e = shell_checkout(&t, Some("nope")).unwrap_err().to_string();
         assert!(e.contains("nope is not a peer of this run"), "{e}");
     }
@@ -1185,8 +1185,8 @@ Spec §4 ("The app's start dialog gets the same field").
 
 - [ ] **Step 1: Write failing test** (extend `start_ticket_passes_its_options` with the existing fake-`dat` log pattern):
 ```rust
-        t.host.start_ticket("T-1".into(), None, None, None, None, Some(" pr@feat/x , aym ".into()), None).await.unwrap();
-        assert!(t.log().contains("start --package=team --peer=pr@feat/x --peer=aym -- T-1"), "{}", t.log()); // match the file's real arg order
+        t.host.start_ticket("T-1".into(), None, None, None, None, Some(" pr@feat/x , atlas ".into()), None).await.unwrap();
+        assert!(t.log().contains("start --package=team --peer=pr@feat/x --peer=atlas -- T-1"), "{}", t.log()); // match the file's real arg order
         t.host.start_ticket("T-1".into(), None, None, None, None, Some("pr".into()), Some(true)).await.unwrap();
         assert!(t.last().contains("--no-peers") && !t.last().contains("--peer="));
 ```
@@ -1204,9 +1204,9 @@ Spec §4 ("The app's start dialog gets the same field").
 
 ---
 
-### Task 14: prebid `prepare` uses `$DAT_CACHE`; docs
+### Task 14: bid-server `prepare` uses `$DAT_CACHE`; docs
 
-Spec §6.3 (prebid-server's prepare), plus reference docs. Decision D12, D3.
+Spec §6.3 (bid-server's prepare), plus reference docs. Decision D12, D3.
 
 **Files:**
 - Modify (local, gitignored, **not committed**): `config/local/default/repos.yaml:78`
@@ -1217,7 +1217,7 @@ Spec §6.3 (prebid-server's prepare), plus reference docs. Decision D12, D3.
 - [ ] **Step 3:** `dat-stack-setup` skill: a "Peer repos" subsection: peer worktrees live under `data/worktrees/peers` (same mount, nothing to set up), `prepare` must use `$DAT_CACHE`, peer names must be compose project names, a peer's `memory`/`cpus` add to the box, `--peer`/`peers:` answers.
 - [ ] **Step 4: Commit** the docs only — `docs: peer repos in the stacks reference and the stack setup skill`. Report that `config/local/default/repos.yaml` was edited locally.
 
-**Done when:** docs validated; prebid's prepare works as primary and as peer.
+**Done when:** docs validated; its prepare works as primary and as peer.
 
 ---
 

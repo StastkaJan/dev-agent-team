@@ -6,10 +6,10 @@ and [LAN workers](2026-10-27-lan-workers-design.md).
 ## 1. Why
 
 Box repositories (`stack:`) run their gates in a Sysbox box, but agents never see the box.
-Their container (`dat/agent-base`) has node and git, no PHP, no Docker, no database. For aym
+Their container (`dat/agent-base`) has node and git, no PHP, no Docker, no database. For atlas
 that means an agent can't run a test, `bin/console`, a migration or a DB query. It writes PHP
 blind and waits a whole gate round (minutes) for each result, or it returns `blocked`: the
-first AYM-2787 run did exactly that ("no PHP interpreter … no docker").
+first ATLAS-2787 run did exactly that ("no PHP interpreter … no docker").
 
 Goal: in a box repository that opts in, an agent can run any shell command in the run's
 running stack, as one more tool next to Read/Edit/Bash, and use it however it needs to reach
@@ -26,7 +26,7 @@ Goals:
 
 Non-goals:
 - The PR review track and chat: they have no box (`needs_box` is false in their states).
-- Changing the box's network modes. aym stays `network: open`.
+- Changing the box's network modes. atlas stays `network: open`.
 - Interactive TTY sessions (`psql` prompts, REPLs). One command in, output out.
 - Protecting the box's secrets from a determined agent. With a free shell, anything mounted
   in the box is readable; §5 limits what is there and catches accidents, nothing more.
@@ -41,11 +41,11 @@ Anti-goals (a failure even if it works):
 ## 3. Configuration
 
 ```yaml
-aym:
+atlas:
   stack:
     agent_shell: true          # default false
     files:
-      - {path: .env.local, from: ~/.config/dat/aym/box.env.local}   # new form, see §5
+      - {path: .env.local, from: ~/.config/dat/atlas/box.env.local}   # new form, see §5
       - "backend/src/**/config.local.neon"
       - _docker/app/injector.sh
       - _docker/assets/injector.sh
@@ -154,16 +154,16 @@ write, and with `network: open` that code can reach any public host. So:
    <file on this machine>}`. The box mounts `from` at `path` instead of the checkout's
    file. `path` keeps today's rules (must be git-ignored in the worktree; no globs in this
    form). `from` must exist, be a regular file and be readable only by the user (mode
-   0600/0400; `dat doctor` and box start refuse otherwise). For aym:
-   `~/.config/dat/aym/box.env.local` is a copy of `.env.local` whose `GITLAB_NPM_TOKEN` is
-   the group deploy token `dat-box-npm-read` (scope `read_package_registry` on the `r2b2`
-   group, verified 2026-10-29 to read `@r2b2/ui` metadata and tarballs). The developer's own
+   0600/0400; `dat doctor` and box start refuse otherwise). For atlas:
+   `~/.config/dat/atlas/box.env.local` is a copy of `.env.local` whose `GITLAB_NPM_TOKEN` is
+   the group deploy token `dat-box-npm-read` (scope `read_package_registry` on the `acme`
+   group, verified 2026-10-29 to read `@acme/ui` metadata and tarballs). The developer's own
    `.env.local` keeps their personal token.
 2. **Redaction.** Before any output reaches an agent (shell output and, for consistency,
    `gate_failure` text), dat replaces secret-looking values from the box's `files:` with
    `[redacted]`. Values are taken from `KEY=VALUE`, `key: value` and `"key": "value"`
    lines, kept when at least 8 characters and not a plain number, boolean or path-like
-   dev default (builder's heuristic, unit-tested on aym-shaped files). This catches stack
+   dev default (builder's heuristic, unit-tested on atlas-shaped files). This catches stack
    traces and config dumps; it does not stop deliberate encoding.
 3. **Docs and doctor.** MANUAL §7 states plainly that `agent_shell` makes `files:` readable
    by agents and that only dev values and scoped tokens belong there. `dat doctor` prints a
@@ -201,7 +201,7 @@ No prompt files change; packages (team, opus-light) get it through the runner.
   box creation waits and then runs; a disconnected client's command is killed and the lock
   released; an implementer's edit to a test file is reverted and reported, an ignored file
   under `tests/` is left alone.
-- End to end on aym (`dat-sandbox-e2e` style, Haiku): the agent runs codecept, a
+- End to end on atlas (`dat-sandbox-e2e` style, Haiku): the agent runs codecept, a
   `bin/console` command and a `SELECT 1` against the `db` service through `dat-box`, and
   the timeline shows the three `box_exec` rows. One run on a LAN worker as well.
 

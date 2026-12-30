@@ -237,18 +237,18 @@ async fn gitlab_repository_urls_set_the_instance_and_project() {
     let conn = crate::db::open(&tmp.path().join("state.db")).unwrap();
     let data = read(tmp.path()).unwrap();
     let mut input = json!({"profile": data["profile"], "app_packages": data["app_packages"], "tracker": data["tracker"], "review_auto": data["review_auto"],
-        "repos": [{"vcs": "gitlab", "project": "https://gitlab.example.com/r2b2/ui"},
+        "repos": [{"vcs": "gitlab", "project": "https://gitlab.example.com/acme/ui"},
             {"vcs": "gitlab", "project": " https://gitlab.example.com/group/subgroup/other.git/ "}]});
     apply(tmp.path(), &conn, "save", input.clone()).await.unwrap();
     let p = profile::load(tmp.path(), "default").unwrap();
-    assert_eq!(p.repos["ui"].project, "r2b2/ui");
+    assert_eq!(p.repos["ui"].project, "acme/ui");
     assert_eq!(p.repos["ui"].api_url, "https://gitlab.example.com/api/v4");
     assert_eq!(p.repos["other"].project, "group/subgroup/other");
-    for bad in ["http://gitlab.example.com/r2b2/ui", "https://user:secret@gitlab.example.com/r2b2/ui", "https://gitlab.example.com/r2b2/ui?token=secret", "https://gitlab.example.com/r2b2/ui/-/tree/main", "https://gitlab.example.com/r2b2/../ui"] {
+    for bad in ["http://gitlab.example.com/acme/ui", "https://user:secret@gitlab.example.com/acme/ui", "https://gitlab.example.com/acme/ui?token=secret", "https://gitlab.example.com/acme/ui/-/tree/main", "https://gitlab.example.com/acme/../ui"] {
         input["repos"][0]["project"] = bad.into();
         assert!(apply(tmp.path(), &conn, "save", input.clone()).await.is_err(), "{bad}");
     }
-    input["repos"][0]["project"] = "https://gitlab.example.com/r2b2/ui".into();
+    input["repos"][0]["project"] = "https://gitlab.example.com/acme/ui".into();
     input["repos"][0]["api_url"] = "https://gitlab.com/api/v4".into();
     assert!(apply(tmp.path(), &conn, "save", input).await.is_err());
     assert_eq!(profile::load(tmp.path(), "default").unwrap().repos["ui"].api_url, "https://gitlab.example.com/api/v4");

@@ -86,7 +86,7 @@ pub struct Ctx {
     /// (glob layouts spec §5.2): its next job is told, so it learns rather than repeats.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub put_back: BTreeMap<String, usize>,
-    /// Per role, the names of those files (redacted), when known (S2S-102).
+    /// Per role, the names of those files (redacted), when known (APP-102).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub put_back_paths: BTreeMap<String, Vec<String>>,
     /// The primary repo's per-repo state; a writable peer's is `Peer.state`.

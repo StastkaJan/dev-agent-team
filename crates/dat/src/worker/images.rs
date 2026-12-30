@@ -486,7 +486,7 @@ mod tests {
         let digest = crate::worker::digest(&tar);
         let quiet = |_: &str| {};
         for (image, d, input, why) in [
-            ("ssp-app", digest.as_str(), tar.clone(), "not one of dat's images"),
+            ("atlas-app", digest.as_str(), tar.clone(), "not one of dat's images"),
             ("dat/box", "zz", tar.clone(), "bad digest"),
             ("dat/box", "0123456789abcdef", tar.clone(), "doesn't match its digest"),
             ("dat/box", digest.as_str(), Vec::new(), "no context"),
@@ -558,8 +558,8 @@ mod tests {
     fn laptop_named_images_are_checked() {
         let built = |image: &str, context: &str, args: &[(&str, &str)]| PreloadImage::Built { image: image.into(), context: context.into(),
             build_args: args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
-        assert!(check_entry(&PreloadImage::Plain("ssp-app".into())).is_ok());
-        assert!(check_entry(&built("registry.local/team/ssp-assets", "_docker/assets", &[("DOCKER_UID", "1000")])).is_ok());
+        assert!(check_entry(&PreloadImage::Plain("atlas-app".into())).is_ok());
+        assert!(check_entry(&built("registry.local/team/atlas-assets", "_docker/assets", &[("DOCKER_UID", "1000")])).is_ok());
         assert!(check_entry(&built("app", ".", &[])).is_ok(), "the whole repository");
         let long = "a".repeat(201);
         for bad in ["--privileged", "redis:7", "App", "a b", "img@sha256:00", "/abs", "a//b", "", "a/../b", "a/./b", "a/..", "a/.",
@@ -686,10 +686,10 @@ mod tests {
     fn worker_builds_get_no_host_access() {
         let tree = "ab".repeat(20);
         let root = ["--label".to_string(), "dat.root=/w".into(), "--label".into(), "dat.root-id=r1".into()];
-        let args = docker_build_args("ssp-assets", &tree, &BTreeMap::from([("DOCKER_UID".to_string(), "1000".to_string())]), &root);
+        let args = docker_build_args("atlas-assets", &tree, &BTreeMap::from([("DOCKER_UID".to_string(), "1000".to_string())]), &root);
         let label = format!("dat.context={tree}");
         let want = ["build", "--builder", "default", "--progress=plain", "--label", label.as_str(), "--label", "dat.root=/w", "--label", "dat.root-id=r1",
-            "-t", "ssp-assets:dat-abababababab", "--build-arg", "DOCKER_UID=1000", "-"];
+            "-t", "atlas-assets:dat-abababababab", "--build-arg", "DOCKER_UID=1000", "-"];
         assert_eq!(args, want);
         let line = args.join(" ");
         for banned in ["--network", "host", "-v ", "docker.sock", "--allow", "--secret", "--ssh", "--add-host", "--privileged", ":latest"] {
@@ -754,10 +754,10 @@ mod tests {
         let dir = tmp.path().join("data/worker/build");
         std::fs::create_dir_all(dir.join("ctx-abc/add/0")).unwrap();
         std::fs::write(dir.join("ctx-abc/add/0/.env"), "TOKEN=x").unwrap();
-        std::fs::write(dir.join("ssp-app.lock"), "").unwrap();
+        std::fs::write(dir.join("atlas-app.lock"), "").unwrap();
         sweep_contexts(tmp.path());
         assert!(!dir.join("ctx-abc").exists());
-        assert!(dir.join("ssp-app.lock").exists(), "locks stay");
+        assert!(dir.join("atlas-app.lock").exists(), "locks stay");
         sweep_contexts(&tmp.path().join("none"));
     }
 

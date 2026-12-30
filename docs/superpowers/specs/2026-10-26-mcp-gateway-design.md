@@ -74,8 +74,8 @@ servers:
             unit: ns                           # rfc3339 | s | ms | ns, as the tool expects
             max: 6h
             default: 1h                        # span used when start is missing
-  aym:
-    url: https://aym.example.com/api/mcp
+  atlas:
+    url: https://atlas.example.com/api/mcp
     auth:
       oauth:
         scopes: [read]
@@ -424,7 +424,7 @@ without telling the model, so a transport error would leave the agent confused.
 |---|---|---|
 | Gateway or a required upstream unhealthy at job start | — (job not started) | `ensure_gateway` starts the gateway if needed. If `health()` still fails, the step returns `McpUnavailable`, which takes the existing escalation path. There's also one global inbox item, `mcp_down` for that server. |
 | Upstream unreachable or 5xx during a job | `dat-mcp: upstream 'loki' unavailable (timeout). Retry at most once; otherwise report the monitoring gap in your output.` | audit `status: upstream_error` |
-| OAuth refresh failed | `dat-mcp: authorization for 'aym' expired; the operator has been notified.` | health shows `needs_login`. There's one global inbox item, `mcp_login` for that server ("re-authorize aym: `dat mcp login aym`"). New jobs needing aym fail before they start (row 1). |
+| OAuth refresh failed | `dat-mcp: authorization for 'atlas' expired; the operator has been notified.` | health shows `needs_login`. There's one global inbox item, `mcp_login` for that server ("re-authorize atlas: `dat mcp login atlas`"). New jobs needing atlas fail before they start (row 1). |
 | `max_calls` reached | `dat-mcp: call budget for this job (40) used up. Finish with what you have.` | audit `status: budget` |
 | Grant expired or deleted mid-job | `dat-mcp: this job's MCP access has ended.` | audit `status: no_grant` |
 | Limited arg unparseable | `dat-mcp: 'end' must be unix nanoseconds (got "now-24h").` | audit `status: rejected` |
@@ -477,7 +477,7 @@ and when the server rotates refresh tokens it persists the new one before using 
 access token. A login that arrives during a refresh wins: the refresh result is discarded.
 When refresh fails with `invalid_grant` or similar, the server becomes `needs_login` (§7).
 
-The manual OAuth acceptance target is `https://aym.example.com/api/mcp`.
+The manual OAuth acceptance target is `https://atlas.example.com/api/mcp`.
 
 ## 9. The seam for remote workers (#6)
 
@@ -659,7 +659,7 @@ This spec doesn't build the remote path, but it must not block it:
   This checks the plumbing, not model behaviour. The security properties are covered by the
   deterministic tests above.
 - **Manual acceptance:**
-  - `dat mcp login aym` against `https://aym.example.com/api/mcp`, including origin
+  - `dat mcp login atlas` against `https://atlas.example.com/api/mcp`, including origin
     confirmation;
   - one granted read call from an agent job;
   - token refresh after expiry;

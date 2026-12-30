@@ -259,7 +259,7 @@ Node client copied to `/usr/local/bin/dat-box` in the agent image ([images/agent
 
 `scripts/setup-stack.sh <repo> [block.yaml] [checkout]`: merges a repo block (with `$SOURCE`, `$UID`, `$GID`) into `config/local/<profile>/repos.yaml` via PyYAML, checks every `files:` entry (pattern exists in checkout; `from` absolute, regular, mode `& 0177 == 0`), builds `dat/box` and `dat/egress`, runs the `docker build` lines from `dat stack images`, prints the sudo `mount --bind -o nosuid,nodev` lines if needed, then `dat doctor` ([setup-stack.sh:2](../../scripts/setup-stack.sh#L2)).
 
-### scripts/box-acceptance.sh, scripts/box-shell-e2e.sh
+### scripts/box-shell-e2e.sh
 
 See [Tests](#tests).
 
@@ -751,7 +751,6 @@ Docker + Sysbox tests run only when `DAT_BOX_TESTS=1`, Sysbox is registered and 
 `images/agent-base/dat-box.test.mjs` (`node --test`): output order and exit code, request fields, defaults (480 s), cap under the agent limit, bad reply, `[dat]` lines to stderr, final line handling, missing socket and bad args, large stderr to a slow reader.
 
 Scripts:
-- `scripts/box-acceptance.sh`: two-box aym acceptance (preload vs in-box build, third box waits, volume reuse, cache volume hygiene, host safety after teardown). Needs Sysbox, aym images and checkout (`AYM_SRC`); `NETWORK=open` for open mode.
 - `scripts/box-shell-e2e.sh`: one Haiku job on the calcstack sandbox with `agent_shell`, asserts at least 3 `box_exec` events, box output in the transcript, `box_up` and `box_shell_closed`. Runs only with `DAT_BOX_SHELL_E2E=1`.
 
 ## Doc drift

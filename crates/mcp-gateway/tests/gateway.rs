@@ -217,44 +217,44 @@ async fn host_listener() {
 #[tokio::test]
 async fn oauth_login_refresh_and_needs_login() {
     let up = fake::start_oauth().await;
-    let g = fake::Gateway::start_oauth(&up, json!({"job": "j4", "role": "r", "tools": {"aym": ["query"]}, "max_calls": 9})).await;
+    let g = fake::Gateway::start_oauth(&up, json!({"job": "j4", "role": "r", "tools": {"atlas": ["query"]}, "max_calls": 9})).await;
     let c = reqwest::Client::new();
     let h: Value = c.get(format!("{}/healthz", g.host)).bearer_auth(&g.host_token).send().await.unwrap().json().await.unwrap();
-    assert_eq!(h["aym"], "needs_login");
+    assert_eq!(h["atlas"], "needs_login");
 
-    let s: Value = c.post(format!("{}/oauth/aym/start", g.host)).bearer_auth(&g.host_token)
+    let s: Value = c.post(format!("{}/oauth/atlas/start", g.host)).bearer_auth(&g.host_token)
         .json(&json!({"redirect_uri": "http://127.0.0.1:9/cb"})).send().await.unwrap().json().await.unwrap();
     assert_eq!(s["origins"], json!([up.origin()]), "{s}");
     let (code, state) = up.authorize(s["authorize_url"].as_str().unwrap()).await; // follows the URL, returns code+state
     // wrong origin confirmation is refused
-    let bad = c.post(format!("{}/oauth/aym/finish", g.host)).bearer_auth(&g.host_token)
+    let bad = c.post(format!("{}/oauth/atlas/finish", g.host)).bearer_auth(&g.host_token)
         .json(&json!({"code": code, "state": state, "accepted_origins": ["https://evil"]})).send().await.unwrap();
     assert_eq!(bad.status(), 400);
-    let ok = c.post(format!("{}/oauth/aym/finish", g.host)).bearer_auth(&g.host_token)
+    let ok = c.post(format!("{}/oauth/atlas/finish", g.host)).bearer_auth(&g.host_token)
         .json(&json!({"code": code, "state": state, "accepted_origins": [up.origin()]})).send().await.unwrap();
     assert_eq!(ok.status(), 200);
-    let file = g.dir.path().join("oauth/aym.json");
+    let file = g.dir.path().join("oauth/atlas.json");
     assert!(std::fs::read_to_string(&file).unwrap().contains("r1"));
     use std::os::unix::fs::PermissionsExt;
     assert_eq!(std::fs::metadata(&file).unwrap().permissions().mode() & 0o777, 0o600);
 
     // a call works; after expiry the gateway refreshes (rotation persisted)
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    let (_, v) = rpc(&format!("{}/aym", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    let (_, v) = rpc(&format!("{}/atlas", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
     assert_ne!(v["result"]["isError"], true, "{v}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("r2"));
 
     // revoke → needs_login and the §7 text
     up.revoke();
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    let (_, v) = rpc(&format!("{}/aym", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
-    assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("authorization for 'aym' expired"), "{v}");
+    let (_, v) = rpc(&format!("{}/atlas", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("authorization for 'atlas' expired"), "{v}");
     let h: Value = c.get(format!("{}/healthz", g.host)).bearer_auth(&g.host_token).send().await.unwrap().json().await.unwrap();
-    assert_eq!(h["aym"], "needs_login");
+    assert_eq!(h["atlas"], "needs_login");
     // once rejected, the gateway stops contacting the token endpoint
     let before = up.token_calls();
-    let (_, v) = rpc(&format!("{}/aym", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
-    assert!(text(&v).contains("authorization for 'aym' expired"), "{v}");
+    let (_, v) = rpc(&format!("{}/atlas", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert!(text(&v).contains("authorization for 'atlas' expired"), "{v}");
     assert_eq!(up.token_calls(), before);
 }
 
@@ -358,13 +358,13 @@ async fn reload_rejects_bad_ca_file() {
 /// Log in through the host API; returns the token file path.
 async fn oauth_login(g: &fake::Gateway, up: &fake::OauthUpstream) -> std::path::PathBuf {
     let c = reqwest::Client::new();
-    let s: Value = c.post(format!("{}/oauth/aym/start", g.host)).bearer_auth(&g.host_token)
+    let s: Value = c.post(format!("{}/oauth/atlas/start", g.host)).bearer_auth(&g.host_token)
         .json(&json!({"redirect_uri": "http://127.0.0.1:9/cb"})).send().await.unwrap().json().await.unwrap();
     let (code, state) = up.authorize(s["authorize_url"].as_str().unwrap()).await;
-    let ok = c.post(format!("{}/oauth/aym/finish", g.host)).bearer_auth(&g.host_token)
+    let ok = c.post(format!("{}/oauth/atlas/finish", g.host)).bearer_auth(&g.host_token)
         .json(&json!({"code": code, "state": state, "accepted_origins": [up.origin()]})).send().await.unwrap();
     assert_eq!(ok.status(), 200);
-    g.dir.path().join("oauth/aym.json")
+    g.dir.path().join("oauth/atlas.json")
 }
 
 async fn health(g: &fake::Gateway) -> Value {
@@ -374,28 +374,28 @@ async fn health(g: &fake::Gateway) -> Value {
 #[tokio::test]
 async fn oauth_expired_without_refresh_token_needs_login() {
     let up = fake::start_oauth_with(false).await;
-    let g = fake::Gateway::start_oauth(&up, json!({"job": "j5", "role": "r", "tools": {"aym": ["query"]}, "max_calls": 9})).await;
+    let g = fake::Gateway::start_oauth(&up, json!({"job": "j5", "role": "r", "tools": {"atlas": ["query"]}, "max_calls": 9})).await;
     let file = oauth_login(&g, &up).await;
     let f: Value = serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
     assert!(f["credentials"]["token_response"]["refresh_token"].is_null(), "{f}");
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    let (_, v) = rpc(&format!("{}/aym", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
-    assert_eq!(text(&v), "dat-mcp: authorization for 'aym' expired; the operator has been notified.", "{v}");
-    assert_eq!(health(&g).await["aym"], "needs_login");
+    let (_, v) = rpc(&format!("{}/atlas", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert_eq!(text(&v), "dat-mcp: authorization for 'atlas' expired; the operator has been notified.", "{v}");
+    assert_eq!(health(&g).await["atlas"], "needs_login");
 }
 
 #[tokio::test]
 async fn oauth_rejected_client_needs_login() {
     let up = fake::start_oauth().await;
-    let g = fake::Gateway::start_oauth(&up, json!({"job": "j6", "role": "r", "tools": {"aym": ["query"]}, "max_calls": 9})).await;
+    let g = fake::Gateway::start_oauth(&up, json!({"job": "j6", "role": "r", "tools": {"atlas": ["query"]}, "max_calls": 9})).await;
     oauth_login(&g, &up).await;
-    let (_, v) = rpc(&format!("{}/aym", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    let (_, v) = rpc(&format!("{}/atlas", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
     assert_ne!(v["result"]["isError"], true, "{v}");
     // the DCR client was deleted: refresh answers invalid_client, not invalid_grant
     up.revoke_with("invalid_client");
-    let (_, v) = rpc(&format!("{}/aym", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
-    assert_eq!(text(&v), "dat-mcp: authorization for 'aym' expired; the operator has been notified.", "{v}");
-    assert_eq!(health(&g).await["aym"], "needs_login");
+    let (_, v) = rpc(&format!("{}/atlas", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert_eq!(text(&v), "dat-mcp: authorization for 'atlas' expired; the operator has been notified.", "{v}");
+    assert_eq!(health(&g).await["atlas"], "needs_login");
 }
 
 /// Runs only with DAT_MCP_FIXTURE_URL set (scripts/mcp-e2e.sh --gateway-tests): the fixture's

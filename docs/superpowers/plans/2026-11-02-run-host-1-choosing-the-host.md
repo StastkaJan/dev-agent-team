@@ -251,15 +251,15 @@ fn run_on_is_personal_and_names_a_machine() {
     use crate::host::Host;
     let tmp = tempfile::tempdir().unwrap();
     let workers = "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/dat-worker}\n  lab: {ssh: mrc@lab.lan, root: ~/w}\n";
-    test_bundle(tmp.path(), &format!("{workers}run_on: desk\n"), "aym: {vcs: local}\ncalc: {vcs: local}\n");
+    test_bundle(tmp.path(), &format!("{workers}run_on: desk\n"), "atlas: {vcs: local}\ncalc: {vcs: local}\n");
     let local_repos = tmp.path().join("config/local/t/repos.yaml");
-    std::fs::write(&local_repos, "aym: {run_on: lab}\n").unwrap();
+    std::fs::write(&local_repos, "atlas: {run_on: lab}\n").unwrap();
     let p = load(tmp.path(), "t").unwrap();
-    assert_eq!(p.default_host(Some("aym")), (Host::Worker("lab".into()), "repo default"));
+    assert_eq!(p.default_host(Some("atlas")), (Host::Worker("lab".into()), "repo default"));
     assert_eq!(p.default_host(Some("calc")), (Host::Worker("desk".into()), "profile default"));
     assert_eq!(p.default_host(None), (Host::Worker("desk".into()), "profile default"));
-    std::fs::write(&local_repos, "aym: {run_on: local}\n").unwrap();
-    assert_eq!(load(tmp.path(), "t").unwrap().default_host(Some("aym")), (Host::Local, "repo default"));
+    std::fs::write(&local_repos, "atlas: {run_on: local}\n").unwrap();
+    assert_eq!(load(tmp.path(), "t").unwrap().default_host(Some("atlas")), (Host::Local, "repo default"));
 
     // The team layers never name machines.
     let team = tmp.path().join("profiles/t/profile.yaml");
@@ -268,20 +268,20 @@ fn run_on_is_personal_and_names_a_machine() {
     assert!(e.contains("profiles/t/profile.yaml: run_on belongs in config/local/t/profile.yaml"), "{e}");
     std::fs::remove_file(&team).unwrap();
     let team_repos = tmp.path().join("profiles/t/repos.yaml");
-    std::fs::write(&team_repos, "aym: {vcs: local, run_on: desk}\ncalc: {vcs: local}\n").unwrap();
+    std::fs::write(&team_repos, "atlas: {vcs: local, run_on: desk}\ncalc: {vcs: local}\n").unwrap();
     let e = load(tmp.path(), "t").unwrap_err().to_string();
-    assert!(e.contains("profiles/t/repos.yaml: aym.run_on belongs in config/local/t/repos.yaml"), "{e}");
-    std::fs::write(&team_repos, "aym: {vcs: local}\ncalc: {vcs: local}\n").unwrap();
+    assert!(e.contains("profiles/t/repos.yaml: atlas.run_on belongs in config/local/t/repos.yaml"), "{e}");
+    std::fs::write(&team_repos, "atlas: {vcs: local}\ncalc: {vcs: local}\n").unwrap();
 
     // Only `local` or a configured worker.
-    std::fs::write(&local_repos, "aym: {run_on: gone}\n").unwrap();
+    std::fs::write(&local_repos, "atlas: {run_on: gone}\n").unwrap();
     let e = format!("{:#}", load(tmp.path(), "t").unwrap_err());
-    assert!(e.contains("repository aym") && e.contains("run_on gone") && e.contains("`local`, desk, lab"), "{e}");
+    assert!(e.contains("repository atlas") && e.contains("run_on gone") && e.contains("`local`, desk, lab"), "{e}");
 
     // Nothing set: this machine.
     std::fs::write(&local_repos, "{}\n").unwrap();
     std::fs::write(tmp.path().join("config/local/t/profile.yaml"), workers).unwrap();
-    assert_eq!(load(tmp.path(), "t").unwrap().default_host(Some("aym")), (Host::Local, "profile default"));
+    assert_eq!(load(tmp.path(), "t").unwrap().default_host(Some("atlas")), (Host::Local, "profile default"));
 }
 ```
 
@@ -334,7 +334,7 @@ fn run_on_is_personal_and_names_a_machine() {
 
 **Interfaces:**
 - Consumes: `host::LOCAL` (Task 1), `Repo.run_on`/`Profile.run_on` (Task 2).
-- Produces: `settings::run_on_refs(root: &Path, profile: &str, local_profile: &str) -> Result<BTreeMap<String, Vec<String>>>`, which maps each worker name to the places naming it (`"config/local/t/profile.yaml"`, `"config/local/t/repos.yaml: aym"`). **Plan 2 hook:** the pending-cleanup check (§5.6) goes in the same loop in `workers_save`.
+- Produces: `settings::run_on_refs(root: &Path, profile: &str, local_profile: &str) -> Result<BTreeMap<String, Vec<String>>>`, which maps each worker name to the places naming it (`"config/local/t/profile.yaml"`, `"config/local/t/repos.yaml: atlas"`). **Plan 2 hook:** the pending-cleanup check (§5.6) goes in the same loop in `workers_save`.
 
 - [ ] **Step 1: failing tests.**
   - `cases.json`: add `{"name": "local", "worker": {"ssh": "mrc@desk", "root": "~/w"}, "error": "is reserved for this machine"}`. Both `worker_validation_cases_shared_with_the_app` and `pnpm check` (`scripts/workers-check.mjs`) now fail.
@@ -347,10 +347,10 @@ fn run_on_is_personal_and_names_a_machine() {
         let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": []})).unwrap_err().to_string();
         assert!(e.contains("worker desk is the run_on default in config/local/t/profile.yaml"), "{e}");
         std::fs::write(tmp.path().join("config/local/t/profile.yaml"), "workers:\n  desk: {ssh: mrc@desk.lan, root: ~/w}\n").unwrap();
-        std::fs::write(tmp.path().join("profiles/t/repos.yaml"), "aym: {vcs: local}\n").unwrap();
-        std::fs::write(tmp.path().join("config/local/t/repos.yaml"), "aym: {run_on: desk}\n").unwrap();
+        std::fs::write(tmp.path().join("profiles/t/repos.yaml"), "atlas: {vcs: local}\n").unwrap();
+        std::fs::write(tmp.path().join("config/local/t/repos.yaml"), "atlas: {run_on: desk}\n").unwrap();
         let e = workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": []})).unwrap_err().to_string();
-        assert!(e.contains("config/local/t/repos.yaml: aym"), "{e}");
+        assert!(e.contains("config/local/t/repos.yaml: atlas"), "{e}");
         // A new address is fine: only removal is refused.
         workers_save(tmp.path(), &conn, json!({"profile": "t", "revision": rev(), "workers": [worker_row("desk", "mrc@10.0.0.9", "~/w")]})).unwrap();
     }
@@ -526,8 +526,8 @@ async fn a_default_host_is_resolved_once_the_repo_is_known() {
     let tmp = tempfile::tempdir().unwrap();
     profile::test_bundle(tmp.path(),
         "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/w}\n  lab: {ssh: mrc@lab.lan, root: ~/w}\nrun_on: desk\n",
-        "aym: {vcs: local}\ncalc: {vcs: local}\n");
-    std::fs::write(tmp.path().join("config/local/t/repos.yaml"), "aym: {run_on: lab}\n").unwrap();
+        "atlas: {vcs: local}\ncalc: {vcs: local}\n");
+    std::fs::write(tmp.path().join("config/local/t/repos.yaml"), "atlas: {run_on: lab}\n").unwrap();
     let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
     let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
     // Before the repo is known, jobs run on the profile default; nothing is decided.
@@ -535,7 +535,7 @@ async fn a_default_host_is_resolved_once_the_repo_is_known() {
     assert_eq!(app.executor(&ctx).unwrap().worker(), Some("desk"));
     app.resolve_host("K-0", &mut ctx).unwrap();
     assert_eq!(ctx.host, None);
-    for (key, repo, want, reason) in [("K-1", "aym", "lab", "repo default"), ("K-2", "calc", "desk", "profile default")] {
+    for (key, repo, want, reason) in [("K-1", "atlas", "lab", "repo default"), ("K-2", "calc", "desk", "profile default")] {
         let mut ctx = Ctx { repo: Some(repo.into()), ..Default::default() };
         app.resolve_host(key, &mut ctx).unwrap();
         assert_eq!((ctx.host.clone(), ctx.worker.as_deref()), (Some(Host::Worker(want.into())), Some(want)));
@@ -543,12 +543,12 @@ async fn a_default_host_is_resolved_once_the_repo_is_known() {
         app.db(|c| { assert_eq!(placed(c, key), [(want.to_string(), reason.to_string())]); Ok(()) }).unwrap();
     }
     // An explicit host is never re-resolved.
-    let mut ctx = Ctx { repo: Some("aym".into()), host_choice: HostChoice::Explicit(Host::Local), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), host_choice: HostChoice::Explicit(Host::Local), ..Default::default() };
     set_host(&mut ctx, Host::Local);
     app.resolve_host("K-3", &mut ctx).unwrap();
     assert_eq!(ctx.host, Some(Host::Local));
     // A review run whose default is a worker stays here, and says why.
-    let mut ctx = Ctx { repo: Some("aym".into()), review: Some(Default::default()), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), review: Some(Default::default()), ..Default::default() };
     app.resolve_host("K-4", &mut ctx).unwrap();
     assert_eq!(ctx.host, Some(Host::Local));
     app.db(|c| { assert_eq!(placed(c, "K-4"), [("local".to_string(), "reviews stay local".to_string())]); Ok(()) }).unwrap();

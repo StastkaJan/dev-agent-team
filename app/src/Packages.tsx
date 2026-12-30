@@ -146,7 +146,7 @@ export function StartButton({ capability, label, title, repo, withPeers, onStart
       {withPeers && <>
         <label>Peer repos (repo or repo@branch, `:rw` to make one writable; comma-separated; empty = the refiner decides)
           <input type="text" value={selection.peers ?? ""} disabled={busy || !!selection.noPeers}
-            placeholder="e.g. aym, prebid@feat/x"
+            placeholder="e.g. api, web@feat/x"
             onChange={(e) => setSelection({ ...selection, peers: e.target.value })} />
         </label>
         <label><input type="checkbox" checked={!!selection.noPeers} disabled={busy}

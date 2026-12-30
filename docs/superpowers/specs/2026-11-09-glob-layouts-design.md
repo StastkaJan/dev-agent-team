@@ -7,9 +7,9 @@ Status: implemented, 2026-11-10. Builds on [agent box shell](2026-10-29-agent-bo
 A repo's `layout` names two directories, `src` and `tests`, and the default roles use them as
 workspace paths: the implementer can't write `{tests}`, the test author can't write `{src}`, qa
 writes only `{tests}/qa`. Go (and Rust unit tests, many JS repos) keep tests beside the code
-(`foo.go` + `foo_test.go`). For prebid-server the defaults point at `src/` and `tests/`, which
+(`foo.go` + `foo_test.go`). For bid-server the defaults point at `src/` and `tests/`, which
 don't exist: the split protects nothing, and every job gets empty `src/` and `tests/` dirs
-(`runner.rs` creates bind sources). In run PL-6574 the test author could have edited
+(`runner.rs` creates bind sources). In run APP-6574 the test author could have edited
 `module.go`, and the implementer the tests, without dat noticing.
 
 Goal: a repo can say "tests are the files matching a glob, src is everything else", and the
@@ -27,7 +27,7 @@ Goals:
 
 Non-goals:
 - Several globs, or globs in `src`. One test glob covers the cases we have (Go, `*.test.ts`).
-  Consequence, seen on S2S-102: the test author can't write test fixtures that don't match the
+  Consequence, seen on APP-102: the test author can't write test fixtures that don't match the
   glob (`testdata/`, a config file a test loads). They are source, so the manager has to give
   them to the implementer. If that becomes common, a second glob for fixtures, writable by the
   test author, is the next step.
@@ -36,7 +36,7 @@ Non-goals:
 ## 3. Config
 
 ```yaml
-prebid-server:
+bid-server:
   layout: {src: '.', tests: '**/*_test.go'}
 ```
 
@@ -76,7 +76,7 @@ that form so the guard's existing whole-tree path handles it.
    its next round's input naming the count, so it learns rather than repeats. The count is the
    git put-back's plus the filesystem guard's (3.): without a box shell the executor's, on
    `agent_shell` repos every path the box shell put back during the job (each call's restore
-   and the close's, counted once; S2S-102, where the shell's reverts were dropped and the
+   and the close's, counted once; APP-102, where the shell's reverts were dropped and the
    implementer looped). The guard's paths are named in the note too, redacted as
    `box_shell_closed` redacts them, with every call's secrets and the close's (withheld when the
    mounted files can't be read at the close); "including: …" when the count also has the git
@@ -88,7 +88,7 @@ that form so the guard's existing whole-tree path handles it.
    `outside_rules` takes the repository's `info/exclude` only, `ignored_dirs` and
    `remove_special_rule_files` walk the whole tree. Any `.gitignore` anywhere can hide a test file,
    so all of them are guarded, as for `whole: true`. `AllBut(g)` is `whole: true, except: [Glob]`.
-   **The implementer's own `.gitignore` edits** (changed after S2S-102, where the implementer had
+   **The implementer's own `.gitignore` edits** (changed after APP-102, where the implementer had
    to un-ignore a fixture and the guard kept reverting the root `.gitignore`): for a scope of
    read-only globs only (`readonly: [Glob]`, no directory, not `whole`), new, edited and deleted
    `.gitignore`s are kept only when they can never make git ignore a path (Round 6, I1: a rule
@@ -157,7 +157,7 @@ other role's files are put back after your job.
   and across the boundary.
 - `guard`: for both roles: edit, create, delete, rename of a test file and of a source file, a
   new `.gitignore` that hides a test file, a nested dir. The implementer's own `.gitignore`
-  edits (S2S-102): a fixture it un-ignores, a new nested and self-ignoring one, a deleted one
+  edits (APP-102): a fixture it un-ignores, a new nested and self-ignoring one, a deleted one
   stay (also across a second restore); only un-ignoring line edits stay (a rule no test file
   matches yet, a removed negation, `\!`/`\#` escapes, a leading space, a tab-only line, a
   reorder go back; a negation, a comment, a spaces-only line, a removed rule stay); one that hides a tracked test file it edits, hides one
@@ -174,5 +174,5 @@ other role's files are put back after your job.
 
 ## 8. Rollout
 
-Set `layout: {src: '.', tests: '**/*_test.go'}` on prebid-server (docs/stacks/prebid-server.yaml
+Set `layout: {src: '.', tests: '**/*_test.go'}` on bid-server (docs/stacks/bid-server.yaml
 and repos.yaml) once merged, and re-run one ticket.

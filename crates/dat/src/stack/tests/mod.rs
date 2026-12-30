@@ -34,11 +34,11 @@ fn sink_kinds_lists_every_kind_this_module_emits() {
 fn locked_down(spec: &BoxSpec) {
     let a = box_run_args(spec).join(" ");
     assert!(a.ends_with("--host=unix:///var/run/docker.sock --storage-driver=overlay2"), "{a}");
-    for want in ["--runtime=sysbox-runc", "--network dat-box-AYM-1", "--label dat.box=AYM-1", "--label dat.repo=aym",
-        "--label dat.memory=10737418240", "--label dat.boxcache=dat-boxcache-aym-0", "--label dat.managed=true",
+    for want in ["--runtime=sysbox-runc", "--network dat-box-ATLAS-1", "--label dat.box=ATLAS-1", "--label dat.repo=atlas",
+        "--label dat.memory=10737418240", "--label dat.boxcache=dat-boxcache-atlas-0", "--label dat.managed=true",
         "--memory 10737418240", "--cpus 8", "--pids-limit 8192",
-        "-v /wt/AYM-1:/work", "-v dat-boxcache-aym-0:/var/lib/docker", "-v /src/.env:/work/.env:ro",
-        "-v /root/data/boxes/AYM-1:/dat:ro", "--entrypoint dockerd dat/box --host=unix:///var/run/docker.sock"] {
+        "-v /wt/ATLAS-1:/work", "-v dat-boxcache-atlas-0:/var/lib/docker", "-v /src/.env:/work/.env:ro",
+        "-v /root/data/boxes/ATLAS-1:/dat:ro", "--entrypoint dockerd dat/box --host=unix:///var/run/docker.sock"] {
         assert!(a.contains(want), "missing {want:?} in {a}");
     }
     for banned in ["--privileged", "docker.sock:", "-p ", "--publish", "--cap-add", "--device", "--security-opt", "--userns=host",
@@ -51,14 +51,14 @@ fn locked_down(spec: &BoxSpec) {
 }
 
 fn primary(repo: &Repo) -> Checkout {
-    Checkout::primary("aym", Path::new("/wt/AYM-1"), repo.stack.as_ref().unwrap())
+    Checkout::primary("atlas", Path::new("/wt/ATLAS-1"), repo.stack.as_ref().unwrap())
 }
 
 fn peered_target(root: &Path) -> Target {
     let peer: Repo = serde_yaml::from_str("vcs: local\negress: [registry.npmjs.org, peer-only.example.net]\nstack: {compose: dc.yml, service: worker, memory: 2g, cpus: 2, cache: {worker: [/root/.npm]}, prepare: 'mkdir -p \"$DAT_CACHE/x\"'}").unwrap();
-    Target { target: None, root: root.into(), key: "AYM-1".into(), repo_name: "aym".into(), repo: compose_repo(), wt: PathBuf::from("/wt/AYM-1"),
+    Target { target: None, root: root.into(), key: "ATLAS-1".into(), repo_name: "atlas".into(), repo: compose_repo(), wt: PathBuf::from("/wt/ATLAS-1"),
         base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None,
-        peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: PathBuf::from("/r/data/worktrees/peers/pr/AYM-1") , files: vec![], sha: None }] }
+        peers: vec![PeerTarget { repo_name: "pr".into(), repo: peer, wt: PathBuf::from("/r/data/worktrees/peers/pr/ATLAS-1") , files: vec![], sha: None }] }
 }
 
 fn info(key: &str, repo: &str, gib: u64, volume: &str) -> BoxInfo {

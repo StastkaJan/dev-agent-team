@@ -34,18 +34,18 @@ could leave tampered layers or images behind (accepted residual risk, see §6).
 New optional `stack:` block per repository in `repos.yaml`. Without it, nothing changes.
 
 ```yaml
-aym:
+atlas:
   vcs: gitlab
-  project: r2b2/aym
+  project: acme/atlas
   stack:
     compose: docker-compose.yml        # path in the worktree; or `dockerfile: path/Dockerfile`
     service: app                       # compose: where gate commands run (`compose exec`)
     workdir: /var/docker/backend       # optional, working dir for commands in that service
     user: "1000"                       # optional, uid[:gid] for commands
-    preload_images: [ssp-app, ssp-assets, ssp-rabbit]  # copied from the worker's own image store
+    preload_images: [atlas-app, atlas-assets, atlas-rabbit]  # copied from the worker's own image store
     files:                             # mounted read-only from the trusted source checkout,
       - .env.local                     # into the box only; never in the worktree that agents see
-                                       # (aym's .env is tracked, so every worktree already has it)
+                                       # (atlas's .env is tracked, so every worktree already has it)
       - "backend/src/*/config/config.local.neon"
     prepare: |                         # shell, runs inside the box as box root, before `compose up`
       mkdir -p .worktrees.d && chown 1000:1000 .worktrees.d
@@ -107,7 +107,7 @@ ensure(key, repo, wt) ──► box exists & healthy? ──yes──► exec ga
   Otherwise the gate waits (`box_waiting` event, naming the boxes holding capacity) and
   retries every 15 s, for up to 2 hours. A box that can never fit (memory over the
   budget, `max` or `max_boxes` 0) fails at once. Example: a
-  27 GB machine with aym at `memory: 10g` runs one aym box; a 64 GB worker runs two.
+  27 GB machine with atlas at `memory: 10g` runs one atlas box; a 64 GB worker runs two.
 - **The settings-reload path** (`serve` returns when settings change) must not tear down boxes.
 
 ### Box container
@@ -171,7 +171,7 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
 - `preload_images` are loaded with `docker save <imgs> | docker exec -i box docker load`,
   but only when the image ID in the box differs from the worker's. That took about 70 s cold
   for about 7 GB, and is skipped when warm.
-- Images that the project builds locally (aym's `ssp-*`) are **built once per worker**, in the
+- Images that the project builds locally (atlas's `atlas-*`) are **built once per worker**, in the
   worker's normal image store, following the project's README. dat doesn't build them.
   Boxes only receive copies through `preload_images`. Building inside every box would
   duplicate the build layers per cache volume.
@@ -179,8 +179,8 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
 
   ```yaml
   preload_images:
-    - ssp-rabbit                          # plain: always the host's image as it is
-    - image: ssp-app
+    - atlas-rabbit                          # plain: always the host's image as it is
+    - image: atlas-app
       context: _docker/app                # build folder in the repo
       build_args: { DOCKER_UID: "1000" }
   ```
@@ -209,7 +209,7 @@ docker run -d --name dat-box-<key> --label dat.box=<key> --runtime=sysbox-runc
   (mariadb, clickhouse, …) stay cached. Disk stays bounded when branches alternate on one
   volume.
 - Disk cost per repository: the host images plus `stack.max_boxes` copies, one per cache
-  volume. For aym that's about 7 GB each. A pull-through registry can remove the copies
+  volume. For atlas that's about 7 GB each. A pull-through registry can remove the copies
   later if disk becomes the limit.
 - Pulled images come through the egress and stay in the cache volume.
 - Everything else (registry mirror, warm-box snapshots) is out of scope until timings show
@@ -251,7 +251,7 @@ scheduler.
 ## 6. Host safety (worker on someone's PC)
 
 Inside the box, root maps to the host's real root on the bind-mounted worktree. That's how
-Sysbox's idmapped mounts work, and aym needs it, because its entrypoint `chown`s the tree.
+Sysbox's idmapped mounts work, and atlas needs it, because its entrypoint `chown`s the tree.
 So:
 
 1. **`nosuid,nodev` worktrees.** Box repos refuse to run unless `findmnt -T data/worktrees`
@@ -291,7 +291,7 @@ So:
      public addresses, so boxes can't reach each other, agent containers, the LAN,
      private/CGNAT VPN ranges or the host, but any public host is reachable on any port.
      Anything in the box (code, `files:`) can be sent anywhere public, from the user's
-     own public IP. For projects whose tools fight proxies (aym: pecl, composer's git
+     own public IP. For projects whose tools fight proxies (atlas: pecl, composer's git
      fallback, its GitLab npm registry). Limits of the block list:
      - **IPv6:** the egress runs with `net.ipv6.conf.all.disable_ipv6=1` and
        `forwarding=0`, and its script first sets ip6tables INPUT/FORWARD/OUTPUT to DROP
@@ -354,27 +354,27 @@ gateways are needed for agent jobs too). It warns, without failing, when:
   - teardown removes the box and releases its lease.
 - **Unit for image resolution:** a context hash match, unchanged versus base, and a changed
   context each pick the expected source (host label, host latest, in-box build).
-- **aym acceptance test (manual, scripted in `scripts/box-acceptance.sh`, run before
-  merging).** It needs a worker with Sysbox and aym's images built on the host. Box memory is
+- **atlas acceptance test (manual, scripted in `scripts/box-acceptance.sh`, run before
+  merging).** It needs a worker with Sysbox and atlas's images built on the host. Box memory is
   `6g`, so two boxes fit in the 50% budget of a 27 GB machine.
   1. **Two boxes at once.** Run A uses `master`. Run B uses a branch that changes
      `_docker/app/Dockerfile` (for example an added `LABEL` or a small package). Both run
-     `codecept run unit` and `MailingDumpCest` at the same time. They must pass with no
+     `codecept run unit` and one functional test at the same time. They must pass with no
      interference: separate DBs, KeyDB, Rabbit and ClickHouse, the same fixed IPs inside
      each box, and port 80 in both.
-  2. **Image resolution.** A preloads the host's `ssp-app` (case 1 or 2), and its in-box
-     image ID equals the host's. B builds `ssp-app` inside the box (case 3), and the host's
+  2. **Image resolution.** A preloads the host's `atlas-app` (case 1 or 2), and its in-box
+     image ID equals the host's. B builds `atlas-app` inside the box (case 3), and the host's
      image store is unchanged afterwards (same image IDs, no new tags).
   3. **Reuse.** Tear both boxes down and recreate them:
      - A skips the preload, because the image ID matches;
      - B's build is a cache hit (layers reused, build in seconds);
      - both pass again;
      - `box_up` events record the per-phase times for cold and warm starts.
-  4. **A third run waits.** Starting a third aym run while A and B are up waits on the
+  4. **A third run waits.** Starting a third atlas run while A and B are up waits on the
      budget or the repo's `max_boxes`, logs `box_waiting`, and starts when one box goes
      down.
   5. **Hygiene.** B's volume is next leased by a `master` run, which removes B's built
-     `ssp-app` from that volume. The build cache stays within `--keep-storage`.
+     `atlas-app` from that volume. The build cache stays within `--keep-storage`.
   6. **Host safety.** After teardown the worktrees contain no files owned by root or by
      `600200000`, and no setuid files. There are no leftover `dat.box` containers, egress
      containers or leases.
@@ -399,7 +399,7 @@ gateways are needed for agent jobs too). It warns, without failing, when:
   - missing local config files become an inbox item naming the per-worker
     `stack-files/<repo>/` folder to put them in.
 
-  It needs v1 working with hand-written recipes first; aym's recipe from the spike is its
+  It needs v1 working with hand-written recipes first; atlas's recipe from the spike is its
   reference target.
 - **Focused gates and better failure output** (from the agents-versus-gates discussion in #6).
 - **Remote workers** (#6), which reuse the box unchanged on LAN machines.

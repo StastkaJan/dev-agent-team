@@ -3,8 +3,8 @@ use super::*;
 #[test]
 fn build_cmd_shows_step_output() {
     let args = BTreeMap::from([("DOCKER_UID".to_string(), "1000".to_string())]);
-    assert_eq!(build_cmd(None, "ssp-app:latest", &args, "_docker/app"),
-        "docker build --network host --progress=plain -t 'ssp-app:latest' --build-arg 'DOCKER_UID=1000' '_docker/app'");
+    assert_eq!(build_cmd(None, "atlas-app:latest", &args, "_docker/app"),
+        "docker build --network host --progress=plain -t 'atlas-app:latest' --build-arg 'DOCKER_UID=1000' '_docker/app'");
     let c = build_cmd(Some("ci/Dockerfile"), DOCKERFILE_TAG, &BTreeMap::new(), ".");
     assert_eq!(c, "docker build --network host --progress=plain -f 'ci/Dockerfile' -t 'dat-stack:latest' '.'");
 }
@@ -12,8 +12,8 @@ fn build_cmd_shows_step_output() {
 #[test]
 fn image_source_resolution() {
     use crate::profile::PreloadImage;
-    let built = PreloadImage::Built { image: "ssp-app".into(), context: "_docker/app".into(), build_args: [("DOCKER_UID".into(), "1000".into())].into() };
-    let plain = PreloadImage::Plain("ssp-rabbit".into());
+    let built = PreloadImage::Built { image: "atlas-app".into(), context: "_docker/app".into(), build_args: [("DOCKER_UID".into(), "1000".into())].into() };
+    let plain = PreloadImage::Plain("atlas-rabbit".into());
     let host = |s: &str| ImageSource::Host(s.into());
     // This machine: an exact label wins even if the context changed; an unchanged context
     // takes the host's latest; a changed one is built in the box.
@@ -22,7 +22,7 @@ fn image_source_resolution() {
     assert!(matches!(resolve_source(&built, None, Some("sha256:x".into()), true, false).unwrap(), ImageSource::Build { context, .. } if context == "_docker/app"));
     assert_eq!(resolve_source(&plain, None, Some("sha256:r".into()), true, false).unwrap(), host("sha256:r"));
     let err = resolve_source(&plain, None, None, false, false).unwrap_err().to_string();
-    assert!(err.contains("ssp-rabbit") && err.contains("README"), "{err}");
+    assert!(err.contains("atlas-rabbit") && err.contains("README"), "{err}");
     assert!(resolve_source(&built, None, None, false, false).is_err());
     // A worker labels by the base commit, so a changed context always builds in the box; an
     // unchanged one without its labelled image is built on the worker, never taken from latest.
@@ -61,10 +61,10 @@ fn a_worker_builds_a_context_the_branch_changed_in_the_box() {
 
 #[test]
 fn image_build_hints_label_the_context() {
-    let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [ssp-rabbit, {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
-    let hints = image_hints(&repo, Path::new("/src/aym"));
+    let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [atlas-rabbit, {image: atlas-app, context: _docker/app, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
+    let hints = image_hints(&repo, Path::new("/src/atlas"));
     assert_eq!(hints, [
-        "docker image inspect ssp-rabbit >/dev/null  # build it as the project's README says".to_string(),
-        "docker build --label dat.context=$(git -C '/src/aym' rev-parse HEAD:'_docker/app') --build-arg 'DOCKER_UID=1000' -t ssp-app '/src/aym/_docker/app'".into(),
+        "docker image inspect atlas-rabbit >/dev/null  # build it as the project's README says".to_string(),
+        "docker build --label dat.context=$(git -C '/src/atlas' rev-parse HEAD:'_docker/app') --build-arg 'DOCKER_UID=1000' -t atlas-app '/src/atlas/_docker/app'".into(),
     ]);
 }

@@ -3,7 +3,7 @@
 //! `data/worker/files/<key>` (0700, named by index, never by a path the laptop sent), copies
 //! them into `data/boxes/<key>/files` (0700) for a new box, and mounts each one read-only at its
 //! worktree path. Each file keeps its source's mode masked with 0755: a box's non-root services
-//! (aym's `www-data`) read it, and an `injector.sh` stays executable; the 0700 dirs keep it
+//! (atlas's `www-data`) read it, and an `injector.sh` stays executable; the 0700 dirs keep it
 //! from other users of the worker host. Names, sizes and modes may be logged; contents never are.
 
 use crate::executor::ShippedFile;

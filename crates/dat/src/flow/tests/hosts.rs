@@ -80,7 +80,7 @@ fn a_peered_run_checks_every_repo_for_the_worker() {
     let tmp = tempfile::tempdir().unwrap();
     let stack = "stack: {compose: c.yml, service: app}";
     profile::test_bundle(tmp.path(), "{}\n", &format!(
-        "aym: {{vcs: local}}\npr: {{vcs: local, {stack}}}\nweb: {{vcs: local, commands: {{setup_host: npm ci}}}}\n"));
+        "atlas: {{vcs: local}}\npr: {{vcs: local, {stack}}}\nweb: {{vcs: local, commands: {{setup_host: npm ci}}}}\n"));
     let p = profile::load(tmp.path(), "t").unwrap();
     let peers = |names: &[&str]| names.iter().map(|n| crate::peers::Peer { repo: n.to_string(), ..Default::default() }).collect::<Vec<_>>();
     assert!(check_remote_peers(&p, &peers(&["pr"]), "desk").is_ok());
@@ -89,7 +89,7 @@ fn a_peered_run_checks_every_repo_for_the_worker() {
     // The images the worker must have are the union over the run's repositories.
     let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
     let app = test_app(tmp.path(), p, conn);
-    let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), ..Default::default() };
     assert!(!app.run_images(&ctx).contains(crate::stack::BOX_IMAGE), "a primary without a stack needs no box image");
     ctx.peers = peers(&["pr"]);
     assert!(app.run_images(&ctx).contains(crate::stack::BOX_IMAGE) && app.run_images(&ctx).contains(crate::stack::EGRESS_IMAGE));
@@ -100,8 +100,8 @@ fn workers_take_files_and_host_images_but_not_host_setup() {
     let repo = |y: &str| serde_yaml::from_str::<profile::Repo>(y).unwrap();
     assert!(check_remote_repo("calcstack", &repo("vcs: local\nstack: {compose: c.yml, service: app}"), "desk").is_ok());
     assert!(check_remote_repo("calc", &repo("vcs: local\ncommands: {test: x}"), "desk").is_ok());
-    assert!(check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, files: [.env]}"), "desk").is_ok());
-    assert!(check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [x, {image: y, context: ctx}]}"), "desk").is_ok());
+    assert!(check_remote_repo("atlas", &repo("vcs: local\nstack: {compose: c.yml, service: app, files: [.env]}"), "desk").is_ok());
+    assert!(check_remote_repo("atlas", &repo("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [x, {image: y, context: ctx}]}"), "desk").is_ok());
     let e = check_remote_repo("web", &repo("vcs: local\ncommands: {setup_host: npm ci}"), "desk").unwrap_err().to_string();
     assert!(e.contains("setup_host") && e.contains("files:"), "{e}");
 }
@@ -136,8 +136,8 @@ fn untouched_reads_the_synced_commit_on_a_worker() {
 fn two_worker_app(tmp: &Path) -> App {
     profile::test_bundle(tmp,
         "workers:\n  desk: {ssh: mrc@desk-pc.lan, root: ~/w}\n  lab: {ssh: mrc@lab.lan, root: ~/w}\nrun_on: desk\n",
-        "aym: {vcs: local}\ncalc: {vcs: local}\n");
-    std::fs::write(tmp.join("config/local/t/repos.yaml"), "aym: {run_on: lab}\n").unwrap();
+        "atlas: {vcs: local}\ncalc: {vcs: local}\n");
+    std::fs::write(tmp.join("config/local/t/repos.yaml"), "atlas: {run_on: lab}\n").unwrap();
     let conn = db::open(&tmp.join("data/state.db")).unwrap();
     test_app(tmp, profile::load(tmp, "t").unwrap(), conn)
 }
@@ -170,7 +170,7 @@ async fn a_default_host_is_resolved_once_the_repo_is_known() {
     assert_eq!(app.executor(&ctx).unwrap().worker(), Some("desk"));
     app.resolve_host("K-0", &mut ctx).unwrap();
     assert_eq!(ctx.host, None);
-    for (key, repo, want, reason) in [("K-1", "aym", "lab", "repo default"), ("K-2", "calc", "desk", "profile default")] {
+    for (key, repo, want, reason) in [("K-1", "atlas", "lab", "repo default"), ("K-2", "calc", "desk", "profile default")] {
         let mut ctx = Ctx { repo: Some(repo.into()), ..Default::default() };
         app.resolve_host(key, &mut ctx).unwrap();
         assert_eq!((ctx.host.clone(), ctx.worker.as_deref()), (Some(Host::Worker(want.into())), Some(want)));
@@ -178,7 +178,7 @@ async fn a_default_host_is_resolved_once_the_repo_is_known() {
         app.db(|c| { assert_eq!(placed(c, key), [(want.to_string(), reason.to_string())]); Ok(()) }).unwrap();
     }
     // An explicit host is never re-resolved.
-    let mut ctx = Ctx { repo: Some("aym".into()), host_choice: HostChoice::Explicit(Host::Local), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), host_choice: HostChoice::Explicit(Host::Local), ..Default::default() };
     set_host(&mut ctx, Host::Local);
     app.resolve_host("K-3", &mut ctx).unwrap();
     assert_eq!(ctx.host, Some(Host::Local));
@@ -197,7 +197,7 @@ fn default_placement_waits_for_the_settings_lock_and_rechecks_the_worker() {
     let tmp = tempfile::tempdir().unwrap();
     let app = two_worker_app(tmp.path());
     let lock = crate::settings::settings_lock(tmp.path()).unwrap();
-    let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), ..Default::default() };
     std::thread::scope(|s| {
         let placing = s.spawn(|| app.resolve_host("K-1", &mut ctx));
         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -248,11 +248,11 @@ fn a_placement_is_saved_with_its_event_or_not_at_all() {
     let tmp = tempfile::tempdir().unwrap();
     let app = two_worker_app(tmp.path());
     app.db(|c| {
-        c.execute(r#"INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('K-1', 'TRIAGE', '{"repo":"aym"}', 0, 0)"#, [])?;
+        c.execute(r#"INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES ('K-1', 'TRIAGE', '{"repo":"atlas"}', 0, 0)"#, [])?;
         c.execute_batch("CREATE TRIGGER crash BEFORE INSERT ON events WHEN NEW.kind = 'placed' BEGIN SELECT RAISE(ABORT, 'crash'); END")?;
         Ok(())
     }).unwrap();
-    let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), ..Default::default() };
     assert!(app.resolve_host("K-1", &mut ctx).is_err());
     let mut stored = app.load("K-1").unwrap().2;
     assert_eq!(stored.host, None, "no host without its placed event");
@@ -269,10 +269,10 @@ async fn a_default_run_that_changes_repo_before_work_is_placed_again() {
     use crate::host::{set_host, Host, HostChoice};
     let tmp = tempfile::tempdir().unwrap();
     let app = two_worker_app(tmp.path());
-    let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), ..Default::default() };
     app.resolve_host("K-1", &mut ctx).unwrap();
     assert_eq!(ctx.host, Some(Host::Worker("lab".into())));
-    App::switch_repo(&mut ctx, Some("aym".into())); // same repo: nothing changes
+    App::switch_repo(&mut ctx, Some("atlas".into())); // same repo: nothing changes
     assert_eq!(ctx.host, Some(Host::Worker("lab".into())));
     App::switch_repo(&mut ctx, Some("calc".into()));
     assert_eq!((ctx.host.clone(), ctx.worker.clone(), ctx.repo.as_deref()), (None, None, Some("calc")));
@@ -281,7 +281,7 @@ async fn a_default_run_that_changes_repo_before_work_is_placed_again() {
     app.db(|c| { assert_eq!(placed(c, "K-1"), [("lab".into(), "repo default".into()), ("desk".into(), "profile default".into())]); Ok(()) }).unwrap();
     // A worktree that survives the switch (work was done) keeps its machine.
     ctx.main.worktree = Some("/elsewhere/K-1".into());
-    App::switch_repo(&mut ctx, Some("aym".into()));
+    App::switch_repo(&mut ctx, Some("atlas".into()));
     assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
     // And one whose creation is in flight (its result unknown).
     ctx.main.worktree = None;
@@ -289,7 +289,7 @@ async fn a_default_run_that_changes_repo_before_work_is_placed_again() {
     App::switch_repo(&mut ctx, Some("calc".into()));
     assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
     // So does an explicit choice.
-    let mut ctx = Ctx { repo: Some("aym".into()), host_choice: HostChoice::Explicit(Host::Local), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), host_choice: HostChoice::Explicit(Host::Local), ..Default::default() };
     set_host(&mut ctx, Host::Local);
     App::switch_repo(&mut ctx, Some("calc".into()));
     assert_eq!(ctx.host, Some(Host::Local));
@@ -475,10 +475,10 @@ async fn a_failed_default_placement_escalates_once() {
     for key in ["A.1", "A.2"] {
         app.db(|c| { c.execute("INSERT INTO issues (key, state, ctx, created_at, updated_at) VALUES (?1, 'DETECTED', '{}', 0, 0)", [key])?; Ok(()) }).unwrap();
     }
-    set_state(&app, "A.1", IssueState::Triage, &Ctx { repo: Some("aym".into()), ..Default::default() });
+    set_state(&app, "A.1", IssueState::Triage, &Ctx { repo: Some("atlas".into()), ..Default::default() });
     // Inside a host wait once the repo is known: the wait ends, and a retry resumes the
     // state the run waited in.
-    let ctx = Ctx { repo: Some("aym".into()), note: Some("down".into()),
+    let ctx = Ctx { repo: Some("atlas".into()), note: Some("down".into()),
         host_wait: Some(crate::host::HostWait { wait_started_at: db::now(), next_probe: 0 }), ..Default::default() };
     app.save_unchecked("A.2", IssueState::Detected, IssueState::WaitingHost, Some(IssueState::Planning), &ctx).unwrap();
     for key in ["A.1", "A.2"] {

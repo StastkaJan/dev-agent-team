@@ -41,7 +41,7 @@ flowchart LR
 
 ## Concepts
 
-- **Run / issue**: one row in `issues`. Key is the ticket key (`PL-123`), `CHAT-<unix ts>` for a chat hand-off, or `<repo>-pr<id>` for a review. The table is called `issues` for both tracks.
+- **Run / issue**: one row in `issues`. Key is the ticket key (`APP-123`), `CHAT-<unix ts>` for a chat hand-off, or `<repo>-pr<id>` for a review. The table is called `issues` for both tracks.
 - **Track**: issue track (`Ctx.review` is `None`, `flow/`) or review track (`Ctx.review` is set, `review/`).
 - **State**: `IssueState` enum in `crates/core/src/model.rs`, stored as SCREAMING_SNAKE text.
 - **Ctx**: the run's whole working memory, serialized to `issues.ctx` (JSON). Saved after every job so a restart resumes mid-step.

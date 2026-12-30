@@ -2,7 +2,7 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** A repository with `stack.files`, `stack.preload_images` and `/refs` runs its issue track on a LAN worker: the laptop ships `files:`, the worker builds host images from its own bare repo at the run's base commit, and agents there get read-only `/refs` copies of the profile's repositories. A real aym run on the `dat-poc-worker` container proves it.
+**Goal:** A repository with `stack.files`, `stack.preload_images` and `/refs` runs its issue track on a LAN worker: the laptop ships `files:`, the worker builds host images from its own bare repo at the run's base commit, and agents there get read-only `/refs` copies of the profile's repositories. A real atlas run on the `dat-poc-worker` container proves it.
 
 **Architecture:** The laptop resolves `files:` from its checkout. `RemoteExecutor::gate` ships the contents as chunks of a `box_files` op before each gate op; the gate op itself carries only names and sizes. The worker stages them in `data/worker/files/<key>` and copies them into `data/boxes/<key>/files` for a new box, which mounts each one read-only at its worktree path. When `stack::preload` runs on a worker, it labels images by the context tree at `base_sha` in `data/repos/remote/<repo>.git`. If no image has that label, `worker::images::build` runs `git archive <base>:<context>` plus the shipped files under the context into `docker build -`, and tags the result `<image>:dat-<tree>`. `/refs` reuses the code-sync tunnel: a `SyncSpec` with `branches` fills `data/repos/refs/<repo>.git` with `refs/remotes/origin/*` at depth 1, and the daemon mounts its own copies for the names the laptop sends.
 
@@ -44,8 +44,8 @@
   - Mounted read-only.
 - **Containers carry `dat.root` and `dat.root-id`.** Box and gate containers already do (`runner::root_labels`). BuildKit's build steps are not Docker containers.
 - **Out of scope:** `capacity()`/runnable-repo reporting, placement and doctor (Plans 3–4). `setup_host` stays refused on workers.
-- **The aym acceptance costs Claude quota and about 10 GB of box cache.** It runs only with `DAT_WORKER_AYM=1`, uses `--model haiku`, and is a script, not a cargo test.
-- **No contact with the user's own aym.** No task reads or prints the contents of aym's ignored files (`.env.local`, `injector.sh`, `GITLAB_NPM_TOKEN`). None touches the user's `aym-*` containers, the `ssp-*:latest` images or the checkout at `~/Projects/r2b2/aym`. (`~/Projects/aym` does not exist; the checkout is `~/Projects/r2b2/aym`.)
+- **The atlas acceptance costs Claude quota and about 10 GB of box cache.** It runs only with `DAT_WORKER_ATLAS=1`, uses `--model haiku`, and is a script, not a cargo test.
+- **No contact with the user's own atlas.** No task reads or prints the contents of atlas's ignored files (`.env.local`, `injector.sh`, `GITLAB_NPM_TOKEN`). None touches the user's `atlas-*` containers, the `atlas-*:latest` images or the checkout at `~/Projects/acme/atlas`. (`~/Projects/atlas` does not exist; the checkout is `~/Projects/acme/atlas`.)
 
 ---
 
@@ -66,8 +66,8 @@
 | `crates/dat/src/runner.rs` | modify | `refs_note` says when copies are shallow |
 | `crates/dat/src/flow.rs` | modify | `gate_spec` resolves `files:` for worker runs; `sync_refs`; `agent_job` sends `ref_names`; `check_remote_repo` keeps only `setup_host` |
 | `crates/dat/src/gates.rs`, `crates/dat/src/main.rs` | modify | `shipped: None` in their `Target` literals |
-| `scripts/worker-aym-acceptance.sh` | create | opt-in aym run on the `dat-poc-worker` container |
-| `.claude/skills/dat-sandbox-e2e/SKILL.md` | modify | "LAN worker aym acceptance" section |
+| `scripts/worker-atlas-acceptance.sh` | create | opt-in atlas run on the `dat-poc-worker` container |
+| `.claude/skills/dat-sandbox-e2e/SKILL.md` | modify | "LAN worker atlas acceptance" section |
 
 ---
 
@@ -588,10 +588,10 @@ Append inside `mod tests` of `crates/dat/src/flow.rs`:
         std::fs::write(src.join(".gitignore"), ".env.local\n").unwrap();
         std::fs::write(src.join(".env.local"), "TOKEN=sekrit").unwrap();
         profile::test_bundle(tmp.path(), "workers:\n  w: {root: /unused, command: ['true']}\n",
-            &format!("aym: {{vcs: local, source: '{}', base: master, stack: {{dockerfile: Dockerfile, files: [.env.local]}}}}\n", src.display()));
+            &format!("atlas: {{vcs: local, source: '{}', base: master, stack: {{dockerfile: Dockerfile, files: [.env.local]}}}}\n", src.display()));
         let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
         let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
-        let mut ctx = Ctx { repo: Some("aym".into()), worktree: Some(tmp.path().join("wt")), ..Default::default() };
+        let mut ctx = Ctx { repo: Some("atlas".into()), worktree: Some(tmp.path().join("wt")), ..Default::default() };
         assert!(app.gate_spec("A-1", &ctx).unwrap().files.is_empty(), "a run here resolves its own files");
         ctx.worker = Some("w".into());
         let spec = app.gate_spec("A-1", &ctx).unwrap();
@@ -862,8 +862,8 @@ Append inside `mod tests` of `crates/dat/src/stack.rs`:
         crate::worker::files::stage(root, "K-1", &files, b"A=1\nB=").unwrap();
         let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local]}").unwrap();
         let shipped = Shipped { staged: crate::worker::files::staged_dir(root, "K-1").unwrap(), files: files.clone(),
-            bare: root.join("data/repos/remote/aym.git") };
-        let t = Target { root: root.into(), key: "K-1".into(), repo_name: "aym".into(), repo, wt: wt.clone(), base_sha: None,
+            bare: root.join("data/repos/remote/atlas.git") };
+        let t = Target { root: root.into(), key: "K-1".into(), repo_name: "atlas".into(), repo, wt: wt.clone(), base_sha: None,
             boxes: Default::default(), managed: true, sink: noop_sink(), shipped: Some(shipped) };
         let stack = t.repo.stack.clone().unwrap();
         let found = box_files(&t, &stack).unwrap();
@@ -1083,8 +1083,8 @@ mod tests {
     fn laptop_named_images_are_checked() {
         let built = |image: &str, context: &str, args: &[(&str, &str)]| PreloadImage::Built { image: image.into(), context: context.into(),
             build_args: args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
-        assert!(check_entry(&PreloadImage::Plain("ssp-app".into())).is_ok());
-        assert!(check_entry(&built("registry.local/team/ssp-assets", "_docker/assets", &[("DOCKER_UID", "1000")])).is_ok());
+        assert!(check_entry(&PreloadImage::Plain("atlas-app".into())).is_ok());
+        assert!(check_entry(&built("registry.local/team/atlas-assets", "_docker/assets", &[("DOCKER_UID", "1000")])).is_ok());
         assert!(check_entry(&built("app", ".", &[])).is_ok(), "the whole repository");
         for bad in ["--privileged", "redis:7", "App", "a b", "img@sha256:00", "/abs", "a//b", ""] {
             assert!(check_entry(&PreloadImage::Plain(bad.into())).is_err(), "{bad:?}");
@@ -1140,9 +1140,9 @@ mod tests {
     #[test]
     fn worker_builds_get_no_host_access() {
         let tree = "ab".repeat(20);
-        let args = docker_build_args("ssp-assets", &tree, &BTreeMap::from([("DOCKER_UID".to_string(), "1000".to_string())]));
+        let args = docker_build_args("atlas-assets", &tree, &BTreeMap::from([("DOCKER_UID".to_string(), "1000".to_string())]));
         let label = format!("dat.context={tree}");
-        let want = ["build", "--progress=plain", "--label", label.as_str(), "-t", "ssp-assets:dat-abababababab",
+        let want = ["build", "--progress=plain", "--label", label.as_str(), "-t", "atlas-assets:dat-abababababab",
             "--build-arg", "DOCKER_UID=1000", "-"];
         assert_eq!(args, want);
         let line = args.join(" ");
@@ -1229,8 +1229,8 @@ In `crates/dat/src/stack.rs`, replace the test `image_source_resolution` with:
     #[test]
     fn image_source_resolution() {
         use crate::profile::PreloadImage;
-        let built = PreloadImage::Built { image: "ssp-app".into(), context: "_docker/app".into(), build_args: [("DOCKER_UID".into(), "1000".into())].into() };
-        let plain = PreloadImage::Plain("ssp-rabbit".into());
+        let built = PreloadImage::Built { image: "atlas-app".into(), context: "_docker/app".into(), build_args: [("DOCKER_UID".into(), "1000".into())].into() };
+        let plain = PreloadImage::Plain("atlas-rabbit".into());
         let host = |s: &str| ImageSource::Host(s.into());
         // This machine: an exact label wins even if the context changed; an unchanged context
         // takes the host's latest; a changed one is built in the box.
@@ -1239,7 +1239,7 @@ In `crates/dat/src/stack.rs`, replace the test `image_source_resolution` with:
         assert!(matches!(resolve_source(&built, None, Some("sha256:x".into()), true, false).unwrap(), ImageSource::Build { context, .. } if context == "_docker/app"));
         assert_eq!(resolve_source(&plain, None, Some("sha256:r".into()), true, false).unwrap(), host("sha256:r"));
         let err = resolve_source(&plain, None, None, false, false).unwrap_err().to_string();
-        assert!(err.contains("ssp-rabbit") && err.contains("README"), "{err}");
+        assert!(err.contains("atlas-rabbit") && err.contains("README"), "{err}");
         assert!(resolve_source(&built, None, None, false, false).is_err());
         // A worker labels by the base commit, so a changed context always builds in the box; an
         // unchanged one without its labelled image is built on the worker, never taken from latest.
@@ -2100,8 +2100,8 @@ In `crates/dat/src/flow.rs`, replace the test `workers_take_repos_without_files_
         let repo = |y: &str| serde_yaml::from_str::<profile::Repo>(y).unwrap();
         assert!(check_remote_repo("calcstack", &repo("vcs: local\nstack: {compose: c.yml, service: app}"), "desk").is_ok());
         assert!(check_remote_repo("calc", &repo("vcs: local\ncommands: {test: x}"), "desk").is_ok());
-        assert!(check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, files: [.env]}"), "desk").is_ok());
-        assert!(check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [x, {image: y, context: ctx}]}"), "desk").is_ok());
+        assert!(check_remote_repo("atlas", &repo("vcs: local\nstack: {compose: c.yml, service: app, files: [.env]}"), "desk").is_ok());
+        assert!(check_remote_repo("atlas", &repo("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [x, {image: y, context: ctx}]}"), "desk").is_ok());
         let e = check_remote_repo("web", &repo("vcs: local\ncommands: {setup_host: npm ci}"), "desk").unwrap_err().to_string();
         assert!(e.contains("setup_host") && e.contains("files:"), "{e}");
     }
@@ -2144,8 +2144,8 @@ Append inside `mod tests` of `crates/dat/src/worker/remote.rs`:
         std::fs::create_dir_all(&wt).unwrap();
         std::fs::write(laptop.path().join(".env.local"), "A=1\n").unwrap();
         let repo: crate::profile::Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile, files: [.env.local], \
-            preload_images: [ssp-app, {image: ssp-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
-        let mut spec = GateSpec { key: "K-1".into(), repo_name: "aym".into(), repo, wt, base_sha: None, managed: true,
+            preload_images: [atlas-app, {image: atlas-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
+        let mut spec = GateSpec { key: "K-1".into(), repo_name: "atlas".into(), repo, wt, base_sha: None, managed: true,
             files: vec![ShippedFile { rel: ".env.local".into(), size: 0, src: laptop.path().join(".env.local") }] };
         let exec: &dyn Executor = &r;
         let results = exec.gate(&spec, GateKind::Tests, crate::stack::noop_sink()).await.unwrap();
@@ -2235,63 +2235,63 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 
 ---
 
-### Task 7: aym acceptance on the `dat-poc-worker` container (opt-in)
+### Task 7: atlas acceptance on the `dat-poc-worker` container (opt-in)
 
-This is a real aym issue-track run on the PoC worker. The worker is the `dat-poc-worker` container: sshd on `127.0.0.1:2222`, this machine's Docker socket and binaries, `target/debug` mounted at `/opt/dat`, and the worker root `~/dat-poc-worker` at the same path inside and out.
+This is a real atlas issue-track run on the PoC worker. The worker is the `dat-poc-worker` container: sshd on `127.0.0.1:2222`, this machine's Docker socket and binaries, `target/debug` mounted at `/opt/dat`, and the worker root `~/dat-poc-worker` at the same path inside and out.
 
-The run works on a throwaway clone of `~/Projects/r2b2/aym`. The script copies the ignored files that `files:` names into the clone with `cp`; neither it nor you print them. It adds a canary file (`backend/log/dat-canary.log`, ignored by aym's `backend/log/.gitignore`), so the "never in the op store" check needs no secret.
+The run works on a throwaway clone of `~/Projects/acme/atlas`. The script copies the ignored files that `files:` names into the clone with `cp`; neither it nor you print them. It adds a canary file (`backend/log/dat-canary.log`, ignored by atlas's `backend/log/.gitignore`), so the "never in the op store" check needs no secret.
 
 The script exercises:
 - **`files:` shipping:** contents, modes, a read-only mount, nothing visible to agents, deletion at teardown.
-- **A worker-built image** (`ssp-assets`), whose context needs the shipped `_docker/assets/injector.sh`.
-- **A plain image** (`ssp-app`) from the shared store, without moving `ssp-*:latest`.
+- **A worker-built image** (`atlas-assets`), whose context needs the shipped `_docker/assets/injector.sh`.
+- **A plain image** (`atlas-app`) from the shared store, without moving `atlas-*:latest`.
 - **`/refs` copies** on the worker.
 - **The box's root labels.**
 - **The push from the laptop.**
 
 **Files:**
-- Create: `scripts/worker-aym-acceptance.sh`
+- Create: `scripts/worker-atlas-acceptance.sh`
 - Modify: `.claude/skills/dat-sandbox-e2e/SKILL.md` (new section)
 
 **Interfaces:**
 - Consumes:
   - from Plan 1: `workers.<name>.ssh`, `dat start --on`, `<worker root>/data/worker/daemon.pid`, events `box_up` (with `images`), `refs/dat/run/<key>`, `ctx.synced_sha`;
   - from Tasks 1–6: `data/worker/files/<key>`, `data/boxes/<key>/files`, the `"source": "worker-build"` image entry, `data/repos/refs/<repo>.git`.
-- Produces: `scripts/worker-aym-acceptance.sh` (exit 0 = pass or skipped).
+- Produces: `scripts/worker-atlas-acceptance.sh` (exit 0 = pass or skipped).
 
 - [ ] **Step 1: Write the script**
 
-Create `scripts/worker-aym-acceptance.sh`, then run `chmod +x scripts/worker-aym-acceptance.sh`:
+Create `scripts/worker-atlas-acceptance.sh`, then run `chmod +x scripts/worker-atlas-acceptance.sh`:
 
 ```bash
 #!/usr/bin/env bash
-# LAN workers, Plan 2 acceptance (spec 2026-10-27-lan-workers-design.md §6, §10, §11a): a real aym
+# LAN workers, Plan 2 acceptance (spec 2026-10-27-lan-workers-design.md §6, §10, §11a): a real atlas
 # issue-track run on the dat-poc-worker container, reached over ssh at 127.0.0.1:2222. The
 # container shares this machine's Docker and Sysbox, and the worker root has the same path here
-# and there. Covers `files:` shipping, a worker-built host image (ssp-assets, whose context needs
-# the shipped injector.sh), a plain preload image (ssp-app, from the shared image store), /refs
+# and there. Covers `files:` shipping, a worker-built host image (atlas-assets, whose context needs
+# the shipped injector.sh), a plain preload image (atlas-app, from the shared image store), /refs
 # copies and the box on the worker; push and the PR stay here.
-# Costs Haiku agent jobs and ~10 GB of box cache, so it runs only with DAT_WORKER_AYM=1.
-# It works on a throwaway clone: the aym checkout, the aym-* containers and the ssp-*:latest
-# images are only looked at. It never prints the contents of aym's ignored files.
+# Costs Haiku agent jobs and ~10 GB of box cache, so it runs only with DAT_WORKER_ATLAS=1.
+# It works on a throwaway clone: the atlas checkout, the atlas-* containers and the atlas-*:latest
+# images are only looked at. It never prints the contents of atlas's ignored files.
 set -euo pipefail
-if [ "${DAT_WORKER_AYM:-}" != 1 ]; then
-  echo "skipped: set DAT_WORKER_AYM=1 (an aym run on the dat-poc-worker container; runs Haiku jobs on your Claude credentials)"
+if [ "${DAT_WORKER_ATLAS:-}" != 1 ]; then
+  echo "skipped: set DAT_WORKER_ATLAS=1 (an atlas run on the dat-poc-worker container; runs Haiku jobs on your Claude credentials)"
   exit 0
 fi
 cd "$(dirname "$0")/.."
 ROOT=$PWD
 export CARGO_HOME=${CARGO_HOME:-/tmp/dat-cargo-home} DAT_PROFILE=e2e
 DAT=$ROOT/target/debug/dat
-AYM_SRC=${AYM_SRC:-$HOME/Projects/r2b2/aym}
+ATLAS_SRC=${ATLAS_SRC:-$HOME/Projects/acme/atlas}
 W=${DAT_WORKER_ROOT:-$HOME/dat-poc-worker}
 SSH_TARGET=${DAT_WORKER_SSH:-$(id -un)@127.0.0.1:2222}
 SSH_HOST=${SSH_TARGET%:*}
 SSH_PORT=${SSH_TARGET##*:}
-KEY=AYMW-$(date +%s)
-REPO=aymw
+KEY=ATLASW-$(date +%s)
+REPO=atlasw
 LOCAL=$ROOT/config/local/e2e
-LOG=$ROOT/data/e2e-aym-worker.log
+LOG=$ROOT/data/e2e-atlas-worker.log
 CANARY=DAT-CANARY-$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
 PATTERNS=(.env.local "backend/src/**/config.local.neon" _docker/app/injector.sh _docker/assets/injector.sh)
 RECREATE="docker rm -f dat-poc-worker && docker run -d --name dat-poc-worker -p 127.0.0.1:2222:22 \
@@ -2309,19 +2309,19 @@ wait_for() { # <what> <seconds> <command…>
 }
 wssh() { ssh -o BatchMode=yes -o ConnectTimeout=10 -p "$SSH_PORT" "$SSH_HOST" "$@"; }
 stop_daemon() { wssh "p=\$(cat '$W/data/worker/daemon.pid' 2>/dev/null) && kill \$p" 2>/dev/null || true; }
-ssp_latest() { for i in ssp-app ssp-assets ssp-rabbit; do docker image inspect -f '{{.Id}}' "$i:latest" 2>/dev/null || echo "-"; done; }
-dat_tags() { docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^ssp-(assets|rabbit):dat-' | sort || true; }
-aym_containers() { docker ps -a --filter name='^aym-' --format '{{.ID}} {{.State}}' | sort; }
-checkout_state() { git -C "$AYM_SRC" --no-optional-locks status --porcelain=v1 | md5sum; git -C "$AYM_SRC" for-each-ref --format='%(refname) %(objectname)' | md5sum; }
+ssp_latest() { for i in atlas-app atlas-assets atlas-rabbit; do docker image inspect -f '{{.Id}}' "$i:latest" 2>/dev/null || echo "-"; done; }
+dat_tags() { docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^atlas-(assets|rabbit):dat-' | sort || true; }
+atlas_containers() { docker ps -a --filter name='^atlas-' --format '{{.ID}} {{.State}}' | sort; }
+checkout_state() { git -C "$ATLAS_SRC" --no-optional-locks status --porcelain=v1 | md5sum; git -C "$ATLAS_SRC" for-each-ref --format='%(refname) %(objectname)' | md5sum; }
 
 cleanup() {
   set +e
   [ -n "$SERVE" ] && kill "$SERVE" 2>/dev/null
   if [ "$WROTE" = 1 ]; then
     rm -f "$LOCAL/repos.yaml"
-    if [ "$MOVED_PROFILE" = 1 ]; then mv "$LOCAL/profile.yaml.aymw-bak" "$LOCAL/profile.yaml"; else rm -f "$LOCAL/profile.yaml"; fi
+    if [ "$MOVED_PROFILE" = 1 ]; then mv "$LOCAL/profile.yaml.atlasw-bak" "$LOCAL/profile.yaml"; else rm -f "$LOCAL/profile.yaml"; fi
   fi
-  [ "$MOVED_REPOS" = 1 ] && mv "$LOCAL/repos.yaml.aymw-bak" "$LOCAL/repos.yaml"
+  [ "$MOVED_REPOS" = 1 ] && mv "$LOCAL/repos.yaml.atlasw-bak" "$LOCAL/repos.yaml"
   stop_daemon
   if [ "${KEEP:-}" = 1 ]; then echo "kept: run $KEY, clone $SRC, worker data under $W, box cache, images"; return; fi
   sql "DELETE FROM events WHERE team_id = ?" "$KEY" >/dev/null
@@ -2340,10 +2340,10 @@ cleanup() {
 trap cleanup EXIT
 
 # Preconditions. Fixing them needs sudo and recreating the PoC container: the script never does either.
-[ -d "$AYM_SRC/.git" ] || die "AYM_SRC=$AYM_SRC is not an aym checkout"
+[ -d "$ATLAS_SRC/.git" ] || die "ATLAS_SRC=$ATLAS_SRC is not an atlas checkout"
 docker info --format '{{json .Runtimes}}' | grep -q sysbox-runc || die "Sysbox is needed: the worker shares this Docker"
-for i in dat/box dat/egress ssp-app; do
-  docker image inspect "$i" >/dev/null 2>&1 || die "image $i is missing here (docs/MANUAL.md §7, one-time worker setup; ssp-app as aym's README says)"
+for i in dat/box dat/egress atlas-app; do
+  docker image inspect "$i" >/dev/null 2>&1 || die "image $i is missing here (docs/MANUAL.md §7, one-time worker setup; atlas-app as atlas's README says)"
 done
 wssh true || die "ssh $SSH_TARGET failed: start dat-poc-worker and accept its host key once with: ssh -p $SSH_PORT $SSH_HOST true"
 wssh 'command -v dat git docker findmnt setsid' >/dev/null || die "the worker lacks one of dat, git, docker, findmnt, setsid"
@@ -2366,33 +2366,33 @@ stop_daemon
 sleep 1
 
 # A throwaway clone, without an origin, so nothing here fetches from or writes to the checkout.
-SRC=$(mktemp -d /tmp/dat-aymw.XXXXXX)/aym
-git clone -q --single-branch --branch master "$AYM_SRC" "$SRC"
+SRC=$(mktemp -d /tmp/dat-atlasw.XXXXXX)/atlas
+git clone -q --single-branch --branch master "$ATLAS_SRC" "$SRC"
 git -C "$SRC" remote remove origin
-git -C "$AYM_SRC" ls-files -z --others --ignored --exclude-standard -- "${PATTERNS[@]}" \
-  | (cd "$AYM_SRC" && xargs -0 -r cp --parents -t "$SRC")
+git -C "$ATLAS_SRC" ls-files -z --others --ignored --exclude-standard -- "${PATTERNS[@]}" \
+  | (cd "$ATLAS_SRC" && xargs -0 -r cp --parents -t "$SRC")
 mkdir -p "$SRC/backend/log"
 printf '%s\n' "$CANARY" > "$SRC/backend/log/dat-canary.log"
-git -C "$SRC" check-ignore -q backend/log/dat-canary.log || die "aym no longer ignores backend/log/*; pick another canary path"
+git -C "$SRC" check-ignore -q backend/log/dat-canary.log || die "atlas no longer ignores backend/log/*; pick another canary path"
 TREE=$(git -C "$SRC" rev-parse master:_docker/assets)
 
 # What must not change.
 LATEST_BEFORE=$(ssp_latest)
-AYM_BEFORE=$(aym_containers)
+ATLAS_BEFORE=$(atlas_containers)
 CHECKOUT_BEFORE=$(checkout_state)
 DAT_TAGS_BEFORE=$(dat_tags)
 
 # The worker and the repository, in the e2e profile's local layer only (restored afterwards).
 mkdir -p "$LOCAL"
 for f in profile.yaml repos.yaml; do
-  [ -e "$LOCAL/$f.aymw-bak" ] && die "$LOCAL/$f.aymw-bak exists from an earlier run; restore it and retry"
+  [ -e "$LOCAL/$f.atlasw-bak" ] && die "$LOCAL/$f.atlasw-bak exists from an earlier run; restore it and retry"
 done
 if [ -f "$LOCAL/profile.yaml" ]; then
   grep -q '^workers:' "$LOCAL/profile.yaml" && die "$LOCAL/profile.yaml already has workers:; remove them for this test"
-  cp "$LOCAL/profile.yaml" "$LOCAL/profile.yaml.aymw-bak"
+  cp "$LOCAL/profile.yaml" "$LOCAL/profile.yaml.atlasw-bak"
   MOVED_PROFILE=1
 fi
-if [ -f "$LOCAL/repos.yaml" ]; then mv "$LOCAL/repos.yaml" "$LOCAL/repos.yaml.aymw-bak"; MOVED_REPOS=1; fi
+if [ -f "$LOCAL/repos.yaml" ]; then mv "$LOCAL/repos.yaml" "$LOCAL/repos.yaml.atlasw-bak"; MOVED_REPOS=1; fi
 WROTE=1
 printf 'workers:\n  poc:\n    ssh: %s\n    root: %s\n    jobs: 2\n' "$SSH_TARGET" "$W" >> "$LOCAL/profile.yaml"
 cat > "$LOCAL/repos.yaml" <<EOF
@@ -2410,9 +2410,9 @@ $REPO:
     cpus: 4
     network: open
     preload_images:
-      - ssp-app
-      - {image: ssp-assets, context: _docker/assets, build_args: {DOCKER_UID: "$(id -u)"}}
-      - {image: ssp-rabbit, context: _docker/rabbit}
+      - atlas-app
+      - {image: atlas-assets, context: _docker/assets, build_args: {DOCKER_UID: "$(id -u)"}}
+      - {image: atlas-rabbit, context: _docker/rabbit}
     files: [.env.local, "backend/src/**/config.local.neon", _docker/app/injector.sh, _docker/assets/injector.sh, backend/log/dat-canary.log]
     prepare: |
       mkdir -p .worktrees.d && chown $(id -u):$(id -g) .worktrees.d
@@ -2450,17 +2450,17 @@ for f in "$BOXF"/*; do [ "$(stat -c %a "$f")" = 600 ] || die "$f is not 0600"; d
 if docker exec "dat-box-$KEY" sh -c ': > /work/backend/log/dat-canary.log' 2>/dev/null; then die "a shipped file is writable in the box"; fi
 [ ! -s "$W/data/worktrees/$KEY/backend/log/dat-canary.log" ] || die "the shipped canary is in the worktree agents mount"
 
-# Images: ssp-assets labelled by the base commit's context (built on the worker unless one already
-# was), ssp-app plain from the shared store.
+# Images: atlas-assets labelled by the base commit's context (built on the worker unless one already
+# was), atlas-app plain from the shared store.
 IMAGES=$(sql "SELECT json_extract(json, '$.images') FROM events WHERE team_id = ? AND kind = 'box_up' ORDER BY seq LIMIT 1" "$KEY")
 python3 -I - "$IMAGES" <<'PY'
 import json, sys
 by = {i["image"]: i for i in json.loads(sys.argv[1])}
-assert by["ssp-app"]["source"] == "host", by.get("ssp-app")
-for image in ("ssp-assets", "ssp-rabbit"):
+assert by["atlas-app"]["source"] == "host", by.get("atlas-app")
+for image in ("atlas-assets", "atlas-rabbit"):
     assert by[image]["source"] in ("worker-build", "host"), by.get(image)
 PY
-[ -n "$(docker images -q --filter reference=ssp-assets --filter "label=dat.context=$TREE")" ] || die "no ssp-assets labelled dat.context=$TREE"
+[ -n "$(docker images -q --filter reference=atlas-assets --filter "label=dat.context=$TREE")" ] || die "no atlas-assets labelled dat.context=$TREE"
 
 # The run reaches its PR on the laptop.
 state() { sql "SELECT state FROM issues WHERE key = ?" "$KEY"; }
@@ -2488,17 +2488,17 @@ wait_for "the worker to reap the box" 300 box_gone
 [ ! -e "$W/data/worker/files/$KEY" ] || die "the staged files outlived the box"
 
 # Nothing of the user's moved.
-[ "$(ssp_latest)" = "$LATEST_BEFORE" ] || die "an ssp-*:latest image changed"
-[ "$(aym_containers)" = "$AYM_BEFORE" ] || die "the aym-* containers changed"
-[ "$(checkout_state)" = "$CHECKOUT_BEFORE" ] || die "the aym checkout changed"
+[ "$(ssp_latest)" = "$LATEST_BEFORE" ] || die "an atlas-*:latest image changed"
+[ "$(atlas_containers)" = "$ATLAS_BEFORE" ] || die "the atlas-* containers changed"
+[ "$(checkout_state)" = "$CHECKOUT_BEFORE" ] || die "the atlas checkout changed"
 
-echo "PASS: $KEY ran on worker poc ($SSH_TARGET): files shipped and torn down, ssp-assets labelled $TREE, /refs synced, published from refs/dat/run/$KEY"
+echo "PASS: $KEY ran on worker poc ($SSH_TARGET): files shipped and torn down, atlas-assets labelled $TREE, /refs synced, published from refs/dat/run/$KEY"
 ```
 
 - [ ] **Step 2: Check the script without spending quota**
 
-Run: `bash -n scripts/worker-aym-acceptance.sh && scripts/worker-aym-acceptance.sh`
-Expected: `skipped: set DAT_WORKER_AYM=1 (an aym run on the dat-poc-worker container; runs Haiku jobs on your Claude credentials)`, exit 0.
+Run: `bash -n scripts/worker-atlas-acceptance.sh && scripts/worker-atlas-acceptance.sh`
+Expected: `skipped: set DAT_WORKER_ATLAS=1 (an atlas run on the dat-poc-worker container; runs Haiku jobs on your Claude credentials)`, exit 0.
 
 - [ ] **Step 3: Run it once for real**
 
@@ -2509,23 +2509,23 @@ The preconditions need the user. Stop and ask before touching anything:
 
 Also stop the app's `dat serve` first (`pkill -x dat-app`; the skill's gotcha about the shared DB applies).
 
-Run: `DAT_WORKER_AYM=1 scripts/worker-aym-acceptance.sh`
-Expected: it ends with `PASS: AYMW-… ran on worker poc (…): files shipped and torn down, ssp-assets labelled <tree>, /refs synced, published from refs/dat/run/AYMW-…`.
+Run: `DAT_WORKER_ATLAS=1 scripts/worker-atlas-acceptance.sh`
+Expected: it ends with `PASS: ATLASW-… ran on worker poc (…): files shipped and torn down, atlas-assets labelled <tree>, /refs synced, published from refs/dat/run/ATLASW-…`.
 
 On failure, rerun with `KEEP=1` and read:
-- `data/e2e-aym-worker.log`;
+- `data/e2e-atlas-worker.log`;
 - `~/dat-poc-worker/data/worker/daemon.log`;
 - the run's `box_failed` event: `sql "SELECT json FROM events WHERE team_id = ? AND kind = 'box_failed'" <key>`.
 
-Never `cat` the clone's or aym's ignored files.
+Never `cat` the clone's or atlas's ignored files.
 
 - [ ] **Step 4: Document it in the e2e skill**
 
 Append to `.claude/skills/dat-sandbox-e2e/SKILL.md`:
 
 ```markdown
-## LAN worker aym acceptance
-A real aym run on a worker (spec 2026-10-27-lan-workers-design.md §6, §10, §11a). The worker is
+## LAN worker atlas acceptance
+A real atlas run on a worker (spec 2026-10-27-lan-workers-design.md §6, §10, §11a). The worker is
 the `dat-poc-worker` container: sshd on 127.0.0.1:2222, this machine's Docker socket, `target/debug`
 at `/opt/dat`, and `~/dat-poc-worker` at the same path inside and out. Costs Haiku jobs and ~10 GB
 of box cache.
@@ -2533,20 +2533,20 @@ of box cache.
    container starts; the container also mounts this checkout's `data/proxy` at the same path (one
    Docker, one dat-proxy); its host key accepted once (`ssh -p 2222 <user>@127.0.0.1 true`). The script
    prints the `docker run` line when something is missing.
-2. `DAT_WORKER_AYM=1 scripts/worker-aym-acceptance.sh` (without the variable it only prints
-   `skipped`). It clones `~/Projects/r2b2/aym` to /tmp, copies the ignored files `files:` names, plus a
-   canary, and adds worker `poc` and repository `aymw` to `config/local/e2e/` for the run.
+2. `DAT_WORKER_ATLAS=1 scripts/worker-atlas-acceptance.sh` (without the variable it only prints
+   `skipped`). It clones `~/Projects/acme/atlas` to /tmp, copies the ignored files `files:` names, plus a
+   canary, and adds worker `poc` and repository `atlasw` to `config/local/e2e/` for the run.
 3. Pass:
    - the run reaches `CI_WAIT` or later, published from `refs/dat/run/<key>`;
    - the box carries the worker's `dat.root`;
    - shipped files are 0600 in 0700 dirs, read-only in the box and absent from the agents' worktree;
-   - `ssp-assets` is labelled `dat.context=<master:_docker/assets>`;
+   - `atlas-assets` is labelled `dat.context=<master:_docker/assets>`;
    - the worker's `/refs` copy is shallow;
    - the canary is in no op store, log or DB;
    - box, files and staging go at teardown;
-   - `ssp-*:latest`, the `aym-*` containers and the aym checkout are unchanged.
-4. `KEEP=1` keeps the run, the clone, the box cache and the built `ssp-*:dat-*` images.
-Gotchas: aym's ignored files hold real tokens (`GITLAB_NPM_TOKEN`); never print them. The app
+   - `atlas-*:latest`, the `atlas-*` containers and the atlas checkout are unchanged.
+4. `KEEP=1` keeps the run, the clone, the box cache and the built `atlas-*:dat-*` images.
+Gotchas: atlas's ignored files hold real tokens (`GITLAB_NPM_TOKEN`); never print them. The app
 container runs `composer install` itself in the box (`network: open`), so the first `test` gate
 waits for `vendor/autoload.php`.
 ```
@@ -2554,8 +2554,8 @@ waits for `vendor/autoload.php`.
 - [ ] **Step 5: Commit**
 
 ```bash
-git add scripts/worker-aym-acceptance.sh .claude/skills/dat-sandbox-e2e/SKILL.md
-git commit -m "test(workers): opt-in aym acceptance on the PoC worker container
+git add scripts/worker-atlas-acceptance.sh .claude/skills/dat-sandbox-e2e/SKILL.md
+git commit -m "test(workers): opt-in atlas acceptance on the PoC worker container
 
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 ```
@@ -2583,7 +2583,7 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - **§6.2 plain entry:** not runnable until the image exists, with the worker's own error (Task 4). Capacity and doctor reporting are Plans 3–4.
 - **§11a `/refs`:** synced shallowly through the same restricted upload-pack and mounted read-only (Task 5). `refs_note` tells agents (Task 5).
 - **Lifting the refusals:** on the laptop and in the daemon, with the checks that replace them; `setup_host` stays refused (Task 6).
-- **Acceptance:** the aym PoC run over ssh on 127.0.0.1:2222 with a shared Docker, opt-in with `DAT_WORKER_AYM=1` (Task 7).
+- **Acceptance:** the atlas PoC run over ssh on 127.0.0.1:2222 with a shared Docker, opt-in with `DAT_WORKER_ATLAS=1` (Task 7).
 
 **Placeholder scan:** none. Every code step has its code; every command has its expected output.
 
@@ -2605,6 +2605,6 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 **Known limits, accepted for Plan 2:**
 - **Build steps run on the worker.** A host build runs the `RUN` steps of the Dockerfile at the laptop's base commit in BuildKit's default sandbox, on the default bridge. Those steps can reach the worker's LAN, though not its loopback, and can pull `# syntax=` frontends. This is the spec's choice (§6.2, "outside any box"). A worker owner who doesn't want it uses only plain entries.
 - **Command output is the repo's own.** dat never writes file contents anywhere. What gate commands or a host build print, an injector script's output for example, reaches events as it does on the laptop.
-- **Box files rely on Sysbox's ID-mapped mounts.** The copies are 0600, owned by the worker user, so in-box readers other than box root and that uid need those mounts, as aym's tree already does.
+- **Box files rely on Sysbox's ID-mapped mounts.** The copies are 0600, owned by the worker user, so in-box readers other than box root and that uid need those mounts, as atlas's tree already does.
 - **The laptop's `/refs` cache lives in the `dat serve` process.** If a worker loses a `/refs` copy, agents go without that mount until the branch map changes or `serve` restarts.
 - **Docker parses the mount spec.** Shipped names refuse `:` and `,`, so a repository with such file names can't use `files:` on a worker.

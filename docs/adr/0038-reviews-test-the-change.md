@@ -21,18 +21,18 @@ Today a person checks by hand that a player renders or that an endpoint answers.
 - **Where it is built.** ADR 0030's check is built for the review track: `review_uat` runs at
   the start of each `ReviewLoop` round (`review.rs`), and calls `run_uat` (`flow.rs`). The `uat`
   role drives Playwright through `images/agent-playwright/browser.mjs`.
-- **Where it is on.** The r2b2 profile turns it on for `video-player` and `integrations`, with
-  `uat.skill: caroda-debug`.
+- **Where it is on.** The team's profile turns it on for `video-player` and `integrations`, with
+  `uat.skill: player-debug`.
 - **Why it skips.** On 2026-12-07 both `video-player` reviews stored
-  `not_run: "skill caroda-debug isn't in .claude/skills on master"`. `run_uat` reads the skill
+  `not_run: "skill player-debug isn't in .claude/skills on master"`. `run_uat` reads the skill
   only from the reviewed repo's `.claude/skills/<name>/SKILL.md` on its base branch. The skill is
-  in `caroda/.claude/agents/caroda-debug.md`, a folder above both repos and in neither repo.
+  in `player/.claude/agents/player-debug.md`, a folder above both repos and in neither repo.
 - **What it checks.** On the review track it reads the PR's staging links (`uat.testing_url`). On
   the issue track, `UAT_LOCAL` (`uat_local`, `flow.rs`) serves the worktree's build output on the
   `## Sample URLs` from the ticket and the plan. `Local::pages` (`uat.rs`) keeps only pages whose
   host is exactly in `uat.local.page_hosts`.
 
-**APIs: nothing tests them.** No r2b2 API repo has a `stack:` config. Running one needs its
+**APIs: nothing tests them.** No API repo of the team has a `stack:` config. Running one needs its
 services and database started from the PR head.
 
 **What the stack box gives.**
@@ -63,7 +63,7 @@ settings. Skills tied to a repo belong in the personal layer (decided 2026-12-07
    2. `profile::overlay_dir(root, profile)/skills/`;
    3. the team profile's `profiles/<profile>/skills/`.
 
-   The not-run reason lists all three paths. `caroda-debug` is copied, as a skill, into the
+   The not-run reason lists all three paths. `player-debug` is copied, as a skill, into the
    personal overlay. This replaces 0030 decision 3.
 2. **In-page video uses `local` mode on reviews.** `review_uat`'s `testing_url` branch and its
    CI-green wait are replaced. The check reuses the issue track's `uat_local` as follows:
@@ -80,17 +80,17 @@ settings. Skills tied to a repo belong in the personal layer (decided 2026-12-07
      `review_context` doesn't reset. A pass whose hash matches it doesn't check again; it shows
      the earlier result.
    - **The PR's build replaces the script in the page (decided 2026-12-07).** No debug code and
-     no showcase host: the real publisher page loads, and the browser answers the Caroda script
+     no showcase host: the real publisher page loads, and the browser answers the player script
      request with the PR's build. `uat.local.rewrite` rules do this, as built for 0030 (a file
      from the build output, or a splice with `between` for `video-player`'s preload code that is
-     inlined into the config response, `ads.caroda.io/videoPlayer/caroda.min.js`).
+     inlined into the config response, `ads.player.example.com/videoPlayer/player.min.js`).
    - **Page hosts.** `uat.local.page_hosts` may be `['*']`, because each PR's sample pages are
      on a different publisher site. A wildcard is allowed only when `uat.local.rewrite` has at
      least one rule and `uat.block_hosts` is not empty. Without both, the profile fails to load.
      This amends 0030 decision 4: the hosts still come only from the profile, now as a pattern.
    - **Side effects.** Without debug mode the replaced script would send real tracking events
-     and ad requests. `uat.block_hosts` aborts them before they leave: `data.caroda.io` (already
-     set) plus the ad-request hosts the `caroda-debug` skill lists, copied into the profile.
+     and ad requests. `uat.block_hosts` aborts them before they leave: `data.player.example.com` (already
+     set) plus the ad-request hosts the `player-debug` skill lists, copied into the profile.
      `debug_check` stays optional; when set, the browser still records it per load.
    - **`integrations`** gets `commands.build: yarn build`. Its `package.json` has a `build`
      script, and without a build it is never checked.
@@ -150,14 +150,13 @@ settings. Skills tied to a repo belong in the personal layer (decided 2026-12-07
    - the run is on a worker.
 7. **Rollout, one repo at a time.**
    1. Build 0037 first, because this ADR reads `rv.checks` and the `build` output.
-   2. `caroda-debug` into the personal overlay; `uat.local` with `page_hosts: ['*']`, the
+   2. `player-debug` into the personal overlay; `uat.local` with `page_hosts: ['*']`, the
       script `rewrite` rules and the ad hosts in `block_hosts` for `video-player` and
       `integrations`; `integrations` `commands.build`. Then a real `video-player` review whose PR has
       `## Sample URLs`.
    3. The first API repo: the one whose `stack:` config is easiest to write (compose file,
       migrations, seed). Choosing it means reading the repos, which happens when this is built;
-      the choice goes in the roadmap. After it: `sales-agent`, `ad-buyer-gateway`, then the
-      other `api-*` repos.
+      the choice goes in the roadmap. After it: `billing-api`, then the other API repos.
 
 ## Threat model rows
 | # | Threat | Response | Control | Check |

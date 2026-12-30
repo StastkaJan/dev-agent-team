@@ -145,15 +145,15 @@ async fn the_plan_card_names_the_mr_repos() {
     let (_tmp, app, _rec, mut ctx) = switch_app().await;
     let both = ctx.plan.clone().unwrap();
     let card = app.plan_review_card(&ctx, &both).unwrap();
-    assert_eq!(card["repos"], "MRs in: aym, pr");
+    assert_eq!(card["repos"], "MRs in: atlas, pr");
     assert!(card["how"].as_str().unwrap().ends_with("; `readonly: <repo>` keeps a peer read-only (no MR there)"), "{card}");
     let primary = json!({"chunks": [chunk("1", None)]});
     let card = app.plan_review_card(&ctx, &primary).unwrap();
-    assert_eq!(card["repos"], "MRs in: aym · running only: pr");
+    assert_eq!(card["repos"], "MRs in: atlas · running only: pr");
     assert!(!card["how"].as_str().unwrap().contains("readonly"));
     ctx.peers[0].rw = true;
-    assert_eq!(app.plan_review_card(&ctx, &primary).unwrap()["repos"], "MRs in: aym, pr");
-    let single = Ctx { repo: Some("aym".into()), ..Default::default() };
+    assert_eq!(app.plan_review_card(&ctx, &primary).unwrap()["repos"], "MRs in: atlas, pr");
+    let single = Ctx { repo: Some("atlas".into()), ..Default::default() };
     assert!(app.plan_review_card(&single, &json!({"size": "big", "chunks": [chunk("1", None)]})).unwrap().get("repos").is_none());
 }
 
@@ -186,9 +186,9 @@ async fn an_existing_pr_run_cannot_make_a_peer_writable() {
 async fn an_rw_peer_on_an_existing_pr_run_is_refused_at_plan_check_and_readonly_recovers() {
     let rw = crate::peers::Peer { repo: "pr".into(), rw: true, ..Default::default() };
     let continues = |c: &mut Ctx| c.existing_pr = Some(json!({"id": 7, "branch": "feature/x"}));
-    let aym = || plan_of(json!([chunk("1", None)]));
+    let atlas = || plan_of(json!([chunk("1", None)]));
     // Not targeted, only pre-marked: still refused when the plan is checked; insisting escalates.
-    let (r, _, rec, _t) = plan_with_ctx(vec![rw.clone()], vec![aym(), aym()], continues).await;
+    let (r, _, rec, _t) = plan_with_ctx(vec![rw.clone()], vec![atlas(), atlas()], continues).await;
     let refusal = "this run continues an existing MR, so pr can't get one; answer `readonly: pr`";
     assert_eq!(r.unwrap_err().to_string(), format!("manager's plan was rejected twice: {refusal}"));
     assert_eq!(manager_inputs(&rec)[1]["feedback"], json!([format!("Plan rejected: {refusal}")]));
@@ -199,12 +199,12 @@ async fn an_rw_peer_on_an_existing_pr_run_is_refused_at_plan_check_and_readonly_
     ctx.inbox = Some(answered(&app, "P-1", "escalation", "readonly: pr"));
     assert_eq!(app.waiting_for_me("P-1", IssueState::Escalated, &mut ctx).await.unwrap(), IssueState::Planning);
     assert!(ctx.peers[0].readonly && !ctx.peers[0].rw);
-    let (r, ctx, _, _t) = plan_with_ctx(ctx.peers.clone(), vec![aym()], continues).await;
+    let (r, ctx, _, _t) = plan_with_ctx(ctx.peers.clone(), vec![atlas()], continues).await;
     assert!(r.is_ok(), "{r:?}");
     assert!(ctx.peers[0].state.is_none());
     // A single-repo run's `readonly:` text stays plan feedback.
     let (_tmp, app, _rec, _) = switch_app().await;
-    let mut single = Ctx { repo: Some("aym".into()), host: Some(Host::Local), inbox: Some(answered(&app, "P-2", "plan_review", "readonly: pr")), ..Default::default() };
+    let mut single = Ctx { repo: Some("atlas".into()), host: Some(Host::Local), inbox: Some(answered(&app, "P-2", "plan_review", "readonly: pr")), ..Default::default() };
     assert_eq!(app.waiting_for_me("P-2", IssueState::PlanReview, &mut single).await.unwrap(), IssueState::Planning);
     assert_eq!(single.feedback, ["Requester's plan review: readonly: pr"]);
 }
@@ -271,7 +271,7 @@ async fn a_changed_peer_set_reruns_writable_baselines() {
     let (tmp, app, _pr, _rec) = peered_app();
     let mut ctx = writable_peered(tmp.path(), &app).await;
     let mut want = ctx.peers.clone();
-    want.push(crate::peers::Peer { repo: "aym".into(), ..Default::default() });
+    want.push(crate::peers::Peer { repo: "atlas".into(), ..Default::default() });
     app.set_peers("P-1", &mut ctx, want).await.unwrap();
     assert_eq!(ctx.peers.len(), 2);
     assert_eq!(ctx.peers[0].state.as_ref().unwrap().baseline_ok, None);
@@ -365,9 +365,9 @@ async fn a_branch_gone_from_origin_asks_for_another_and_an_unreachable_origin_sa
     let clone = tmp.path().join("pr-clone");
     sh_git(tmp.path(), &["clone", "-q", &pr.display().to_string(), &clone.display().to_string()]);
     std::fs::write(tmp.path().join("profiles/t/repos.yaml"), format!(
-        "aym: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n\
+        "atlas: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n\
          pr: {{vcs: local, source: '{}', base: master, stack: {{compose: c.yml, service: app}}}}\n",
-        tmp.path().join("aym").display(), clone.display())).unwrap();
+        tmp.path().join("atlas").display(), clone.display())).unwrap();
     let mut app = app;
     app.profile = profile::load(tmp.path(), "t").unwrap();
     let mut gone = peered_ctx(tmp.path());

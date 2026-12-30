@@ -116,7 +116,6 @@ git add . && git commit -q -m "chore: sandbox repo" && cd -
 5. Full flow (costs money): a ticket in `data/local/issues/` for `calcstack`, then `dat start` +
    serve with `--model haiku`. Expect a `box_up` event once the first gate runs, and `box_down`
    (box gone from `dat stack ls`) when the run reaches `CI_WAIT`.
-For the full aym check run `scripts/box-acceptance.sh`.
 
 ## Peer repos
 Checks that a run brings other repos' stacks (peers) up in its box (spec 2026-11-11-peer-repos).

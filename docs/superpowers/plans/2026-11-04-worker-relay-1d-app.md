@@ -324,7 +324,7 @@ Commit `feat(app): typed worker reasons in the Inbox, via and pending cancels in
      - `dat worker connector --systemd` (linger reported on);
      - `dat worker pair`.
   2. On a laptop on another network: Settings → Workers → **Pair a worker…**; read the fingerprint; the owner answers `y`. The row shows `via relay`.
-  3. A full aym issue run reaches `PR_DRAFT` on that worker, and a PR review run posts its drafts. A capture on the relay host shows only TLS; its log shows room events and byte counts only.
+  3. A full atlas issue run reaches `PR_DRAFT` on that worker, and a PR review run posts its drafts. A capture on the relay host shows only TLS; its log shows room events and byte counts only.
   4. On the same LAN as the worker, the next connection shows `via direct`.
   5. Rebooting the worker brings it back without a login (linger), and a run resumes or redoes from its checkpoint.
   6. **Throttled link at the spec's full sizes:** run R1c Task 7's ignored test `throttled_transfers_at_the_spec_floor` (`cargo test -p dat --bin dat worker::paired::tests::throttled -- --ignored --test-threads=1`, about an hour, run alone). It shapes both directions in-process at 1 Mbit/s and 300 ms, with the release scaling rate, and covers the 200 MiB blob up and down, the 8 MiB `files:` shipment and the five uploads competing for four slots. (A netem qdisc would shape egress only, and no real agent job moves 200 MiB.)

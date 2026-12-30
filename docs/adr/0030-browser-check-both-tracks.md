@@ -14,15 +14,15 @@ get a read-only worktree in the `repo` runtime; no gates, no box, no evidence pa
 signal is the PR's CI status, which `main` already reads in `Context` (`review.rs`, `vcs.ci`), puts
 in the reviewer input and shows in the summary line.
 
-**Some repos can only be checked in a browser.** Caroda's `integrations` (per-publisher scripts)
+**Some repos can only be checked in a browser.** One team's `integrations` (per-publisher scripts)
 and `video-player` change what happens on publisher pages. `integrations` has no unit tests
 (`package.json` has `build` and `licence-test`), and `video-player`'s don't show whether the
-player renders and the ad slot fills. A member checks this by hand with the `caroda-debug` agent
-(`caroda/.claude/agents/caroda-debug.md`, in a folder above both repos, not in either repo): open
+player renders and the ad slot fills. A member checks this by hand with the `player-debug` agent
+(`player/.claude/agents/player-debug.md`, in a folder above both repos, not in either repo): open
 the page with debug params, read the console and the network.
 
 **Both repos already have a staging build per PR.** Their PR pipelines deploy a per-branch
-staging container and comment the test links (`carodaCustomParams` URLs) on the PR, and the r2b2
+staging container and comment the test links (`playerCustomParams` URLs) on the PR, and the team's
 profile already sets `uat.testing_url.pr_comment` for both. The comment comes only when the PR
 body has a `## Sample URLs` section, is posted once per PR, and its URLs stay the same across
 pushes: the container behind them is redeployed by each push's pipeline.
@@ -36,11 +36,11 @@ pushes: the container behind them is redeployed by each push's pipeline.
 the worktree. For `integrations`, the debug params can point integration loads at any base URL
 (`debugIntegrationUriBase`, `integrations/README.md`), so a browser can be served the worktree's
 built files. For `video-player` it is harder: the preload code is inlined into the config response
-(`ads.caroda.io/videoPlayer/caroda.min.js`), which has to be fetched and rewritten, not replaced
-by a file (`caroda-debug.md`, "Testing a local build on a live page").
+(`ads.player.example.com/videoPlayer/player.min.js`), which has to be fetched and rewritten, not replaced
+by a file (`player-debug.md`, "Testing a local build on a live page").
 
-**Browsing real publisher pages has side effects.** Without debug mode, the Caroda library sends
-real tracking events (`data.caroda.io`) and ad requests. An automated browser would inflate the
+**Browsing real publisher pages has side effects.** Without debug mode, the player library sends
+real tracking events (`data.player.example.com`) and ad requests. An automated browser would inflate the
 publisher's stats and can look like invalid traffic to ad partners. Those requests leave on page
 load, before a model could check anything.
 
@@ -94,7 +94,7 @@ load, before a model could check anything.
    `UatLocal` runs again after a `CodeReview → Planning` round only when the build output changed
    (hash). A profile `uat:` block with neither `testing_url` nor `local` is refused at parse.
 
-Config, on the profile's repo entry (never from the worktree). Values are examples; Caroda's
+Config, on the profile's repo entry (never from the worktree). Values are examples; the
 exact `debug_param` comes with the skill:
 ```yaml
 integrations:
@@ -103,15 +103,15 @@ integrations:
     testing_url:
       pr_comment:
         marker: 'Use the following links for testing:'
-        url_regex: https?://\S+carodaCustomParams\S*
+        url_regex: https?://\S+playerCustomParams\S*
         author: <ci-bot-account>                      # (confirm) the pipeline's account
         requires_section: '## Sample URLs'
     hosts: [<publisher and showcase hosts>]            # where a testing URL may point
-    skill: caroda-debug
-    debug_param: 'carodaDebug={"debugCode":"…","debugIntegrationUriBase":"{serve_at}"}'
-    debug_check: 'window.carodaConsole?.debugMode === true'
-    block_hosts: [data.caroda.io]
-    allow_hosts: [publisher.caroda.io, ads.caroda.io]
+    skill: player-debug
+    debug_param: 'playerDebug={"debugCode":"…","debugIntegrationUriBase":"{serve_at}"}'
+    debug_check: 'window.playerConsole?.debugMode === true'
+    block_hosts: [data.player.example.com]
+    allow_hosts: [app.player.example.com, ads.player.example.com]
     tracks: [issue, review]                            # default [issue]
     local:
       build: npm run build
@@ -121,9 +121,9 @@ video-player:
   uat:
     deploy: pr_pipeline
     testing_url: { pr_comment: { … as above … } }
-    skill: caroda-debug
-    debug_check: 'window.carodaConsole?.debugMode === true'
-    block_hosts: [data.caroda.io]
+    skill: player-debug
+    debug_check: 'window.playerConsole?.debugMode === true'
+    block_hosts: [data.player.example.com]
     allow_hosts: [<ad hosts the player calls>]        # listed so ad slot fill can be checked
     tracks: [issue, review]
     local:
@@ -134,7 +134,7 @@ video-player:
         - match: <config URL regex>                    # (confirm) from video-player's config call
           body: <build output file>
 ```
-The skill moves into each repo that uses it: `integrations/.claude/skills/caroda-debug/SKILL.md`
+The skill moves into each repo that uses it: `integrations/.claude/skills/player-debug/SKILL.md`
 and the same in `video-player` (changes in those repos, not in dat), rewritten for the tool
 contract above.
 Until a repo has it committed, dat reads the member's own copy from the local profile:
@@ -151,7 +151,7 @@ top-level navigation stays limited to the listed pages. The egress proxy treats 
    wait); runs the PR author's scripts unseen (threat model #12 assumes the member sees such
    edits first). Rejected.
 2. **Let the `verifier` run code in a box to confirm review-track findings.** Dropped from this
-   ADR: no r2b2 repo has `stack.agent_shell`, the `verifier` already runs out of turns most often
+   ADR: no repo of the team has `stack.agent_shell`, the `verifier` already runs out of turns most often
    (ADR 0029), there is no evidence reviews miss what a run would settle, and the box rules
    (teardown, admission, `open` mode, writes to a read-only checkout) don't fit the review track.
    A "Later" roadmap row with a condition.
@@ -160,7 +160,7 @@ top-level navigation stays limited to the listed pages. The egress proxy treats 
 4. **This ADR.**
 
 ## Consequences
-- Good: Caroda PRs get the check a member does by hand today, in both tracks; an `integrations`
+- Good: player PRs get the check a member does by hand today, in both tracks; an `integrations`
   change is seen working before its PR.
 - Good: the safety rules (debug mode, blocked and allowed hosts, trusted URL) are code, so they
   have tests.

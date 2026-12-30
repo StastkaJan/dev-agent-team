@@ -43,8 +43,8 @@ fn box_run_args_are_locked_down() {
     let repo = compose_repo();
     let files = vec![(PathBuf::from("/src/.env"), ".env".to_string())];
     let cs = [primary(&repo)];
-    let open = BoxSpec { key: "AYM-1", repo_name: "aym", memory: 10 << 30, cpus: 8.0,
-        checkouts: &cs, volume: "dat-boxcache-aym-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/AYM-1"), files: &[files], managed: true,
+    let open = BoxSpec { key: "ATLAS-1", repo_name: "atlas", memory: 10 << 30, cpus: 8.0,
+        checkouts: &cs, volume: "dat-boxcache-atlas-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/ATLAS-1"), files: &[files], managed: true,
         storage_driver: Some("overlay2") };
     let proxied = BoxSpec { proxy_key: Some("box-k123"), ..open };
     for spec in [&open, &proxied] {
@@ -92,16 +92,16 @@ fn box_run_args_for_one_checkout_are_todays() {
     let repo = compose_repo();
     let cs = [primary(&repo)];
     let files = vec![vec![(PathBuf::from("/src/.env"), ".env".to_string())]];
-    let spec = BoxSpec { key: "AYM-1", repo_name: "aym", memory: 10 << 30, cpus: 8.0,
-        checkouts: &cs, volume: "dat-boxcache-aym-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/AYM-1"),
+    let spec = BoxSpec { key: "ATLAS-1", repo_name: "atlas", memory: 10 << 30, cpus: 8.0,
+        checkouts: &cs, volume: "dat-boxcache-atlas-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/ATLAS-1"),
         files: &files, managed: true, storage_driver: Some("overlay2") };
-    let mut want: Vec<String> = ["run", "-d", "--name", "dat-box-AYM-1", "--runtime=sysbox-runc", "--network", "dat-box-AYM-1",
-        "--label", "dat.box=AYM-1", "--label", "dat.repo=aym", "--label", "dat.memory=10737418240",
-        "--label", "dat.boxcache=dat-boxcache-aym-0", "--label", "dat.managed=true",
+    let mut want: Vec<String> = ["run", "-d", "--name", "dat-box-ATLAS-1", "--runtime=sysbox-runc", "--network", "dat-box-ATLAS-1",
+        "--label", "dat.box=ATLAS-1", "--label", "dat.repo=atlas", "--label", "dat.memory=10737418240",
+        "--label", "dat.boxcache=dat-boxcache-atlas-0", "--label", "dat.managed=true",
         "--memory", "10737418240", "--cpus", "8", "--pids-limit", "8192"].map(String::from).to_vec();
     want.extend(crate::runner::root_labels(Path::new("/root")));
-    want.extend(["-v", "/wt/AYM-1:/work", "-v", "dat-boxcache-aym-0:/var/lib/docker", "-v", "/src/.env:/work/.env:ro",
-        "-v", "/root/data/boxes/AYM-1:/dat:ro", "--entrypoint", "dockerd", "dat/box", "--host=unix:///var/run/docker.sock",
+    want.extend(["-v", "/wt/ATLAS-1:/work", "-v", "dat-boxcache-atlas-0:/var/lib/docker", "-v", "/src/.env:/work/.env:ro",
+        "-v", "/root/data/boxes/ATLAS-1:/dat:ro", "--entrypoint", "dockerd", "dat/box", "--host=unix:///var/run/docker.sock",
         "--storage-driver=overlay2"].map(String::from));
     assert_eq!(box_run_args(&spec), want);
 }
@@ -109,8 +109,8 @@ fn box_run_args_for_one_checkout_are_todays() {
 #[test]
 fn exec_args_for_compose_and_dockerfile() {
     let repo = compose_repo();
-    assert_eq!(exec_args("AYM-1", &primary(&repo), "vendor/bin/codecept run", "g1", None, None),
-        ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
+    assert_eq!(exec_args("ATLAS-1", &primary(&repo), "vendor/bin/codecept run", "g1", None, None),
+        ["exec", "-w", "/work", "dat-box-ATLAS-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
          "exec", "-T", "-e", "DAT_GATE=g1", "-u", "1000", "-w", "/var/docker/backend", "app", "sh", "-c", "vendor/bin/codecept run"]);
     let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
     assert_eq!(exec_args("K", &Checkout::primary("k", Path::new("/wt/K"), df.stack.as_ref().unwrap()), "make test", "g2", None, None),
@@ -133,12 +133,12 @@ fn exec_args_for_another_service() {
 fn timed_out_gates_are_killed_by_marker() {
     let repo = compose_repo();
     let s = &primary(&repo);
-    let kill = kill_args("AYM-1", s, "g1");
-    assert_eq!(kill[..16], ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
+    let kill = kill_args("ATLAS-1", s, "g1");
+    assert_eq!(kill[..16], ["exec", "-w", "/work", "dat-box-ATLAS-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
          "exec", "-T", "-u", "0", "app", "sh"]);
     assert_eq!(kill[16], "-c");
     assert!(kill[17].contains("grep -qx 'DAT_GATE=g1'") && kill[17].contains("kill -9"), "{}", kill[17]);
-    assert_eq!(restart_args("AYM-1", s).unwrap(), ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml",
+    assert_eq!(restart_args("ATLAS-1", s).unwrap(), ["exec", "-w", "/work", "dat-box-ATLAS-1", "docker", "compose", "-f", "docker-compose.yml",
         "-f", "/dat/override.yml", "restart", "app"]);
     let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
     let s = &Checkout::primary("k", Path::new("/wt/K"), df.stack.as_ref().unwrap());
@@ -155,7 +155,7 @@ fn compose_services_and_which_build() {
 }
 
 /// The box's exec output carries compose's stderr too: a warning line (an obsolete
-/// `version:`, as puppeteer-runner's file has) comes before the JSON.
+/// `version:`, as browser-runner's file has) comes before the JSON.
 #[test]
 fn compose_warnings_before_the_json_are_skipped() {
     let out = "time=\"2026-11-11T21:39:28+01:00\" level=warning msg=\"docker-compose.yml: the attribute `version` is obsolete\"\n\

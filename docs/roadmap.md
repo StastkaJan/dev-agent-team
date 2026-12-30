@@ -195,8 +195,8 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   Descriptive, no code: 0002, 0005, 0010, 0012. Waiting for the evidence their rows in "Later"
   name: 0004, 0006, 0007, 0008, 0009, 0013, 0014, 0015, 0016, 0021 (lead), 0022, 0023.
   **0021** invariant 4 (`230b6b1`): tests edited after approval are reviewed again. **0024**
-  (`f6846e8`): its condition was met (a read of the 237 kept findings: stale docs in 11 sales-agent
-  runs, duplicated logic in 6 sales-agent and 6 video-player runs, all from reviews of others'
+  (`f6846e8`): its condition was met (a read of the 237 kept findings: stale docs in 11 billing-api
+  runs, duplicated logic in 6 billing-api and 6 video-player runs, all from reviews of others'
   PRs); reviewers give `rule_key`, `CODE_REVIEW` findings are stored, 3 runs raise a
   `guardrail_proposal` (labelled when from others' PRs), `start run` enqueues a `GUARD-` run with
   ADR 0036's baseline in its ticket.
@@ -358,7 +358,7 @@ Cause rows (reference window 2026-10-19..2026-11-14, [docs/eval/](eval/)):
 | ran out of turns | 1 / 0 | `verifier` 20 → 40 (`fea19c1`); the turn handoff waits for 3+ cards after it (ADR 0032) |
 | red check | 12 / 0 | accepted: test-first gate refusals ("new tests still pass", "guard tests fail on the current code") are the gate working; base failing test names wait for 3+ base failures (2 seen) |
 | setup or push | 3 / 2 | accepted: husky pre-push without `node_modules` (1), `cannot lock ref` on fetch (2), npm/yarn install (2); none in 3 runs |
-| agent gave up | 13 / 0 | read card by card: something the ticket needs wasn't there, 5 (an existing PR's code, another repo's branch, the AYM MCP 2x, refiner on a PR to continue), partly E0; no runtime or tools in the box, 4 (no `node_modules`/network, no tools, a broken `.venv`), the box setup's job (the `dat-stack-setup` skill); attempt caps, 3 cards in 2 runs (EX-26, INI-403), under the 3-run bar, so the failure-loop judge stays in Later; one empty reply. Accepted for now |
+| agent gave up | 13 / 0 | read card by card: something the ticket needs wasn't there, 5 (an existing PR's code, another repo's branch, the ATLAS MCP 2x, refiner on a PR to continue), partly E0; no runtime or tools in the box, 4 (no `node_modules`/network, no tools, a broken `.venv`), the box setup's job (the `dat-stack-setup` skill); attempt caps, 3 cards in 2 runs (EX-26, APP-403), under the 3-run bar, so the failure-loop judge stays in Later; one empty reply. Accepted for now |
 | other | 2 / 0 | accepted: an empty JSON reply (1) and a duplicate inbox id (1), each once |
 
 ## E4. Transition table and the outer step

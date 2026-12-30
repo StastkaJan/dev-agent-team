@@ -6,20 +6,20 @@ subagent on the approach; a second Claude on this spec against the code).
 
 ## 1. Why
 
-Some features span repos that talk to each other at runtime. "Automatic keys" changes aym (PHP,
-enqueues jobs) and puppeteer-runner (Node + Chrome, consumes them). On the laptop both compose
-projects share one Docker and the external `intranet` network; puppeteer reaches aym's RabbitMQ
-as `aym-rabbit` (`RABBIT_HOSTS` in its `.env.defaults`). adtrack joins the same network with
-fixed `172.21.4.x` addresses after `up` (`docker.sh`); aym uses `172.21.7.x`.
+Some features span repos that talk to each other at runtime. "Automatic keys" changes atlas (PHP,
+enqueues jobs) and browser-runner (Node + Chrome, consumes them). On the laptop both compose
+projects share one Docker and the external `intranet` network; puppeteer reaches atlas's RabbitMQ
+as `atlas-rabbit` (`RABBIT_HOSTS` in its `.env.defaults`). adtrack joins the same network with
+fixed `172.21.4.x` addresses after `up` (`docker.sh`); atlas uses `172.21.7.x`.
 
 In dat today a run has one repo (`Ctx.repo`, flow.rs) and one box, and boxes cannot reach each
-other (`BLOCKED`, stack.rs). So an aym run cannot test against a running puppeteer-runner, and
+other (`BLOCKED`, stack.rs). So an atlas run cannot test against a running browser-runner, and
 one ticket cannot produce MRs in two repos.
 
 ## 2. The whole effort, and where this spec sits
 
-1. **puppeteer-runner stack.** A `stack:` block for puppeteer-runner: headless Chrome (no X11
-   mount, no `DISPLAY`), egress for the SSP APIs it calls. Config work (`dat-stack-setup`).
+1. **browser-runner stack.** A `stack:` block for browser-runner: headless Chrome (no X11
+   mount, no `DISPLAY`), egress for the outside APIs it calls. Config work (`dat-stack-setup`).
 2. **Peer repos (this spec).** A run brings other repos' stacks up beside its own, in its own
    box, on this machine. Only the primary repo is changed and gets an MR.
 3. **Writable peers.** Each repo of the run gets a worktree, branch, gates and MR; plan chunks
@@ -145,7 +145,7 @@ first, then each peer in `peers` order:
 4. up: every checkout's `compose up -d`.
 
 All `prepare`s run before any `up`, so it doesn't matter which repo creates a shared network
-(aym's prepare creates `intranet`; with puppeteer-runner as primary and aym as peer, puppeteer's
+(atlas's prepare creates `intranet`; with browser-runner as primary and atlas as peer, puppeteer's
 `up` still finds it).
 
 Per checkout:
@@ -153,10 +153,10 @@ Per checkout:
   cache mounts). The primary keeps `/dat/override.yml`.
 - Cache dirs: primary `dat-cache/<svc>/<i>` (unchanged); peers `dat-cache/<repo>/<svc>/<i>`.
   `prepare` gets `DAT_CACHE=<that repo's cache root>`, so a prepare that creates cache dirs
-  works as primary and as peer once it uses `$DAT_CACHE` (prebid-server's prepare hard-codes
+  works as primary and as peer once it uses `$DAT_CACHE` (bid-server's prepare hard-codes
   the path today and is updated in the same change).
 - A failing peer step (preload, build, prepare, up) is a box failure naming the peer
-  ("peer puppeteer-runner: compose up failed: …"), never a `branch_caused` step of the
+  ("peer browser-runner: compose up failed: …"), never a `branch_caused` step of the
   primary. A port clash between projects surfaces as compose's own "port is already
   allocated", tagged with the peer's name.
 
@@ -169,7 +169,7 @@ Per checkout:
 - Network mode is the primary's. In `proxy` mode the egress allowlist is the union of all
   repos' `egress`. `NO_PROXY` (overrides and the one `docker-config.json`) is built once from
   every project's service names, network aliases and `container_name`s, since projects reach
-  each other by alias (`aym-rabbit`, `puppeteer-runner`).
+  each other by alias (`atlas-rabbit`, `browser-runner`).
 
 ### 6.5 Following the peer branch
 
@@ -252,7 +252,7 @@ service over a network the peer's prepare creates (so the order rule of §6.3 is
 Green with the peer; a peer whose compose up fails escalates naming the peer, and the
 implementer isn't called. One single-repo run checks nothing changed.
 
-Acceptance (after step 1): an aym run with puppeteer-runner as peer; a codecept test, or a
+Acceptance (after step 1): an atlas run with browser-runner as peer; a codecept test, or a
 manual `dat-box` check, enqueues an automatic-keys job and sees puppeteer consume it.
 
 ## 11. Later: peers on workers
@@ -269,8 +269,8 @@ spec once local peers are proven.
 ## 12. Later: shared services
 
 When several repos would each start the same kind of service (RabbitMQ, Redis, a database),
-the box should run it once. A peer's `stack:` could say `shared: {rabbit: aym-rabbit}`: dat
+the box should run it once. A peer's `stack:` could say `shared: {rabbit: atlas-rabbit}`: dat
 scales the peer's `rabbit` to zero in its override and adds the alias `rabbit` for
-`aym-rabbit` on their shared network. puppeteer-runner has no broker of its own; adtrack (own
+`atlas-rabbit` on their shared network. browser-runner has no broker of its own; adtrack (own
 rabbit, mariadb, redis, keydb, four ClickHouse servers) is the case that needs it, together
 with the post-`up` hook.

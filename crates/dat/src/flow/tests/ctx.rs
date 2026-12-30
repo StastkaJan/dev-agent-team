@@ -126,13 +126,13 @@ fn ctx_and_repo_state_keys_do_not_overlap() {
 
 #[test]
 fn a_writable_peer_holds_its_own_state() {
-    let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), ..Default::default() };
     ctx.main.branch = Some("feat/A-1".into());
     ctx.peers = vec![
         Peer { repo: "pr".into(), ..Default::default() },
         Peer { repo: "web".into(), state: Some(RepoState { branch: Some("feat/A-1".into()), ..Default::default() }), ..Default::default() },
     ];
-    assert_eq!(ctx.repos().iter().map(|(n, _)| *n).collect::<Vec<_>>(), ["aym", "web"]);
+    assert_eq!(ctx.repos().iter().map(|(n, _)| *n).collect::<Vec<_>>(), ["atlas", "web"]);
     assert!(ctx.has_writable_peers());
     let v = serde_json::to_value(&ctx).unwrap();
     assert_eq!(v["branch"], "feat/A-1");
@@ -151,14 +151,14 @@ fn the_pr_body_and_comment_name_the_peers_tested_with() {
 #[test]
 fn linked_body_is_exact() {
     let pr = |r: &str| (r.to_string(), Pr { id: 1, url: format!("local://{r}/pr/1") });
-    let repos = [pr("aym"), pr("pr"), pr("web")];
-    let order = ["pr".to_string(), "aym".to_string()];
+    let repos = [pr("atlas"), pr("pr"), pr("web")];
+    let order = ["pr".to_string(), "atlas".to_string()];
     let tested = format!("### Tested with\n\n- db @ master ({})\n", "a".repeat(12));
-    assert_eq!(linked_body("Body", "aym", &repos, Some((&order, "pr's API goes first.")), &tested), format!("Body\n\n\
+    assert_eq!(linked_body("Body", "atlas", &repos, Some((&order, "pr's API goes first.")), &tested), format!("Body\n\n\
         ### Related MRs\n\n- pr: local://pr/pr/1\n- web: local://web/pr/1\n\n\
-        ### Merge order\n\n1. pr\n2. aym\n\npr's API goes first.\n\n\
+        ### Merge order\n\n1. pr\n2. atlas\n\npr's API goes first.\n\n\
         ### Tested with\n\n- db @ master ({})\n", "a".repeat(12)));
-    assert_eq!(linked_body("Body", "aym", &repos[..2], None, ""), "Body\n\n### Related MRs\n\n- pr: local://pr/pr/1\n");
+    assert_eq!(linked_body("Body", "atlas", &repos[..2], None, ""), "Body\n\n### Related MRs\n\n- pr: local://pr/pr/1\n");
 }
 
 #[test]
@@ -371,7 +371,7 @@ fn a_put_back_is_noted_for_the_roles_next_job() {
     assert_eq!(saved.put_back.get("implementer"), Some(&2), "it is saved with the run");
     assert!(super::put_back_note(2, &[]).starts_with("2 file(s) outside your own"));
     assert!(super::put_back_note(2, &[]).contains("or a stack service's"), "neutral: a service may have made them (Grill round 1, I)");
-    // S2S-102: the guard's (redacted) names go with the count, and the note says dat's guard
+    // APP-102: the guard's (redacted) names go with the count, and the note says dat's guard
     // put them back and that dat, not the role, stages and commits.
     assert!(super::note_put_back(&mut ctx, "implementer", 2, &names(&[".gitignore"])), "names changed");
     let saved: Ctx = serde_json::from_value(serde_json::to_value(&ctx).unwrap()).unwrap();

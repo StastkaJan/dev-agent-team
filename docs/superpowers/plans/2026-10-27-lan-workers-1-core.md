@@ -506,13 +506,13 @@ Append inside `mod tests` of `crates/dat/src/profile.rs`:
     fn repos_round_trip_as_json_for_workers() {
         let repo: Repo = serde_yaml::from_str(r#"
 vcs: gitlab
-source: /src/aym
+source: /src/atlas
 uat: {url: "https://uat"}
 commands: {test: "npm test"}
 stack:
   compose: docker-compose.yml
   service: app
-  preload_images: [ssp-rabbit, {image: ssp-app, context: _docker/app, build_args: {UID: "1000"}}]
+  preload_images: [atlas-rabbit, {image: atlas-app, context: _docker/app, build_args: {UID: "1000"}}]
   network: open
   history_depth: 50
 "#).unwrap();
@@ -5373,9 +5373,9 @@ Append inside `mod tests` of `crates/dat/src/flow.rs`:
         let repo = |y: &str| serde_yaml::from_str::<profile::Repo>(y).unwrap();
         assert!(check_remote_repo("calcstack", &repo("vcs: local\nstack: {compose: c.yml, service: app}"), "desk").is_ok());
         assert!(check_remote_repo("calc", &repo("vcs: local\ncommands: {test: x}"), "desk").is_ok());
-        let e = check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, files: [.env]}"), "desk").unwrap_err().to_string();
+        let e = check_remote_repo("atlas", &repo("vcs: local\nstack: {compose: c.yml, service: app, files: [.env]}"), "desk").unwrap_err().to_string();
         assert!(e.contains("files") && e.contains("desk"), "{e}");
-        assert!(check_remote_repo("aym", &repo("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [x]}"), "desk").is_err());
+        assert!(check_remote_repo("atlas", &repo("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [x]}"), "desk").is_err());
         assert!(check_remote_repo("web", &repo("vcs: local\ncommands: {setup_host: npm ci}"), "desk").unwrap_err().to_string().contains("setup_host"));
     }
 

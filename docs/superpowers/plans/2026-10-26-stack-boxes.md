@@ -61,7 +61,7 @@ to `stack::exec` when the repo has a `stack:` block, and to today's `run_cmd` ot
 | `crates/dat/src/settings.rs` (modify) | Doctor checks for box repos |
 | `images/box/Dockerfile` (create) | The `dat/box` image |
 | `crates/dat/tests/fixtures/stack/` (create) | A two-service compose fixture for the Sysbox-gated integration test |
-| `scripts/box-acceptance.sh` (create) | The two-box aym acceptance test (spec §8) |
+| `scripts/box-acceptance.sh` (create) | The two-box atlas acceptance test (spec §8) |
 | `docs/MANUAL.md`, `docs/HOW_IT_WORKS.md`, `.claude/skills/dat-sandbox-e2e/SKILL.md` (modify) | User docs and an e2e section |
 
 ---
@@ -95,8 +95,8 @@ stack:
   workdir: /var/docker/backend
   user: "1000"
   preload_images:
-    - ssp-rabbit
-    - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
+    - atlas-rabbit
+    - {image: atlas-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
   files: [.env, "backend/src/*/config/config.local.neon"]
   prepare: mkdir -p .worktrees.d
   memory: 10g
@@ -105,8 +105,8 @@ stack:
         repo.check_stack().unwrap();
         let s = repo.stack.as_ref().unwrap();
         assert_eq!(s.max_boxes, 2);
-        assert_eq!(s.preload_images[0], PreloadImage::Plain("ssp-rabbit".into()));
-        assert_eq!(s.preload_images[1].image(), "ssp-app");
+        assert_eq!(s.preload_images[0], PreloadImage::Plain("atlas-rabbit".into()));
+        assert_eq!(s.preload_images[1].image(), "atlas-app");
         assert_eq!(parse_bytes(&s.memory).unwrap(), 10 << 30);
 
         let bad = |yaml: &str| serde_yaml::from_str::<Repo>(yaml).unwrap().check_stack().unwrap_err().to_string();
@@ -307,14 +307,14 @@ mod tests {
     fn box_run_args_are_locked_down() {
         let repo = compose_repo();
         let files = vec![(PathBuf::from("/src/.env"), ".env".to_string())];
-        let spec = BoxSpec { key: "AYM-1", repo_name: "aym", stack: repo.stack.as_ref().unwrap(), memory: 10 << 30,
-            wt: Path::new("/wt/AYM-1"), volume: "dat-boxcache-aym-0", proxy_key: "k123", box_dir: Path::new("/root/data/boxes/AYM-1"), files: &files, managed: true };
+        let spec = BoxSpec { key: "ATLAS-1", repo_name: "atlas", stack: repo.stack.as_ref().unwrap(), memory: 10 << 30,
+            wt: Path::new("/wt/ATLAS-1"), volume: "dat-boxcache-atlas-0", proxy_key: "k123", box_dir: Path::new("/root/data/boxes/ATLAS-1"), files: &files, managed: true };
         let a = box_run_args(&spec).join(" ");
-        for want in ["--runtime=sysbox-runc", "--network dat-agents", "--label dat.box=AYM-1", "--label dat.repo=aym",
-            "--label dat.memory=10737418240", "--label dat.boxcache=dat-boxcache-aym-0", "--label dat.proxykey=k123", "--label dat.managed=true",
+        for want in ["--runtime=sysbox-runc", "--network dat-agents", "--label dat.box=ATLAS-1", "--label dat.repo=atlas",
+            "--label dat.memory=10737418240", "--label dat.boxcache=dat-boxcache-atlas-0", "--label dat.proxykey=k123", "--label dat.managed=true",
             "--memory 10737418240", "--cpus 8", "--pids-limit 8192", "-e HTTPS_PROXY=http://k123:x@dat-proxy:3128",
-            "-v /wt/AYM-1:/work", "-v dat-boxcache-aym-0:/var/lib/docker", "-v /src/.env:/work/.env:ro",
-            "-v /root/data/boxes/AYM-1:/dat:ro", "--entrypoint dockerd dat/box --host=unix:///var/run/docker.sock"] {
+            "-v /wt/ATLAS-1:/work", "-v dat-boxcache-atlas-0:/var/lib/docker", "-v /src/.env:/work/.env:ro",
+            "-v /root/data/boxes/ATLAS-1:/dat:ro", "--entrypoint dockerd dat/box --host=unix:///var/run/docker.sock"] {
             assert!(a.contains(want), "missing {want:?} in {a}");
         }
         for banned in ["--privileged", "docker.sock:", "-p ", "--network host", "tcp://"] {
@@ -325,8 +325,8 @@ mod tests {
     #[test]
     fn exec_args_for_compose_and_dockerfile() {
         let repo = compose_repo();
-        assert_eq!(exec_args("AYM-1", repo.stack.as_ref().unwrap(), "vendor/bin/codecept run"),
-            ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
+        assert_eq!(exec_args("ATLAS-1", repo.stack.as_ref().unwrap(), "vendor/bin/codecept run"),
+            ["exec", "-w", "/work", "dat-box-ATLAS-1", "docker", "compose", "-f", "docker-compose.yml", "-f", "/dat/override.yml",
              "exec", "-T", "-u", "1000", "-w", "/var/docker/backend", "app", "sh", "-c", "vendor/bin/codecept run"]);
         let df: Repo = serde_yaml::from_str("vcs: local\nstack: {dockerfile: Dockerfile}").unwrap();
         assert_eq!(exec_args("K", df.stack.as_ref().unwrap(), "make test"),
@@ -500,10 +500,10 @@ git commit -m "feat(stack): pure builders for box run, exec, override, proxy"
 
     #[test]
     fn parse_ps_reads_labels() {
-        let out = "AYM-1\taym\t10737418240\tdat-boxcache-aym-0\tk1\ttrue\trunning\nX-2\tcalc\t1024\tdat-boxcache-calc-0\tk2\tfalse\texited\n";
+        let out = "ATLAS-1\tatlas\t10737418240\tdat-boxcache-atlas-0\tk1\ttrue\trunning\nX-2\tcalc\t1024\tdat-boxcache-calc-0\tk2\tfalse\texited\n";
         let b = parse_ps(out);
         assert_eq!(b.len(), 2);
-        assert_eq!(b[0], info("AYM-1", "aym", 10, "dat-boxcache-aym-0").with_proxy("k1"));
+        assert_eq!(b[0], info("ATLAS-1", "atlas", 10, "dat-boxcache-atlas-0").with_proxy("k1"));
         assert!(!b[1].running && !b[1].managed);
     }
 
@@ -511,15 +511,15 @@ git commit -m "feat(stack): pure builders for box run, exec, override, proxy"
     fn admission_respects_budget_count_and_repo_cap() {
         let stack = compose_repo().stack.unwrap(); // max_boxes 2
         let l = Limits { budget: 13 << 30, max: 2 };
-        assert!(matches!(admit(&[], "aym", &stack, 10 << 30, &l), Admit::Volume(v) if v == "dat-boxcache-aym-0"));
-        let one = [info("A", "aym", 10, "dat-boxcache-aym-0")];
-        assert!(matches!(admit(&one, "aym", &stack, 10 << 30, &l), Admit::Wait(r) if r.contains("budget")));
-        assert!(matches!(admit(&one, "aym", &stack, 3 << 30, &l), Admit::Volume(v) if v == "dat-boxcache-aym-1"));
+        assert!(matches!(admit(&[], "atlas", &stack, 10 << 30, &l), Admit::Volume(v) if v == "dat-boxcache-atlas-0"));
+        let one = [info("A", "atlas", 10, "dat-boxcache-atlas-0")];
+        assert!(matches!(admit(&one, "atlas", &stack, 10 << 30, &l), Admit::Wait(r) if r.contains("budget")));
+        assert!(matches!(admit(&one, "atlas", &stack, 3 << 30, &l), Admit::Volume(v) if v == "dat-boxcache-atlas-1"));
         let two = [info("A", "calc", 1, "dat-boxcache-calc-0"), info("B", "calc", 1, "dat-boxcache-calc-1")];
-        assert!(matches!(admit(&two, "aym", &stack, 1 << 30, &l), Admit::Wait(r) if r.contains("boxes running")));
+        assert!(matches!(admit(&two, "atlas", &stack, 1 << 30, &l), Admit::Wait(r) if r.contains("boxes running")));
         let roomy = Limits { budget: 64 << 30, max: 5 };
-        let mine = [info("A", "aym", 1, "dat-boxcache-aym-0"), info("B", "aym", 1, "dat-boxcache-aym-1")];
-        assert!(matches!(admit(&mine, "aym", &stack, 1 << 30, &roomy), Admit::Wait(r) if r.contains("max_boxes")));
+        let mine = [info("A", "atlas", 1, "dat-boxcache-atlas-0"), info("B", "atlas", 1, "dat-boxcache-atlas-1")];
+        assert!(matches!(admit(&mine, "atlas", &stack, 1 << 30, &roomy), Admit::Wait(r) if r.contains("max_boxes")));
     }
 
     #[test]
@@ -682,8 +682,8 @@ In `stack.rs` `mod tests`:
     #[test]
     fn image_source_resolution() {
         use crate::profile::PreloadImage;
-        let built = PreloadImage::Built { image: "ssp-app".into(), context: "_docker/app".into(), build_args: [("DOCKER_UID".into(), "1000".into())].into() };
-        let plain = PreloadImage::Plain("ssp-rabbit".into());
+        let built = PreloadImage::Built { image: "atlas-app".into(), context: "_docker/app".into(), build_args: [("DOCKER_UID".into(), "1000".into())].into() };
+        let plain = PreloadImage::Plain("atlas-rabbit".into());
         // exact label match wins, even if the context changed
         assert_eq!(resolve_source(&built, Some("sha256:l".into()), Some("sha256:x".into()), true).unwrap(), ImageSource::Host("sha256:l".into()));
         // unchanged context: the host's latest
@@ -692,7 +692,7 @@ In `stack.rs` `mod tests`:
         assert!(matches!(resolve_source(&built, None, Some("sha256:x".into()), true).unwrap(), ImageSource::Build { context, .. } if context == "_docker/app"));
         assert_eq!(resolve_source(&plain, None, Some("sha256:r".into()), true).unwrap(), ImageSource::Host("sha256:r".into()));
         let err = resolve_source(&plain, None, None, false).unwrap_err().to_string();
-        assert!(err.contains("ssp-rabbit") && err.contains("README"), "{err}");
+        assert!(err.contains("atlas-rabbit") && err.contains("README"), "{err}");
         assert!(resolve_source(&built, None, None, false).is_err());
     }
 ```
@@ -1629,11 +1629,11 @@ git commit -m "feat(stack): run gates in boxes for stack repos; reap idle boxes"
 ```rust
     #[test]
     fn image_build_hints_label_the_context() {
-        let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [ssp-rabbit, {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
-        let hints = image_hints(&repo, Path::new("/src/aym"));
+        let repo: Repo = serde_yaml::from_str("vcs: local\nstack: {compose: c.yml, service: app, preload_images: [atlas-rabbit, {image: atlas-app, context: _docker/app, build_args: {DOCKER_UID: '1000'}}]}").unwrap();
+        let hints = image_hints(&repo, Path::new("/src/atlas"));
         assert_eq!(hints, [
-            "docker image inspect ssp-rabbit >/dev/null  # build it as the project's README says".to_string(),
-            "docker build --label dat.context=$(git -C '/src/aym' rev-parse HEAD:'_docker/app') --build-arg 'DOCKER_UID=1000' -t ssp-app '/src/aym/_docker/app'".into(),
+            "docker image inspect atlas-rabbit >/dev/null  # build it as the project's README says".to_string(),
+            "docker build --label dat.context=$(git -C '/src/atlas' rev-parse HEAD:'_docker/app') --build-arg 'DOCKER_UID=1000' -t atlas-app '/src/atlas/_docker/app'".into(),
         ]);
     }
 ```
@@ -1817,7 +1817,7 @@ git commit -m "feat(stack): dat stack CLI and doctor checks for box repos"
 
 ---
 
-### Task 9: aym recipe, two-box acceptance script, docs
+### Task 9: atlas recipe, two-box acceptance script, docs
 
 **Files:**
 - Create: `scripts/box-acceptance.sh`
@@ -1833,23 +1833,23 @@ git commit -m "feat(stack): dat stack CLI and doctor checks for box repos"
 
 ```bash
 #!/usr/bin/env bash
-# Two-box aym acceptance test (docs/superpowers/specs/2026-10-26-stack-boxes-design.md §8).
-# Needs: Sysbox, dat/box, aym's ssp-* images on this host, an aym checkout (AYM_SRC),
+# Two-box atlas acceptance test (docs/superpowers/specs/2026-10-26-stack-boxes-design.md §8).
+# Needs: Sysbox, dat/box, atlas's atlas-* images on this host, an atlas checkout (ATLAS_SRC),
 # and data/worktrees on a nosuid,nodev mount. Uses profile e2e with a temporary local
 # repos.yaml (backed up and restored). Usage: scripts/box-acceptance.sh
 set -euo pipefail
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-AYM_SRC=${AYM_SRC:-$HOME/Projects/r2b2/aym}
+ATLAS_SRC=${ATLAS_SRC:-$HOME/Projects/acme/atlas}
 export DAT_PROFILE=e2e
 DAT="$ROOT/target/release/dat"
 WT="$ROOT/data/worktrees"
 LOCAL="$ROOT/config/local/e2e"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 step() { echo; echo "== $*"; }
-box_id() { docker exec "dat-box-$1" docker image inspect -f '{{.Id}}' ssp-app:latest; }
+box_id() { docker exec "dat-box-$1" docker image inspect -f '{{.Id}}' atlas-app:latest; }
 
 cargo build -q --release -p dat
-[ -d "$AYM_SRC/.git" ] || fail "AYM_SRC=$AYM_SRC is not a checkout"
+[ -d "$ATLAS_SRC/.git" ] || fail "ATLAS_SRC=$ATLAS_SRC is not a checkout"
 mkdir -p "$WT" "$LOCAL"
 findmnt -n -o OPTIONS -T "$WT" | grep -q nosuid || fail "$WT is not nosuid,nodev; run dat doctor"
 
@@ -1858,14 +1858,14 @@ restore() {
   for k in ACC-A ACC-B ACC-C; do "$DAT" stack down "$k" >/dev/null 2>&1 || true; done
   rm -f "$LOCAL/repos.yaml"
   [ -f "$LOCAL/repos.yaml.acceptance-bak" ] && mv "$LOCAL/repos.yaml.acceptance-bak" "$LOCAL/repos.yaml"
-  for k in ACC-A ACC-B ACC-C; do git -C "$AYM_SRC" worktree remove --force "$WT/$k" 2>/dev/null || true; done
-  git -C "$AYM_SRC" branch -D acc-dockerfile >/dev/null 2>&1 || true
+  for k in ACC-A ACC-B ACC-C; do git -C "$ATLAS_SRC" worktree remove --force "$WT/$k" 2>/dev/null || true; done
+  git -C "$ATLAS_SRC" branch -D acc-dockerfile >/dev/null 2>&1 || true
 }
 trap restore EXIT
 cat > "$LOCAL/repos.yaml" <<EOF
-aym:
+atlas:
   vcs: local
-  source: $AYM_SRC
+  source: $ATLAS_SRC
   base: master
   stack:
     compose: docker-compose.yml
@@ -1875,57 +1875,57 @@ aym:
     memory: 6g
     cpus: 4
     preload_images:
-      - ssp-rabbit
-      - ssp-assets
-      - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "$(id -u)"}}
+      - atlas-rabbit
+      - atlas-assets
+      - {image: atlas-app, context: _docker/app, build_args: {DOCKER_UID: "$(id -u)"}}
     files: [.env, .env.local, "backend/src/**/config.local.neon"]
     prepare: |
       mkdir -p .worktrees.d && chown $(id -u):$(id -g) .worktrees.d
       docker network inspect intranet >/dev/null 2>&1 || docker network create --subnet 172.21.0.0/16 intranet
   commands:
-    test: php -d xdebug.mode=off vendor/bin/codecept run unit && php -d xdebug.mode=off vendor/bin/codecept run functional tests/functional/mailing/MailingDumpCest.php
+    test: php -d xdebug.mode=off vendor/bin/codecept run unit && php -d xdebug.mode=off vendor/bin/codecept run functional tests/functional/ExampleCest.php
 EOF
 
 step "worktrees: A and C on master, B with a changed _docker/app/Dockerfile"
-BASE=$(git -C "$AYM_SRC" rev-parse master)
-git -C "$AYM_SRC" worktree add -q -f --detach "$WT/ACC-A" "$BASE"
-git -C "$AYM_SRC" worktree add -q -f --detach "$WT/ACC-C" "$BASE"
-git -C "$AYM_SRC" worktree add -q -f -b acc-dockerfile "$WT/ACC-B" "$BASE"
+BASE=$(git -C "$ATLAS_SRC" rev-parse master)
+git -C "$ATLAS_SRC" worktree add -q -f --detach "$WT/ACC-A" "$BASE"
+git -C "$ATLAS_SRC" worktree add -q -f --detach "$WT/ACC-C" "$BASE"
+git -C "$ATLAS_SRC" worktree add -q -f -b acc-dockerfile "$WT/ACC-B" "$BASE"
 echo 'LABEL dat.acceptance="b"' >> "$WT/ACC-B/_docker/app/Dockerfile"
 git -C "$WT/ACC-B" -c user.name=acc -c user.email=acc@example.invalid commit -qam "acceptance: change app Dockerfile"
-for k in ACC-A ACC-B ACC-C; do rsync -a "$AYM_SRC/backend/vendor" "$WT/$k/backend/"; done
-HOST_ID=$(docker image inspect -f '{{.Id}}' ssp-app:latest)
+for k in ACC-A ACC-B ACC-C; do rsync -a "$ATLAS_SRC/backend/vendor" "$WT/$k/backend/"; done
+HOST_ID=$(docker image inspect -f '{{.Id}}' atlas-app:latest)
 HOST_IDS_BEFORE=$(docker images --no-trunc -q | sort | md5sum)
 
 step "1+2: two boxes at once; A preloads, B builds"
-"$DAT" stack gate aym test --worktree "$WT/ACC-A" --base "$BASE" > /tmp/acc-A.log 2>&1 & PA=$!
-"$DAT" stack gate aym test --worktree "$WT/ACC-B" --base "$BASE" > /tmp/acc-B.log 2>&1 & PB=$!
+"$DAT" stack gate atlas test --worktree "$WT/ACC-A" --base "$BASE" > /tmp/acc-A.log 2>&1 & PA=$!
+"$DAT" stack gate atlas test --worktree "$WT/ACC-B" --base "$BASE" > /tmp/acc-B.log 2>&1 & PB=$!
 wait $PA || { tail -40 /tmp/acc-A.log; fail "A failed"; }
 wait $PB || { tail -40 /tmp/acc-B.log; fail "B failed"; }
-grep -E -q '"id":"[^"]*","image":"ssp-app","source":"host"' /tmp/acc-A.log || fail "A did not preload ssp-app from the host"
-grep -E -q '"context":"_docker/app","image":"ssp-app","source":"build"' /tmp/acc-B.log || fail "B did not build ssp-app in its box"
-[ "$(box_id ACC-A)" = "$HOST_ID" ] || fail "A's ssp-app differs from the host's"
-[ "$(box_id ACC-B)" != "$HOST_ID" ] || fail "B uses the host's ssp-app despite its Dockerfile change"
+grep -E -q '"id":"[^"]*","image":"atlas-app","source":"host"' /tmp/acc-A.log || fail "A did not preload atlas-app from the host"
+grep -E -q '"context":"_docker/app","image":"atlas-app","source":"build"' /tmp/acc-B.log || fail "B did not build atlas-app in its box"
+[ "$(box_id ACC-A)" = "$HOST_ID" ] || fail "A's atlas-app differs from the host's"
+[ "$(box_id ACC-B)" != "$HOST_ID" ] || fail "B uses the host's atlas-app despite its Dockerfile change"
 [ "$(docker images --no-trunc -q | sort | md5sum)" = "$HOST_IDS_BEFORE" ] || fail "host image store changed"
 
 step "4: a third box waits while A and B are up"
-timeout 40 "$DAT" stack gate aym test --worktree "$WT/ACC-C" --base "$BASE" > /tmp/acc-C.log 2>&1 || true
+timeout 40 "$DAT" stack gate atlas test --worktree "$WT/ACC-C" --base "$BASE" > /tmp/acc-C.log 2>&1 || true
 grep -q box_waiting /tmp/acc-C.log || fail "third box did not wait"
 
 step "3: reuse after recreation"
 "$DAT" stack down ACC-A; "$DAT" stack down ACC-B
-"$DAT" stack gate aym test --worktree "$WT/ACC-A" --base "$BASE" > /tmp/acc-A2.log 2>&1 || fail "A rerun failed"
-grep -q '"copied":false' /tmp/acc-A2.log || fail "A copied ssp-app again"
-"$DAT" stack gate aym test --worktree "$WT/ACC-B" --base "$BASE" > /tmp/acc-B2.log 2>&1 || fail "B rerun failed"
+"$DAT" stack gate atlas test --worktree "$WT/ACC-A" --base "$BASE" > /tmp/acc-A2.log 2>&1 || fail "A rerun failed"
+grep -q '"copied":false' /tmp/acc-A2.log || fail "A copied atlas-app again"
+"$DAT" stack gate atlas test --worktree "$WT/ACC-B" --base "$BASE" > /tmp/acc-B2.log 2>&1 || fail "B rerun failed"
 grep -h '"phases"' /tmp/acc-A.log /tmp/acc-A2.log /tmp/acc-B.log /tmp/acc-B2.log
 
-step "5: hygiene, a master run on B's volume drops B's built ssp-app"
+step "5: hygiene, a master run on B's volume drops B's built atlas-app"
 VOL_B=$(docker inspect -f '{{index .Config.Labels "dat.boxcache"}}' dat-box-ACC-B)
 "$DAT" stack down ACC-B                 # A keeps its volume, so C must lease B's
-"$DAT" stack gate aym test --worktree "$WT/ACC-C" --base "$BASE" > /tmp/acc-C2.log 2>&1 || fail "C failed"
+"$DAT" stack gate atlas test --worktree "$WT/ACC-C" --base "$BASE" > /tmp/acc-C2.log 2>&1 || fail "C failed"
 [ "$(docker inspect -f '{{index .Config.Labels "dat.boxcache"}}' dat-box-ACC-C)" = "$VOL_B" ] || fail "C did not lease B's volume"
-[ "$(docker exec dat-box-ACC-C docker images -q ssp-app | wc -l)" = 1 ] || fail "stale ssp-app versions left in $VOL_B"
-[ "$(box_id ACC-C)" = "$HOST_ID" ] || fail "C runs B's ssp-app"
+[ "$(docker exec dat-box-ACC-C docker images -q atlas-app | wc -l)" = 1 ] || fail "stale atlas-app versions left in $VOL_B"
+[ "$(box_id ACC-C)" = "$HOST_ID" ] || fail "C runs B's atlas-app"
 
 step "6: host safety after teardown"
 "$DAT" stack down ACC-A; "$DAT" stack down ACC-C
@@ -1948,7 +1948,7 @@ Prerequisites (one-time, you run them):
 - `! sudo mount --bind -o nosuid,nodev data/worktrees data/worktrees`, run from the repo
   root after `mkdir -p data/worktrees`
 - `docker build -t dat/box images/box`
-- aym's `ssp-*` images, which already exist on this host
+- atlas's `atlas-*` images, which already exist on this host
 
 Run: `scripts/box-acceptance.sh 2>&1 | tail -30`
 Expected: `ACCEPTANCE PASSED`, plus `box_up` phase timings for the cold and warm runs.
@@ -1956,7 +1956,7 @@ Record the timings for the PR description.
 
 If step 1 fails on ClickHouse, check that `override.yml` in `data/boxes/ACC-A/` lists every
 service with the tmpfs masks. If `files:` fails with "matched nothing", adjust the glob
-list in the script to the config paths in the aym checkout.
+list in the script to the config paths in the atlas checkout.
 
 - [ ] **Step 3: Docs**
 
@@ -1982,7 +1982,7 @@ and the box removed (`box_down`) once the run reaches `CI_WAIT`.
 
 ```bash
 git add scripts/box-acceptance.sh docs/MANUAL.md docs/HOW_IT_WORKS.md .claude/skills/dat-sandbox-e2e/SKILL.md
-git commit -m "docs(stack): manual, how-it-works, e2e notes and two-box aym acceptance"
+git commit -m "docs(stack): manual, how-it-works, e2e notes and two-box atlas acceptance"
 ```
 
 ---
@@ -2001,7 +2001,7 @@ Spec coverage:
 | §5 gate flow | 7 |
 | §6 host safety | 5, 6, 8 |
 | §7 doctor | 8 |
-| §8 tests | 1–9; the aym acceptance is 9 |
+| §8 tests | 1–9; the atlas acceptance is 9 |
 
 Known trade-offs written into the plan:
 - The admission lock only covers processes that share one `DAT_ROOT`. Two different roots

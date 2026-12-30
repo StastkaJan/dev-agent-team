@@ -40,7 +40,7 @@ The config grammar leaves room for both of the last two later.
 # config/local/<profile>/profile.yaml
 run_on: local          # profile default; `local` when unset
 # config/local/<profile>/repos.yaml
-aym:
+atlas:
   run_on: desk-pc      # overrides the profile default for this repo
 ```
 - **Values:** `local`, or the name of a configured worker. Plan 3 may later add `any` or

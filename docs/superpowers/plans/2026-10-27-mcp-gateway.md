@@ -403,8 +403,8 @@ servers:
         limits:
           args: { limit: { max: 500, default: 100 } }
           time_range: { start: start, end: end, unit: ns, max: 6h, default: 1h }
-  aym:
-    url: https://aym.example.com/api/mcp
+  atlas:
+    url: https://atlas.example.com/api/mcp
     auth: { oauth: { scopes: [read] } }
     tools: { some_read_tool: {} }
 prefetch:
@@ -417,7 +417,7 @@ prefetch:
         let q = &loki.tools["query_logs"].limits;
         assert_eq!(q.args["limit"], NumLimit { max: 500, default: Some(100) });
         assert_eq!(q.time_range.as_ref().unwrap().unit, TimeUnit::Ns);
-        assert!(matches!(&c.servers["aym"].auth, Auth::Oauth(o) if o.scopes == ["read"]));
+        assert!(matches!(&c.servers["atlas"].auth, Auth::Oauth(o) if o.scopes == ["read"]));
         assert_eq!(c.prefetch["log_snapshot"][0].name, "now");
         let none: ServerCfg = serde_yaml::from_str("url: http://x\ntools: {}").unwrap();
         assert_eq!(none.auth, Auth::None);
@@ -1931,38 +1931,38 @@ The MCP endpoint `/mcp` accepts `Bearer a1` or `Bearer a2` only.
 #[tokio::test]
 async fn oauth_login_refresh_and_needs_login() {
     let up = fake::start_oauth().await;
-    let g = fake::Gateway::start_oauth(&up, json!({"job": "j4", "role": "r", "tools": {"aym": ["query"]}, "max_calls": 9})).await;
+    let g = fake::Gateway::start_oauth(&up, json!({"job": "j4", "role": "r", "tools": {"atlas": ["query"]}, "max_calls": 9})).await;
     let c = reqwest::Client::new();
     let h: Value = c.get(format!("{}/healthz", g.host)).bearer_auth(&g.host_token).send().await.unwrap().json().await.unwrap();
-    assert_eq!(h["aym"], "needs_login");
+    assert_eq!(h["atlas"], "needs_login");
 
-    let s: Value = c.post(format!("{}/oauth/aym/start", g.host)).bearer_auth(&g.host_token)
+    let s: Value = c.post(format!("{}/oauth/atlas/start", g.host)).bearer_auth(&g.host_token)
         .json(&json!({"redirect_uri": "http://127.0.0.1:9/cb"})).send().await.unwrap().json().await.unwrap();
     assert_eq!(s["origins"], json!([up.origin()]));
     let (code, state) = up.authorize(s["authorize_url"].as_str().unwrap()).await; // follows the URL, returns code+state
     // wrong origin confirmation is refused
-    let bad = c.post(format!("{}/oauth/aym/finish", g.host)).bearer_auth(&g.host_token)
+    let bad = c.post(format!("{}/oauth/atlas/finish", g.host)).bearer_auth(&g.host_token)
         .json(&json!({"code": code, "state": state, "accepted_origins": ["https://evil"]})).send().await.unwrap();
     assert_eq!(bad.status(), 400);
-    let ok = c.post(format!("{}/oauth/aym/finish", g.host)).bearer_auth(&g.host_token)
+    let ok = c.post(format!("{}/oauth/atlas/finish", g.host)).bearer_auth(&g.host_token)
         .json(&json!({"code": code, "state": state, "accepted_origins": [up.origin()]})).send().await.unwrap();
     assert_eq!(ok.status(), 200);
-    let file = g.dir.path().join("oauth/aym.json");
+    let file = g.dir.path().join("oauth/atlas.json");
     assert!(std::fs::read_to_string(&file).unwrap().contains("r1"));
 
     // a call works; after expiry the gateway refreshes (rotation persisted)
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    let (_, v) = rpc(&format!("{}/aym", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    let (_, v) = rpc(&format!("{}/atlas", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
     assert_ne!(v["result"]["isError"], true, "{v}");
     assert!(std::fs::read_to_string(&file).unwrap().contains("r2"));
 
     // revoke → needs_login and the §7 text
     up.revoke();
     tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-    let (_, v) = rpc(&format!("{}/aym", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
-    assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("authorization for 'aym' expired"));
+    let (_, v) = rpc(&format!("{}/atlas", g.agent), Some(&g.key), "tools/call", json!({"name": "query", "arguments": {}})).await;
+    assert!(v["result"]["content"][0]["text"].as_str().unwrap().contains("authorization for 'atlas' expired"));
     let h: Value = c.get(format!("{}/healthz", g.host)).bearer_auth(&g.host_token).send().await.unwrap().json().await.unwrap();
-    assert_eq!(h["aym"], "needs_login");
+    assert_eq!(h["atlas"], "needs_login");
 }
 ```
 
@@ -3157,8 +3157,8 @@ Follow the existing doctor list's markup and classes in the same file (around li
 - [ ] **Step 3: Check it visually**
 
 Use the `dat-ui-screenshot` skill with a mocked `mcp_status` that returns
-`{"aym": "needs_login", "loki": "ok"}`.
-Expected: two rows, and a "Log in" button on `aym`.
+`{"atlas": "needs_login", "loki": "ok"}`.
+Expected: two rows, and a "Log in" button on `atlas`.
 
 - [ ] **Step 4: Commit**
 
@@ -3369,19 +3369,19 @@ Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"
 - **`HOW_IT_WORKS.md`**: one paragraph on the gateway and prefetch, linking the spec.
 
 - [ ] **Step 2: Manual acceptance checklist** (`scripts/mcp-acceptance.md`), run against
-  `https://aym.example.com/api/mcp`:
+  `https://atlas.example.com/api/mcp`:
 
 ```markdown
 # MCP gateway manual acceptance (spec §11)
 
-1. Add `aym` to `config/local/<profile>/mcp.yaml` with `auth: {oauth: {scopes: [...]}}` and one read tool.
-2. `dat mcp login aym`: origins listed and confirmed, browser login, "Logged in".
-3. `dat mcp status`: `aym ok`.
-4. `dat run <role-with-mcp:[aym:<tool>]> --input '{}' --model haiku`: one granted call in data/mcp/audit/<job>.jsonl.
-5. Wait for access-token expiry, run again: call succeeds; data/mcp/oauth/aym.json has a new token.
-6. Revoke the grant on the aym side; run again: job fails before start; `dat mcp status` shows
-   `needs_login`; one inbox item "Re-authorize aym".
-7. `dat mcp login aym` again: the inbox item closes on the next job or serve tick.
+1. Add `atlas` to `config/local/<profile>/mcp.yaml` with `auth: {oauth: {scopes: [...]}}` and one read tool.
+2. `dat mcp login atlas`: origins listed and confirmed, browser login, "Logged in".
+3. `dat mcp status`: `atlas ok`.
+4. `dat run <role-with-mcp:[atlas:<tool>]> --input '{}' --model haiku`: one granted call in data/mcp/audit/<job>.jsonl.
+5. Wait for access-token expiry, run again: call succeeds; data/mcp/oauth/atlas.json has a new token.
+6. Revoke the grant on the atlas side; run again: job fails before start; `dat mcp status` shows
+   `needs_login`; one inbox item "Re-authorize atlas".
+7. `dat mcp login atlas` again: the inbox item closes on the next job or serve tick.
 ```
 
 - [ ] **Step 3: Full test run**

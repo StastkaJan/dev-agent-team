@@ -78,7 +78,7 @@ if (location.search.includes('dark')) document.documentElement.classList.add('da
   <h4>Admin</h4>
   <a href="#usage" data-r="usage">Usage</a>
   <a href="#settings" data-r="settings">Settings</a>
-  <div class="foot">● serve · home-pc<br>workspace: r2b2</div>
+  <div class="foot">● serve · home-pc<br>workspace: acme</div>
 </aside>
 </template>
 
@@ -281,7 +281,7 @@ if (location.search.includes('dark')) document.documentElement.classList.add('da
   <h1>Settings</h1>
   <div class="tabs" data-set="settings" data-tab="1"></div>
   <table><thead><tr><th>Connection</th><th>Kind</th><th>Login</th><th>Repos</th><th>Status</th><th></th></tr></thead><tbody>
-    <tr><td>r2b2 Jira</td><td>tracker · Jira</td><td>acli login</td><td>—</td><td><span class="chip ok">ok</span></td><td><button>Test</button></td></tr>
+    <tr><td>acme Jira</td><td>tracker · Jira</td><td>acli login</td><td>—</td><td><span class="chip ok">ok</span></td><td><button>Test</button></td></tr>
     <tr><td>GitHub</td><td>VC · GitHub</td><td><code>gh</code> login</td><td>3</td><td><span class="chip ok">ok</span></td><td><button>Test</button></td></tr>
     <tr><td>Bitbucket</td><td>VC · Bitbucket</td><td>token</td><td>1</td><td><span class="chip er">expired</span></td><td><button class="primary">Re-enter token</button></td></tr>
   </tbody></table>
@@ -297,13 +297,13 @@ if (location.search.includes('dark')) document.documentElement.classList.add('da
     <div class="card plain"><h2>Member</h2>
       <table><tbody>
         <tr><td class="muted">Handle</td><td>jan</td></tr>
-        <tr><td class="muted">Org</td><td>r2b2 · member token <span class="chip ok">valid · 41 days</span></td></tr>
+        <tr><td class="muted">Org</td><td>acme · member token <span class="chip ok">valid · 41 days</span></td></tr>
         <tr><td class="muted">Identity on PRs and comments</td><td>Jan Šťástka (GitHub, Jira)</td></tr>
         <tr><td class="muted">Data dir</td><td><code>~/.dat/data</code></td></tr>
       </tbody></table></div>
     <div class="card plain"><h2>Team profile</h2>
       <table><tbody>
-        <tr><td class="muted">Source</td><td><code>git@github.com:r2b2/dat-team-profile</code></td></tr>
+        <tr><td class="muted">Source</td><td><code>git@github.com:acme/dat-team-profile</code></td></tr>
         <tr><td class="muted">Fetched</td><td>4 min ago <span class="chip ok">ok</span> · cached for offline</td></tr>
         <tr><td class="muted">Check floor</td><td>plan_approve, local_review <span class="chip">locked</span></td></tr>
         <tr><td class="muted">Forbidden routes</td><td>none</td></tr>
@@ -414,7 +414,7 @@ if (location.search.includes('dark')) document.documentElement.classList.add('da
   <table><thead><tr><th>Machine</th><th>Link</th><th>Slots</th><th>Capabilities</th><th>Version</th><th>Status</th><th></th></tr></thead><tbody>
     <tr><td><b>home-pc</b> <span class="small muted">this machine</span></td><td>local socket</td><td>2 / 4</td><td class="small">16 cpu · 32 GB · docker</td><td>0.9.0</td><td><span class="chip ok">ok</span></td><td><button>Details</button></td></tr>
     <tr><td><b>wsl-box</b></td><td>via direct · 100.84.2.17</td><td>0 / 2</td><td class="small">8 cpu · 16 GB · docker</td><td>0.9.0</td><td><span class="chip wt">relay unreachable</span></td><td><button>Details</button></td></tr>
-    <tr><td><b>build-01</b> <span class="small muted">shared · r2b2</span></td><td>via relay</td><td>1 / 2 yours</td><td class="small">32 cpu · 64 GB · docker</td><td>0.8.4</td><td><span class="chip wt">updating to 0.9.0 · health check</span></td><td><button>Details</button></td></tr>
+    <tr><td><b>build-01</b> <span class="small muted">shared · acme</span></td><td>via relay</td><td>1 / 2 yours</td><td class="small">32 cpu · 64 GB · docker</td><td>0.8.4</td><td><span class="chip wt">updating to 0.9.0 · health check</span></td><td><button>Details</button></td></tr>
     <tr><td><b>old-laptop</b></td><td>—</td><td>—</td><td class="small">—</td><td>0.7.1</td><td><span class="chip er">key changed · re-pair</span></td><td><button>Remove</button></td></tr>
   </tbody></table>
   <div class="small er">old-laptop: the machine's key no longer matches the pinned key. Compare the fingerprint on the machine before you re-pair.</div>

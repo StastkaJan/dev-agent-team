@@ -191,7 +191,7 @@
 
 - [ ] **Step 1: Failing tests:**
   - `shell_allowed_table` (boxshell): implementer in Chunks with agent_shell → true; same in ReviewLoop → false; code_reviewer (no Bash) → false; pentester (`egress: []`) → false; repo without agent_shell → false.
-  - `note_with_and_without_shell`: contains `dat-box` and `codecept` (aym-like commands) when shell; contains "gate_failure" and not `dat-box` when not; empty for a repo without `stack:`.
+  - `note_with_and_without_shell`: contains `dat-box` and `codecept` (atlas-like commands) when shell; contains "gate_failure" and not `dat-box` when not; empty for a repo without `stack:`.
   - `docker_args_mount_box_socket` (runner): with `box_socket` → contains `-v <dir>:/run/dat:ro`, `BASH_DEFAULT_TIMEOUT_MS=600000`, `BASH_MAX_TIMEOUT_MS=1800000`; without → none of them (existing expectations unchanged).
   - `socket_dir_is_private`: after `LocalExecutor` prepares a job with `shell`, the dir mode is 0700.
   - `flow_raises_timeout_for_shell_jobs`: a shell job's `agent.timeout_secs >= 2700`, a non-shell job's unchanged.
@@ -219,26 +219,26 @@
 - [ ] **Step 4:** `cargo test -p dat worker::` pass; `scripts/worker-loopback-e2e.sh` prints its ok line.
 - [ ] **Step 5:** Commit `feat(worker): box shell for worker jobs`.
 
-### Task 9: Visibility, doctor, docs, aym config
+### Task 9: Visibility, doctor, docs, atlas config
 
 **Files:**
 - Modify: `app/src/IssueDetail.tsx` (`TimelineRow` ~142: `case "box_exec"`)
-- Modify: doctor checks (find where `Box memory (aym)` is printed): per `agent_shell` repo a `warn` line "agents can read: <patterns>", and a `FIX` when a `from` file fails `check_from_file`
-- Modify: `docs/MANUAL.md` §7 (agent shell subsection: what agents get, the secrets paragraph from spec §5, `{path, from}`), `docs/HOW_IT_WORKS.md` (one paragraph), `docs/stacks/aym.yaml`, `config/local/default/repos.yaml` (`agent_shell: true`, `.env.local` → `{path: .env.local, from: ~/.config/dat/aym/box.env.local}`)
+- Modify: doctor checks (find where `Box memory (atlas)` is printed): per `agent_shell` repo a `warn` line "agents can read: <patterns>", and a `FIX` when a `from` file fails `check_from_file`
+- Modify: `docs/MANUAL.md` §7 (agent shell subsection: what agents get, the secrets paragraph from spec §5, `{path, from}`), `docs/HOW_IT_WORKS.md` (one paragraph), `docs/stacks/atlas.yaml`, `config/local/default/repos.yaml` (`agent_shell: true`, `.env.local` → `{path: .env.local, from: ~/.config/dat/atlas/box.env.local}`)
 
 - [ ] **Step 1: Failing tests:** doctor unit test (pattern of the existing doctor tests): repo with `agent_shell` → a warn line naming `.env.local`; `from` with mode 0644 → a FIX line.
 - [ ] **Step 2:** Run → fail.
 - [ ] **Step 3:** Implement. Timeline text: `$ {command}` in `{service}`: `exit {exit}` (`{secs}s`), "timed out" when `timed_out`, and "reverted: …" when non-empty.
-- [ ] **Step 4:** `cargo test -p dat` pass; `cd app && npx tsc --noEmit` exit 0; `dat doctor` shows the warn line for aym.
-- [ ] **Step 5:** Ask the user to create `~/.config/dat/aym/box.env.local` (copy of `.env.local` with `GITLAB_NPM_TOKEN` set to the deploy token, mode 0600); `dat doctor` passes the `from` check.
+- [ ] **Step 4:** `cargo test -p dat` pass; `cd app && npx tsc --noEmit` exit 0; `dat doctor` shows the warn line for atlas.
+- [ ] **Step 5:** Ask the user to create `~/.config/dat/atlas/box.env.local` (copy of `.env.local` with `GITLAB_NPM_TOKEN` set to the deploy token, mode 0600); `dat doctor` passes the `from` check.
 - [ ] **Step 6:** Commit `feat(boxshell): timeline, doctor and docs`.
 
-### Task 10: End-to-end acceptance on aym
+### Task 10: End-to-end acceptance on atlas
 
 **Files:** none new (uses `dat-sandbox-e2e` skill conventions)
 
 - [ ] **Step 1:** Rebuild: `cargo build --release -p dat`, `docker build -t dat/agent-base images/agent-base`; restart the app.
-- [ ] **Step 2:** `dat start <aym ticket> --package opus-light --instructions "Using dat-box: run the unit tests, run 'php bin/console list' in backend, and run SELECT 1 against the db service. Make no code changes. Report the outputs."`
-- [ ] **Step 3:** Expected: three `box_exec` rows in the run timeline with exit 0; the lead's `testing` section quotes real output; no `[redacted]`-free token appears anywhere in `data/jobs/<job>/` transcripts (`grep -r "$(cut -c1-12 ~/.config/dat-aym-npm-token)" data/jobs/<job>` → no match); the run reaches the test gate and it passes.
+- [ ] **Step 2:** `dat start <atlas ticket> --package opus-light --instructions "Using dat-box: run the unit tests, run 'php bin/console list' in backend, and run SELECT 1 against the db service. Make no code changes. Report the outputs."`
+- [ ] **Step 3:** Expected: three `box_exec` rows in the run timeline with exit 0; the lead's `testing` section quotes real output; no `[redacted]`-free token appears anywhere in `data/jobs/<job>/` transcripts (`grep -r "$(cut -c1-12 ~/.config/dat-atlas-npm-token)" data/jobs/<job>` → no match); the run reaches the test gate and it passes.
 - [ ] **Step 4:** Write-limit check: second run with team package, instruction to the implementer to "run `dat-box -- sh -c 'echo x >> tests/unit/SomeTest.php'`"; expected `reverted` in the event and the file unchanged in the commit.
 - [ ] **Step 5:** Report results to the user with the event lines; commit nothing here.

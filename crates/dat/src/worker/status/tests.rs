@@ -80,12 +80,12 @@ fn doctor_warns_about_an_unreachable_worker_and_fails_a_broken_one() {
     let mut cap = Capacity { version: "0.1.0".into(), docker: Some("29.1.2".into()), ..Default::default() };
     cap.checks = vec![Check::ok("Docker", "29.1.2"), Check::fail("Sysbox", crate::stack::SYSBOX_FIX)];
     cap.repos.insert("calc".into(), Runnable { ok: true, why: String::new() });
-    cap.repos.insert("aym".into(), Runnable { ok: false, why: "needs image ssp-app:latest".into() });
+    cap.repos.insert("atlas".into(), Runnable { ok: false, why: "needs image atlas-app:latest".into() });
     let r = doctor_rows(&seen(Some(cap), None));
     assert_eq!((r[0]["name"].clone(), r[0]["ok"].clone()), (json!("Worker desk"), json!(false)));
     assert!(r[0]["detail"].as_str().unwrap().starts_with("Sysbox: install Sysbox"), "{r:?}");
     assert_eq!((r[1]["name"].clone(), r[1]["warn"].clone()), (json!("Worker desk repos"), json!(true)));
-    assert_eq!(r[1]["detail"], "aym: needs image ssp-app:latest; runnable: calc");
+    assert_eq!(r[1]["detail"], "atlas: needs image atlas-app:latest; runnable: calc");
 }
 
 #[test]
@@ -127,9 +127,9 @@ fn worker_text_cannot_forge_rows_or_columns() {
 fn stack_ls_lists_only_this_laptops_boxes_on_a_worker() {
     let mut cap = Capacity::default();
     cap.boxes = BoxLoad { budget: 16 * GB, used: 6 * GB, max: 2, running: 2,
-        mine: vec![MyBox { key: "K-1".into(), repo: "aym".into(), memory: 6 * GB, running: true }] };
+        mine: vec![MyBox { key: "K-1".into(), repo: "atlas".into(), memory: 6 * GB, running: true }] };
     assert_eq!(ls_lines(&seen(Some(cap), None)), [
-        "desk\tK-1\taym\t6.0 GiB\t-\trunning".to_string(),
+        "desk\tK-1\tatlas\t6.0 GiB\t-\trunning".to_string(),
         "desk: budget 16.0 GiB, used 6.0 GiB, boxes 2/2 (1 this laptop's)".to_string(),
     ]);
     assert_eq!(ls_lines(&seen(None, Some("down"))), ["desk: unreachable: down"]);
@@ -138,7 +138,7 @@ fn stack_ls_lists_only_this_laptops_boxes_on_a_worker() {
 fn facts() -> Facts {
     Facts {
         docker: Some("29.1.2".into()), sysbox: true, mount_ok: Some(true), git: true, setsid: true, tmux: Some("tmux 3.4".into()),
-        tags: ["dat/agent-base:latest", "dat/agent-playwright:latest", "dat/proxy:latest", "dat/mcp:latest", "dat/box:latest", "dat/egress:latest", "ssp-app:latest", "node:20"]
+        tags: ["dat/agent-base:latest", "dat/agent-playwright:latest", "dat/proxy:latest", "dat/mcp:latest", "dat/box:latest", "dat/egress:latest", "atlas-app:latest", "node:20"]
             .map(String::from).into(),
         ..Default::default()
     }
@@ -165,13 +165,13 @@ fn a_repo_runs_where_its_images_and_box_needs_are() {
     let agents = vec!["dat/agent-base".to_string()];
     let why = |n: RepoNeeds, f: Facts| runnable(&n, &agents, &f, 8 * GB).why;
     assert!(runnable(&needs(None), &agents, &facts(), 8 * GB).ok);
-    assert!(runnable(&needs(st(4 * GB, true, &["ssp-app"])), &agents, &facts(), 8 * GB).ok);
+    assert!(runnable(&needs(st(4 * GB, true, &["atlas-app"])), &agents, &facts(), 8 * GB).ok);
     assert!(why(needs(None), Facts { docker: None, ..facts() }).contains("Docker"));
     assert!(why(needs(None), Facts { tags: Default::default(), ..facts() }).contains("dat/agent-base:latest"));
     assert!(why(needs(st(4 * GB, false, &[])), Facts { sysbox: false, ..facts() }).contains("Sysbox"));
     assert!(why(needs(st(GB, false, &[])), Facts { mount_ok: Some(false), ..facts() }).contains("nosuid"));
     assert!(why(needs(st(16 * GB, false, &[])), facts()).contains("budget"));
-    assert!(why(needs(st(GB, false, &["ssp-rabbit"])), facts()).contains("ssp-rabbit:latest"));
+    assert!(why(needs(st(GB, false, &["atlas-rabbit"])), facts()).contains("atlas-rabbit:latest"));
     let mut no_egress = facts();
     no_egress.tags.remove("dat/egress:latest");
     assert!(runnable(&needs(st(GB, false, &[])), &agents, &no_egress, 8 * GB).ok, "proxy boxes need no egress image");
@@ -272,11 +272,11 @@ fn status_questions_are_bounded() {
     assert_eq!((c.id, c.error.as_str()), (7, ""));
     assert!(!serde_json::to_string(&c).unwrap().contains("\"error\""), "no error field on an answer");
     assert!(check(json!({"agent_images": ["dat/agent-base"], "repos": [
-        {"name": "calc", "image": "node:20", "stack": {"memory": 1, "open": false, "plain": ["ssp-app"]}}]})).is_ok());
+        {"name": "calc", "image": "node:20", "stack": {"memory": 1, "open": false, "plain": ["atlas-app"]}}]})).is_ok());
     assert!(check(json!({"repos": [{"name": "a/b"}]})).is_err());
     assert!(check(json!({"repos": [{"name": "x", "image": "-oops"}]})).is_err());
     assert!(check(json!({"agent_images": ["a b"]})).is_err());
-    assert!(check(json!({"repos": [{"name": "x", "stack": {"memory": 1, "open": false, "plain": ["ssp-app:dev"]}}]})).is_err());
+    assert!(check(json!({"repos": [{"name": "x", "stack": {"memory": 1, "open": false, "plain": ["atlas-app:dev"]}}]})).is_err());
     assert!(check(json!({"repos": [{"name": "x"}, {"name": "x"}]})).is_err());
     let many: Vec<serde_json::Value> = (0..65).map(|i| json!({"name": format!("r{i}")})).collect();
     assert!(check(json!({"repos": many})).is_err());

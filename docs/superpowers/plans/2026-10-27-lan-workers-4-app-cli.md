@@ -586,7 +586,7 @@ mod tests {
     fn facts() -> Facts {
         Facts {
             docker: Some("29.1.2".into()), sysbox: true, mount_ok: Some(true), git: true, setsid: true,
-            tags: ["dat/agent-base:latest", "dat/proxy:latest", "dat/box:latest", "dat/egress:latest", "ssp-app:latest", "node:20"]
+            tags: ["dat/agent-base:latest", "dat/proxy:latest", "dat/box:latest", "dat/egress:latest", "atlas-app:latest", "node:20"]
                 .map(String::from).into(),
             ..Default::default()
         }
@@ -613,13 +613,13 @@ mod tests {
         let agents = vec!["dat/agent-base".to_string()];
         let why = |n: RepoNeeds, f: Facts| runnable(&n, &agents, &f, 8 * GB).why;
         assert!(runnable(&needs(None), &agents, &facts(), 8 * GB).ok);
-        assert!(runnable(&needs(st(4 * GB, true, &["ssp-app"])), &agents, &facts(), 8 * GB).ok);
+        assert!(runnable(&needs(st(4 * GB, true, &["atlas-app"])), &agents, &facts(), 8 * GB).ok);
         assert!(why(needs(None), Facts { docker: None, ..facts() }).contains("Docker"));
         assert!(why(needs(None), Facts { tags: Default::default(), ..facts() }).contains("dat/agent-base:latest"));
         assert!(why(needs(st(4 * GB, false, &[])), Facts { sysbox: false, ..facts() }).contains("Sysbox"));
         assert!(why(needs(st(GB, false, &[])), Facts { mount_ok: Some(false), ..facts() }).contains("nosuid"));
         assert!(why(needs(st(16 * GB, false, &[])), facts()).contains("budget"));
-        assert!(why(needs(st(GB, false, &["ssp-rabbit"])), facts()).contains("ssp-rabbit:latest"));
+        assert!(why(needs(st(GB, false, &["atlas-rabbit"])), facts()).contains("atlas-rabbit:latest"));
         let mut no_egress = facts();
         no_egress.tags.remove("dat/egress:latest");
         assert!(runnable(&needs(st(GB, false, &[])), &agents, &no_egress, 8 * GB).ok, "proxy boxes need no egress image");
@@ -660,11 +660,11 @@ mod tests {
     fn status_questions_are_bounded() {
         let check = |v: serde_json::Value| check_args(&serde_json::from_value(v).unwrap());
         assert!(check(json!({"agent_images": ["dat/agent-base"], "repos": [
-            {"name": "calc", "image": "node:20", "stack": {"memory": 1, "open": false, "plain": ["ssp-app"]}}]})).is_ok());
+            {"name": "calc", "image": "node:20", "stack": {"memory": 1, "open": false, "plain": ["atlas-app"]}}]})).is_ok());
         assert!(check(json!({"repos": [{"name": "a/b"}]})).is_err());
         assert!(check(json!({"repos": [{"name": "x", "image": "-oops"}]})).is_err());
         assert!(check(json!({"agent_images": ["a b"]})).is_err());
-        assert!(check(json!({"repos": [{"name": "x", "stack": {"memory": 1, "open": false, "plain": ["ssp-app:dev"]}}]})).is_err());
+        assert!(check(json!({"repos": [{"name": "x", "stack": {"memory": 1, "open": false, "plain": ["atlas-app:dev"]}}]})).is_err());
         assert!(check(json!({"repos": [{"name": "x"}, {"name": "x"}]})).is_err());
         let many: Vec<serde_json::Value> = (0..65).map(|i| json!({"name": format!("r{i}")})).collect();
         assert!(check(json!({"repos": many})).is_err());
@@ -2163,7 +2163,7 @@ mod tests {
         }
         let proxy = context_for(&root, "dat/proxy", bin.path()).unwrap();
         assert!(proxy.tar.windows(9).any(|w| w == b"dat-proxy"));
-        assert!(context_for(&root, "ssp-app", bin.path()).is_err());
+        assert!(context_for(&root, "atlas-app", bin.path()).is_err());
     }
 
     #[test]
@@ -2191,7 +2191,7 @@ Add to the `tests` module of `crates/dat/src/worker/daemon.rs`:
         let digest = crate::worker::digest(&tar);
         let ask = |image: &str, size: usize, digest: &str| json!({"image": image, "size": size, "digest": digest});
         for (args, why) in [
-            (ask("ssp-app", tar.len(), &digest), "not one of dat's images"),
+            (ask("atlas-app", tar.len(), &digest), "not one of dat's images"),
             (ask("dat/box", 65 << 20, &digest), "at most 64 MiB"),
             (ask("dat/box", tar.len(), "zz"), "bad digest"),
         ] {
@@ -3272,21 +3272,21 @@ Add to the `tests` module of `crates/dat/src/worker/status.rs`:
         let mut cap = Capacity { version: "0.1.0".into(), docker: Some("29.1.2".into()), ..Default::default() };
         cap.checks = vec![Check::ok("Docker", "29.1.2"), Check::fail("Sysbox", crate::stack::SYSBOX_FIX)];
         cap.repos.insert("calc".into(), Runnable { ok: true, why: String::new() });
-        cap.repos.insert("aym".into(), Runnable { ok: false, why: "needs image ssp-app:latest".into() });
+        cap.repos.insert("atlas".into(), Runnable { ok: false, why: "needs image atlas-app:latest".into() });
         let r = doctor_rows(&seen(Some(cap), None));
         assert_eq!((r[0]["name"].clone(), r[0]["ok"].clone()), (json!("Worker desk"), json!(false)));
         assert!(r[0]["detail"].as_str().unwrap().starts_with("Sysbox: install Sysbox"), "{r:?}");
         assert_eq!((r[1]["name"].clone(), r[1]["warn"].clone()), (json!("Worker desk repos"), json!(true)));
-        assert_eq!(r[1]["detail"], "aym: needs image ssp-app:latest; runnable: calc");
+        assert_eq!(r[1]["detail"], "atlas: needs image atlas-app:latest; runnable: calc");
     }
 
     #[test]
     fn stack_ls_lists_only_this_laptops_boxes_on_a_worker() {
         let mut cap = Capacity::default();
         cap.boxes = BoxLoad { budget: 16 * GB, used: 6 * GB, max: 2, running: 2,
-            mine: vec![MyBox { key: "K-1".into(), repo: "aym".into(), memory: 6 * GB, running: true }] };
+            mine: vec![MyBox { key: "K-1".into(), repo: "atlas".into(), memory: 6 * GB, running: true }] };
         assert_eq!(ls_lines(&seen(Some(cap), None)), [
-            "desk\tK-1\taym\t6.0 GiB\t-\trunning".to_string(),
+            "desk\tK-1\tatlas\t6.0 GiB\t-\trunning".to_string(),
             "desk: budget 16.0 GiB, used 6.0 GiB, boxes 2/2 (1 this laptop's)".to_string(),
         ]);
         assert_eq!(ls_lines(&seen(None, Some("down"))), ["desk: unreachable: down"]);
@@ -3918,7 +3918,7 @@ Follow `.claude/skills/dat-ui-screenshot/SKILL.md`. In a scratch dir, run `mkdir
   "status": [
     {"name": "desk-pc", "drain": false, "jobs": 3, "reachable": true, "rtt_ms": 4, "capacity": {"version": "0.1.0", "protocol": 1, "arch": "x86_64", "docker": "29.1.2", "sysbox": true,
       "boxes": {"budget": 17179869184, "used": 6442450944, "max": 2, "running": 1, "mine": []}, "jobs": {"running": 1, "mine": 1, "max": null}, "ops": 2,
-      "images": {}, "repos": {"calc": {"ok": true}, "aym": {"ok": false, "why": "needs image ssp-app:latest"}}, "checks": [{"name": "Docker", "ok": true, "detail": "29.1.2"}]}},
+      "images": {}, "repos": {"calc": {"ok": true}, "atlas": {"ok": false, "why": "needs image atlas-app:latest"}}, "checks": [{"name": "Docker", "ok": true, "detail": "29.1.2"}]}},
     {"name": "lab", "drain": true, "jobs": 1, "reachable": false, "error": "no answer within 15 s (a daemon that is just starting can take up to 90 s)"}],
   "check": {"name": "desk-pc", "ok": false, "checks": [
     {"name": "Connection", "ok": true, "detail": "handshake in 4 ms"}, {"name": "dat", "ok": true, "detail": "0.1.0 (protocol 1)"},
@@ -3976,7 +3976,7 @@ Run `npx vite --port 5199 --strictPort` in `app/` in the background, then: `node
 Expected: `/tmp/workers-dark.png` and `/tmp/workers-light.png`. Read both PNGs and check them:
 
 - the table shows two rows;
-- desk-pc has a green dot, "Reachable · 4 ms · dat 0.1.0", ✓ calc and ✗ aym;
+- desk-pc has a green dot, "Reachable · 4 ms · dat 0.1.0", ✓ calc and ✗ atlas;
 - lab shows "Draining", "Unreachable" and its error;
 - the check table under desk-pc shows a red "Needs setup" for Worktrees mount;
 - both schemes are readable.

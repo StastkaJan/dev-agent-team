@@ -177,7 +177,7 @@ laptop's `--max-jobs` now limits laptop-local jobs only.
   into its own box, read-only.
 - **Modes.** The directory is 0700, so other users on the worker host can't reach the files.
   Each file keeps its source mode masked to 0755, as a local run would: in-box services
-  running as another uid (aym's `www-data`) must read them, and build-context scripts keep
+  running as another uid (atlas's `www-data`) must read them, and build-context scripts keep
   their exec bit. Setuid, setgid, sticky and group/other write are never shipped.
 
 ### 6.2 Host images
@@ -186,7 +186,7 @@ laptop's `--max-jobs` now limits laptop-local jobs only.
      base commit>`. If there is one, it's used.
   2. Otherwise the worker builds one from its bare repo, outside any box:
      `git archive <base> <context>` plus the shipped `files:` that live under the context
-     (e.g. aym's `_docker/app/injector.sh`), piped to
+     (e.g. atlas's `_docker/app/injector.sh`), piped to
      `docker build --label dat.context=<tree> --build-arg … -t <image> -`.
 - **Never from the branch.** Builds always use the **base** commit, never the agent's branch.
   A branch-changed context still builds inside the box, exactly as today, so agent-written
@@ -310,11 +310,11 @@ workers:
     - block reconnects longer than `worker_timeout` → `WAITING_WORKER` → migration to local.
 - **Flaky network:** a relay that drops the connection every N seconds during a run; the run
   must still reach PR_DRAFT.
-- **A real LAN run:** a second PC running aym in `network: open` (recipe from PR #8).
+- **A real LAN run:** a second PC running atlas in `network: open` (recipe from PR #8).
   Acceptance:
   - the run reaches PR_DRAFT, with agent jobs and gates on the worker and the push from the
     laptop;
-  - the worker has no clone of aym and no git credentials;
+  - the worker has no clone of atlas and no git credentials;
   - `dat worker status` shows the box during the run.
 - **Docs:** a MANUAL chapter on workers (setup, the app, moving runs), HOW_IT_WORKS, and this
   spec.
@@ -335,7 +335,7 @@ These came up while writing Plan 1 against the current code.
   git/npm credentials, and a worker has none, so worker runs use only the repo's `setup:`. That runs
   in the repo's image container, or in the box, behind the proxy.
   - A repo whose setup needs private credentials gets them as a box's `files:` (e.g. an `.npmrc`
-    with a token), like aym's `GITLAB_NPM_TOKEN`.
+    with a token), like atlas's `GITLAB_NPM_TOKEN`.
   - A repo that has only `setup_host` can't run on workers. `--on` refuses it with this advice,
     placement skips workers for it (Plan 3), and doctor says why (Plan 4).
   - The one exception is §6.2's host image build. It runs a Dockerfile from the base commit, which

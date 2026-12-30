@@ -28,7 +28,7 @@ CLI facts learned:
 - `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1` stops telemetry calls.
 
 Done (2026-10-15, window 2):
-- Profiles: `profiles/default` + `r2b2` + `e2e`, deep-merged, templates
+- Profiles: `profiles/default` + `acme` + `e2e`, deep-merged, templates
   (pr_body, jira_comment, commit), `{src}`/`{tests}` layout placeholders.
 - Tracker adapters: Jira Cloud (search/jql, myself, comment as ADF) + `local`
   (YAML issues). Trigger only from my comments; FNV content hash.
@@ -68,7 +68,7 @@ Phase 1 remaining — blocked on the user:
    → target/release/dat-app (pages embedded; registers autostart). After a
    rebuild, Quit from the tray and start again: closing the window only hides it. `pnpm tauri dev`
    only while developing (needs vite; never registers autostart). UI errors →
-   data/app-ui-errors.log. Default profile: config/active_profile (r2b2-preview).
+   data/app-ui-errors.log. Default profile: config/active_profile (acme-preview).
    Issue detail view (state, links, description, criteria, plan progress,
    timeline, cost); credentials show resets + read age, "Refresh now" runs
    `dat creds --refresh` (tiny Haiku call; direct API + usage endpoint are
@@ -121,13 +121,13 @@ Someone else's PR where I'm a reviewer: REVIEW_CONTEXT → REVIEW_LOOP → MY_RE
   GitLab, live Bitbucket check (needs secrets/bitbucket.env).
 
 ## Real data — 2026-10-19
-- Active profile `r2b2`. Bitbucket without `secrets/bitbucket.env` goes through
+- Active profile `acme`. Bitbucket without `secrets/bitbucket.env` goes through
   `bkt api` (the CLI's own login); token file still wins when present.
 - `vcs_defaults.workspace` / `source_dir` fill each repo's workspace and checkout
   (its own per profile).
 - `dat serve` starts without `secrets/jira.env`: issue track paused (logged),
   reviews run without the Jira ticket. Live check: `dat review-requests` → 6 PRs.
-- Sandbox leftovers CALC-2/3 set to DONE (repo `calc` isn't in r2b2).
+- Sandbox leftovers CALC-2/3 set to DONE (repo `calc` isn't in that profile).
 - Secrets moved to one gitignored `.env` (`CLAUDE_TOKEN_<ID>`, JIRA_*, BITBUCKET_*;
   template `.env.example`); `secrets/` is gone (older notes above still say it).
   Containers get only `-e CLAUDE_CODE_OAUTH_TOKEN` by name, value via the docker

@@ -19,19 +19,19 @@ fn a_start_with_peers_fixes_them_in_the_run() {
 fn peers_go_to_a_worker_like_any_run() {
     let tmp = tempfile::tempdir().unwrap();
     profile::test_bundle(tmp.path(), "run_on: desk\nworkers:\n  desk: {root: /unused, command: ['true']}\n",
-        "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        "atlas: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
     let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
     let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
     app.db(|c| { c.execute("INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at) VALUES ('P-2','PLANNING','h','{}',0,0)", [])?; Ok(()) }).unwrap();
     let peers = vec![crate::peers::Peer { repo: "pr".into(), ..Default::default() }];
     // The default is a worker: a peered run goes there, with the default's reason.
-    let mut ctx = Ctx { repo: Some("aym".into()), peers: peers.clone(), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), peers: peers.clone(), ..Default::default() };
     app.resolve_host("P-2", &mut ctx).unwrap();
     assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
     let reason: String = app.db(|c| Ok(c.query_row("SELECT json_extract(json,'$.reason') FROM events WHERE kind='placed'", [], |r| r.get(0))?)).unwrap();
     assert!(!reason.contains("peers"), "{reason}");
     // `--on desk` with a peer: the worker, as the start placed it.
-    let mut ctx = Ctx { repo: Some("aym".into()), peers, host_choice: HostChoice::Explicit(Host::Worker("desk".into())), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), peers, host_choice: HostChoice::Explicit(Host::Worker("desk".into())), ..Default::default() };
     crate::host::set_host(&mut ctx, Host::Worker("desk".into()));
     app.resolve_host("P-2", &mut ctx).unwrap();
     assert_eq!(ctx.host, Some(Host::Worker("desk".into())));
@@ -40,7 +40,7 @@ fn peers_go_to_a_worker_like_any_run() {
 #[test]
 fn a_peered_run_moves_like_any_run() {
     let tmp = tempfile::tempdir().unwrap();
-    profile::test_bundle(tmp.path(), "workers:\n  desk: {root: /unused, command: ['true']}\n", "aym: {vcs: local}\n");
+    profile::test_bundle(tmp.path(), "workers:\n  desk: {root: /unused, command: ['true']}\n", "atlas: {vcs: local}\n");
     let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
     let app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
     let desk = Host::Worker("desk".into());
@@ -57,14 +57,14 @@ fn a_peered_run_moves_like_any_run() {
 async fn a_peers_answer_at_plan_review_replans_with_the_new_peers() {
     let tmp = tempfile::tempdir().unwrap();
     profile::test_bundle(tmp.path(), "{}\n",
-        "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        "atlas: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
     let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
     let mut app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
     let rec = Arc::new(Recording(Mutex::new(vec![])));
     app.local = Some(rec.clone());
     let card = app.inbox_add("P-3", "plan_review", "plan", json!({})).unwrap();
     app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='peers: none' WHERE id=?1", [&card])?; Ok(()) }).unwrap();
-    let mut ctx = Ctx { repo: Some("aym".into()), inbox: Some(card), host: Some(Host::Local), peers: vec![crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), sha: Some("a".repeat(40)), ..Default::default() }], main: RepoState { worktree: Some(tmp.path().join("wt")), baseline_ok: Some(true), ..Default::default() }, ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), inbox: Some(card), host: Some(Host::Local), peers: vec![crate::peers::Peer { repo: "pr".into(), r#ref: "master".into(), sha: Some("a".repeat(40)), ..Default::default() }], main: RepoState { worktree: Some(tmp.path().join("wt")), baseline_ok: Some(true), ..Default::default() }, ..Default::default() };
     let next = app.waiting_for_me("P-3", IssueState::PlanReview, &mut ctx).await.unwrap();
     assert_eq!(next, IssueState::Planning);
     assert!(ctx.peers.is_empty() && ctx.peers_fixed && ctx.main.baseline_ok.is_none() && ctx.peers_green.is_empty());
@@ -72,18 +72,18 @@ async fn a_peers_answer_at_plan_review_replans_with_the_new_peers() {
     assert!(rec.0.lock().unwrap().iter().any(|c| c == "teardown P-3"), "the old box (with the old peers) goes");
 
     let card = app.inbox_add("P-3", "plan_review", "plan", json!({})).unwrap();
-    app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='peers: aym' WHERE id=?1", [&card])?; Ok(()) }).unwrap();
+    app.db(|c| { c.execute("UPDATE inbox SET state='answered', answer_json='peers: atlas' WHERE id=?1", [&card])?; Ok(()) }).unwrap();
     ctx.inbox = Some(card);
     let e = app.waiting_for_me("P-3", IssueState::PlanReview, &mut ctx).await.unwrap_err().to_string();
-    assert!(e.contains("aym is the run's own repository"), "{e}");
+    assert!(e.contains("atlas is the run's own repository"), "{e}");
 }
 
-/// A root whose default machine is worker `desk`; repos `aym` and `pr` have compose stacks.
+/// A root whose default machine is worker `desk`; repos `atlas` and `pr` have compose stacks.
 /// The run `P-4` exists in TRIAGE; this machine's executor is the recording fake.
 fn desk_default_app() -> (tempfile::TempDir, App, Arc<Recording>) {
     let tmp = tempfile::tempdir().unwrap();
     profile::test_bundle(tmp.path(), "run_on: desk\nworkers:\n  desk: {root: /unused, command: ['true']}\n",
-        "aym: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
+        "atlas: {vcs: local, stack: {compose: c.yml, service: app}}\npr: {vcs: local, stack: {compose: c.yml, service: app}}\n");
     let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
     let mut app = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
     app.db(|c| { c.execute("INSERT INTO issues (key, state, content_hash, ctx, created_at, updated_at) VALUES ('P-4','TRIAGE','h','{}',0,0)", [])?; Ok(()) }).unwrap();
@@ -96,11 +96,11 @@ fn desk_default_app() -> (tempfile::TempDir, App, Arc<Recording>) {
 async fn peers_answers_work_in_every_waiting_state() {
     let (_tmp, app, _) = desk_default_app();
     let local = |repo: Option<&str>, card: String| Ctx { repo: repo.map(String::from), host: Some(Host::Local), inbox: Some(card), ..Default::default() };
-    let mut ctx = local(Some("aym"), answered(&app, "P-4", "needs_info", "peers: pr@feat/x"));
+    let mut ctx = local(Some("atlas"), answered(&app, "P-4", "needs_info", "peers: pr@feat/x"));
     assert_eq!(app.waiting_for_me("P-4", IssueState::NeedsInfo, &mut ctx).await.unwrap(), IssueState::Triage);
     assert_eq!(ctx.peers, vec![crate::peers::Peer { repo: "pr".into(), r#ref: "feat/x".into(), sha: None, ..Default::default() }]);
     assert!(ctx.peers_fixed && ctx.answers.is_empty(), "a peers answer is no answer to the refiner's questions");
-    let mut ctx = local(Some("aym"), answered(&app, "P-4", "escalation", "Peers: pr"));
+    let mut ctx = local(Some("atlas"), answered(&app, "P-4", "escalation", "Peers: pr"));
     assert_eq!(app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap(), IssueState::Planning);
     let mut ctx = local(None, answered(&app, "P-4", "escalation", "peers: pr"));
     assert_eq!(app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap(), IssueState::Triage, "repo unknown: re-triage");
@@ -108,9 +108,9 @@ async fn peers_answers_work_in_every_waiting_state() {
     let e = app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap_err().to_string();
     assert!(e.contains("nope is not a configured repository"), "{e}");
     // Other answers are as before; LOCAL_REVIEW takes no peers answer.
-    let mut ctx = local(Some("aym"), answered(&app, "P-4", "plan_review", "approve"));
+    let mut ctx = local(Some("atlas"), answered(&app, "P-4", "plan_review", "approve"));
     assert_eq!(app.waiting_for_me("P-4", IssueState::PlanReview, &mut ctx).await.unwrap(), IssueState::Chunks);
-    let mut ctx = local(Some("aym"), answered(&app, "P-4", "local_review", "peers: pr"));
+    let mut ctx = local(Some("atlas"), answered(&app, "P-4", "local_review", "peers: pr"));
     assert_eq!(app.waiting_for_me("P-4", IssueState::LocalReview, &mut ctx).await.unwrap(), IssueState::Planning);
     assert!(ctx.peers.is_empty() && ctx.feedback[0].contains("changes requested: peers: pr"));
 }
@@ -119,7 +119,7 @@ async fn peers_answers_work_in_every_waiting_state() {
 async fn a_peers_answer_to_an_escalation_grants_a_light_package_another_attempt() {
     let (_tmp, app, _) = desk_default_app();
     let light = |id: &str| Some(crate::packages::Selection { id: id.into(), version: 1, subagents: false, claude: true, codex: false });
-    let at_cap = |id: &str| Ctx { repo: Some("aym".into()), host: Some(Host::Local), package: light(id),
+    let at_cap = |id: &str| Ctx { repo: Some("atlas".into()), host: Some(Host::Local), package: light(id),
         planning_rounds: MAX_PLANNING_ROUNDS, inbox: Some(answered(&app, "P-4", "escalation", "peers: pr")), ..Default::default() };
     let mut ctx = at_cap("light");
     assert_eq!(app.waiting_for_me("P-4", IssueState::Escalated, &mut ctx).await.unwrap(), IssueState::Planning);
@@ -135,7 +135,7 @@ async fn a_peers_answer_leaves_a_worker_run_where_it_is() {
     let (_tmp, app, _) = desk_default_app();
     let desk = Host::Worker("desk".into());
     let on_desk = |choice: HostChoice, card: String| {
-        let mut c = Ctx { repo: Some("aym".into()), host_choice: choice, inbox: Some(card), ..Default::default() };
+        let mut c = Ctx { repo: Some("atlas".into()), host_choice: choice, inbox: Some(card), ..Default::default() };
         crate::host::set_host(&mut c, desk.clone());
         c
     };
@@ -151,9 +151,9 @@ async fn a_peers_answer_leaves_a_worker_run_where_it_is() {
 async fn the_refiners_peers_leave_a_worker_run_where_it_is() {
     let (_tmp, app, _) = desk_default_app();
     let desk = Host::Worker("desk".into());
-    let pick = json!([{"repo": "pr"}, {"repo": "aym"}]);
+    let pick = json!([{"repo": "pr"}, {"repo": "atlas"}]);
     let on_desk = |choice: HostChoice| {
-        let mut c = Ctx { repo: Some("aym".into()), host_choice: choice, ..Default::default() };
+        let mut c = Ctx { repo: Some("atlas".into()), host_choice: choice, ..Default::default() };
         crate::host::set_host(&mut c, desk.clone());
         c
     };
@@ -165,7 +165,7 @@ async fn the_refiners_peers_leave_a_worker_run_where_it_is() {
     }
     let dropped: Vec<String> = app.db(|c| Ok(c.prepare("SELECT json_extract(json,'$.repo') FROM events WHERE kind='peers_dropped'")?
         .query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?)).unwrap();
-    assert_eq!(dropped, ["aym", "aym"]);
+    assert_eq!(dropped, ["atlas", "atlas"]);
     // A fixed set ignores the pick.
     let mut ctx = Ctx { peers_fixed: true, ..on_desk(HostChoice::Default) };
     assert_eq!(app.refiner_peers("P-4", &mut ctx, &pick).await.unwrap(), None);
@@ -176,7 +176,7 @@ async fn the_refiners_peers_leave_a_worker_run_where_it_is() {
 async fn a_changed_refiner_pick_rebuilds_the_box() {
     let (tmp, app, rec) = desk_default_app();
     let pr = crate::peers::Peer { repo: "pr".into(), r#ref: "x".into(), sha: Some("a".repeat(40)), ..Default::default() };
-    let mut ctx = Ctx { repo: Some("aym".into()), host: Some(Host::Local), peers: vec![pr.clone()], peers_green: BTreeMap::from([("pr".to_string(), "a".repeat(40))]), main: RepoState { worktree: Some(tmp.path().join("wt")), baseline_ok: Some(true), ..Default::default() }, ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), host: Some(Host::Local), peers: vec![pr.clone()], peers_green: BTreeMap::from([("pr".to_string(), "a".repeat(40))]), main: RepoState { worktree: Some(tmp.path().join("wt")), baseline_ok: Some(true), ..Default::default() }, ..Default::default() };
     assert_eq!(app.refiner_peers("P-4", &mut ctx, &json!([{"repo": "pr", "ref": "x"}])).await.unwrap(), None);
     assert_eq!((ctx.peers.clone(), ctx.main.baseline_ok, ctx.peers_green.len()), (vec![pr.clone()], Some(true), 1), "the same set: nothing changes");
     assert!(!rec.0.lock().unwrap().iter().any(|c| c.starts_with("teardown")));
@@ -189,7 +189,7 @@ async fn a_changed_refiner_pick_rebuilds_the_box() {
 fn a_peered_plan_always_waits_for_review_and_shows_its_peers() {
     let (_tmp, app, _) = desk_default_app();
     let plan = json!({"size": "small", "chunks": [{"title": "c"}]});
-    let single = Ctx { repo: Some("aym".into()), ..Default::default() };
+    let single = Ctx { repo: Some("atlas".into()), ..Default::default() };
     assert_eq!(app.plan_review_card(&single, &plan), None, "a small single-repo plan goes on");
     let peered = Ctx { peers: vec![crate::peers::Peer { repo: "pr".into(), r#ref: "x".into(), sha: None, ..Default::default() }], ..single };
     let card = app.plan_review_card(&peered, &plan).unwrap();
@@ -197,10 +197,10 @@ fn a_peered_plan_always_waits_for_review_and_shows_its_peers() {
     assert!(card["how"].as_str().unwrap().contains("`peers: none`"), "{card}");
     // The peers clause only where another repo could be a peer.
     let big = json!({"size": "big", "chunks": [{"title": "c"}]});
-    let single = Ctx { repo: Some("aym".into()), ..Default::default() };
+    let single = Ctx { repo: Some("atlas".into()), ..Default::default() };
     assert!(app.plan_review_card(&single, &big).unwrap()["how"].as_str().unwrap().contains("`peers: none`"));
     let tmp = tempfile::tempdir().unwrap();
-    profile::test_bundle(tmp.path(), "{}\n", "aym: {vcs: local, stack: {compose: c.yml, service: app}}\nplain: {vcs: local}\n");
+    profile::test_bundle(tmp.path(), "{}\n", "atlas: {vcs: local, stack: {compose: c.yml, service: app}}\nplain: {vcs: local}\n");
     let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
     let alone = test_app(tmp.path(), profile::load(tmp.path(), "t").unwrap(), conn);
     let card = alone.plan_review_card(&single, &big).unwrap();
@@ -213,7 +213,7 @@ fn a_peered_plan_always_waits_for_review_and_shows_its_peers() {
 fn package_checks_drive_the_plan_and_local_review_over_the_floor() {
     use crate::packages::{PlanApprove, RunChecks, Selection};
     let tmp = tempfile::tempdir().unwrap();
-    profile::test_bundle(tmp.path(), "checks_floor: {remote_review: true}\n", "aym: {vcs: local}\n");
+    profile::test_bundle(tmp.path(), "checks_floor: {remote_review: true}\n", "atlas: {vcs: local}\n");
     let pkg = |id: &str, engine: &str, extra: Value| {
         let dir = tmp.path().join("packages").join(id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -223,7 +223,7 @@ fn package_checks_drive_the_plan_and_local_review_over_the_floor() {
         v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
         std::fs::write(dir.join("package.json"), v.to_string()).unwrap();
     };
-    let run = |id: &str| Ctx { repo: Some("aym".into()), package: Some(Selection { id: id.into(), version: 1, subagents: false, claude: true, codex: false }), ..Default::default() };
+    let run = |id: &str| Ctx { repo: Some("atlas".into()), package: Some(Selection { id: id.into(), version: 1, subagents: false, claude: true, codex: false }), ..Default::default() };
     pkg("plain", "single_agent", json!({}));
     pkg("lax", "single_agent", json!({"checks": {"local_review": false}}));
     pkg("unwatched", "single_agent", json!({"checks": {"remote_review": false}}));
@@ -304,11 +304,11 @@ fn agents_are_told_where_to_read_each_peer() {
     let note = input["peers_note"].as_str().unwrap();
     assert!(note.contains("`path` (/peers/<repo>, read-only)") && note.contains("committed") && !note.contains("no new mount"), "{note}");
     // In a peer chunk the primary has no /peers checkout: only its `read` command.
-    let ctx = Ctx { repo: Some("aym".into()), chunk_repo: Some("pr".into()),
+    let ctx = Ctx { repo: Some("atlas".into()), chunk_repo: Some("pr".into()),
         main: RepoState { branch: Some("dat/P-1".into()), ..Default::default() }, ..ctx };
     let mut input = json!({"chunk": 1});
     add_peer_context(&mut input, &ctx, false);
-    assert_eq!(input["peers"], json!([{"repo": "aym", "branch": "dat/P-1", "read": "git -C /refs/aym show dat/P-1:<path>"}]));
+    assert_eq!(input["peers"], json!([{"repo": "atlas", "branch": "dat/P-1", "read": "git -C /refs/atlas show dat/P-1:<path>"}]));
     let mut plain = json!({"chunk": 1});
     add_peer_context(&mut plain, &Ctx::default(), false);
     assert_eq!(plain, json!({"chunk": 1}), "a run without peers gets nothing new");

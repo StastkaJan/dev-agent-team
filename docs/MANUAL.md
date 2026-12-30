@@ -310,8 +310,8 @@ my-app:
     workdir: /var/docker/backend       # optional
     user: "1000"                       # optional, uid[:gid]
     preload_images:                    # copied from this machine's image store
-      - ssp-rabbit
-      - {image: ssp-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
+      - atlas-rabbit
+      - {image: atlas-app, context: _docker/app, build_args: {DOCKER_UID: "1000"}}
     files: [.env.local, "backend/src/*/config/config.local.neon"]
     cache: {app: [/root/.cache/composer]}  # service dirs kept between runs (package caches)
     prepare: |                         # runs in the box before `compose up`
@@ -562,8 +562,7 @@ root-owned or setuid files are still there after a fixer pass, it fails. During 
 gate that escalates the run. From the reaper it is logged, recorded as
 `box_teardown_failed` (once per distinct error; the last one is in
 `data/boxes/<key>/last_error`), and retried after 1, 2, 4 … minutes, at most every
-30 minutes. `scripts/box-acceptance.sh` runs a two-box
-acceptance test against an aym checkout.
+30 minutes.
 
 ## 8. LAN workers
 

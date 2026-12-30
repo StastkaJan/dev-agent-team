@@ -22,15 +22,15 @@ fn the_passwd_home_is_the_users_entry() {
 
 #[test]
 fn agent_terminal_dirs_are_absolute_or_under_home_and_a_bad_one_is_skipped() {
-    let r: Remote = serde_yaml::from_str("agent_terminal_dirs: [~/p/aym, p/typo, /srv/x]").unwrap();
+    let r: Remote = serde_yaml::from_str("agent_terminal_dirs: [~/p/atlas, p/typo, /srv/x]").unwrap();
     let home = Path::new("/home/u");
     let (dirs, bad) = r.agent_dirs(Some(home));
-    assert_eq!(dirs, [PathBuf::from("/home/u/p/aym"), PathBuf::from("/srv/x")]);
+    assert_eq!(dirs, [PathBuf::from("/home/u/p/atlas"), PathBuf::from("/srv/x")]);
     assert_eq!(bad.len(), 1);
     assert!(bad[0].contains("\"p/typo\"") && bad[0].contains("not absolute"), "{bad:?}");
     let (dirs, bad) = r.agent_dirs(None);
     assert_eq!(dirs, [PathBuf::from("/srv/x")]);
-    assert!(bad[0].contains("~/p/aym") && bad[0].contains("home folder is unknown"), "{bad:?}");
+    assert!(bad[0].contains("~/p/atlas") && bad[0].contains("home folder is unknown"), "{bad:?}");
     assert_eq!(Remote::default().agent_dirs(None), (vec![], vec![]));
     let dots: Remote = serde_yaml::from_str("agent_terminal_dirs: [/srv/p/src/.., /srv/p, ~/./x]").unwrap();
     let (dirs, bad) = dots.agent_dirs(Some(home));

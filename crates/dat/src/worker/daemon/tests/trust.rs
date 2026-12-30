@@ -396,7 +396,7 @@ async fn gate_files_and_images_are_checked_before_the_executor() {
     }
     // The same gate with a good manifest and good entries reaches the executor.
     let good = "vcs: local\nstack: {dockerfile: Dockerfile, files: [.env], \
-        preload_images: [ssp-app, {image: ssp-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}";
+        preload_images: [atlas-app, {image: atlas-assets, context: _docker/assets, build_args: {DOCKER_UID: '1000'}}]}";
     let mut g = with(good, json!([file(".env", 1, 0o640)]));
     g["spec"]["base_sha"] = json!("a".repeat(40));
     c.send(&start("ok", "gate", g)).await;
@@ -405,7 +405,7 @@ async fn gate_files_and_images_are_checked_before_the_executor() {
     assert!(r.unwrap()[0]["ok"].as_bool().unwrap());
     assert!(!events.is_empty(), "the executor ran it");
     // Plain entries only: no base commit needed.
-    c.send(&start("ok2", "gate", with(&image("ssp-app"), json!([])))).await;
+    c.send(&start("ok2", "gate", with(&image("atlas-app"), json!([])))).await;
     c.send(&Msg::Follow { id: "ok2".into(), from_seq: 0 }).await;
     let (events, r) = c.follow_to_end("ok2").await;
     assert!(r.unwrap()[0]["ok"].as_bool().unwrap());

@@ -3,23 +3,23 @@ use super::*;
 #[test]
 fn chunk_repos_are_checked() {
     let merged = RepoState { merged: true, branch: Some("b".into()), ..Default::default() };
-    let ctx = Ctx { repo: Some("aym".into()), peers: vec![
+    let ctx = Ctx { repo: Some("atlas".into()), peers: vec![
         crate::peers::Peer { repo: "pr".into(), ..Default::default() },
         crate::peers::Peer { repo: "old".into(), state: Some(merged), ..Default::default() },
         crate::peers::Peer { repo: "shut".into(), state: Some(RepoState { closed: true, ..Default::default() }), ..Default::default() }], ..Default::default() };
     let plan = |chunks: Value, order: Value| json!({"chunks": chunks, "merge_order": order});
-    assert_eq!(chunk_repo_of(&ctx, &chunk("1", None)), "aym", "the primary by default");
+    assert_eq!(chunk_repo_of(&ctx, &chunk("1", None)), "atlas", "the primary by default");
     assert_eq!(chunk_repo_of(&ctx, &chunk("1", Some("pr"))), "pr");
-    let ok = plan(json!([chunk("1", Some("pr")), chunk("2", None)]), json!(["pr", "aym"]));
+    let ok = plan(json!([chunk("1", Some("pr")), chunk("2", None)]), json!(["pr", "atlas"]));
     check_plan_repos(&ctx, &ok).unwrap();
-    assert_eq!(plan_repos(&ctx, &ok), ["aym", "pr"], "primary first, then peers order");
+    assert_eq!(plan_repos(&ctx, &ok), ["atlas", "pr"], "primary first, then peers order");
     assert_eq!(plan_repos(&ctx, &plan(json!([chunk("1", Some("pr"))]), json!(null))), ["pr"]);
     let err = |p: Value| check_plan_repos(&ctx, &p).unwrap_err().to_string();
-    assert_eq!(err(plan(json!([chunk("1", Some("nope"))]), json!(null))), "chunk 1 targets nope, which is not in this run (repos: aym, pr, old, shut)");
+    assert_eq!(err(plan(json!([chunk("1", Some("nope"))]), json!(null))), "chunk 1 targets nope, which is not in this run (repos: atlas, pr, old, shut)");
     assert_eq!(err(plan(json!([chunk("3", Some("old"))]), json!(null))), "chunk 3 targets old, whose MR is merged");
     assert_eq!(err(plan(json!([chunk("4", Some("shut"))]), json!(null))), "chunk 4 targets shut, whose MR is closed");
     assert!(err(plan(json!([chunk("1", None)]), json!(["pr"]))).starts_with("merge_order: pr is not a repo the plan changes"));
-    assert!(err(plan(json!([chunk("1", None)]), json!(["aym", "aym"]))).starts_with("merge_order: aym is listed twice"));
+    assert!(err(plan(json!([chunk("1", None)]), json!(["atlas", "atlas"]))).starts_with("merge_order: atlas is listed twice"));
 }
 
 #[tokio::test]
@@ -30,7 +30,7 @@ async fn a_plan_targeting_an_unknown_repo_goes_back_to_the_manager() {
     assert!(r.is_ok(), "{r:?}");
     let inputs = manager_inputs(&rec);
     assert_eq!(inputs.len(), 2);
-    assert_eq!(inputs[1]["feedback"], json!(["Plan rejected: chunk 1 targets nope, which is not in this run (repos: aym)"]));
+    assert_eq!(inputs[1]["feedback"], json!(["Plan rejected: chunk 1 targets nope, which is not in this run (repos: atlas)"]));
     assert!(ctx.feedback.is_empty(), "feedback is cleared once a plan is taken");
     // Twice wrong: the run stops.
     let (r, _, rec, _t) = plan_with(vec![], vec![bad.clone(), bad]).await;
@@ -87,7 +87,7 @@ async fn a_peer_chunk_runs_its_jobs_in_the_peer_worktree() {
     let input: Value = serde_json::from_slice(&std::fs::read(std::fs::read_dir(tmp.path().join("data/jobs")).unwrap()
         .flatten().map(|e| e.path()).find(|p| p.to_string_lossy().contains("implementer")).unwrap().join("input.json")).unwrap()).unwrap();
     assert_eq!(input["repo"], "pr");
-    assert_eq!(input["repos"].as_array().unwrap().iter().map(|r| r["repo"].as_str().unwrap()).collect::<Vec<_>>(), ["aym", "pr"]);
+    assert_eq!(input["repos"].as_array().unwrap().iter().map(|r| r["repo"].as_str().unwrap()).collect::<Vec<_>>(), ["atlas", "pr"]);
     let gate: String = app.db(|c| Ok(c.query_row("SELECT json FROM events WHERE kind='gate' ORDER BY rowid DESC LIMIT 1", [], |r| r.get(0))?)).unwrap();
     assert_eq!(serde_json::from_str::<Value>(&gate).unwrap()["repo"], "pr");
     // CHUNKS ends: the work repo is the primary again.
@@ -99,7 +99,7 @@ async fn a_peer_chunk_runs_its_jobs_in_the_peer_worktree() {
 
 #[test]
 fn put_back_is_cleared_when_the_chunk_repo_changes() {
-    let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), ..Default::default() };
     let noted = |ctx: &mut Ctx| {
         ctx.put_back = BTreeMap::from([("implementer".to_string(), 2)]);
         ctx.put_back_paths = BTreeMap::from([("implementer".to_string(), vec!["tests/a".to_string()])]);
@@ -112,7 +112,7 @@ fn put_back_is_cleared_when_the_chunk_repo_changes() {
     noted(&mut ctx);
     enter_chunk_repo(&mut ctx, &chunk("3", Some("pr")));
     assert_eq!(ctx.put_back.len(), 1);
-    enter_chunk_repo(&mut ctx, &chunk("4", Some("aym")));
+    enter_chunk_repo(&mut ctx, &chunk("4", Some("atlas")));
     assert_eq!((ctx.chunk_repo.clone(), ctx.put_back.len()), (None, 0), "the primary by name is the primary");
 }
 
@@ -158,12 +158,12 @@ async fn a_peer_chunks_guard_touches_only_the_peer_worktree() {
 fn a_peer_chunk_can_read_the_primarys_branch() {
     let writable = |repo: &str| crate::peers::Peer { repo: repo.into(), r#ref: "master".into(), sha: Some("c".repeat(40)),
         state: Some(RepoState { branch: Some("feat/P-1".into()), ..Default::default() }), ..Default::default() };
-    let mut ctx = Ctx { repo: Some("aym".into()), peers: vec![writable("pr"), writable("lib")], chunk_repo: Some("pr".into()), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), peers: vec![writable("pr"), writable("lib")], chunk_repo: Some("pr".into()), ..Default::default() };
     ctx.main.branch = Some("feat/P-1".into());
     let mut input = json!({"chunk": 1});
     add_peer_context(&mut input, &ctx, false);
     let read: Vec<(&str, &str)> = input["peers"].as_array().unwrap().iter().map(|p| (p["repo"].as_str().unwrap(), p["read"].as_str().unwrap())).collect();
-    assert_eq!(read, [("aym", "git -C /refs/aym show feat/P-1:<path>"), ("lib", "git -C /refs/lib show feat/P-1:<path>")],
+    assert_eq!(read, [("atlas", "git -C /refs/atlas show feat/P-1:<path>"), ("lib", "git -C /refs/lib show feat/P-1:<path>")],
         "the primary and the other writable repo at their run branch; the chunk's own repo is /work");
     // In a primary chunk: the peers, as before.
     ctx.chunk_repo = None;
@@ -174,7 +174,7 @@ fn a_peer_chunk_can_read_the_primarys_branch() {
 
 #[test]
 fn crashed_shells_are_stopped_in_every_writable_worktree() {
-    let mut ctx = Ctx { repo: Some("aym".into()), peers: vec![
+    let mut ctx = Ctx { repo: Some("atlas".into()), peers: vec![
         crate::peers::Peer { repo: "pr".into(), state: Some(RepoState { worktree: Some("/d/peers/pr/K-1".into()), ..Default::default() }), ..Default::default() },
         crate::peers::Peer { repo: "ro".into(), ..Default::default() }], ..Default::default() };
     ctx.main.worktree = Some("/d/K-1".into());
@@ -187,7 +187,7 @@ async fn the_manager_sees_the_runs_repos() {
     let (r, _, rec, _t) = plan_with(vec![pr], vec![plan_of(json!([chunk("1", None)]))]).await;
     assert!(r.is_ok(), "{r:?}");
     assert_eq!(manager_inputs(&rec)[0]["repos"], json!([
-        {"repo": "aym", "role": "primary", "ref": "master"},
+        {"repo": "atlas", "role": "primary", "ref": "master"},
         {"repo": "pr", "role": "peer (read-only)", "ref": "master"}]));
     let (r, _, rec, _t) = plan_with(vec![], vec![plan_of(json!([chunk("1", None)]))]).await;
     assert!(r.is_ok(), "{r:?}");
@@ -229,11 +229,11 @@ async fn refresh_peers_asks_the_worker_if_the_peer_is_clean() {
     assert_eq!(log(&rec), ["git IsClean".to_string(), format!("sync_code pr {new}"), format!("refresh_peer pr {new}")]);
     assert_eq!(ctx.peers[0].sha.as_deref(), Some(new.as_str()));
     // A peer already checked out keeps its worktree when another is added.
-    ctx.peers.push(crate::peers::Peer { repo: "aym".into(), ..Default::default() });
+    ctx.peers.push(crate::peers::Peer { repo: "atlas".into(), ..Default::default() });
     rec.0.lock().unwrap().truncate(1);
     app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
     let added = ctx.peers[1].sha.clone().unwrap();
-    assert_eq!(log(&rec), [format!("sync_code aym {added}"), format!("prepare_peer_worktrees aym@{added} keep=pr")]);
+    assert_eq!(log(&rec), [format!("sync_code atlas {added}"), format!("prepare_peer_worktrees atlas@{added} keep=pr")]);
 }
 
 /// A worker keeps its peer worktrees until told otherwise, and the runner mounts every one it
@@ -244,13 +244,13 @@ async fn dropping_a_peer_prunes_its_worktree_on_the_worker() {
     let (tmp, app, _pr, rec) = peered_app();
     rec.0.lock().unwrap().insert(0, "as worker".into());
     let mut ctx = peered_ctx(tmp.path());
-    ctx.peers.push(crate::peers::Peer { repo: "aym".into(), ..Default::default() });
+    ctx.peers.push(crate::peers::Peer { repo: "atlas".into(), ..Default::default() });
     app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
     let keep = vec![ctx.peers[0].clone()];
     app.set_peers("P-1", &mut ctx, keep).await.unwrap();
     rec.0.lock().unwrap().truncate(1);
     app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
-    assert_eq!(log_of(&rec, "prepare_peer_worktrees"), ["prepare_peer_worktrees  keep=pr"], "aym's worktree goes, pr's stays");
+    assert_eq!(log_of(&rec, "prepare_peer_worktrees"), ["prepare_peer_worktrees  keep=pr"], "atlas's worktree goes, pr's stays");
     rec.0.lock().unwrap().truncate(1);
     app.ensure_peer_checkouts("P-1", &mut ctx).await.unwrap();
     assert!(log_of(&rec, "prepare_peer_worktrees").is_empty(), "once");
@@ -316,7 +316,7 @@ async fn a_red_peer_gate_before_review_replans_naming_it() {
     // Every chunk is done; both repos' gates are red.
     rec.0.lock().unwrap().insert(0, "fail gate".into());
     assert_eq!(app.chunks("P-1", &mut ctx).await.unwrap(), IssueState::Planning);
-    assert_eq!(ctx.feedback, ["[aym] Before code review, green failed:\nboom", "[pr] Before code review, green failed:\nboom"], "one entry per red repo");
+    assert_eq!(ctx.feedback, ["[atlas] Before code review, green failed:\nboom", "[pr] Before code review, green failed:\nboom"], "one entry per red repo");
 }
 
 /// A run after its chunks, ready for self-review: both repos writable, one commit past their base.
@@ -347,12 +347,12 @@ async fn self_review_sees_every_writable_repo_labelled() {
     let (tmp, app, rec, mut ctx) = review_app(false).await;
     assert_eq!(app.self_review("P-1", &mut ctx).await.unwrap(), IssueState::LocalReview);
     let diffs = log_of(&rec, "git Diff");
-    assert!(diffs[0].contains(r#"prefix: Some("aym")"#) && diffs[1].contains(r#"prefix: Some("pr")"#), "{diffs:?}");
+    assert!(diffs[0].contains(r#"prefix: Some("atlas")"#) && diffs[1].contains(r#"prefix: Some("pr")"#), "{diffs:?}");
     let input = reviewer_input(tmp.path(), &app);
     assert_eq!(input["diff"], "/job/diff.patch");
-    assert_eq!(std::fs::read_to_string(reviewer_job_dir(tmp.path(), &app).join("diff.patch")).unwrap(), "=== aym ===\ndiff\n=== pr ===\ndiff");
-    assert_eq!(input["changed_files"], json!(["aym/a.txt", "pr/a.txt"]));
-    assert_eq!(ctx.self_review.unwrap().head, "aym=f00d,pr=f00d");
+    assert_eq!(std::fs::read_to_string(reviewer_job_dir(tmp.path(), &app).join("diff.patch")).unwrap(), "=== atlas ===\ndiff\n=== pr ===\ndiff");
+    assert_eq!(input["changed_files"], json!(["atlas/a.txt", "pr/a.txt"]));
+    assert_eq!(ctx.self_review.unwrap().head, "atlas=f00d,pr=f00d");
 }
 
 #[tokio::test]
@@ -377,10 +377,10 @@ async fn single_repo_finding_ids_are_unchanged() {
 #[tokio::test]
 async fn a_round_that_changes_only_a_peer_is_reviewed_again() {
     let (_tmp, app, rec, mut ctx) = review_app(false).await;
-    ctx.self_review = Some(crate::review::SelfReview { head: "aym=f00d,pr=f00d".into(), done: true, ..Default::default() });
+    ctx.self_review = Some(crate::review::SelfReview { head: "atlas=f00d,pr=f00d".into(), done: true, ..Default::default() });
     app.self_review("P-1", &mut ctx).await.unwrap();
     assert!(log_of(&rec, "job code_reviewer").is_empty(), "same heads, already reviewed");
-    ctx.self_review = Some(crate::review::SelfReview { head: "aym=f00d,pr=0ld".into(), done: true, ..Default::default() });
+    ctx.self_review = Some(crate::review::SelfReview { head: "atlas=f00d,pr=0ld".into(), done: true, ..Default::default() });
     app.self_review("P-1", &mut ctx).await.unwrap();
     assert!(!log_of(&rec, "job code_reviewer").is_empty(), "the peer moved");
 }
@@ -399,10 +399,10 @@ async fn a_peer_conflict_at_rebase_names_the_repo_and_worktree() {
     let (tmp, app, rec, mut ctx) = rebase_app().await;
     rec.0.lock().unwrap().insert(0, "conflict rebase".into());
     let e = app.rebase("P-1", &mut ctx).await.unwrap_err().to_string();
-    assert_eq!(e, format!("aym: master moved and conflicts with this run's changes in: a.txt, b.txt. Resolve in {} (branch {}), then `retry`.",
+    assert_eq!(e, format!("atlas: master moved and conflicts with this run's changes in: a.txt, b.txt. Resolve in {} (branch {}), then `retry`.",
         ctx.main.worktree.as_ref().unwrap().display(), ctx.main.branch.as_ref().unwrap()));
     // The primary is up to date; only the peer conflicts.
-    ctx.main.base_sha = Some(sh_git(&tmp.path().join("aym"), &["rev-parse", "HEAD"]));
+    ctx.main.base_sha = Some(sh_git(&tmp.path().join("atlas"), &["rev-parse", "HEAD"]));
     let e = app.rebase("P-1", &mut ctx).await.unwrap_err().to_string();
     assert!(e.starts_with("pr: master moved and conflicts with this run's changes in: a.txt, b.txt. Resolve in "), "{e}");
     let st = ctx.peers[0].state.as_ref().unwrap();
@@ -424,7 +424,7 @@ async fn a_gone_peer_target_escalates() {
 async fn rebase_moves_every_writable_repo_then_runs_every_gate() {
     let (tmp, app, rec, mut ctx) = rebase_app().await;
     assert_eq!(app.rebase("P-1", &mut ctx).await.unwrap(), None);
-    for (name, st) in [("aym", &ctx.main), ("pr", ctx.peers[0].state.as_ref().unwrap())] {
+    for (name, st) in [("atlas", &ctx.main), ("pr", ctx.peers[0].state.as_ref().unwrap())] {
         assert_eq!(st.base_sha, Some(sh_git(&tmp.path().join(name), &["rev-parse", "HEAD"])), "{name}");
     }
     assert_eq!(log_of(&rec, "gate Green"), ["gate Green target=-", "gate Green target=pr"]);
@@ -441,14 +441,14 @@ async fn a_retry_after_a_peer_conflict_is_green_before_the_push() {
     ctx.peers[0].state.as_mut().unwrap().base_sha = Some(sh_git(&tmp.path().join("pr"), &["rev-parse", "HEAD~1"]));
     rec.0.lock().unwrap().insert(0, "conflict rebase".into());
     // Conflicts hit the primary first in the mock; make it current so only the peer conflicts.
-    ctx.main.base_sha = Some(sh_git(&tmp.path().join("aym"), &["rev-parse", "HEAD"]));
+    ctx.main.base_sha = Some(sh_git(&tmp.path().join("atlas"), &["rev-parse", "HEAD"]));
     app.rebase("P-1", &mut ctx).await.unwrap_err();
     // Resolved; on retry nothing moves, yet the gate runs, and red goes to planning.
     ctx.peers[0].state.as_mut().unwrap().base_sha = Some(sh_git(&tmp.path().join("pr"), &["rev-parse", "HEAD"]));
     rec.0.lock().unwrap()[0] = "fail gate".into();
     assert_eq!(app.rebase("P-1", &mut ctx).await.unwrap(), Some(IssueState::Planning));
     assert_eq!(ctx.feedback.len(), 2, "{:?}", ctx.feedback);
-    assert!(ctx.feedback[0].starts_with("[aym] After rebasing onto the newest base, green failed"), "{:?}", ctx.feedback);
+    assert!(ctx.feedback[0].starts_with("[atlas] After rebasing onto the newest base, green failed"), "{:?}", ctx.feedback);
 }
 
 #[tokio::test]

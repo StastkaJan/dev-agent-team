@@ -270,7 +270,7 @@ pub fn judge(out: &Value) -> (Vec<Value>, Option<String>) {
     (findings, None)
 }
 
-/// `name=value`: the value percent-encoded (it is JSON in Caroda's case), the name kept.
+/// `name=value`: the value percent-encoded (it can be JSON), the name kept.
 fn encode_param(p: &str) -> String {
     let (name, value) = p.split_once('=').unwrap_or((p, ""));
     let enc: String = value.bytes().map(|b| match b {
@@ -298,8 +298,8 @@ mod tests {
     fn cfg() -> Uat {
         parse(&json!({
             "testing_url": {"pr_comment": {"marker": "Use the following links for testing:",
-                "url_regex": "https?://\\S+carodaCustomParams\\S*", "author": "ci-bot", "requires_section": "## Sample URLs"}},
-            "hosts": ["showcase.example.com"], "debug_param": "carodaDebug={\"debugIntegrationUriBase\":\"{serve_at}\"}",
+                "url_regex": "https?://\\S+playerCustomParams\\S*", "author": "ci-bot", "requires_section": "## Sample URLs"}},
+            "hosts": ["showcase.example.com"], "debug_param": "playerDebug={\"debugIntegrationUriBase\":\"{serve_at}\"}",
             "block_hosts": ["data.example.com"], "allow_hosts": ["ads.example.com", "data.example.com"],
             "local": {"serve_at": "https://uat-local.invalid/", "page_hosts": ["showcase.example.com"]},
             "tracks": ["issue", "review"]})).unwrap().unwrap()
@@ -311,7 +311,7 @@ mod tests {
         assert_eq!(parse(&Value::Null).unwrap(), None);
         assert!(parse(&json!({"deploy": "pr_pipeline"})).unwrap_err().to_string().contains("needs `testing_url` or `local`"));
         assert!(parse(&json!({"local": {"serve_at": "x"}, "tracks": ["nightly"]})).is_err());
-        // The r2b2 profile's existing block still parses.
+        // A block with only these keys still parses.
         let old = parse(&json!({"deploy": "pr_pipeline", "testing_url": {"pr_comment": {"marker": "Preview environment is live",
             "url_regex": "https://test-\\d+-buy\\.example\\.com/\\S*"}}, "retry_when_comment": "No free preview slot"})).unwrap().unwrap();
         assert!(old.on_track("issue") && !old.on_track("review"));
@@ -320,10 +320,10 @@ mod tests {
     #[test]
     fn only_the_ci_bots_url_on_an_allowed_host_is_trusted() {
         let u = cfg();
-        let good = "Use the following links for testing: https://showcase.example.com/p?carodaCustomParams=1";
-        assert_eq!(u.testing_url(&[comment("ci-bot", good)]).unwrap(), "https://showcase.example.com/p?carodaCustomParams=1");
+        let good = "Use the following links for testing: https://showcase.example.com/p?playerCustomParams=1";
+        assert_eq!(u.testing_url(&[comment("ci-bot", good)]).unwrap(), "https://showcase.example.com/p?playerCustomParams=1");
         assert_eq!(u.testing_url(&[comment("someone", good)]).unwrap_err(), "no testing URL from ci-bot yet");
-        let elsewhere = "Use the following links for testing: https://evil.example/p?carodaCustomParams=1";
+        let elsewhere = "Use the following links for testing: https://evil.example/p?playerCustomParams=1";
         assert!(u.testing_url(&[comment("ci-bot", elsewhere)]).unwrap_err().contains("not on uat.hosts"));
         let mut no_author = u.clone();
         no_author.testing_url.as_mut().unwrap().pr_comment.author = None;
@@ -354,9 +354,9 @@ mod tests {
     fn a_star_host_trusts_any_link_of_the_ci_bots_comment_only() {
         let mut u = cfg();
         u.hosts = vec!["*".into()];
-        let body = "Use the following links for testing:\n- https://news.example.com/?carodaCustomParams=1\n- https://local.example.com/a?carodaCustomParams=2";
+        let body = "Use the following links for testing:\n- https://news.example.com/?playerCustomParams=1\n- https://local.example.com/a?playerCustomParams=2";
         assert_eq!(u.testing_urls(&[comment("ci-bot", body)]).unwrap(),
-            ["https://news.example.com/?carodaCustomParams=1", "https://local.example.com/a?carodaCustomParams=2"]);
+            ["https://news.example.com/?playerCustomParams=1", "https://local.example.com/a?playerCustomParams=2"]);
         assert!(u.testing_urls(&[comment("someone", body)]).is_err(), "still only the bot's comment");
         assert!(u.egress(&["https://news.example.com/".into()]).iter().all(|h| h != "*"), "the egress lists real hosts");
     }
@@ -364,10 +364,10 @@ mod tests {
     #[test]
     fn every_trusted_link_of_the_comment_is_a_page() {
         let u = cfg();
-        let body = "Use the following links for testing:\n- https://showcase.example.com/a?carodaCustomParams=1\n\
-            - https://evil.example/b?carodaCustomParams=1\n- https://showcase.example.com/c?carodaCustomParams=2";
+        let body = "Use the following links for testing:\n- https://showcase.example.com/a?playerCustomParams=1\n\
+            - https://evil.example/b?playerCustomParams=1\n- https://showcase.example.com/c?playerCustomParams=2";
         assert_eq!(u.testing_urls(&[comment("ci-bot", body)]).unwrap(),
-            ["https://showcase.example.com/a?carodaCustomParams=1", "https://showcase.example.com/c?carodaCustomParams=2"]);
+            ["https://showcase.example.com/a?playerCustomParams=1", "https://showcase.example.com/c?playerCustomParams=2"]);
     }
 
     #[test]
@@ -393,7 +393,7 @@ mod tests {
     fn pages_get_the_debug_param_and_egress_never_has_a_blocked_host() {
         let u = cfg();
         assert_eq!(u.with_debug("https://showcase.example.com/p?x=1#top"),
-            "https://showcase.example.com/p?x=1&carodaDebug=%7B%22debugIntegrationUriBase%22%3A%22https%3A%2F%2Fuat-local.invalid%2F%22%7D#top");
+            "https://showcase.example.com/p?x=1&playerDebug=%7B%22debugIntegrationUriBase%22%3A%22https%3A%2F%2Fuat-local.invalid%2F%22%7D#top");
         assert_eq!(u.egress(&["https://showcase.example.com/p".into()]), ["ads.example.com", "showcase.example.com"]);
     }
 

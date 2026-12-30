@@ -2,15 +2,15 @@
 
 - Status: accepted (2026-12-08)
 - Date: 2026-12-08
-- Deciders: Jan Šťástka (agent-drafted from PL-6651's escalation, 2026-12-08)
+- Deciders: Jan Šťástka (agent-drafted from APP-6651's escalation, 2026-12-08)
 - Amends: [runtimes.md](../parts/runtimes.md) (`own-site-crawl` mounts),
   [ADR 0030](0030-browser-check-both-tracks.md) (only `uat` gets the browser), the
   [threat model](../architecture/06-threat-model.md) #2.
 
 ## Context
-PL-6651 asked for a bottom offset so the Caroda sticky on pravda.sk sits above the site's own
+APP-6651 asked for a bottom offset so the sticky player on a news site sits above the site's own
 bottom bar. The plan needed the bar's CSS selector. The implementer runs in the `repo` runtime
-with no internet (`getaddrinfo EAI_AGAIN www.pravda.sk`). It stopped as blocked, and the chunk
+with no internet (`getaddrinfo EAI_AGAIN www.news.example`). It stopped as blocked, and the chunk
 lead escalated to ask a human to open the site and read the selector off the page.
 
 Publisher-page tickets (`integrations`, `video-player`) often depend on facts that only the live
@@ -38,7 +38,7 @@ browser MCP when the run's repo has a `uat:` block and the ticket names the site
   `uat`-only. The implementer's browser use is not evidence.
 
 ## Consequences
-- Tickets like PL-6651 no longer escalate for facts that are on the page.
+- Tickets like APP-6651 no longer escalate for facts that are on the page.
 - **Accepted risk (threat model #2, #3):** page content reaches an agent with a writable
   worktree. A hostile page can try to steer the code it writes, and if `allow_hosts` is `*` the
   job can reach any host, so it could send private code out. What still holds: the proxy

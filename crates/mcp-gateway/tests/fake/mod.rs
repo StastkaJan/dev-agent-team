@@ -291,9 +291,9 @@ impl Gateway {
         g
     }
 
-    /// One OAuth server `aym` (DCR, default scopes) with the read-only tool `query`.
+    /// One OAuth server `atlas` (DCR, default scopes) with the read-only tool `query`.
     pub async fn start_oauth(up: &OauthUpstream, grant: Value) -> Gateway {
-        let cfg = json!({"servers": {"aym": {"url": up.url, "auth": {"oauth": {}}, "tools": {"query": {}}}}});
+        let cfg = json!({"servers": {"atlas": {"url": up.url, "auth": {"oauth": {}}, "tools": {"query": {}}}}});
         Self::start_with(cfg, json!({}), grant).await
     }
 

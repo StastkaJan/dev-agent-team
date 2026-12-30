@@ -1,6 +1,6 @@
 # Agent box shell: status
 
-Status as of 2026-10-30: implemented and reviewed. Tasks 1–9 are done, each with a task review. An external Codex review (7 findings) and a final whole-branch review (I1–I3 plus minors) were fixed and re-reviewed. Then two adversarial reviews (Claude and Codex) and two rounds of re-verification by both; their findings are fixed (below). Task 10's aym acceptance run was replaced by a local end-to-end run (below); the aym run is still open. Draft PR: #15.
+Status as of 2026-10-30: implemented and reviewed. Tasks 1–9 are done, each with a task review. An external Codex review (7 findings) and a final whole-branch review (I1–I3 plus minors) were fixed and re-reviewed. Then two adversarial reviews (Claude and Codex) and two rounds of re-verification by both; their findings are fixed (below). Task 10's atlas acceptance run was replaced by a local end-to-end run (below); the atlas run is still open. Draft PR: #15.
 
 Spec: `docs/superpowers/specs/2026-10-29-agent-box-shell-design.md`
 Plan: `docs/superpowers/plans/2026-10-29-agent-box-shell.md`
@@ -15,7 +15,7 @@ Plan: `docs/superpowers/plans/2026-10-29-agent-box-shell.md`
 ## Still open
 
 - The worker path end to end: `DAT_WORKER_E2E=1 scripts/worker-loopback-e2e.sh` has the shell phase but has not been run. Run it from a checkout with `data/sandbox/calcstack`, `.env` and `data/proxy`, and with no other `dat serve` on the same Docker (see below).
-- aym: create `~/.config/dat/aym/box.env.local` (copy of `.env.local` with `GITLAB_NPM_TOKEN` set to a read-only deploy token, mode 0600), then in `config/local/default/repos.yaml` set `stack.agent_shell: true` and replace `.env.local` in `files:` with `{path: .env.local, from: ~/.config/dat/aym/box.env.local}` (as in `docs/stacks/aym.yaml`); `dat doctor` must pass the `from` check. Then the Task 10 acceptance run.
+- atlas: create `~/.config/dat/atlas/box.env.local` (copy of `.env.local` with `GITLAB_NPM_TOKEN` set to a read-only deploy token, mode 0600), then in `config/local/default/repos.yaml` set `stack.agent_shell: true` and replace `.env.local` in `files:` with `{path: .env.local, from: ~/.config/dat/atlas/box.env.local}` (as in `docs/stacks/atlas.yaml`); `dat doctor` must pass the `from` check. Then the Task 10 acceptance run.
 
 ## Known limits (accepted)
 

@@ -105,7 +105,7 @@ fn down_names_a_missing_box_and_the_manual_fix_for_an_unknown_worktree() {
 
 #[test]
 fn keys_are_plain_names() {
-    for k in ["AYM-1", "calcstack-1", "a_b.c", "K1"] { assert!(valid_key(k), "{k}"); }
+    for k in ["ATLAS-1", "calcstack-1", "a_b.c", "K1"] { assert!(valid_key(k), "{k}"); }
     for k in ["", "../x", "a/b", "..", "a..b", "a b", "k\u{e9}", "-/", "K-1.gitdir"] { assert!(!valid_key(k), "{k:?}"); }
 }
 
@@ -154,9 +154,9 @@ fn admission_waits_when_every_cache_volume_is_leased() {
     let stack = compose_repo().stack.unwrap(); // max_boxes 2
     let l = Limits { budget: 64 << 30, max: 5 };
     // One box of ours, plus a foreign box that holds our other volume (a name collision).
-    let boxes = [info("A", "aym", 1, "dat-boxcache-aym-0"), info("B", "other", 1, "dat-boxcache-aym-1")];
-    let Admit::Wait(r) = admit(&boxes, "aym", &stack, 1 << 30, &l) else { panic!("should wait") };
-    assert!(r.contains("aym: all cache volumes leased") && r.contains("held by A, B"), "{r}");
+    let boxes = [info("A", "atlas", 1, "dat-boxcache-atlas-0"), info("B", "other", 1, "dat-boxcache-atlas-1")];
+    let Admit::Wait(r) = admit(&boxes, "atlas", &stack, 1 << 30, &l) else { panic!("should wait") };
+    assert!(r.contains("atlas: all cache volumes leased") && r.contains("held by A, B"), "{r}");
 }
 
 #[tokio::test]

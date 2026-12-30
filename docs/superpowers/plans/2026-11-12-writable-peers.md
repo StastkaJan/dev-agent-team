@@ -58,7 +58,7 @@
 - **Known flaky under parallel load** (rerun alone before suspecting your change): `review::tests::manual_review_posts_once_and_rejects_invalid_or_stale_comments`, `worker::connector::tests::a_slow_supersede_answers_an_incompatible_laptop_in_time`, `worker::paired::tests::a_job_survives_a_relay_restart_without_duplicate_lines`, `stack::tests::docker_host_addresses_come_from_the_daemon`.
 - **Clippy:** before your task `cargo clippy -p dat --all-targets --message-format=short 2>&1 | grep -E '^crates/' | sed -E 's/:[0-9]+:[0-9]+:/:/' | sort > <scratch>/clippy-base.txt`; after, same into `clippy-now.txt`; `diff` shows no added lines. Same for `-p api` when you touch it. App changes: `cd app && npx tsc --noEmit`.
 - **Real-box tests** only with `DAT_BOX_TESTS=1` and only where a task says so. Tests running agent setup scripts use a temp `HOME`.
-- **Never** stop, restart or signal the owner's `dat serve` (main checkout `/home/mrceperka/Projects/shelly/dev-agent-team`); never `pkill -x dat`, never `pkill -f`; don't edit the main checkout; don't `docker rm` `dat-proxy` or other roots' boxes.
+- **Never** stop, restart or signal the owner's `dat serve` (main checkout `~/Projects/dev-agent-team`); never `pkill -x dat`, never `pkill -f`; don't edit the main checkout; don't `docker rm` `dat-proxy` or other roots' boxes.
 - **Commits:** one or more per task on `feat/peer-repos`; do not push (the controller pushes). Write the message with the Write tool to a scratch file, then `git commit -F <file>` as its own Bash call. Conventional subject (`feat(flow): …`, `refactor(flow): …`, `feat(worker): …`). Message ends with `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`.
 - **Unused items** needed by a later task may carry `#[allow(dead_code)] // used by Task N`; that task removes it.
 - Helpers named in an Interfaces block are the contract: use these names and signatures; anything else is yours to choose.
@@ -132,11 +132,11 @@ fn old_records_round_trip_value_equal() {
 }
 #[test]
 fn a_writable_peer_holds_its_own_state() {
-    let mut ctx = Ctx { repo: Some("aym".into()), ..Default::default() };
+    let mut ctx = Ctx { repo: Some("atlas".into()), ..Default::default() };
     ctx.main.branch = Some("feat/A-1".into());
     ctx.peers = vec![Peer { repo: "pr".into(), ..Default::default() },
                      Peer { repo: "web".into(), state: Some(RepoState { branch: Some("feat/A-1".into()), ..Default::default() }), ..Default::default() }];
-    assert_eq!(ctx.repos().iter().map(|(n, _)| *n).collect::<Vec<_>>(), ["aym", "web"]);
+    assert_eq!(ctx.repos().iter().map(|(n, _)| *n).collect::<Vec<_>>(), ["atlas", "web"]);
     assert!(ctx.has_writable_peers());
     let v = serde_json::to_value(&ctx).unwrap();
     assert_eq!(v["branch"], "feat/A-1");
@@ -149,7 +149,7 @@ Also add `ctx_and_repo_state_keys_do_not_overlap`: build a `Ctx` with every `Opt
 - [ ] **Step 3: Move the fields.** Replace every `ctx.<field>` / `next.<field>` / `saved.<field>` etc. for the 17 moved fields with `.main.<field>`; in `Ctx { .. }` literals use `main: RepoState { .. }`. Change the three lease helpers to the signatures above (callers pass `&ctx.main, ctx.existing_pr.is_some()`); `untouched` and `has_work` also return "touched"/"has work" when any writable peer has a `worktree` (no writable peers exist yet, so tests are unchanged).
 - [ ] **Step 4:** Run the two tests plus `cargo test -p dat --bin dat` (whole suite) — all pass with no test assertion changed except construction syntax.
 - [ ] **Step 5: Check readers of top-level keys** still match: `grep -n "json_extract(ctx\|json_remove(ctx" crates/dat/src`, `crates/api/src/review.rs:38-104`, `app/src/IssueDetail.tsx:95-107` — no change needed; `cargo test -p api` passes.
-- [ ] **Step 6: One-off live check (not committed).** Do the first half **before Step 3** (on today's code): `cp /home/mrceperka/Projects/shelly/dev-agent-team/data/dat.db <scratch>/live.db` (copy only; find the file with `ls .../data/*.db` if named differently). Add a temporary `#[ignore]` test `live_records` that, for every `issues` row of `DAT_LIVE_DB`, writes `to_value(from_str::<Ctx>(ctx))` to `<scratch>/live-before/<key>.json` (normalised through today's type: container `#[serde(default)]` fills old missing keys, so raw text isn't comparable). After Step 3, change the test to compare the same normalisation through the new type with each saved file; run `DAT_LIVE_DB=… cargo test -p dat --bin dat -- --ignored live_records`; report the count and any mismatch; delete the test, the copy and the dumps before committing.
+- [ ] **Step 6: One-off live check (not committed).** Do the first half **before Step 3** (on today's code): `cp ~/Projects/dev-agent-team/data/dat.db <scratch>/live.db` (copy only; find the file with `ls .../data/*.db` if named differently). Add a temporary `#[ignore]` test `live_records` that, for every `issues` row of `DAT_LIVE_DB`, writes `to_value(from_str::<Ctx>(ctx))` to `<scratch>/live-before/<key>.json` (normalised through today's type: container `#[serde(default)]` fills old missing keys, so raw text isn't comparable). After Step 3, change the test to compare the same normalisation through the new type with each saved file; run `DAT_LIVE_DB=… cargo test -p dat --bin dat -- --ignored live_records`; report the count and any mismatch; delete the test, the copy and the dumps before committing.
 - [ ] **Step 7:** Clippy diff clean; commit `refactor(flow): per-repo RepoState, flattened into Ctx`.
 
 ### Task 2: Read-only peer code leaves writable peers alone
@@ -364,7 +364,7 @@ Spec §4.3 (bullets 2-5), §9.5, P9, P12.
 // peers.rs
 pub struct PeerArg { pub repo: String, pub r#ref: Option<String>, pub rw: bool }   // "repo[@branch][:rw]": strip a trailing ":rw" before the '@' split; `from_args` carries `rw` into `Peer.rw`
 pub fn parse_readonly(a: &str) -> Option<Result<String>>;                         // "readonly: <repo>"
-pub fn plan_line(primary: &str, writable: &[String], peers: &[Peer]) -> String;  // "MRs in: aym, pr · running only: web" (omit " · running only: …" when none)
+pub fn plan_line(primary: &str, writable: &[String], peers: &[Peer]) -> String;  // "MRs in: atlas, pr · running only: web" (omit " · running only: …" when none)
 // git.rs
 /// Creates `branch` at `sha` in the worktree, or reuses an existing branch that equals `sha` or is an
 /// ancestor of it. Err "branch {branch} already exists in {repo} at {tip}, not on this run's base {sha}".
@@ -386,7 +386,7 @@ async fn make_writable(&self, key: &str, ctx: &mut Ctx) -> Result<()>;
 - Plan card: `plan_review_card` adds `"repos": plan_line(…)` and `how` mentions `readonly: <repo>` when the plan targets a peer. App plan card renders `b.repos` as one line above the plan and `b.how` as the hint (both optional; absent for single-repo runs).
 - `add_peer_context`/`sync_refs`: writable peers' branch heads are included (Task 2/5 hooks).
 
-- [ ] **Step 1: Tests:** `parse_rw_and_readonly` (peers.rs: `a@b:rw`, `a:rw`, `a@b`, `readonly: a`); `plan_line_lists_writable_and_running_only`; git `start_run_branch_reuses_only_an_ancestor` (new, existing equal, existing ancestor, existing diverged → error text); flow `approving_a_plan_with_a_peer_chunk_makes_it_writable` (`peered_app`: plan with chunks for `aym` and `pr`; approve; step CHUNKS once; `pr` has `state` with `branch == profile.branch(key)`, `base_sha == old sha`, a `pr` baseline gate event; the peer's worktree HEAD is on the branch); `a_switch_interrupted_after_the_branch_resumes`; `readonly_answer_replans_without_the_repo`; `readonly_is_refused_for_a_peer_with_commits`; `a_remote_branch_from_an_earlier_run_is_adopted_as_the_lease`; `rw_premark_switches_at_first_approval`; `a_light_package_cannot_make_a_peer_writable`; `an_existing_pr_run_cannot_make_a_peer_writable`.
+- [ ] **Step 1: Tests:** `parse_rw_and_readonly` (peers.rs: `a@b:rw`, `a:rw`, `a@b`, `readonly: a`); `plan_line_lists_writable_and_running_only`; git `start_run_branch_reuses_only_an_ancestor` (new, existing equal, existing ancestor, existing diverged → error text); flow `approving_a_plan_with_a_peer_chunk_makes_it_writable` (`peered_app`: plan with chunks for `atlas` and `pr`; approve; step CHUNKS once; `pr` has `state` with `branch == profile.branch(key)`, `base_sha == old sha`, a `pr` baseline gate event; the peer's worktree HEAD is on the branch); `a_switch_interrupted_after_the_branch_resumes`; `readonly_answer_replans_without_the_repo`; `readonly_is_refused_for_a_peer_with_commits`; `a_remote_branch_from_an_earlier_run_is_adopted_as_the_lease`; `rw_premark_switches_at_first_approval`; `a_light_package_cannot_make_a_peer_writable`; `an_existing_pr_run_cannot_make_a_peer_writable`.
 - [ ] **Step 2–4:** fail, implement, pass; `cd app && npx tsc --noEmit`.
 - [ ] **Step 5:** Clippy; commit `feat(flow): plan approval makes targeted peers writable`.
 

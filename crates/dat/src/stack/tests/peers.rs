@@ -3,12 +3,12 @@ use super::*;
 #[test]
 fn a_single_repo_target_has_one_checkout_at_work() {
     let tmp = tempfile::tempdir().unwrap();
-    let t = Target { target: None, root: tmp.path().into(), key: "K-1".into(), repo_name: "aym".into(), repo: compose_repo(),
+    let t = Target { target: None, root: tmp.path().into(), key: "K-1".into(), repo_name: "atlas".into(), repo: compose_repo(),
         wt: PathBuf::from("/wt/K-1"), base_sha: None, boxes: Default::default(), managed: true, sink: noop_sink(), shipped: None, peers: vec![] };
     let cs = checkouts(&t).unwrap();
     assert_eq!(cs.len(), 1);
     assert_eq!((cs[0].repo.as_str(), cs[0].wt.as_path(), cs[0].mount.as_str(), cs[0].project.as_deref()),
-        ("aym", Path::new("/wt/K-1"), "/work", None));
+        ("atlas", Path::new("/wt/K-1"), "/work", None));
     assert_eq!(sweep_roots(tmp.path(), "K-1").unwrap(), ["/work"]);
     assert_eq!(box_files(&t, &cs).unwrap(), vec![Vec::<(PathBuf, String)>::new()]);
 }
@@ -23,22 +23,22 @@ fn a_peer_gets_its_own_mount_project_override_and_cache() {
         ("/peers/pr", Some("pr"), "/dat/override-pr.yml", "/var/lib/docker/dat-cache/pr"));
     assert_eq!(compose_sh(p, "dc.yml", "--progress plain", true, "build"),
         "docker compose -p 'pr' --progress plain -f 'dc.yml' -f /dat/override-pr.yml build");
-    assert_eq!(exec_args("AYM-1", p, "ls", "g", None, None)[..12],
-        ["exec", "-w", "/peers/pr", "dat-box-AYM-1", "docker", "compose", "-p", "pr", "-f", "dc.yml", "-f", "/dat/override-pr.yml"]);
-    assert_eq!(restart_args("AYM-1", p).unwrap().last().unwrap(), "worker");
+    assert_eq!(exec_args("ATLAS-1", p, "ls", "g", None, None)[..12],
+        ["exec", "-w", "/peers/pr", "dat-box-ATLAS-1", "docker", "compose", "-p", "pr", "-f", "dc.yml", "-f", "/dat/override-pr.yml"]);
+    assert_eq!(restart_args("ATLAS-1", p).unwrap().last().unwrap(), "worker");
     let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["worker".into()], &[], NetworkMode::Open, &p.stack.cache, &p.cache_root(), &["worker".into()], None)).unwrap();
     assert_eq!(y["services"]["worker"]["volumes"][0], "/var/lib/docker/dat-cache/pr/worker/0:/root/.npm");
-    assert_eq!(in_box_args("AYM-1", "/peers/pr", &[("DAT_CACHE".into(), p.cache_root())], "true"),
-        ["exec", "-e", "DAT_CACHE=/var/lib/docker/dat-cache/pr", "-w", "/peers/pr", "dat-box-AYM-1", "sh", "-c", "true"]);
+    assert_eq!(in_box_args("ATLAS-1", "/peers/pr", &[("DAT_CACHE".into(), p.cache_root())], "true"),
+        ["exec", "-e", "DAT_CACHE=/var/lib/docker/dat-cache/pr", "-w", "/peers/pr", "dat-box-ATLAS-1", "sh", "-c", "true"]);
     assert_eq!(sweep_script(1, 2, &["/work", "/peers/pr"]),
         "find /work /peers/pr -xdev ! -user 1 -exec chown -h 1:2 {} + ; find /work /peers/pr -xdev -perm /6000 -exec chmod u-s,g-s {} + ; true");
     // The primary keeps today's names; compose_in_box names only a peer's project.
     assert_eq!((cs[0].mount.as_str(), cs[0].override_path().as_str(), cs[0].cache_root().as_str()),
         ("/work", "/dat/override.yml", "/var/lib/docker/dat-cache"));
-    assert_eq!(compose_in_box("AYM-1", p, "dc.yml"),
-        ["exec", "-w", "/peers/pr", "dat-box-AYM-1", "docker", "compose", "-p", "pr", "-f", "dc.yml", "-f", "/dat/override-pr.yml"]);
-    assert_eq!(compose_in_box("AYM-1", &cs[0], "dc.yml"),
-        ["exec", "-w", "/work", "dat-box-AYM-1", "docker", "compose", "-f", "dc.yml", "-f", "/dat/override.yml"]);
+    assert_eq!(compose_in_box("ATLAS-1", p, "dc.yml"),
+        ["exec", "-w", "/peers/pr", "dat-box-ATLAS-1", "docker", "compose", "-p", "pr", "-f", "dc.yml", "-f", "/dat/override-pr.yml"]);
+    assert_eq!(compose_in_box("ATLAS-1", &cs[0], "dc.yml"),
+        ["exec", "-w", "/work", "dat-box-ATLAS-1", "docker", "compose", "-f", "dc.yml", "-f", "/dat/override.yml"]);
 }
 
 #[test]
@@ -47,7 +47,7 @@ fn the_shell_runs_in_the_named_checkout() {
     let t = peered_target(tmp.path());
     assert_eq!(shell_checkout(&t, None).unwrap().mount, "/work");
     assert_eq!(shell_checkout(&t, Some("pr")).unwrap().mount, "/peers/pr");
-    assert_eq!(shell_checkout(&t, Some("aym")).unwrap().mount, "/work", "the primary by name");
+    assert_eq!(shell_checkout(&t, Some("atlas")).unwrap().mount, "/work", "the primary by name");
     let e = shell_checkout(&t, Some("nope")).unwrap_err().to_string();
     assert!(e.contains("nope is not a peer of this run"), "{e}");
 }
@@ -56,13 +56,13 @@ fn the_shell_runs_in_the_named_checkout() {
 fn job_wt_is_the_target_checkouts_worktree() {
     let tmp = tempfile::tempdir().unwrap();
     let t = peered_target(tmp.path());
-    assert_eq!(t.job_wt().unwrap(), Path::new("/wt/AYM-1"));
-    let own = Target { target: Some("aym".into()), ..t.clone() };
-    assert_eq!(own.job_wt().unwrap(), Path::new("/wt/AYM-1"), "the primary by name");
+    assert_eq!(t.job_wt().unwrap(), Path::new("/wt/ATLAS-1"));
+    let own = Target { target: Some("atlas".into()), ..t.clone() };
+    assert_eq!(own.job_wt().unwrap(), Path::new("/wt/ATLAS-1"), "the primary by name");
     let peer = Target { target: Some("pr".into()), ..t.clone() };
-    assert_eq!(peer.job_wt().unwrap(), Path::new("/r/data/worktrees/peers/pr/AYM-1"));
-    assert_eq!(peer.wt, Path::new("/wt/AYM-1"), "wt stays the primary's");
-    let spec = crate::executor::GateSpec { key: "AYM-1".into(), repo_name: "aym".into(), repo: t.repo.clone(), wt: t.wt.clone(), base_sha: None,
+    assert_eq!(peer.job_wt().unwrap(), Path::new("/r/data/worktrees/peers/pr/ATLAS-1"));
+    assert_eq!(peer.wt, Path::new("/wt/ATLAS-1"), "wt stays the primary's");
+    let spec = crate::executor::GateSpec { key: "ATLAS-1".into(), repo_name: "atlas".into(), repo: t.repo.clone(), wt: t.wt.clone(), base_sha: None,
         managed: true, files: vec![], peers: t.peers.clone(), target: Some("pr".into()) };
     assert_eq!(spec.job_wt().unwrap(), peer.job_wt().unwrap());
     assert!(Target { target: Some("nope".into()), ..t.clone() }.job_wt().is_err(), "an unknown target is never the primary");
@@ -77,8 +77,8 @@ fn a_gate_targets_a_peer_checkout() {
     t.target = Some("pr".into());
     let c = t.target_checkout().unwrap();
     assert_eq!((c.mount.as_str(), c.project.as_deref()), ("/peers/pr", Some("pr")));
-    assert_eq!(exec_args("AYM-1", &c, "npm test", "g", None, None)[..8],
-        ["exec", "-w", "/peers/pr", "dat-box-AYM-1", "docker", "compose", "-p", "pr"]);
+    assert_eq!(exec_args("ATLAS-1", &c, "npm test", "g", None, None)[..8],
+        ["exec", "-w", "/peers/pr", "dat-box-ATLAS-1", "docker", "compose", "-p", "pr"]);
     assert_eq!(t.target_repo().unwrap().commands.test.as_deref(), Some("npm test"), "the peer's commands");
     t.target = None;
     assert_eq!(t.target_checkout().unwrap().mount, "/work");
@@ -111,8 +111,8 @@ fn a_running_box_is_always_swept_before_a_refresh_and_only_a_ready_one_rebuilt()
 #[tokio::test]
 async fn only_a_peer_of_the_run_is_refreshed_and_a_run_without_peers_has_none_to_check() {
     let tmp = tempfile::tempdir().unwrap();
-    let e = refresh_peer(&peered_target(tmp.path()), "aym", "abc").await.unwrap_err();
-    assert_eq!(e.to_string(), "peer aym: not part of this run");
+    let e = refresh_peer(&peered_target(tmp.path()), "atlas", "abc").await.unwrap_err();
+    assert_eq!(e.to_string(), "peer atlas: not part of this run");
     let t = Target { peers: vec![], ..peered_target(tmp.path()) };
     check_peers(&t).await.unwrap();
 }
@@ -152,12 +152,12 @@ fn box_run_args_mount_each_peer_and_its_files_read_only() {
     let t = peered_target(tmp.path());
     let cs = checkouts(&t).unwrap();
     let files = vec![vec![(PathBuf::from("/src/.env"), ".env".to_string())], vec![(PathBuf::from("/psrc/.env"), ".env".to_string())]];
-    let spec = BoxSpec { key: "AYM-1", repo_name: "aym", memory: 1 << 30, cpus: 8.0, checkouts: &cs,
-        volume: "dat-boxcache-aym-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/AYM-1"), files: &files, managed: true, storage_driver: None };
+    let spec = BoxSpec { key: "ATLAS-1", repo_name: "atlas", memory: 1 << 30, cpus: 8.0, checkouts: &cs,
+        volume: "dat-boxcache-atlas-0", proxy_key: None, box_dir: Path::new("/root/data/boxes/ATLAS-1"), files: &files, managed: true, storage_driver: None };
     let a = box_run_args(&spec).join(" ");
     let at = |s: &str| a.find(s).unwrap_or_else(|| panic!("missing {s:?} in {a}"));
-    assert!(at("-v /wt/AYM-1:/work ") < at("-v dat-boxcache-aym-0:/var/lib/docker ") && at("-v /src/.env:/work/.env:ro") < at("-v /r/data/worktrees/peers/pr/AYM-1:/peers/pr ")
-        && at("-v /r/data/worktrees/peers/pr/AYM-1:/peers/pr ") < at("-v /psrc/.env:/peers/pr/.env:ro") && at("-v /psrc/.env:/peers/pr/.env:ro") < at("-v /root/data/boxes/AYM-1:/dat:ro"), "{a}");
+    assert!(at("-v /wt/ATLAS-1:/work ") < at("-v dat-boxcache-atlas-0:/var/lib/docker ") && at("-v /src/.env:/work/.env:ro") < at("-v /r/data/worktrees/peers/pr/ATLAS-1:/peers/pr ")
+        && at("-v /r/data/worktrees/peers/pr/ATLAS-1:/peers/pr ") < at("-v /psrc/.env:/peers/pr/.env:ro") && at("-v /psrc/.env:/peers/pr/.env:ro") < at("-v /root/data/boxes/ATLAS-1:/dat:ro"), "{a}");
 }
 
 #[test]
@@ -166,7 +166,7 @@ fn a_failing_peer_step_is_a_box_failure_naming_the_peer() {
     let e = peer_setup_err(&c, Step::ComposeUp.fail(anyhow::anyhow!("compose up failed:\nport is already allocated")));
     let SetupErr::Infra(e) = e else { panic!("a peer's failure escalates, never reaches the implementer") };
     assert_eq!(format!("{e:#}"), "peer pr: compose up failed:\nport is already allocated");
-    let primary = Checkout::primary("aym", Path::new("/w"), compose_repo().stack.as_ref().unwrap());
+    let primary = Checkout::primary("atlas", Path::new("/w"), compose_repo().stack.as_ref().unwrap());
     assert!(matches!(peer_setup_err(&primary, Step::ComposeUp.fail(anyhow::anyhow!("x"))), SetupErr::Gate(_)), "the primary's stays branch-caused");
     let SetupErr::Infra(e) = peer_setup_err(&c, Step::PreloadHost.fail(anyhow::anyhow!("x: preload host failed"))) else { panic!("Infra stays Infra") };
     assert_eq!(format!("{e:#}"), "peer pr: x: preload host failed");
@@ -205,7 +205,7 @@ fn two_repos_preloading_one_image_name_is_a_setup_error_naming_both() {
     preload_clash(&checkouts(&t).unwrap()).unwrap();
     t.peers[0].repo = serde_yaml::from_str("vcs: local\nstack: {compose: dc.yml, service: worker, preload_images: [{image: app-base, context: base}]}").unwrap();
     assert_eq!(preload_clash(&checkouts(&t).unwrap()).unwrap_err().to_string(),
-        "preload image app-base: aym and peer pr both preload it, and the box holds one app-base:latest; rename one");
+        "preload image app-base: atlas and peer pr both preload it, and the box holds one app-base:latest; rename one");
     t.peers[0].repo = serde_yaml::from_str("vcs: local\nstack: {compose: dc.yml, service: worker, preload_images: [app-base]}").unwrap();
     assert!(preload_clash(&checkouts(&t).unwrap()).is_err(), "a built image and a plain one of the same name clash too");
 }
@@ -222,14 +222,14 @@ fn a_peered_box_sums_memory_and_cpus() {
 
 #[test]
 fn no_proxy_lists_services_aliases_and_container_names_of_every_project() {
-    let json = r#"{"services":{"rabbit":{"container_name":"aym-rabbit","networks":{"intranet":{"aliases":["mq"]},"default":null}},"app":{"build":{}}}}"#;
+    let json = r#"{"services":{"rabbit":{"container_name":"atlas-rabbit","networks":{"intranet":{"aliases":["mq"]},"default":null}},"app":{"build":{}}}}"#;
     let i = compose_services(json).unwrap();
     assert_eq!(i.services, ["app", "rabbit"]);
     assert_eq!(i.built, ["app"]);
-    assert_eq!(i.names, ["app", "rabbit", "aym-rabbit", "mq"]);
-    let names = vec!["app".to_string(), "rabbit".into(), "aym-rabbit".into(), "worker".into()];
+    assert_eq!(i.names, ["app", "rabbit", "atlas-rabbit", "mq"]);
+    let names = vec!["app".to_string(), "rabbit".into(), "atlas-rabbit".into(), "worker".into()];
     let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["worker".into()], &[], NetworkMode::Proxy, &BTreeMap::new(), CACHE_DIR, &names, None)).unwrap();
-    assert_eq!(y["services"]["worker"]["environment"]["NO_PROXY"], "localhost,127.0.0.1,app,rabbit,aym-rabbit,worker");
+    assert_eq!(y["services"]["worker"]["environment"]["NO_PROXY"], "localhost,127.0.0.1,app,rabbit,atlas-rabbit,worker");
     let a = allowlist(&[&compose_repo(), &peered_target(Path::new("/r")).peers[0].repo]);
     assert!(a.iter().any(|h| h == "repo.packagist.org") && a.iter().any(|h| h == "registry.npmjs.org"));
     // A host only the peer's `egress:` names (not in REGISTRIES): the union, not the primary's list.
@@ -246,10 +246,10 @@ fn a_box_is_reused_only_with_the_same_peers() {
     assert_eq!(reuse_decision(true, true, "/wt/K-1", wt, true, false), Reuse::Rebuild, "peers added or removed");
     let t = peered_target(Path::new("/r"));
     let peer = |repo: &str, wt: &str| StatePeer { repo: repo.into(), wt: wt.into(), sha: Some("abc".into()) };
-    let s = |peers| State { wt: "/wt/AYM-1".into(), proxy_key: None, managed: true, peers };
-    assert!(same_peers(&s(vec![peer("pr", "/r/data/worktrees/peers/pr/AYM-1")]), &t.peers), "a moved sha is refresh's, not a rebuild");
+    let s = |peers| State { wt: "/wt/ATLAS-1".into(), proxy_key: None, managed: true, peers };
+    assert!(same_peers(&s(vec![peer("pr", "/r/data/worktrees/peers/pr/ATLAS-1")]), &t.peers), "a moved sha is refresh's, not a rebuild");
     assert!(!same_peers(&s(vec![]), &t.peers), "a peer added");
-    assert!(!same_peers(&s(vec![peer("pr", "/r/data/worktrees/peers/pr/AYM-1")]), &[]), "a peer removed");
+    assert!(!same_peers(&s(vec![peer("pr", "/r/data/worktrees/peers/pr/ATLAS-1")]), &[]), "a peer removed");
     assert!(!same_peers(&s(vec![peer("pr", "/elsewhere")]), &t.peers), "another worktree");
     assert!(same_peers(&s(vec![]), &[]), "no peers either side");
 }

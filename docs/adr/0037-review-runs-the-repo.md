@@ -16,13 +16,13 @@ dependencies installed and runs no gates. The review roles `code_reviewer`, `gap
 signal is the PR's CI status (`rv.ci`, passed to reviewers as `"ci"`).
 
 **Reviewers try to run things anyway.** On 2026-12-07, about one in four `code_reviewer` jobs on
-`video-player`, `sales-agent` and the iframe repos called `Bash`: to run tests, to read `git log`,
+`video-player`, `billing-api` and the iframe repos called `Bash`: to run tests, to read `git log`,
 or to check a peer repo. Every call failed with `No such tool available: Bash`. Nothing in the
 prompt says the reviewer has no shell, so those turns are wasted, and a finding that a test run
 would settle stays a guess.
 
 **What a shell could do here is narrow.** The box shell implementers use (`dat-box`) runs only a
-repo's *named* checks when the repo has no `stack:`. That is every r2b2 repo. A call runs the whole
+repo's *named* checks when the repo has no `stack:`. That is every repo of the team. A call runs the whole
 `lint`, `typecheck`, `test` or `build` command, never a single test or an arbitrary command
 (`stack_note`, `gates::check`). So a reviewer with a shell could only rerun the same whole checks.
 Running them once per pass and handing every reviewer the result gives the same evidence. It needs
@@ -35,13 +35,13 @@ the `<wt>.setup-done` stamp matches the lockfiles. Check containers get the publ
 plus `repo.egress`, and with `registries:` set, read access to the private registry through the
 proxy mirror (`gates.rs`).
 
-**Which r2b2 repos have checks** (`profiles/r2b2/repos.yaml`):
+**Which repos of the team have checks** (its profile's `repos.yaml`):
 - `video-player`: `setup`, `lint`, `test`, `build`.
-- `sales-agent`: `setup_host` (frontend dependencies), `setup`, `lint`, `typecheck`, `test`.
-- `api-campaigns`: `setup_host`, `lint`, `test`.
-- `aym`: `setup_host`, `lint`, `typecheck`.
+- `billing-api`: `setup_host` (frontend dependencies), `setup`, `lint`, `typecheck`, `test`.
+- `orders-api`: `setup_host`, `lint`, `test`.
+- `atlas`: `setup_host`, `lint`, `typecheck`.
 
-None has `stack:`. Every other r2b2 repo has no checks.
+None has `stack:`. None of the other repos has checks.
 
 ## Decision
 1. **`ReviewContext` runs the `Green` gate once per pass.** It runs on repos with any check
@@ -107,6 +107,6 @@ None has `stack:`. Every other r2b2 repo has no checks.
   - a role without `Bash` gets the no-shell line and no `stack_note`;
   - the threat row's fixture test.
 - Real reviews, run locally:
-  - `video-player` and `sales-agent`: `checks` holds every configured check, and `MyReview`
+  - `video-player` and `billing-api`: `checks` holds every configured check, and `MyReview`
     shows them;
   - an iframe repo (no checks): no reviewer job calls `Bash`.

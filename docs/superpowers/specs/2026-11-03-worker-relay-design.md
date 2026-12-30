@@ -1652,7 +1652,7 @@ exercises.
    code carries both the relay and the direct endpoint.
 2. A laptop on another network pairs with `dat worker add desk-pc --pair <code>`. The worker
    appears healthy in Settings → Workers with `via: relay`.
-3. A full aym issue run reaches PR_DRAFT on that worker, and a PR review run posts its
+3. A full atlas issue run reaches PR_DRAFT on that worker, and a PR review run posts its
    drafts. A packet capture on the relay host shows only TLS. The relay log shows only room
    events and byte counts.
 4. On the same LAN, the next connection reports `via: direct`.
