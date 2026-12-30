@@ -1,8 +1,8 @@
 config/credentials.yaml
 data/
-# a second checkout links data/ and config/local to the real ones (MANUAL.md › Run a second checkout on your real data)
+# also a link or a backup copy of data/ (MANUAL.md › Run a second checkout on your real data)
 /data*
-secrets/  # pre-.env layout
+secrets/
 target/
 /bin/
 app/node_modules/
@@ -16,7 +16,7 @@ app/.check/
 config/local/
 /config/local*
 config/active_profile
-# Team profiles are not in dat's Git (ADR 0029): only the shipped base and the test sandbox are.
+# Your team's profile stays out of dat's own Git: only the shipped base and the test sandbox are here.
 /profiles/*
 !/profiles/default/
 !/profiles/e2e/

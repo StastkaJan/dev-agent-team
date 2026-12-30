@@ -38,7 +38,7 @@ pub fn stack_note(repo: &crate::profile::Repo, services: Option<&[String]>, shel
     let mut note = format!("This repository's stack runs in a box next to this container, which has no project runtime \
         (don't install one). Run commands in the stack with `dat-box`:\n\
         `dat-box [--service <svc>] [--timeout <secs>] -- '<shell command>'`\n\
-        Pass the shell command as ONE quoted argument, e.g. `dat-box -- 'composer install && vendor/bin/phpunit'` \
+        Pass the shell command as ONE quoted argument, e.g. `dat-box -- 'npm ci && npm test'` \
         (unquoted, `&&` and the rest would run here). It runs `sh -c <shell command>` in service `{svc}`{wd}, \
         or in the one `--service` names");
     if let Some(all) = services.filter(|s| !s.is_empty()) {

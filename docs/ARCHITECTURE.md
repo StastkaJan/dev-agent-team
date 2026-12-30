@@ -559,15 +559,15 @@ the same chunk → `ESCALATED`. Quota waits do not count toward wall-clock budge
   agent config schema has no way to grant a secret.
 - MCP upstream credentials exist only in the dat-mcp gateway; agents get a per-job
   key bound to a tool grant (see
-  docs/superpowers/specs/2026-10-26-mcp-gateway-design.md).
+  docs/specs/2026-10-26-mcp-gateway-design.md).
 - Agents never push. Executors push only the team branch, never protected
   branches, and only after the pipeline state allows it.
 - The trigger keyword is only accepted from my account. All ticket/PR text is
   passed as quoted data, with the instruction to treat it as untrusted.
 - Per-job proxy keys: valid for one job, bound to that agent's egress allowlist,
   revoked when the container exits.
-- Pentester: own network with a sandbox target container, no internet, never
-  live publisher sites.
+- Pentester: own network with a sandbox target container, no internet, never a
+  live site.
 - Containers: non-root, read-only root FS, no Docker socket, CPU/memory limits.
 - `.env` and `config/credentials.yaml` gitignored, `chmod 600`, only the
   orchestrator mounts them.
@@ -595,9 +595,9 @@ profiles/
 `repos.yaml` entry:
 
 ```yaml
-video-player:
+chat-widget:
   vcs: bitbucket
-  remote: git@bitbucket.org:org/video-player.git
+  remote: git@bitbucket.org:org/chat-widget.git
   commands: { test: yarn test, lint: yarn lint, typecheck: yarn tsc --noEmit, build: yarn build }
   uat:
     deploy: pr_pipeline

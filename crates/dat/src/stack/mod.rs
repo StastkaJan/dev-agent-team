@@ -1,4 +1,4 @@
-//! Per-run Sysbox boxes for repos with a `stack:` (docs/superpowers/specs/2026-10-26-stack-boxes-design.md).
+//! Per-run Sysbox boxes for repos with a `stack:` (docs/specs/2026-10-26-stack-boxes-design.md).
 //! No database: box state lives in Docker labels, so the same code can run on a LAN worker.
 
 use crate::gates::GateResult;

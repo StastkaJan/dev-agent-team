@@ -559,7 +559,7 @@ mod tests {
         let built = |image: &str, context: &str, args: &[(&str, &str)]| PreloadImage::Built { image: image.into(), context: context.into(),
             build_args: args.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect() };
         assert!(check_entry(&PreloadImage::Plain("atlas-app".into())).is_ok());
-        assert!(check_entry(&built("registry.local/team/atlas-assets", "_docker/assets", &[("DOCKER_UID", "1000")])).is_ok());
+        assert!(check_entry(&built("registry.local/team/atlas-assets", "docker/assets", &[("DOCKER_UID", "1000")])).is_ok());
         assert!(check_entry(&built("app", ".", &[])).is_ok(), "the whole repository");
         let long = "a".repeat(201);
         for bad in ["--privileged", "redis:7", "App", "a b", "img@sha256:00", "/abs", "a//b", "", "a/../b", "a/./b", "a/..", "a/.",
@@ -592,14 +592,14 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let src = tmp.path().join("src");
         repo_with_commits(&src, 1);
-        std::fs::create_dir_all(src.join("_docker/assets")).unwrap();
-        std::fs::write(src.join("_docker/assets/Dockerfile"), "FROM scratch\nCOPY . /ctx/\n").unwrap();
-        std::fs::write(src.join("_docker/assets/command.sh"), "echo hi\n").unwrap();
+        std::fs::create_dir_all(src.join("docker/assets")).unwrap();
+        std::fs::write(src.join("docker/assets/Dockerfile"), "FROM scratch\nCOPY . /ctx/\n").unwrap();
+        std::fs::write(src.join("docker/assets/command.sh"), "echo hi\n").unwrap();
         git(&src, &["add", "."]);
         git(&src, &["commit", "-qm", "assets"]);
         let base = git(&src, &["rev-parse", "HEAD"]);
         // The branch's work, which the build must never see.
-        std::fs::write(src.join("_docker/assets/Dockerfile"), "FROM evil\n").unwrap();
+        std::fs::write(src.join("docker/assets/Dockerfile"), "FROM evil\n").unwrap();
         git(&src, &["commit", "-qam", "branch work"]);
         let bare = tmp.path().join("bare.git");
         git(tmp.path(), &["clone", "-q", "--bare", src.to_str().unwrap(), bare.to_str().unwrap()]);
@@ -608,23 +608,23 @@ mod tests {
         for (i, text) in ["TOKEN=x\n", "k: v\n", "elsewhere\n"].iter().enumerate() {
             std::fs::write(staged.join(i.to_string()), text).unwrap();
         }
-        let files = vec![(staged.join("0"), "_docker/assets/injector.sh".to_string()),
-            (staged.join("1"), "_docker/assets/conf/local.neon".to_string()), (staged.join("2"), ".env.local".to_string())];
+        let files = vec![(staged.join("0"), "docker/assets/entrypoint.sh".to_string()),
+            (staged.join("1"), "docker/assets/conf/local.yaml".to_string()), (staged.join("2"), ".env.local".to_string())];
         let work = tmp.path().join("work");
         std::fs::create_dir_all(&work).unwrap();
-        let tar = context_tar(&bare, &base, "_docker/assets", &files, &work).unwrap();
+        let tar = context_tar(&bare, &base, "docker/assets", &files, &work).unwrap();
         let list = std::process::Command::new("tar").arg("-tf").arg(&tar).output().unwrap();
         let list = String::from_utf8(list.stdout).unwrap();
         let mut names: Vec<&str> = list.lines().filter(|l| !l.ends_with('/')).collect();
         names.sort();
-        assert_eq!(names, ["Dockerfile", "command.sh", "conf/local.neon", "injector.sh"]);
+        assert_eq!(names, ["Dockerfile", "command.sh", "conf/local.yaml", "entrypoint.sh"]);
         let dockerfile = std::process::Command::new("tar").arg("-xOf").arg(&tar).arg("Dockerfile").output().unwrap();
         assert_eq!(String::from_utf8_lossy(&dockerfile.stdout), "FROM scratch\nCOPY . /ctx/\n", "the base commit's, not the branch's");
-        assert_eq!(context_tree(&bare, &base, "_docker/assets").unwrap(), git(&src, &["rev-parse", &format!("{base}:_docker/assets")]));
+        assert_eq!(context_tree(&bare, &base, "docker/assets").unwrap(), git(&src, &["rev-parse", &format!("{base}:docker/assets")]));
         assert_eq!(context_tree(&bare, &base, ".").unwrap(), git(&src, &["rev-parse", &format!("{base}^{{tree}}")]));
-        assert!(context_tree(&bare, &base, "_docker/missing").is_err());
-        assert!(context_tree(&bare, &base, "_docker/assets/Dockerfile").is_err(), "a file is no context");
-        assert!(context_tree(&bare, "HEAD", "_docker/assets").is_err(), "a commit id, never a name");
+        assert!(context_tree(&bare, &base, "docker/missing").is_err());
+        assert!(context_tree(&bare, &base, "docker/assets/Dockerfile").is_err(), "a file is no context");
+        assert!(context_tree(&bare, "HEAD", "docker/assets").is_err(), "a commit id, never a name");
     }
 
     /// Shipped files keep their exec bit in the tar; a symlink or a file outside the context
@@ -710,9 +710,9 @@ mod tests {
 
     #[test]
     fn shipped_files_never_overlay_tracked_ones() {
-        let tracked = ["ctx/Dockerfile".to_string(), "ctx/conf/app.neon".into(), "ctx/link".into()];
+        let tracked = ["ctx/Dockerfile".to_string(), "ctx/conf/app.yaml".into(), "ctx/link".into()];
         let ok = |s: &[&str]| overlay_conflict(&tracked, &s.iter().map(|x| x.to_string()).collect::<Vec<_>>());
-        assert_eq!(ok(&["ctx/injector.sh", "ctx/conf/local.neon", "ctx/Dockerfile.local"]), None);
+        assert_eq!(ok(&["ctx/entrypoint.sh", "ctx/conf/local.yaml", "ctx/Dockerfile.local"]), None);
         assert_eq!(ok(&["ctx/Dockerfile"]).as_deref(), Some("ctx/Dockerfile"), "same path");
         assert_eq!(ok(&["ctx/link/f"]).as_deref(), Some("ctx/link/f"), "under a tracked file or symlink");
         assert_eq!(ok(&["ctx/conf"]).as_deref(), Some("ctx/conf"), "over a tracked dir");
@@ -807,7 +807,7 @@ mod tests {
         let bare = tmp.path().join("bare.git");
         git(tmp.path(), &["clone", "-q", "--bare", src.to_str().unwrap(), bare.to_str().unwrap()]);
         std::fs::write(tmp.path().join("inj"), "shipped\n").unwrap();
-        let files = vec![(tmp.path().join("inj"), "ctx/injector.sh".to_string())];
+        let files = vec![(tmp.path().join("inj"), "ctx/entrypoint.sh".to_string())];
         let mut ids = vec![];
         for base in &bases {
             ids.push(build(tmp.path(), &bare, base, &image, "ctx", &BTreeMap::new(), &files).await.unwrap());
@@ -821,7 +821,7 @@ mod tests {
         assert_eq!(root, crate::runner::root_label(tmp.path()).trim_start_matches("dat.root="), "dat labels its builds with its root");
         let name = format!("dat-test-cp-{}", &crate::runner::random_key().unwrap()[..8]);
         assert!(docker(&["create", "--name", &name, &ids[3], "none"]).0);
-        let copied = docker(&["cp", &format!("{name}:/ctx/injector.sh"), "-"]).0;
+        let copied = docker(&["cp", &format!("{name}:/ctx/entrypoint.sh"), "-"]).0;
         let _ = docker(&["rm", "-f", &name]);
         assert!(copied, "the shipped file under the context is in the image");
 

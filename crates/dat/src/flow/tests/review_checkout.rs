@@ -128,9 +128,9 @@ async fn forgetting_a_workers_review_leaves_this_machines_checkout_of_the_same_k
 #[test]
 fn the_implementer_opens_the_tickets_site_in_a_browser() {
     let repo = |y: &str| serde_yaml::from_str::<profile::Repo>(y).unwrap();
-    let site = repo("vcs: local\nuat: {local: {serve_at: 'https://uat.invalid/'}, hosts: ['*'], allow_hosts: [cdn.test], block_hosts: [data.test], debug_param: dbg=1}");
-    let issue: Issue = serde_json::from_value(json!({"key": "K-1", "summary": "Sticky covers the bar",
-        "description": "Website: https://www.site.test/ and https://data.test/x"})).unwrap();
+    let site = repo("vcs: local\nuat: {local: {serve_at: 'https://uat.invalid/'}, hosts: ['*'], allow_hosts: [cdn.test], block_hosts: [analytics.test], debug_param: dbg=1}");
+    let issue: Issue = serde_json::from_value(json!({"key": "K-1", "summary": "The chat button covers the footer",
+        "description": "Website: https://www.site.test/ and https://analytics.test/x"})).unwrap();
     let ctx = Ctx { issue: Some(issue), fields: [("testing_url".to_string(), "https://m.site.test/a".to_string())].into(), ..Default::default() };
     let run = |ctx: &Ctx, role: &str, repo: &profile::Repo| {
         let (mut a, mut input) = (crate::config::test_agent(role), json!({}));
@@ -142,7 +142,7 @@ fn the_implementer_opens_the_tickets_site_in_a_browser() {
     assert_eq!(input["browser"]["pages"], json!(["https://m.site.test/a?dbg=1", "https://www.site.test/?dbg=1"]));
     assert_eq!(input["browser"]["any_page"], true);
     assert!(["cdn.test", "m.site.test", "www.site.test"].iter().all(|h| a.egress.iter().any(|e| e == h)), "{:?}", a.egress);
-    assert!(!a.egress.iter().any(|e| e == "data.test"), "{:?}", a.egress);
+    assert!(!a.egress.iter().any(|e| e == "analytics.test"), "{:?}", a.egress);
     assert!(input["site"].as_str().unwrap().contains("mcp__browser__"));
 
     let untouched = |(a, input): (Agent, Value)| a.image != runner::BROWSER_IMAGE && input.get("browser").is_none();

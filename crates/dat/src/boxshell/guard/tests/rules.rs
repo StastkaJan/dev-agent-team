@@ -5,7 +5,7 @@ fn commit_all(p: &Path) {
     git_in(p, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "c"]);
 }
 
-/// APP-102 (glob layouts spec §5.3): the implementer's own `.gitignore` edits stay when no
+/// Glob layouts spec §5.3: the implementer's own `.gitignore` edits stay when no
 /// test file's ignore status changes: a rule that un-ignores a fixture, a new nested rule
 /// file (one that ignores itself too), a deleted one. Its test file edits still go back,
 /// and a later restore (the box shell's next call) leaves the kept rules alone.
@@ -34,7 +34,7 @@ fn an_implementers_own_gitignore_edits_stay() {
     assert_eq!(fs::read_to_string(p.join(".gitignore")).unwrap(), root);
 }
 
-/// APP-102 (glob layouts spec §5.3): an implementer's `.gitignore` edit that changes whether
+/// Glob layouts spec §5.3: an implementer's `.gitignore` edit that changes whether
 /// git ignores a test file still goes back, whole: one that hides a tracked test file it
 /// edits, a new test file, an untracked one it deleted, or un-hides an ignored one; and one
 /// that isn't a regular file.
@@ -92,7 +92,7 @@ fn an_implementers_gitignore_that_hides_a_test_file_goes_back() {
 fn only_an_implementers_un_ignoring_rule_edits_stay() {
     let cases: [(&str, &str, &str, &str, bool); 13] = [
         ("a rule no test file matches yet", "pkg/feat/.gitignore", "", "*_test.go\n", false),
-        ("APP-102: a negation after the rule", ".gitignore", "vendor/\nconf.*\n", "vendor/\nconf.*\n!modules/acme/analytics/conf.local.yml\n", true),
+        ("a negation after the rule", ".gitignore", "vendor/\nconf.*\n", "vendor/\nconf.*\n!modules/reports/conf.local.yml\n", true),
         ("a comment, a blank and a spaces-only line", ".gitignore", "vendor/\n", "vendor/\n# fixtures\n\n   \n!x.yml\r\n", true),
         ("a positive line removed", ".gitignore", "vendor/\n*.log\n", "vendor/\n", true),
         ("a file of positive lines deleted", "pkg/.gitignore", "*.log\n", "", true),
@@ -153,7 +153,7 @@ fn a_big_or_bom_rule_edit_goes_back() {
     }
 }
 
-/// APP-102: `.gitignore`s aren't test files, so the test author's edits to them still go back.
+/// `.gitignore`s aren't test files, so the test author's edits to them still go back.
 #[test]
 fn the_test_authors_gitignore_edits_still_go_back() {
     for form in [(vec![], true, vec![glob()]), (vec![WsPath::AllBut("**/*_test.go".into())], false, vec![])] {

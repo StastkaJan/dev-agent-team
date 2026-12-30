@@ -6,10 +6,10 @@ and [LAN workers](2026-10-27-lan-workers-design.md).
 ## 1. Why
 
 Box repositories (`stack:`) run their gates in a Sysbox box, but agents never see the box.
-Their container (`dat/agent-base`) has node and git, no PHP, no Docker, no database. For atlas
-that means an agent can't run a test, `bin/console`, a migration or a DB query. It writes PHP
-blind and waits a whole gate round (minutes) for each result, or it returns `blocked`: the
-first ATLAS-2787 run did exactly that ("no PHP interpreter … no docker").
+Their container (`dat/agent-base`) has node and git, no other runtime, no Docker, no database. For
+a project in another language an agent can't run a test, a console command, a migration or a DB
+query. It writes code blind and waits a whole gate round (minutes) for each result, or it returns
+`blocked`, as the first real run did.
 
 Goal: in a box repository that opts in, an agent can run any shell command in the run's
 running stack, as one more tool next to Read/Edit/Bash, and use it however it needs to reach
@@ -46,9 +46,9 @@ atlas:
     agent_shell: true          # default false
     files:
       - {path: .env.local, from: ~/.config/dat/atlas/box.env.local}   # new form, see §5
-      - "backend/src/**/config.local.neon"
-      - _docker/app/injector.sh
-      - _docker/assets/injector.sh
+      - "backend/src/**/config.local.yaml"
+      - docker/app/entrypoint.sh
+      - docker/assets/entrypoint.sh
 ```
 
 - `agent_shell` requires `stack.compose` (a `dockerfile:` stack has one container and may be
@@ -163,7 +163,7 @@ write, and with `network: open` that code can reach any public host. So:
    `gate_failure` text), dat replaces secret-looking values from the box's `files:` with
    `[redacted]`. Values are taken from `KEY=VALUE`, `key: value` and `"key": "value"`
    lines, kept when at least 8 characters and not a plain number, boolean or path-like
-   dev default (builder's heuristic, unit-tested on atlas-shaped files). This catches stack
+   dev default (builder's heuristic, unit-tested on typical files). This catches stack
    traces and config dumps; it does not stop deliberate encoding.
 3. **Docs and doctor.** MANUAL §7 states plainly that `agent_shell` makes `files:` readable
    by agents and that only dev values and scoped tokens belong there. `dat doctor` prints a
@@ -201,8 +201,8 @@ No prompt files change; packages (team, opus-light) get it through the runner.
   box creation waits and then runs; a disconnected client's command is killed and the lock
   released; an implementer's edit to a test file is reverted and reported, an ignored file
   under `tests/` is left alone.
-- End to end on atlas (`dat-sandbox-e2e` style, Haiku): the agent runs codecept, a
-  `bin/console` command and a `SELECT 1` against the `db` service through `dat-box`, and
+- End to end on atlas (`dat-sandbox-e2e` style, Haiku): the agent runs the tests, a
+  console command and a `SELECT 1` against the `db` service through `dat-box`, and
   the timeline shows the three `box_exec` rows. One run on a LAN worker as well.
 
 ## 9. Left to the builder

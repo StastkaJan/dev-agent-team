@@ -2,12 +2,12 @@
 
 Status: design, 2026-11-11; workers added 2026-11-12. Piece 3 of [peer repos](2026-11-11-peer-repos-design.md) (piece 2 is
 built on the same branch, PR #37). Reviewed adversarially against the code once. Details are
-expected to move after a real atlas + browser-runner ticket runs through it.
+expected to move after a real atlas + report-worker ticket runs through it.
 
 ## 1. Why
 
-Automatic keys changes atlas (enqueues jobs) and browser-runner (consumes them). Piece 2 runs
-both stacks in one box, but only the primary gets commits and an MR; the puppeteer half is done
+"Scheduled reports" changes atlas (enqueues jobs) and report-worker (consumes them). Piece 2 runs
+both stacks in one box, but only the primary gets commits and an MR; the worker's half is done
 by hand. Piece 3 lets one run change several repos and open one MR in each.
 
 ## 2. Decisions
@@ -80,7 +80,7 @@ branch (`git -C /refs/<repo> show <branch>:<path>`), not at the frozen `sha`.
   the run's peers). The manager prompt lists the repos with their role and says a chunk changes
   exactly one repo. An optional `merge_order: [repo, …]` with a one-line `merge_reason`.
 - Plan review (every run with peers already pauses there) shows
-  "MRs in: atlas, browser-runner · running only: adtrack". Answering `readonly: <repo>` sends the
+  "MRs in: atlas, report-worker · running only: billing-api". Answering `readonly: <repo>` sends the
   plan back to the manager with that repo excluded. A plan targeting a repo not in the run is
   rejected back to the manager.
 - **The switch happens on plan approval**, as its own resumable step before CHUNKS:
@@ -242,5 +242,5 @@ other version changes).
   pushed; an old-protocol worker is refused; `worker-loopback-e2e.sh` gains a peered run.
 - Sandbox e2e (Haiku): calcstack2 primary + calcpeer writable; two MRs linking each other; merge
   order in the tracker comment.
-- Real run (after deploy): a small atlas + browser-runner automatic-keys ticket, locally and on
+- Real run (after deploy): a small atlas + report-worker scheduled-reports ticket, locally and on
   `tower`; expect follow-ups.

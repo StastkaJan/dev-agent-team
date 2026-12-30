@@ -211,7 +211,7 @@ gate container (`stack/`, see the [manual](MANUAL.md#7-project-stacks-boxes)).
 
 A run can be pinned to a worker (`ctx.worker`). Its executor is then a `RemoteExecutor`,
 which speaks JSON lines over `ssh <worker> dat worker rpc` to the worker's daemon (spec
-`docs/superpowers/specs/2026-10-27-lan-workers-design.md`).
+`docs/specs/2026-10-27-lan-workers-design.md`).
 
 The handshake carries the protocol version (`proto::VERSION`, now 4); laptop and worker must
 match, so update both sides together (`dat worker setup` copies this laptop's `dat`). Large
@@ -256,7 +256,7 @@ Two mechanisms use it: **prefetch** (dat runs a fixed set of queries before the
 job and puts the capped results in `/job/input.json` under `mcp_prefetch`) and **live calls** (the agent
 calls granted tools itself, up to `mcp_max_calls`). If a server is down or needs
 a login, the job escalates and an inbox item is raised. Design:
-[the MCP gateway spec](superpowers/specs/2026-10-26-mcp-gateway-design.md). Roles with MCP run
+[the MCP gateway spec](specs/2026-10-26-mcp-gateway-design.md). Roles with MCP run
 on LAN workers too: see **MCP on workers** under "LAN workers".
 
 ## Claude subscriptions and quota

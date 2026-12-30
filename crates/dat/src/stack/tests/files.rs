@@ -56,14 +56,14 @@ fn files_must_be_ignored_regular_files() {
     for d in [&src, &wt] {
         std::fs::create_dir_all(d.join("backend/src/a/config")).unwrap();
         git_in(d, &["init", "-q"]);
-        std::fs::write(d.join(".gitignore"), ".env\n*.local.neon\n").unwrap();
+        std::fs::write(d.join(".gitignore"), ".env\n*.local.yaml\n").unwrap();
     }
     std::fs::write(src.join(".env"), "SECRET=1").unwrap();
-    std::fs::write(src.join("backend/src/a/config/config.local.neon"), "x").unwrap();
+    std::fs::write(src.join("backend/src/a/config/config.local.yaml"), "x").unwrap();
     std::fs::write(src.join("tracked.txt"), "t").unwrap();
-    let got = resolve_files(&src, &wt, &stk(&[".env", "backend/src/*/config/config.local.neon"])).unwrap();
+    let got = resolve_files(&src, &wt, &stk(&[".env", "backend/src/*/config/config.local.yaml"])).unwrap();
     let rels: Vec<&str> = got.iter().map(|(_, r)| r.as_str()).collect();
-    assert_eq!(rels, [".env", "backend/src/a/config/config.local.neon"]);
+    assert_eq!(rels, [".env", "backend/src/a/config/config.local.yaml"]);
     assert_eq!(got[0].0, src.join(".env"));
     assert!(resolve_files(&src, &wt, &stk(&["tracked.txt"])).unwrap_err().to_string().contains("matched nothing"));
     git_in(&src, &["add", "tracked.txt"]);
@@ -140,7 +140,7 @@ fn placeholder_cleanup_stays_inside_the_worktree() {
     std::fs::create_dir_all(wt.join("config")).unwrap();
     std::fs::create_dir_all(&outside).unwrap();
     std::fs::write(wt.join(".env"), "").unwrap();
-    std::fs::write(wt.join("config/local.neon"), "").unwrap();
+    std::fs::write(wt.join("config/local.yaml"), "").unwrap();
     std::fs::write(wt.join("kept"), "not empty").unwrap();
     // An agent swapped a parent directory for a symlink to somewhere outside.
     std::fs::write(outside.join("victim"), "").unwrap();
@@ -148,9 +148,9 @@ fn placeholder_cleanup_stays_inside_the_worktree() {
     // ... or the placeholder itself for a symlink to an empty file outside.
     std::fs::write(outside.join("victim2"), "").unwrap();
     std::os::unix::fs::symlink(outside.join("victim2"), wt.join("leaf.env")).unwrap();
-    let rels = [".env", "config/local.neon", "kept", "linked/victim", "leaf.env", "../outside/victim", "missing"].map(String::from);
+    let rels = [".env", "config/local.yaml", "kept", "linked/victim", "leaf.env", "../outside/victim", "missing"].map(String::from);
     remove_placeholders(&wt, &rels);
-    assert!(!wt.join(".env").exists() && !wt.join("config/local.neon").exists());
+    assert!(!wt.join(".env").exists() && !wt.join("config/local.yaml").exists());
     assert!(wt.join("kept").exists(), "non-empty file removed");
     assert!(outside.join("victim").exists(), "followed a symlinked parent out of the worktree");
     assert!(outside.join("victim2").exists() && wt.join("leaf.env").symlink_metadata().is_ok(), "followed a symlinked placeholder");

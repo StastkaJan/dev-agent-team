@@ -65,8 +65,7 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   state), `19a24ae` (quota fallback per track), each with a test. Watched e2e: both loopbacks printed
   `PASS:` (the issue loopback on 2026-12-05, after Sysbox was installed and dat-proxy's allowlist
   path for linked roots and the e2e boxes' memory were fixed).
-- **E1**: tests green (`30e5eb9`), `eval_summary.py` and its reference output in
-  [docs/eval/](eval/) (`f1812fa`), edge fixture (`a5be37f`, 60 edges), `scripts/check`
+- **E1**: tests green (`30e5eb9`), `eval_summary.py` and its reference output (`f1812fa`), edge fixture (`a5be37f`, 60 edges), `scripts/check`
   (`78d5eac`, `a112f6b`), scripted e2e for both tracks in `crates/dat/src/flow_e2e/` (`598e478`).
   `cargo test -p dat` green 20 times in a row locally on 2026-12-05 after three flaky-test fixes
   (`0947000`, rekey keepalive). `scripts/check` runs in CI on every push (green since
@@ -195,8 +194,8 @@ Built on the `refactor` branch since 2026-12-04 ([ADR 0033](adr/0033-build-on-re
   Descriptive, no code: 0002, 0005, 0010, 0012. Waiting for the evidence their rows in "Later"
   name: 0004, 0006, 0007, 0008, 0009, 0013, 0014, 0015, 0016, 0021 (lead), 0022, 0023.
   **0021** invariant 4 (`230b6b1`): tests edited after approval are reviewed again. **0024**
-  (`f6846e8`): its condition was met (a read of the 237 kept findings: stale docs in 11 billing-api
-  runs, duplicated logic in 6 billing-api and 6 video-player runs, all from reviews of others'
+  (`f6846e8`): its condition was met (a read of the 237 kept findings: stale docs in 11 runs of one
+  repo, duplicated logic in 12 runs of two repos, all from reviews of others'
   PRs); reviewers give `rule_key`, `CODE_REVIEW` findings are stored, 3 runs raise a
   `guardrail_proposal` (labelled when from others' PRs), `start run` enqueues a `GUARD-` run with
   ADR 0036's baseline in its ticket.
@@ -347,7 +346,7 @@ Agent gave up 15, package or config 7, red check 5, setup or push 3 (baseline). 
 - **Exit:** each cause in `eval_summary.py` has a row in this section: fixed (commit) or accepted
   (reason).
 
-Cause rows (reference window 2026-10-19..2026-11-14, [docs/eval/](eval/)):
+Cause rows (reference window 2026-10-19..2026-11-14, measured on the maintainer's own runs):
 
 | Cause | Issue / review | Status |
 |---|---|---|
@@ -358,7 +357,7 @@ Cause rows (reference window 2026-10-19..2026-11-14, [docs/eval/](eval/)):
 | ran out of turns | 1 / 0 | `verifier` 20 → 40 (`fea19c1`); the turn handoff waits for 3+ cards after it (ADR 0032) |
 | red check | 12 / 0 | accepted: test-first gate refusals ("new tests still pass", "guard tests fail on the current code") are the gate working; base failing test names wait for 3+ base failures (2 seen) |
 | setup or push | 3 / 2 | accepted: husky pre-push without `node_modules` (1), `cannot lock ref` on fetch (2), npm/yarn install (2); none in 3 runs |
-| agent gave up | 13 / 0 | read card by card: something the ticket needs wasn't there, 5 (an existing PR's code, another repo's branch, the ATLAS MCP 2x, refiner on a PR to continue), partly E0; no runtime or tools in the box, 4 (no `node_modules`/network, no tools, a broken `.venv`), the box setup's job (the `dat-stack-setup` skill); attempt caps, 3 cards in 2 runs (EX-26, APP-403), under the 3-run bar, so the failure-loop judge stays in Later; one empty reply. Accepted for now |
+| agent gave up | 13 / 0 | read card by card: something the ticket needs wasn't there, 5 (an existing PR's code, another repo's branch, a missing MCP server 2x, refiner on a PR to continue), partly E0; no runtime or tools in the box, 4 (no `node_modules`/network, no tools, a broken `.venv`), the box setup's job (the `dat-stack-setup` skill); attempt caps, 3 cards in 2 runs, under the 3-run bar, so the failure-loop judge stays in Later; one empty reply. Accepted for now |
 | other | 2 / 0 | accepted: an empty JSON reply (1) and a duplicate inbox id (1), each once |
 
 ## E4. Transition table and the outer step
@@ -432,7 +431,7 @@ compared against the baseline. Specs stay in these docs as proposals.
 | Self-development loop: dat tickets on the issue track; the dat repo entry in the member's overlay until the team profile repo exists, then in its repo list | ADR 0029, chat.md, team.md | after E0 (the wrong-repo fix guards it) |
 | Repo instructions for pipeline roles (`CLAUDE.md`, `.claude/skills` from the base branch) | ADR 0029, knowledge.md | E3's read of "ran out of turns" shows rediscovery |
 | Skills for roles from package and `skills/` files; facts file per repo | ADR 0029, knowledge.md | the row above changes turns used or escalations over 10 runs |
-| Browser check (`Uat`, `UatLocal`, review-track `Uat`), crawl runtimes; CI flag in `MyReview` | ADR 0030, workflows.md, runtimes.md | a repo with `uat:` needs the check: met 2026-12-02 (`integrations`, `video-player`). Start: after E4 (decided 2026-12-04) |
+| Browser check (`Uat`, `UatLocal`, review-track `Uat`), crawl runtimes; CI flag in `MyReview` | ADR 0030, workflows.md, runtimes.md | a repo with `uat:` needs the check: met 2026-12-02. Start: after E4 (decided 2026-12-04) |
 | `verifier` confirms review-track findings by running code in a box | ADR 0030 option 2 | a repo on the review track has `stack.agent_shell`, and the eval set shows findings a run would have settled (verifier rejections or misses) |
 | Guardrail counting and proposals | ADR 0024 | a manual read of the kept findings of one repo (172 stored today, no `rule_key`) finds the same problem in 3 runs |
 | Team layer additions (catalogue repo, signing, shared-machine slots) | team.md, ADR 0015/0016 | a second member installs dat |

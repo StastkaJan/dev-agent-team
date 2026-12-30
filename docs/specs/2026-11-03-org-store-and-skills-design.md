@@ -4,8 +4,8 @@ Status: draft for review, 2026-11-03. This is spec B of issue #26. Spec A, the w
 relay, is separate. The two share one hosted org service, `dat-org`, whose contract (token
 record and format, kinds and scopes, client storage, CLI, relay admission) **spec A §7.5 owns**;
 this spec adds only the store on top of it (§5). They also share the worker protocol registry in
-spec A §10.4. Reviewed against `main` af3c47e. Binding input: the grilling decisions D1, D3,
-D9–D16 and D17–D23 (`/tmp/grill26/decisions.md`). §16 maps the design-review findings on
+spec A §10.4. Reviewed against `main` af3c47e. Binding input: decisions D1, D3,
+D9–D16 and D17–D23. §16 maps the design-review findings on
 sharing and skills to the sections that address them.
 
 ## 1. Goal

@@ -222,14 +222,14 @@ fn a_peered_box_sums_memory_and_cpus() {
 
 #[test]
 fn no_proxy_lists_services_aliases_and_container_names_of_every_project() {
-    let json = r#"{"services":{"rabbit":{"container_name":"atlas-rabbit","networks":{"intranet":{"aliases":["mq"]},"default":null}},"app":{"build":{}}}}"#;
+    let json = r#"{"services":{"queue":{"container_name":"atlas-queue","networks":{"shared":{"aliases":["mq"]},"default":null}},"app":{"build":{}}}}"#;
     let i = compose_services(json).unwrap();
-    assert_eq!(i.services, ["app", "rabbit"]);
+    assert_eq!(i.services, ["app", "queue"]);
     assert_eq!(i.built, ["app"]);
-    assert_eq!(i.names, ["app", "rabbit", "atlas-rabbit", "mq"]);
-    let names = vec!["app".to_string(), "rabbit".into(), "atlas-rabbit".into(), "worker".into()];
+    assert_eq!(i.names, ["app", "queue", "atlas-queue", "mq"]);
+    let names = vec!["app".to_string(), "queue".into(), "atlas-queue".into(), "worker".into()];
     let y: serde_yaml::Value = serde_yaml::from_str(&override_yaml(&["worker".into()], &[], NetworkMode::Proxy, &BTreeMap::new(), CACHE_DIR, &names, None)).unwrap();
-    assert_eq!(y["services"]["worker"]["environment"]["NO_PROXY"], "localhost,127.0.0.1,app,rabbit,atlas-rabbit,worker");
+    assert_eq!(y["services"]["worker"]["environment"]["NO_PROXY"], "localhost,127.0.0.1,app,queue,atlas-queue,worker");
     let a = allowlist(&[&compose_repo(), &peered_target(Path::new("/r")).peers[0].repo]);
     assert!(a.iter().any(|h| h == "repo.packagist.org") && a.iter().any(|h| h == "registry.npmjs.org"));
     // A host only the peer's `egress:` names (not in REGISTRIES): the union, not the primary's list.

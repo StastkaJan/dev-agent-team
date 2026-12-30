@@ -193,7 +193,7 @@ async fn a_review_pass_is_logged_once_with_the_save_that_activates_it() {
 #[test]
 fn flow_raises_timeout_for_shell_jobs() {
     let tmp = tempfile::tempdir().unwrap();
-    profile::test_bundle(tmp.path(), "{}\n", "shell:\n  vcs: local\n  commands: {test: vendor/bin/codecept run}\n  \
+    profile::test_bundle(tmp.path(), "{}\n", "shell:\n  vcs: local\n  commands: {test: npm test}\n  \
         stack: {compose: c.yml, service: app, agent_shell: true}\nplain: {vcs: local, stack: {compose: c.yml, service: app}}\nbare: {vcs: local}\nchecks: {vcs: local, image: 'node:20', commands: {typecheck: 'yarn ts-check'}}\n");
     let conn = db::open(&tmp.path().join("data/state.db")).unwrap();
     let issue: Issue = serde_json::from_str(r#"{"key":"S-1","summary":"test"}"#).unwrap();
@@ -220,7 +220,7 @@ fn flow_raises_timeout_for_shell_jobs() {
     assert_eq!(a.timeout_secs, 2700);
     assert_eq!((spec.readonly, spec.whole_ro, spec.writable), (vec!["tests".into()], false, vec![]));
     assert_eq!((spec.gate.key.as_str(), spec.gate.wt.as_path()), ("S-1", wt.as_path()));
-    assert!(note.contains("dat-box") && note.contains("codecept") && note.contains("services: app, db"), "{note}");
+    assert!(note.contains("dat-box") && note.contains("npm test") && note.contains("services: app, db"), "{note}");
     // A longer timeout stays.
     let mut a = agent("rw", &[], &[]);
     a.timeout_secs = 4000;

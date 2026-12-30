@@ -390,7 +390,7 @@ async fn a_glob_job_without_a_shell_is_guarded_from_the_filesystem() {
     assert!(GlobGuard::take(tmp.path(), "K-1-implementer-2", &dirs, &wt).unwrap().is_none());
 }
 
-/// APP-102 (glob layouts spec §5.3), without a box shell as with one: the implementer's own
+/// Glob layouts spec §5.3, without a box shell as with one: the implementer's own
 /// `.gitignore` edit stays when it hides no test file (a fixture it un-ignores); one that
 /// hides a test file goes back, with the test file.
 #[tokio::test]
@@ -414,7 +414,7 @@ async fn an_implementers_gitignore_edit_stays_unless_it_hides_a_test_file() {
     assert_eq!(std::fs::read_to_string(wt.join(".gitignore")).unwrap(), "vendor/\n!some/fixture.yml\n");
 }
 
-/// APP-102: on an `agent_shell` repo the box shell's put-backs (each call's and the close's)
+/// On an `agent_shell` repo the box shell's put-backs (each call's and the close's)
 /// are counted for a glob role, with their (redacted) names, so its next job gets the
 /// `put_back` note; a directory role's aren't (its mounts keep its read-only paths).
 #[tokio::test]
