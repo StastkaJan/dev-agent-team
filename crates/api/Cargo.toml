@@ -2,6 +2,7 @@
 name = "dat-api"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [features]
 # TestHost for other crates' tests (dat remote, Plan 2).

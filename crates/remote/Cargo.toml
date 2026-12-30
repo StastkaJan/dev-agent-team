@@ -2,6 +2,7 @@
 name = "dat-remote"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 
 [features]
 # The host side: pairing store, dispatch onto dat-api, accept loop.
